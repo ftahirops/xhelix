@@ -10,7 +10,7 @@ import (
 //
 // Implementations:
 //
-//	*nftBackend  — shell-out to `nft` (always available; lower granularity)
+//	*nftBackend  — legacy host-wide destination set; observe/shadow only
 //	*ebpfBackend — cilium/ebpf cgroup_skb hook (kernel ≥ 5.15 + CAP_BPF)
 //	*observeBackend — no-op (degradation mode)
 //
@@ -30,8 +30,8 @@ type Backend interface {
 //
 // Order:
 //  1. eBPF cgroup/connect — preferred
-//  2. nftables — fallback
-//  3. observe-only — emergency degradation
+//  2. nftables — observe/shadow only; it cannot enforce per-cgroup scope
+//  3. observe-only — explicit enforcement degradation
 //
 // Returns the chosen backend + the chosen name for logging. Never
 // returns a nil backend.
@@ -65,13 +65,15 @@ func newObserveBackend(mode Mode) *observeBackend {
 	return &observeBackend{mode: mode}
 }
 
-func (o *observeBackend) Name() string       { return "observe" }
-func (o *observeBackend) Available() error   { return nil }
-func (o *observeBackend) Mode() Mode         { return o.mode }
-func (o *observeBackend) SetMode(m Mode)     { o.mode = m }
+func (o *observeBackend) Name() string     { return "observe" }
+func (o *observeBackend) Available() error { return nil }
+func (o *observeBackend) Mode() Mode       { return o.mode }
+func (o *observeBackend) SetMode(m Mode)   { o.mode = m }
 
 func (o *observeBackend) Push(cgroup uint64, dest string, ttl time.Duration) error {
-	// no-op
+	if o.mode == ModeEnforce {
+		return ErrEnforcementBackendUnavailable
+	}
 	return nil
 }
 
@@ -119,31 +121,25 @@ func (e *ebpfBackend) Remove(cgroup uint64, dest string) error {
 	return ErrEBPFNotImplemented
 }
 
-// ErrEBPFNotImplemented is returned by the v0 eBPF backend probe. When
-// the cilium/ebpf loader + C program land in a follow-on session, this
-// error disappears and the eBPF path takes over from nftables.
-var ErrEBPFNotImplemented = errors.New("egressguard: eBPF backend not yet implemented (cilium/ebpf cgroup_connect loader pending; nftables fallback active)")
+// ErrEBPFNotImplemented is returned until the scoped cilium/ebpf loader and
+// cgroup/connect program are implemented.
+var ErrEBPFNotImplemented = errors.New("egressguard: eBPF backend not yet implemented (cilium/ebpf cgroup_connect loader pending)")
+
+// ErrEnforcementBackendUnavailable means no selected backend can safely
+// enforce the requested application/cgroup-scoped deny. Callers must surface
+// this as an unverified/failed action, never as a successful block.
+var ErrEnforcementBackendUnavailable = errors.New("egressguard: scoped enforcement backend unavailable")
+
+// ErrNFTScopedCgroupUnsupported prevents the legacy host-wide nftables set
+// from being mistaken for application-scoped enforcement.
+var ErrNFTScopedCgroupUnsupported = errors.New("egressguard: nftables fallback cannot enforce cgroup-scoped denies")
 
 // ─────────────────────────────────────────────────────────────────
-// nftables backend (functional)
+// legacy nftables backend (observe/shadow only)
 // ─────────────────────────────────────────────────────────────────
 //
-// Uses shell-out to `nft` binary (same pattern as pkg/netban). Creates
-// a dedicated table + chain for egressguard so the rules don't collide
-// with other xhelix nftables work.
-//
-// Table: inet xhelix_egress
-// Chain: xhelix_egress_out (hook output priority 0 policy accept)
-// Set:   xhelix_egress_deny_v4 (type ipv4_addr; flags timeout)
-// Set:   xhelix_egress_deny_v6 (type ipv6_addr; flags timeout)
-//
-// Rule on chain: ip daddr @xhelix_egress_deny_v4 drop
-//                ip6 daddr @xhelix_egress_deny_v6 drop
-//
-// Per-cgroup granularity is NOT implemented in v0 — denies are global
-// per-host. A future enhancement can use `meta cgroup` matching with
-// the cgroup numeric ID (Linux ≥ 4.10). Per-cgroup is documented as
-// the next step.
+// The old host-wide destination rule writer has been removed. A scoped BPF
+// backend must exist before this guard can enforce in kernel.
 
 type nftBackend struct {
 	mode Mode
@@ -157,32 +153,33 @@ func (n *nftBackend) Name() string   { return "nftables" }
 func (n *nftBackend) Mode() Mode     { return n.mode }
 func (n *nftBackend) SetMode(m Mode) { n.mode = m }
 
-// Available probes for nft binary + ability to create the table. v0
-// returns the binary-existence check; full provisioning happens when
-// ensureNFTTable is called (separate from Available so the selector
-// doesn't side-effect just by probing).
+// Available allows the legacy nft backend only for observation/shadow mode.
+// It refuses enforcement because its destination-only set cannot express the
+// cgroup-scoped operation required by this interface.
 func (n *nftBackend) Available() error {
+	if n.mode == ModeEnforce {
+		return ErrNFTScopedCgroupUnsupported
+	}
 	if !nftBinaryAvailable() {
 		return errors.New("egressguard nftables: nft binary not on PATH")
 	}
 	return nil
 }
 
-func (n *nftBackend) Push(cgroup uint64, dest string, ttl time.Duration) error {
+func (n *nftBackend) Push(cgroup uint64, _ string, _ time.Duration) error {
 	if n.mode == ModeObserve || n.mode == ModeShadow {
 		// Don't touch kernel state in shadow mode; caller logs.
 		return nil
 	}
-	// Ensure table+chain+set exist. Idempotent.
-	if err := ensureNFTTable(); err != nil {
-		return fmt.Errorf("egressguard nft ensure: %w", err)
+	if cgroup == 0 {
+		return fmt.Errorf("egressguard nft: %w: cgroup identity is missing", ErrNFTScopedCgroupUnsupported)
 	}
-	return nftAddDeny(dest, ttl)
+	return ErrNFTScopedCgroupUnsupported
 }
 
-func (n *nftBackend) Remove(cgroup uint64, dest string) error {
+func (n *nftBackend) Remove(_ uint64, _ string) error {
 	if n.mode == ModeObserve || n.mode == ModeShadow {
 		return nil
 	}
-	return nftDelDeny(dest)
+	return ErrNFTScopedCgroupUnsupported
 }

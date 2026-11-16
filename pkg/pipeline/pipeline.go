@@ -18,6 +18,7 @@ package pipeline
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -1804,7 +1805,8 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	// For net_connect events only, build a Request from BRP+asset+secret
 	// context already stamped above and call Guard.Decide. The decision
 	// is stamped on the event tags; if mode==Enforce and decision==Deny,
-	// ApplyDeny pushes the deny to the kernel backend. Week 4: the
+	// ApplyDeny submits to a scoped backend and the result is marked failed,
+	// vetoed, or unverified. Week 4: the
 	// pre-computed egress_policy_action + trustzone_action tags are
 	// forwarded as PolicyCtx so signed policies actually enforce.
 	if p.EgressGuard != nil && ev.Sensor == "ebpf.net" &&
@@ -1840,15 +1842,36 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 		ev.Tags["egress_reason"] = reason
 		if d == egressguard.EgressDeny {
 			destKey := fmt.Sprintf("%s:%d", req.DestIP, req.DestPort)
-			_ = p.EgressGuard.ApplyDeny(req.LineageID, destKey, 5*time.Minute)
-			if p.Emit != nil {
-				ruleID := "egressguard.shadow_deny"
-				if p.EgressGuard.Mode() == egressguard.ModeEnforce {
-					ruleID = "egressguard.deny"
+			applyErr := p.EgressGuard.ApplyDeny(req.LineageID, req.CGroupID, destKey, 5*time.Minute)
+			if ev.Tags == nil {
+				ev.Tags = map[string]string{}
+			}
+			alertRule := "egressguard.shadow_deny"
+			switch {
+			case errors.Is(applyErr, egressguard.ErrSafetyNetVeto):
+				ev.Tags["egress_enforcement_state"] = "vetoed"
+				ev.Tags["egress_enforcement_error"] = applyErr.Error()
+				alertRule = "egressguard.deny_vetoed"
+			case applyErr != nil:
+				ev.Tags["egress_enforcement_state"] = "failed"
+				message := applyErr.Error()
+				if len(message) > 256 {
+					message = message[:256]
 				}
+				ev.Tags["egress_enforcement_error"] = message
+				alertRule = "egressguard.enforcement_failed"
+			case p.EgressGuard.Mode() == egressguard.ModeEnforce:
+				// Backend submission is not independent evidence that packets
+				// were blocked or that an already-open connection was stopped.
+				ev.Tags["egress_enforcement_state"] = "submitted_unverified"
+				alertRule = "egressguard.deny_unverified"
+			default:
+				ev.Tags["egress_enforcement_state"] = "shadow_only"
+			}
+			if p.Emit != nil {
 				p.Emit(model.Alert{
 					Event:  ev,
-					RuleID: ruleID,
+					RuleID: alertRule,
 					Reason: fmt.Sprintf("egressguard deny: %s (mode=%s backend=%s)",
 						reason, p.EgressGuard.Mode().String(), p.EgressGuard.BackendName()),
 					Mode:  model.ModeDetect,

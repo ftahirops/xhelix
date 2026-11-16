@@ -1,6 +1,7 @@
 package egressguard
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -14,6 +15,8 @@ import (
 type SafetyVeto interface {
 	AllowAlways(ip net.IP) bool
 }
+
+var ErrSafetyNetVeto = errors.New("egressguard: deny vetoed by safety net")
 
 // guard implements the Guard interface.
 //
@@ -211,10 +214,10 @@ func (g *guard) Decide(r Request) (Decision, string) {
 	return EgressAllow, "unprofiled or unrestricted role"
 }
 
-// ApplyDeny pushes a deny rule to the backend. In shadow mode this is
-// logged but not pushed to kernel. Deny cache prevents duplicate pushes
-// for the same lineage+dest within TTL.
-func (g *guard) ApplyDeny(lineageID uint64, destKey string, ttl time.Duration) error {
+// ApplyDeny pushes a deny rule to the scoped backend. In shadow mode this is
+// logged but not pushed to kernel. The deny cache prevents duplicate
+// successful pushes for the same lineage, cgroup, and destination within TTL.
+func (g *guard) ApplyDeny(lineageID, cgroupID uint64, destKey string, ttl time.Duration) error {
 	// Safety-net veto — single source of truth across enforce planes.
 	// If the destination IP (when parseable) is on always-allow we
 	// suppress the push entirely.
@@ -226,33 +229,41 @@ func (g *guard) ApplyDeny(lineageID uint64, destKey string, ttl time.Duration) e
 			if parsed := net.ParseIP(ipStr); parsed != nil && sn.AllowAlways(parsed) {
 				slog.Info("egressguard deny vetoed by safety net",
 					"lineage", lineageID, "dest", destKey)
-				return nil
+				return ErrSafetyNetVeto
 			}
 		}
 	}
-	if g.cache.has(lineageID, destKey) {
-		return nil // already denied within TTL
-	}
-	g.cache.add(lineageID, destKey, ttl)
-
-	if g.mode != ModeEnforce {
+	mode := g.Mode()
+	if mode != ModeEnforce {
+		g.cache.add(lineageID, cgroupID, destKey, ttl)
 		slog.Info("egressguard shadow deny",
-			"lineage", lineageID, "dest", destKey,
-			"mode", g.mode.String(), "backend", g.backend.Name())
+			"lineage", lineageID, "cgroup", cgroupID, "dest", destKey,
+			"mode", mode.String(), "backend", g.backend.Name())
 		return nil
+	}
+	if cgroupID == 0 {
+		return fmt.Errorf("egressguard: scoped deny requires a nonzero cgroup ID")
 	}
 	// Enforce: push to kernel backend.
 	dest := destKeyToIP(destKey)
 	if dest == "" {
 		return fmt.Errorf("egressguard: dest %q is not an IP", destKey)
 	}
-	if err := g.backend.Push(lineageID, dest, ttl); err != nil {
+	if ttl <= 0 {
+		return fmt.Errorf("egressguard: deny TTL must be positive")
+	}
+	if g.cache.has(lineageID, cgroupID, destKey) {
+		return nil // already pushed successfully within TTL
+	}
+	if err := g.backend.Push(cgroupID, dest, ttl); err != nil {
 		slog.Warn("egressguard backend Push failed",
 			"backend", g.backend.Name(), "err", err)
 		return err
 	}
+	// Record only successful effects. Failed pushes must remain retryable.
+	g.cache.add(lineageID, cgroupID, destKey, ttl)
 	slog.Warn("egressguard real deny pushed to backend",
-		"lineage", lineageID, "dest", destKey,
+		"lineage", lineageID, "cgroup", cgroupID, "dest", destKey,
 		"backend", g.backend.Name(), "ttl", ttl.String())
 	return nil
 }

@@ -1,13 +1,14 @@
 package egressguard
 
 import (
+	"strconv"
 	"sync"
 	"time"
 )
 
-// denyCache is a bounded in-memory map keyed by (lineageID, destKey).
-// Used by Guard.ApplyDeny to suppress duplicate denies for the same
-// lineage+dest within TTL.
+// denyCache is a bounded in-memory map keyed by (lineageID, cgroupID,
+// destKey). Used by Guard.ApplyDeny to suppress duplicate scoped denies
+// without conflating workloads that share a lineage label or destination.
 //
 // Bounded by maxEntries (default 4096) to prevent unbounded growth
 // under attack. LRU eviction by insertion order (last add wins).
@@ -24,28 +25,29 @@ func newDenyCache() *denyCache {
 	}
 }
 
-func cacheKey(lineage uint64, destKey string) string {
-	return string(rune(lineage)) + ":" + destKey
+func cacheKey(lineage, cgroup uint64, destKey string) string {
+	return strconv.FormatUint(lineage, 10) + ":" + strconv.FormatUint(cgroup, 10) + ":" + destKey
 }
 
-func (c *denyCache) has(lineage uint64, destKey string) bool {
+func (c *denyCache) has(lineage, cgroup uint64, destKey string) bool {
 	if destKey == "" {
 		return false
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	exp, ok := c.entries[cacheKey(lineage, destKey)]
+	key := cacheKey(lineage, cgroup, destKey)
+	exp, ok := c.entries[key]
 	if !ok {
 		return false
 	}
 	if time.Now().After(exp) {
-		delete(c.entries, cacheKey(lineage, destKey))
+		delete(c.entries, key)
 		return false
 	}
 	return true
 }
 
-func (c *denyCache) add(lineage uint64, destKey string, ttl time.Duration) {
+func (c *denyCache) add(lineage, cgroup uint64, destKey string, ttl time.Duration) {
 	if destKey == "" || ttl <= 0 {
 		return
 	}
@@ -70,7 +72,7 @@ func (c *denyCache) add(lineage uint64, destKey string, ttl time.Duration) {
 			delete(c.entries, k)
 		}
 	}
-	c.entries[cacheKey(lineage, destKey)] = time.Now().Add(ttl)
+	c.entries[cacheKey(lineage, cgroup, destKey)] = time.Now().Add(ttl)
 }
 
 // Size returns the current entry count (test/metrics helper).

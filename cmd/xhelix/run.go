@@ -590,6 +590,11 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			foundation.EgressGuard = egressguard.NewGuard(backend, profiles, mode)
 			log.Info("egressguard mode promoted from config",
 				"mode", mode.String(), "backend", name)
+			if mode == egressguard.ModeEnforce && name == "observe" {
+				log.Warn("egressguard enforcement unavailable",
+					"mode", mode.String(), "backend", name,
+					"reason", "no scoped enforcement backend is available; nftables host-wide fallback is disabled")
+			}
 		}
 	}
 

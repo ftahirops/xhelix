@@ -46,6 +46,10 @@ func TestObserveBackend_AlwaysAvailable(t *testing.T) {
 	if err := o.Push(0, "1.2.3.4", time.Minute); err != nil {
 		t.Errorf("observe Push err = %v", err)
 	}
+	o.SetMode(ModeEnforce)
+	if err := o.Push(10, "1.2.3.4", time.Minute); err == nil {
+		t.Fatal("enforcing observe backend must report that no deny was applied")
+	}
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -88,6 +92,22 @@ func TestNFTBackend_ShadowModeDoesNotTouchKernel(t *testing.T) {
 	}
 	if err := n.Remove(0, "192.0.2.5"); err != nil {
 		t.Errorf("shadow-mode Remove should be no-op, got %v", err)
+	}
+}
+
+func TestNFTBackend_RefusesHostWideEnforcement(t *testing.T) {
+	n := newNFTBackend(ModeEnforce)
+	if err := n.Available(); err == nil {
+		t.Fatal("destination-only nft backend advertised scoped enforcement")
+	}
+	if err := n.Push(123, "203.0.113.5", time.Minute); err == nil {
+		t.Fatal("destination-only nft backend installed a host-wide deny")
+	}
+	if err := n.Push(0, "203.0.113.5", time.Minute); err == nil {
+		t.Fatal("nft backend accepted missing cgroup identity")
+	}
+	if err := n.Remove(123, "203.0.113.5"); err == nil {
+		t.Fatal("nft backend performed an unscoped remove")
 	}
 }
 
@@ -135,5 +155,12 @@ func TestSelectBackend_OrdersEBPFFirstNftSecondObserveLast(t *testing.T) {
 	// Mode is set correctly on the chosen backend.
 	if b.Mode() != ModeShadow {
 		t.Errorf("mode not propagated: got %s, want shadow", b.Mode())
+	}
+}
+
+func TestSelectBackendEnforceDoesNotChooseGlobalNftFallback(t *testing.T) {
+	backend, name := SelectBackend(ModeEnforce)
+	if name != "observe" || backend.Name() != "observe" {
+		t.Fatalf("enforce selected unsafe/non-scoped backend %q", name)
 	}
 }

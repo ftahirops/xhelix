@@ -7,7 +7,7 @@
 //
 // Architecture:
 //
-//	Backend interface (ebpf | nftables) — kernel enforcement mechanism
+//	Backend interface (scoped eBPF | observe/shadow-only nftables) — kernel plane
 //	Guard            (this package)     — userspace decision engine
 //	Pipeline         (pkg/pipeline)     — calls Guard.Decide per event
 //
@@ -16,13 +16,14 @@
 //	Shadow mode: Decide() returns the right answer; ApplyDeny() logs
 //	             the would-be deny but does not push to backend. Used
 //	             for FP measurement before enforcement.
-//	Enforce mode: ApplyDeny() pushes deny to the kernel backend.
+//	Enforce mode: ApplyDeny() submits to a scoped kernel backend, or reports
+//	             explicit failure when no such backend is available.
 //
 // Backend selection (locked in build spec §0 + C.1 spec):
 //
 //  1. eBPF cgroup/connect-family — primary, when kernel ≥ 5.15 + CAP_BPF
-//  2. nftables per-cgroup — fallback when eBPF unavailable
-//  3. Observe-only — emergency degradation if both backends fail
+//  2. nftables host-wide set — observe/shadow only (not scope-safe)
+//  3. Observe-only — explicit degradation when scoped enforcement is absent
 package egressguard
 
 import (
@@ -110,7 +111,7 @@ type PolicyContext struct {
 // reaches the kernel.
 type Guard interface {
 	Decide(Request) (Decision, string)
-	ApplyDeny(lineageID uint64, destKey string, ttl time.Duration) error
+	ApplyDeny(lineageID, cgroupID uint64, destKey string, ttl time.Duration) error
 	// Mode reports the current operating mode for telemetry.
 	Mode() Mode
 	// BackendName reports which backend is active (test/metrics helper).
