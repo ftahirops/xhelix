@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/alert"
@@ -1055,6 +1056,7 @@ func toCompiledPolicyView(cc *contractcompiler.CompiledContract, shadow uint64) 
 
 // daemonProposalProvider implements the P7 CI deploy-proposal flow.
 type daemonProposalProvider struct {
+	mu       sync.Mutex
 	reg      *appregistry.Registry
 	compiler *contractcompiler.Manager
 	store    *contractpropose.Store
@@ -1156,6 +1158,8 @@ func (d *daemonProposalProvider) Diff(name, id string) (*web.ContractDiffView, e
 }
 
 func (d *daemonProposalProvider) Approve(name, id, by string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	p, ok := d.store.Get(name, id)
 	if !ok {
 		return fmt.Errorf("proposal %q not found", id)
@@ -1193,6 +1197,8 @@ func (d *daemonProposalProvider) Approve(name, id, by string) error {
 }
 
 func (d *daemonProposalProvider) Reject(name, id, by string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	return d.store.Decide(name, id, contractpropose.StatusRejected, by)
 }
 

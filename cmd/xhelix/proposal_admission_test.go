@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/xhelix/xhelix/pkg/appregistry"
@@ -79,5 +80,60 @@ func TestProposalApprovalRejectsTargetChangedSinceReview(t *testing.T) {
 	live, _ := reg.Get("wp")
 	if live == nil || live.Services[0].BinaryPath != "/usr/sbin/php-fpm8.2" {
 		t.Fatalf("stale proposal mutated live app: %+v", live)
+	}
+}
+
+func TestProposalApprovalAndRejectionAreSerialized(t *testing.T) {
+	provider, reg, store := proposalTestProvider(t)
+	if err := reg.Create(proposalTestApp("wp", "/usr/sbin/php-fpm8.2")); err != nil {
+		t.Fatal(err)
+	}
+	proposed := proposalTestApp("wp", "/usr/sbin/php-fpm9.9")
+	declaration, err := json.Marshal(proposed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := contractcompiler.Compile(proposed, nil)
+	p, err := store.Create(contractpropose.Proposal{App: "wp", TargetSHA: target.ArtifactSHA, DeclarationJSON: declaration})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	results := make(chan error, 2)
+	wg.Add(2)
+	go func() { defer wg.Done(); <-start; results <- provider.Approve("wp", p.ID, "reviewer") }()
+	go func() { defer wg.Done(); <-start; results <- provider.Reject("wp", p.ID, "reviewer") }()
+	close(start)
+	wg.Wait()
+	close(results)
+	successes := 0
+	for err := range results {
+		if err == nil {
+			successes++
+		}
+	}
+	if successes != 1 {
+		t.Fatalf("concurrent approve/reject successes=%d, want exactly one", successes)
+	}
+	decided, ok := store.Get("wp", p.ID)
+	if !ok || decided.Status == contractpropose.StatusPending {
+		t.Fatalf("proposal not durably decided: %+v", decided)
+	}
+	live, err := reg.Get("wp")
+	if err != nil || live == nil {
+		t.Fatalf("load live declaration: app=%+v err=%v", live, err)
+	}
+	switch decided.Status {
+	case contractpropose.StatusApproved:
+		if live.Services[0].BinaryPath != "/usr/sbin/php-fpm9.9" {
+			t.Fatalf("approved proposal did not match live declaration: %+v", live)
+		}
+	case contractpropose.StatusRejected:
+		if live.Services[0].BinaryPath != "/usr/sbin/php-fpm8.2" {
+			t.Fatalf("rejected proposal mutated live declaration: %+v", live)
+		}
+	default:
+		t.Fatalf("unexpected proposal status: %s", decided.Status)
 	}
 }
