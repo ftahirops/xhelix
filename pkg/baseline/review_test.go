@@ -147,6 +147,67 @@ func TestSignedSealCannotOmitAnObservedWorkflowProfile(t *testing.T) {
 	}
 }
 
+func TestPostApprovalWorkflowCoverageReplaysAcrossRestartAndDeduplicatesHours(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseHour := time.Now().UTC().Truncate(time.Hour)
+	cfg := ScorerConfig{BaselineDir: t.TempDir(), WarmupHours: 1, RequireAuthenticatedIdentity: true, RequireSignedApprovals: true, ApprovalTarget: "machine:test", ApprovalKeys: map[string]ed25519.PublicKey{"operator": pub}}
+	s := NewScorer(cfg)
+	subject := measuredWorkflowSubject()
+	profileID := ProfileKey(&Window{Binary: "runtime-adapter:orders", Subject: subject})
+	for _, at := range []time.Time{baseHour.Add(-3 * time.Hour), baseHour.Add(-time.Hour)} {
+		s.Score(&Window{Binary: "runtime-adapter:orders", Subject: subject, Hour: at, Events: 2, Endpoints: map[string]uint64{"tcp://10.0.0.1:443": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: 2}}, baseHour)
+	}
+	review := s.Review()
+	issued := time.Now().UTC()
+	authorization, err := SignAuthorization(Authorization{Target: review.Target, Hash: review.Hash, Signer: "operator", Reason: "review initial workflow support", Workflows: []string{profileID}, IssuedAt: issued, ExpiresAt: issued.Add(time.Minute)}, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SealAuthorized(authorization); err != nil {
+		t.Fatal(err)
+	}
+	sealedHash := s.approvedHash
+	postSeal := []Window{
+		{Binary: "runtime-adapter:orders", Subject: subject, Hour: baseHour.Add(time.Hour), Events: 2, Endpoints: map[string]uint64{"tcp://203.0.113.9:8443": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: 2}},
+		{Binary: "runtime-adapter:orders", Subject: subject, Hour: baseHour.Add(2 * time.Hour), Events: 2, Endpoints: map[string]uint64{"tcp://203.0.113.9:8443": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: 2}},
+	}
+	for i := range postSeal {
+		s.Score(&postSeal[i], baseHour.Add(3*time.Hour))
+	}
+	if got := s.Review().WorkflowMeasurements[profileID]; got.SuccessfulExecutions != 8 || got.SuccessfulWindows != 4 {
+		t.Fatalf("live post-seal measurements=%+v", got)
+	}
+	if len(s.baselines[profileID].endpoints) != 1 {
+		t.Fatal("post-seal observations changed approved permissions")
+	}
+	duplicated := append(append([]Window(nil), postSeal...), postSeal...)
+	writeProposalHistory(t, cfg.BaselineDir, duplicated, false)
+
+	restarted := NewScorer(cfg)
+	if _, err := restarted.LoadBaseline(baseHour.Add(3 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	got := restarted.Review().WorkflowMeasurements[profileID]
+	if got.SuccessfulExecutions != 8 || got.SuccessfulWindows != 4 {
+		t.Fatalf("replayed post-seal measurements=%+v", got)
+	}
+	if restarted.approvedHash != sealedHash {
+		t.Fatal("replay changed the signed active approval")
+	}
+	if len(restarted.baselines[profileID].endpoints) != 1 {
+		t.Fatal("replay widened the approved permission envelope")
+	}
+	if _, err := restarted.LoadBaseline(baseHour.Add(3 * time.Hour)); err != nil {
+		t.Fatalf("idempotent reload failed: %v", err)
+	}
+	if got := restarted.Review().WorkflowMeasurements[profileID]; got.SuccessfulExecutions != 8 || got.SuccessfulWindows != 4 {
+		t.Fatalf("repeated history replay double-counted coverage: %+v", got)
+	}
+}
+
 func TestReviewedSealRejectsStaleCandidateAndMissingCoverage(t *testing.T) {
 	s := reviewedScorer(t)
 	review := s.Review()

@@ -155,6 +155,7 @@ func (s *Scorer) saveApprovedLocked(actor, reason string) error {
 		return err
 	}
 	s.approvedRevision, s.approvedHash = p.Revision, p.Hash
+	s.approvedAt = p.ApprovedAt
 	return nil
 }
 
@@ -295,6 +296,8 @@ func (s *Scorer) loadApprovedLocked() (bool, error) {
 	s.approvedWorkflows = append([]string(nil), p.Workflows...)
 	s.authorization = p.Authorization
 	s.baselines, s.approvedRevision, s.approvedHash = fresh, p.Revision, p.Hash
+	s.approvedAt = p.ApprovedAt
+	s.workflowHourEntries = 0
 	s.stateEntries = stateEntries
 	s.repeats = map[string]map[string]int{}
 	s.repeatEntries = 0

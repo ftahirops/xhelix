@@ -9,7 +9,7 @@ import (
 
 const (
 	scorerEntriesResource = "baseline.scorer.entries"
-	scorerEntriesLimit    = uint64(maxScorerMaxProfiles*2 + maxScorerMaxStateEntries + maxScorerMaxRepeatEntries + maxScorerMaxFleetRareEntries)
+	scorerEntriesLimit    = uint64(maxScorerMaxProfiles*2 + maxScorerMaxStateEntries + maxScorerMaxRepeatEntries + maxScorerMaxFleetRareEntries + maxPostApprovalWorkflowHours)
 	profileBaseBytes      = int64(336)
 	stateEntryBaseBytes   = int64(80)
 )
@@ -99,6 +99,10 @@ func scorerStateUsage(baselines map[string]*binaryBaseline, repeats map[string]m
 				bytes += stateEntryBaseBytes + int64(len(value))
 				entries++
 			}
+		}
+		for range b.workflowHours {
+			bytes += stateEntryBaseBytes
+			entries++
 		}
 	}
 	for binary, set := range repeats {

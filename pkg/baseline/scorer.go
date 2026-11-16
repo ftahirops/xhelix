@@ -45,24 +45,26 @@ import (
 //     after triage; that feature is added to the baseline so future
 //     scoring won't fire on it.
 type Scorer struct {
-	reviewEvidenceHash string
-	reviewEvidenceSet  bool
-	checkpointWriter   func(string, []byte) error // per-instance fault injection; nil uses durable filesystem writer
-	proposals          ProposalStore
-	proposalErr        error
-	approvedProposals  []string
-	incidents          IncidentState
-	incidentsLoaded    bool
-	incidentErr        error
-	cfg                ScorerConfig
-	approvedRevision   uint64
-	approvedHash       string
-	approvalBlocked    bool
-	evidenceBlocked    bool
-	approvedWorkflows  []string
-	authorization      *Authorization
-	capacityBlocked    bool
-	fleetRareBlocked   bool
+	reviewEvidenceHash  string
+	reviewEvidenceSet   bool
+	checkpointWriter    func(string, []byte) error // per-instance fault injection; nil uses durable filesystem writer
+	proposals           ProposalStore
+	proposalErr         error
+	approvedProposals   []string
+	incidents           IncidentState
+	incidentsLoaded     bool
+	incidentErr         error
+	cfg                 ScorerConfig
+	approvedRevision    uint64
+	approvedHash        string
+	approvedAt          time.Time
+	workflowHourEntries int
+	approvalBlocked     bool
+	evidenceBlocked     bool
+	approvedWorkflows   []string
+	authorization       *Authorization
+	capacityBlocked     bool
+	fleetRareBlocked    bool
 
 	mu                       sync.RWMutex
 	baselines                map[string]*binaryBaseline
@@ -133,6 +135,7 @@ const (
 	maxScorerMaxRepeatEntries        = 16384
 	defaultScorerMaxFleetRareEntries = 8192
 	maxScorerMaxFleetRareEntries     = 16384
+	maxPostApprovalWorkflowHours     = 32768
 )
 
 // binaryBaseline holds the learned "union of seen features" per binary.
@@ -149,6 +152,7 @@ type binaryBaseline struct {
 	totalWindows                 int
 	successfulWorkflowExecutions uint64
 	successfulWorkflowWindows    uint64
+	workflowHours                map[int64]uint64
 	incomplete                   bool
 	subject                      *Subject
 }
@@ -349,11 +353,19 @@ func (s *Scorer) LoadBaseline(now time.Time) (int, error) {
 	loaded, approvalErr := s.loadApprovedLocked()
 	s.approvalBlocked = approvalErr != nil
 	count := len(s.baselines)
+	approvedHash := s.approvedHash
 	s.mu.Unlock()
 	if approvalErr != nil {
 		return 0, fmt.Errorf("load approved profile: %w", approvalErr)
 	}
 	if loaded {
+		if err := s.replayPostApprovalWorkflowHistory(now, approvedHash); err != nil {
+			s.mu.Lock()
+			s.evidenceBlocked = true
+			s.capacityBlocked = true
+			s.mu.Unlock()
+			return 0, fmt.Errorf("replay post-approval workflow evidence: %w", err)
+		}
 		return count, nil
 	}
 	negativeRevision, err := s.negativeRevision()
@@ -724,7 +736,11 @@ func (s *Scorer) Score(w *Window, now time.Time) *Verdict {
 		}
 		b.totalWindows++
 		b.totalEvents += w.Events
-		addWorkflowMeasurement(b, w)
+		if s.approvedRevision == 0 {
+			addWorkflowMeasurement(b, w)
+		} else if err := s.addPostApprovalWorkflowMeasurementLocked(profileKey, b, w); err != nil {
+			b.incomplete = true
+		}
 
 	}
 	// Re-count classes after hysteresis filtering.

@@ -114,6 +114,7 @@ func (s *Scorer) commitReviewLocked(r Review, actor, reason string) error {
 	defer func() { s.reviewEvidenceHash, s.reviewEvidenceSet = oldEvidence, oldSet }()
 	old := s.baselines
 	oldStateEntries := s.stateEntries
+	oldWorkflowHourEntries := s.workflowHourEntries
 	oldProposals := s.approvedProposals
 	s.approvedProposals = append([]string(nil), r.AdmittedProposals...)
 	next := make(map[string]*binaryBaseline, len(r.Binaries))
@@ -131,12 +132,14 @@ func (s *Scorer) commitReviewLocked(r Review, actor, reason string) error {
 		return fmt.Errorf("candidate scorer state exceeds shared inventory: %w", err)
 	}
 	s.baselines = next
+	s.workflowHourEntries = 0
 	s.stateEntries = stateEntries
 	if err := s.saveApprovedLocked(actor, reason); err != nil {
 		if restoreErr := s.replaceScorerInventoryLocked(old, oldRepeats, s.fleetRare); restoreErr != nil {
 			s.inventoryErr = fmt.Errorf("restore scorer inventory after rejected review: %w", restoreErr)
 		}
 		s.baselines = old
+		s.workflowHourEntries = oldWorkflowHourEntries
 		s.stateEntries = oldStateEntries
 		s.approvedProposals = oldProposals
 		return err

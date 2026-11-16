@@ -38,6 +38,61 @@ func addWorkflowMeasurement(b *binaryBaseline, w *Window) {
 	b.successfulWorkflowWindows++
 }
 
+// addPostApprovalWorkflowMeasurementLocked measures one clean post-seal
+// profile/hour. Caller holds Scorer.mu and has already applied the full
+// observation health and incident gates. Duplicate windows in the same hour
+// retain the greatest completion count instead of inflating coverage.
+func (s *Scorer) addPostApprovalWorkflowMeasurementLocked(profile string, b *binaryBaseline, w *Window) error {
+	if b == nil || w == nil || w.Hour.IsZero() || w.Subject == nil || strings.TrimSpace(w.Subject.Workflow) == "" || w.RuntimeCoverage == nil {
+		return nil
+	}
+	if !s.approvedAt.IsZero() && !w.Hour.UTC().Truncate(time.Hour).After(s.approvedAt.UTC().Truncate(time.Hour)) {
+		return nil
+	}
+	c := w.RuntimeCoverage
+	if c.Version != 1 || c.Pending != 0 || c.Rejected || c.Completed == 0 || c.Completed > w.Events {
+		return nil
+	}
+	hour := w.Hour.UTC().Truncate(time.Hour).Unix()
+	var prior uint64
+	var exists bool
+	if b.workflowHours != nil {
+		prior, exists = b.workflowHours[hour]
+	}
+	if exists && prior >= c.Completed {
+		return nil
+	}
+	newExecutions := c.Completed
+	if exists {
+		newExecutions -= prior
+	} else if s.workflowHourEntries >= maxPostApprovalWorkflowHours {
+		b.incomplete = true
+		s.evidenceBlocked = true
+		s.capacityBlocked = true
+		s.capacityRevision++
+		return fmt.Errorf("post-approval workflow-hour capacity exceeded")
+	}
+	if ^uint64(0)-b.successfulWorkflowExecutions < newExecutions || (!exists && b.successfulWorkflowWindows == ^uint64(0)) {
+		b.incomplete = true
+		s.evidenceBlocked = true
+		return fmt.Errorf("post-approval workflow counter overflow")
+	}
+	if !exists {
+		if err := s.adjustScorerInventoryLocked(stateEntryBaseBytes, 1); err != nil {
+			b.incomplete = true
+			return err
+		}
+		if b.workflowHours == nil {
+			b.workflowHours = make(map[int64]uint64)
+		}
+		b.successfulWorkflowWindows++
+		s.workflowHourEntries++
+	}
+	b.workflowHours[hour] = c.Completed
+	b.successfulWorkflowExecutions += newExecutions
+	return nil
+}
+
 type runtimeExecution struct {
 	profile string
 	last    time.Time
