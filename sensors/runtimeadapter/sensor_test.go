@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/baseline"
+	"github.com/xhelix/xhelix/pkg/budget"
 	"github.com/xhelix/xhelix/pkg/model"
 	"github.com/xhelix/xhelix/pkg/pipeline"
 	"github.com/xhelix/xhelix/pkg/recorder"
@@ -29,10 +30,20 @@ import (
 
 func transportFixture(t *testing.T) (*Sensor, *runtimecontext.Reporter, chan model.Event, *workloadidentity.Registry) {
 	t.Helper()
-	return transportFixtureWithRole(t, "")
+	return transportFixtureWithRoleAndInventory(t, "", nil)
 }
 
 func transportFixtureWithRole(t *testing.T, bindingRole string) (*Sensor, *runtimecontext.Reporter, chan model.Event, *workloadidentity.Registry) {
+	t.Helper()
+	return transportFixtureWithRoleAndInventory(t, bindingRole, nil)
+}
+
+func transportFixtureWithInventory(t *testing.T, inventory *budget.Inventory) (*Sensor, *runtimecontext.Reporter, chan model.Event, *workloadidentity.Registry) {
+	t.Helper()
+	return transportFixtureWithRoleAndInventory(t, "", inventory)
+}
+
+func transportFixtureWithRoleAndInventory(t *testing.T, bindingRole string, inventory *budget.Inventory) (*Sensor, *runtimecontext.Reporter, chan model.Event, *workloadidentity.Registry) {
 	t.Helper()
 	const boot = "01234567-89ab-cdef-0123-456789abcdef"
 	wp, wk, err := ed25519.GenerateKey(nil)
@@ -69,7 +80,7 @@ func transportFixtureWithRole(t *testing.T, bindingRole string) (*Sensor, *runti
 	}
 	policy := runtimecontext.Policy{Version: 1, Signers: map[string]runtimecontext.Grant{"adapter": {PublicKey: ap, UIDs: []uint32{uint32(os.Geteuid())}, Scope: scope, AllowLearning: true, Modules: []runtimecontext.ModuleRule{{Module: "orders", Workflows: []string{"GET /orders"}, Databases: []runtimecontext.Database{{System: "sqlite", Database: "app", Principal: "reader", Object: "items", Verb: "SELECT"}}, Secrets: []runtimecontext.Secret{{ID: "db/reader", Purpose: "query", Provider: "broker"}}}, {Module: "cache", Workflows: []string{"GET /cache"}}}}}}
 	path := filepath.Join(t.TempDir(), "runtime.sock")
-	sensor, err := New(Config{Path: path, Policy: policy}, registry)
+	sensor, err := New(Config{Path: path, Policy: policy, Inventory: inventory}, registry)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,6 +95,62 @@ func transportFixtureWithRole(t *testing.T, bindingRole string) (*Sensor, *runti
 	}
 	t.Cleanup(func() { reporter.Close() })
 	return sensor, reporter, out, registry
+}
+
+func TestRuntimeAdapterSensorMapsShareBudgetAndReleaseAtStop(t *testing.T) {
+	inventory := budget.NewInventory(8)
+	sensor, reporter, _, _ := transportFixtureWithInventory(t, inventory)
+	if err := reporter.Ping(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	used := func() uint64 {
+		t.Helper()
+		for _, resource := range inventory.Snapshot() {
+			if resource.Name == adapterEntriesResource {
+				return resource.Used
+			}
+		}
+		return 0
+	}
+	if got := used(); got != 3 {
+		t.Fatalf("connection, authenticated peer, and signer state not accounted: entries=%d", got)
+	}
+	if err := reporter.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := sensor.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, resource := range inventory.Snapshot() {
+		if resource.Used != 0 {
+			t.Fatalf("runtime adapter Stop leaked shared budget: %+v", resource)
+		}
+	}
+}
+
+func TestRuntimeAdapterBudgetFailureClosesPeerAndReleasesConnection(t *testing.T) {
+	inventory := budget.NewInventory(8)
+	if err := inventory.Register(budget.EngineEstimatedBytesResource, "bytes", 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	if err := inventory.Register(adapterEntriesResource, "entries", 1); err != nil {
+		t.Fatal(err)
+	}
+	sensor, reporter, _, _ := transportFixtureWithInventory(t, inventory)
+	if err := reporter.Ping(context.Background()); err == nil {
+		t.Fatal("peer survived failed authenticated-signer state admission")
+	}
+	if err := sensor.Stop(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, resource := range inventory.Snapshot() {
+		if resource.Used != 0 {
+			t.Fatalf("failed runtime adapter admission leaked budget: %+v", resource)
+		}
+	}
+	if inventory.Healthy() {
+		t.Fatal("resource-budget rejection did not degrade shared health")
+	}
 }
 
 func TestCredentialCheckedTransportKeepsConcurrentWorkSeparate(t *testing.T) {

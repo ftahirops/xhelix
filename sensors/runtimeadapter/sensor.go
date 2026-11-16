@@ -5,6 +5,7 @@ package runtimeadapter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -34,6 +35,7 @@ type Sensor struct {
 	conns                               map[*net.UnixConn]uint32
 	perUID                              map[uint32]int
 	seen                                map[string]time.Time
+	seenBytes                           uint64
 	authed                              map[*net.UnixConn]string
 	ctx                                 context.Context
 	cancel                              context.CancelFunc
@@ -46,6 +48,9 @@ type Sensor struct {
 func New(cfg Config, registry *workloadidentity.Registry) (*Sensor, error) {
 	if cfg.Path == "" {
 		return nil, fmt.Errorf("runtime socket path required")
+	}
+	if err := initInventory(cfg.Inventory); err != nil {
+		return nil, err
 	}
 	r, err := runtimecontext.NewReceiverWithInventory(cfg.Policy, registry, cfg.Inventory)
 	if err != nil {
@@ -112,6 +117,12 @@ func (s *Sensor) accept(out chan<- model.Event) {
 			c.Close()
 			continue
 		}
+		if err := reserveInventory(s.cfg.Inventory, adapterConnectionBytes, 1); err != nil {
+			s.mu.Unlock()
+			s.rejected.Add(1)
+			c.Close()
+			continue
+		}
 		s.conns[c] = cred.UID
 		s.perUID[cred.UID]++
 		s.wg.Add(1)
@@ -125,9 +136,19 @@ func (s *Sensor) serve(c *net.UnixConn, out chan<- model.Event) {
 	defer func() {
 		s.mu.Lock()
 		uid := s.conns[c]
+		bytes, entries := adapterConnectionBytes, uint64(1)
+		if signer, ok := s.authed[c]; ok {
+			bytes += identityBytes(signer)
+			entries++
+		}
 		delete(s.conns, c)
 		delete(s.authed, c)
-		s.perUID[uid]--
+		if s.perUID[uid] <= 1 {
+			delete(s.perUID, uid)
+		} else {
+			s.perUID[uid]--
+		}
+		_ = releaseInventory(s.cfg.Inventory, bytes, entries)
 		s.mu.Unlock()
 	}()
 	if err := runtimecontext.EnableCredentials(c); err != nil {
@@ -176,9 +197,30 @@ func (s *Sensor) serve(c *net.UnixConn, out chan<- model.Event) {
 				return
 			}
 		}
+		signer := session.Signer()
 		s.mu.Lock()
-		s.seen[session.Signer()] = time.Now()
-		s.authed[c] = session.Signer()
+		var reserveBytes, reserveEntries uint64
+		if _, ok := s.authed[c]; !ok {
+			reserveBytes += identityBytes(signer)
+			reserveEntries++
+		}
+		if _, ok := s.seen[signer]; !ok {
+			reserveBytes += identityBytes(signer)
+			reserveEntries++
+		}
+		if reserveEntries > 0 {
+			if err := reserveInventory(s.cfg.Inventory, reserveBytes, reserveEntries); err != nil {
+				s.mu.Unlock()
+				s.rejected.Add(1)
+				s.lost.Add(1)
+				return
+			}
+		}
+		if _, ok := s.seen[signer]; !ok {
+			s.seenBytes += identityBytes(signer)
+		}
+		s.seen[signer] = time.Now()
+		s.authed[c] = signer
 		s.mu.Unlock()
 		ack, _ := json.Marshal(ackValue)
 		c.SetWriteDeadline(time.Now().Add(2 * time.Second))
@@ -217,10 +259,19 @@ func (s *Sensor) Stop(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-	if current, err := os.Lstat(s.cfg.Path); err == nil && os.SameFile(current, s.owned) {
-		return os.Remove(s.cfg.Path)
+	s.mu.Lock()
+	seenBytes, seenEntries := s.seenBytes, uint64(len(s.seen))
+	s.seen = map[string]time.Time{}
+	s.seenBytes = 0
+	s.mu.Unlock()
+	var releaseErr error
+	if seenEntries > 0 {
+		releaseErr = releaseInventory(s.cfg.Inventory, seenBytes, seenEntries)
 	}
-	return nil
+	if current, err := os.Lstat(s.cfg.Path); err == nil && os.SameFile(current, s.owned) {
+		return errors.Join(releaseErr, os.Remove(s.cfg.Path))
+	}
+	return releaseErr
 }
 func (s *Sensor) Health() sensors.Health {
 	s.mu.Lock()
