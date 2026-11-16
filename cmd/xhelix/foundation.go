@@ -211,7 +211,7 @@ type foundationContext struct {
 // The EAC begins admitting events immediately but its Out() channel
 // is consumed by the dispatch wiring elsewhere — this constructor
 // is responsible only for liveness, not routing.
-func newFoundationContext(parent context.Context, stateDir string) (*foundationContext, error) {
+func newFoundationContext(parent context.Context, stateDir string, sharedResources ...*budget.Inventory) (*foundationContext, error) {
 	ctx, cancel := context.WithCancel(parent)
 	// stateDir roots every persistent store. Defaulting keeps existing
 	// single-instance behavior; an override (cfg.Agent.StateDir) lets a
@@ -227,12 +227,16 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 		self = canonical.ProcKey{PID: selfPID}
 	}
 
+	engineResources := budget.NewInventory(64)
+	if len(sharedResources) > 0 && sharedResources[0] != nil {
+		engineResources = sharedResources[0]
+	}
 	fc := &foundationContext{
 		background:      lifecycle.NewGroup(ctx),
 		cancel:          cancel,
 		StartedAt:       time.Now(),
 		SelfProcKey:     self,
-		EngineResources: budget.NewInventory(64),
+		EngineResources: engineResources,
 		EAC: eac.New(eac.Config{
 			ReorderWindow: 100 * time.Millisecond,
 			InQueueSize:   8192,

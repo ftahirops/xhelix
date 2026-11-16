@@ -536,10 +536,11 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		serviceStops = append(serviceStops, serviceStop{"durable-alerts", func(context.Context) error { return durableAlerts.Close() }})
 	}
 	// Alert sinks
+	engineResources := budget.NewInventory(64)
 	sinks := buildSinks(cfg.Alerts.Sinks, log)
 	// Always-on ring buffer for the TUI Alerts view. Independent of
 	// operator-configured sinks; holds last 1024 alerts in memory.
-	alertRing, err := alert.NewRingSinkWithInventory(1024, foundation.EngineResources)
+	alertRing, err := alert.NewRingSinkWithInventory(1024, engineResources)
 	if err != nil {
 		return fmt.Errorf("alert ring inventory initialization: %w", err)
 	}
@@ -559,7 +560,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	}
 	ss := newSoakSink(soak, soakPath)
 	sinks = append(sinks, ss)
-	bus, err := alert.NewBusWithInventory(sinks, 4096, log, foundation.EngineResources)
+	bus, err := alert.NewBusWithInventory(sinks, 4096, log, engineResources)
 	if err != nil {
 		return fmt.Errorf("alert bus inventory initialization: %w", err)
 	}
@@ -578,7 +579,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 
 	// Phase-1 evidence-truth primitives: EAC + lineage + canonical self.
 	// Constructed early so they're available to every subsystem.
-	foundation, err := newFoundationContext(ctx, cfg.Agent.StateDir)
+	foundation, err := newFoundationContext(ctx, cfg.Agent.StateDir, engineResources)
 	if err != nil {
 		return fmt.Errorf("foundation: %w", err)
 	}
