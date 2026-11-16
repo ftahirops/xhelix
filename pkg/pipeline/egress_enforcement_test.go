@@ -24,7 +24,7 @@ func (b *readbackTestBackend) pushReport() egressguard.MutationReport {
 	if b.bad {
 		return egressguard.MutationReport{Submitted: true, Readback: egressguard.KernelReadback{Status: egressguard.ReadbackInstalled}}
 	}
-	ids := [4]uint32{1, 2, 3, 4}
+	ids := [5]uint32{1, 2, 3, 4, 5}
 	return egressguard.MutationReport{Submitted: true, Readback: egressguard.KernelReadback{
 		Status: egressguard.ReadbackInstalled, EntryPresent: true, ExpiryMatches: true, EntryUnexpired: true,
 		HooksExpectedAttached: true, ExpectedProgramIDs: ids, ObservedProgramIDs: ids, HookOwnershipMatches: true,
