@@ -2179,7 +2179,22 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		// classifier is fixed at construction. For now build without
 		// intel; P-EGRESS.M1.b will reorder construction.
 		classifier := destclass.New()
-		egressObs = egressmon.New(classifier, sampleTTL)
+		egressObs, err = egressmon.NewWithInventory(classifier, sampleTTL, foundation.EngineResources)
+		if err != nil {
+			return fmt.Errorf("initialize egress observer: %w", err)
+		}
+		background.Go("egress-observer-sweep", func(ctx context.Context) {
+			ticker := time.NewTicker(30 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case now := <-ticker.C:
+					egressObs.SweepAt(now)
+				}
+			}
+		})
 		cfgAudit.Witness("egress.observe", "EgressObserver")
 		cfgAudit.Witness("egress.sample_ttl", "EgressObserver")
 		cfgAudit.Witness("egress.min_fleet_seen", "EgressObserver")
@@ -3594,7 +3609,11 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		if beaconDet != nil {
 			beaconHealth = beaconDet.Stats()
 		}
-		return map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "sources": lossMonitor.Snapshot(), "alerts": bus.Stats(), "alert_dedupe": dedupeHealth, "rate_detector": rateDetectorHealth(baselineRate), "baseline_scorer": scorerTelemetryHealth(baselineScorer), "process_tree": procTree.Stats(), "beacon": beaconHealth, "dns_collector": dnsCollector.Stats(), "dns_exfil": dnsExfilHealth, "resource_budget_health": resourceHealth, "resource_budgets": resources}, nil
+		var egressHealth any
+		if egressObs != nil {
+			egressHealth = egressObs.Stats()
+		}
+		return map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "sources": lossMonitor.Snapshot(), "alerts": bus.Stats(), "alert_dedupe": dedupeHealth, "rate_detector": rateDetectorHealth(baselineRate), "baseline_scorer": scorerTelemetryHealth(baselineScorer), "process_tree": procTree.Stats(), "beacon": beaconHealth, "egress_observer": egressHealth, "dns_collector": dnsCollector.Stats(), "dns_exfil": dnsExfilHealth, "resource_budget_health": resourceHealth, "resource_budgets": resources}, nil
 	})
 	registerDurableAlertsAPI(apiSrv, durableAlerts)
 	registerNativeReleaseAPI(apiSrv, nativeRelease)
@@ -4400,6 +4419,16 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		background.Go("telemetry-health", func(ctx context.Context) {
 			pollTelemetryHealth(ctx, cfg.TelemetryHealth.Interval, lossMonitor, func() []telemetryhealth.Counter {
 				counters := runtimeLossCounters(activeSensors, bus, hot, foundation, baselineAgg)
+				if egressObs != nil {
+					s := egressObs.Stats()
+					metadataLoss := s.MalformedMetadata + s.TruncatedSNI
+					metadataTotal := s.LineageAdmissionAttempts + s.DestinationAdmissionAttempts + metadataLoss
+					counters = append(counters,
+						telemetryhealth.Counter{Name: "detector:egress-lineages", Total: s.LineageAdmissionAttempts, Lost: s.LineageAdmissionRejected},
+						telemetryhealth.Counter{Name: "detector:egress-destinations", Total: s.DestinationAdmissionAttempts, Lost: s.DestinationAdmissionRejected},
+						telemetryhealth.Counter{Name: "detector:egress-metadata", Total: metadataTotal, Lost: metadataLoss},
+					)
+				}
 				if databaseVolume != nil {
 					s := databaseVolume.Stats()
 					lost := s.Dropped

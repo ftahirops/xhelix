@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/budget"
 	"github.com/xhelix/xhelix/pkg/destclass"
 )
 
@@ -180,5 +181,37 @@ func TestConcurrentObserveDoesNotRace(t *testing.T) {
 	}
 	if total != 4*200 {
 		t.Errorf("total connects = %d, want 800", total)
+	}
+}
+
+func TestInventoryAccountingReleasedOnSweep(t *testing.T) {
+	inventory := budget.NewInventory(16)
+	o, err := NewWithInventory(destclass.New(), time.Minute, inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	o.WithClock(func() time.Time { return start })
+	o.Observe(501, net.ParseIP("203.0.113.8"), "example.test", 443)
+	if got := o.Stats(); got.Lineages != 1 || got.Destinations != 1 || got.RecentSampleSlots != maxRecentSamples {
+		t.Fatalf("unexpected admitted state: %+v", got)
+	}
+	o.SweepAt(start.Add(2 * time.Minute))
+	if got := o.Stats(); got.Lineages != 0 || got.Destinations != 0 {
+		t.Fatalf("state not expired: %+v", got)
+	}
+	for _, resource := range inventory.Snapshot() {
+		if resource.Used != 0 {
+			t.Errorf("resource %q leaked %d units", resource.Name, resource.Used)
+		}
+	}
+}
+
+func TestMalformedMetadataDoesNotRetain(t *testing.T) {
+	o := newTestObserver()
+	o.Observe(502, net.IP{1, 2, 3}, "", 443)
+	o.Observe(502, net.ParseIP("203.0.113.9"), string(make([]byte, maxSNIBytes+1)), 443)
+	if got := o.Stats(); got.Lineages != 1 || got.MalformedMetadata != 1 || got.TruncatedSNI != 1 {
+		t.Fatalf("unexpected metadata accounting: %+v", got)
 	}
 }
