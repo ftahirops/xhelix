@@ -13,8 +13,14 @@
 package dbsemantic
 
 import (
+	"strconv"
 	"strings"
 )
+
+// MaxMessageBytes is deliberately aligned with the eBPF decoder's maximum
+// copied database payload. Larger or truncated messages are left unclassified;
+// parsing a prefix as a complete operation would create misleading evidence.
+const MaxMessageBytes = 192
 
 // Result is the coarse semantic classification of a DB/cache request.
 type Result struct {
@@ -41,6 +47,9 @@ func EngineForPort(port string) string {
 // (Result, true) when a verb was recognised; (_, false) otherwise (handshake,
 // binary/prepared traffic, or an unrecognised opcode).
 func Parse(engine string, b []byte) (Result, bool) {
+	if len(b) == 0 || len(b) > MaxMessageBytes {
+		return Result{}, false
+	}
 	switch engine {
 	case "mysql":
 		return parseMySQL(b)
@@ -58,7 +67,11 @@ func parseMySQL(b []byte) (Result, bool) {
 	if len(b) < 6 || b[4] != 0x03 { // 0x03 = COM_QUERY
 		return Result{}, false
 	}
-	sql := string(b[5:])
+	payloadLen := int(b[0]) | int(b[1])<<8 | int(b[2])<<16
+	if payloadLen < 1 || payloadLen+4 != len(b) {
+		return Result{}, false
+	}
+	sql := string(b[5 : 4+payloadLen])
 	verb, obj := sqlVerbAndObject(sql)
 	if verb == "" {
 		return Result{}, false
@@ -71,11 +84,15 @@ func parsePostgres(b []byte) (Result, bool) {
 	if len(b) < 6 || b[0] != 'Q' { // 'Q' = simple Query
 		return Result{}, false
 	}
-	sql := string(b[5:])
-	if i := strings.IndexByte(sql, 0); i >= 0 {
-		sql = sql[:i]
+	messageLen := int(b[1])<<24 | int(b[2])<<16 | int(b[3])<<8 | int(b[4])
+	if messageLen < 5 || messageLen+1 != len(b) || b[len(b)-1] != 0 {
+		return Result{}, false
 	}
-	verb, obj := sqlVerbAndObject(sql)
+	sqlBytes := b[5 : len(b)-1]
+	if strings.IndexByte(string(sqlBytes), 0) >= 0 {
+		return Result{}, false
+	}
+	verb, obj := sqlVerbAndObject(string(sqlBytes))
 	if verb == "" {
 		return Result{}, false
 	}
@@ -85,24 +102,8 @@ func parsePostgres(b []byte) (Result, bool) {
 // parseRedis reads a RESP array command: *N\r\n$len\r\nCMD\r\n$len\r\nkey\r\n...
 // Inline commands ("GET foo\r\n") are also handled.
 func parseRedis(b []byte) (Result, bool) {
-	s := string(b)
-	var tokens []string
-	if len(s) > 0 && s[0] == '*' {
-		// RESP array: collect the bulk-string values (lines not starting with * or $).
-		for _, line := range strings.Split(s, "\r\n") {
-			if line == "" || line[0] == '*' || line[0] == '$' {
-				continue
-			}
-			tokens = append(tokens, line)
-			if len(tokens) >= 2 {
-				break
-			}
-		}
-	} else {
-		// Inline command.
-		tokens = strings.Fields(s)
-	}
-	if len(tokens) == 0 {
+	tokens, ok := redisArgs(b)
+	if !ok || len(tokens) == 0 {
 		return Result{}, false
 	}
 	cmd := strings.ToUpper(tokens[0])
@@ -110,10 +111,94 @@ func parseRedis(b []byte) (Result, bool) {
 		return Result{}, false
 	}
 	obj := ""
-	if len(tokens) > 1 {
-		obj = keyPrefix(tokens[1])
+	// Never copy authentication material, selected DB numbers, or script text
+	// into behavioral features. Some commands expose their first key only; the
+	// result remains coarse and must not be read as a complete key set.
+	switch cmd {
+	case "AUTH", "SELECT", "PING", "FLUSHDB", "FLUSHALL", "SCAN":
+	case "EVAL", "EVALSHA": // token 1 is script/SHA; key positions need numkeys parsing.
+	default:
+		if len(tokens) > 1 && safeObjectToken(tokens[1]) {
+			obj = keyPrefix(tokens[1])
+		}
 	}
 	return Result{Engine: "redis", Verb: cmd, Object: obj}, true
+}
+
+func redisArgs(b []byte) ([]string, bool) {
+	if len(b) == 0 || len(b) > MaxMessageBytes {
+		return nil, false
+	}
+	if b[0] != '*' {
+		// RESP inline commands are a single CRLF-terminated line. Reject
+		// embedded lines instead of tokenizing a concatenated command prefix.
+		if len(b) < 3 || b[len(b)-2] != '\r' || b[len(b)-1] != '\n' || strings.Contains(string(b[:len(b)-2]), "\r") || strings.Contains(string(b[:len(b)-2]), "\n") {
+			return nil, false
+		}
+		args := strings.Fields(string(b[:len(b)-2]))
+		for _, arg := range args {
+			if !safeObjectToken(arg) {
+				return nil, false
+			}
+		}
+		return args, len(args) > 0
+	}
+
+	readLine := func(pos *int) ([]byte, bool) {
+		if *pos >= len(b) {
+			return nil, false
+		}
+		rel := strings.Index(string(b[*pos:]), "\r\n")
+		if rel < 0 {
+			return nil, false
+		}
+		line := b[*pos : *pos+rel]
+		*pos += rel + 2
+		return line, true
+	}
+	pos := 1
+	header, ok := readLine(&pos)
+	if !ok {
+		return nil, false
+	}
+	count, err := strconv.Atoi(string(header))
+	if err != nil || count < 1 || count > 32 {
+		return nil, false
+	}
+	args := make([]string, 0, count)
+	for i := 0; i < count; i++ {
+		bulk, ok := readLine(&pos)
+		if !ok || len(bulk) < 2 || bulk[0] != '$' {
+			return nil, false
+		}
+		n, err := strconv.Atoi(string(bulk[1:]))
+		if err != nil || n < 0 || n > MaxMessageBytes || n > len(b)-pos-2 {
+			return nil, false
+		}
+		arg := b[pos : pos+n]
+		pos += n
+		if pos+2 > len(b) || b[pos] != '\r' || b[pos+1] != '\n' {
+			return nil, false
+		}
+		pos += 2
+		args = append(args, string(arg))
+	}
+	if pos != len(b) {
+		return nil, false
+	}
+	return args, true
+}
+
+func safeObjectToken(s string) bool {
+	if s == "" || len(s) > MaxMessageBytes {
+		return false
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 var sqlVerbs = map[string]bool{
