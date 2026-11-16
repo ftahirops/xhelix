@@ -59,3 +59,11 @@ test('failure cancels a previously queued success end behind blocked native IO',
   assert.match(f.stdout(),/ping_seen/);assert.doesNotMatch(f.stdout(),/end_seen/);
  }finally{await r.close();}
 });
+test('handoff returns opaque ack token and beginWithHandoff transmits it to an exact configured scope',async t=>{
+ const source=await fixture(t),destination=await fixture(t);const a=new Reporter(config(source.socket));const targetScope={organization:'org',tenant:'tenant',application:'worker'};const b=new Reporter(config(destination.socket,{scope:targetScope}));t.after(async()=>{await a.close();await b.close();});
+ await Promise.all([a.ready(),b.ready()]);const work=await a.begin('job','dispatch','api');const handoffToken=await work.handoff(targetScope);assert.equal(handoffToken,'0123456789abcdef0123456789abcdef');const child=await b.beginWithHandoff('job','process','worker-module',handoffToken);await child.end();await work.end();
+ assert.match(source.stdout(),/handoff_seen/);assert.match(source.stdout(),/handoff_target_seen/);assert.match(destination.stdout(),/begin_seen/);assert.match(destination.stdout(),/begin_handoff_token_seen/);assert.equal(a.errors,0n);assert.equal(b.errors,0n);
+});
+test('handoff tokens and target scopes are validated before transport',async t=>{
+ const f=await fixture(t);const r=new Reporter(config(f.socket));try{await r.ready();await assert.rejects(r.beginWithHandoff('job','job','module','0123'));await assert.rejects(r.ready());}finally{await r.close();}
+});

@@ -129,6 +129,76 @@ class TransportTests(unittest.TestCase):
             self.assertEqual(server.frames[2]["context"]["id"],a.id)
             self.assertEqual(server.frames[4]["context"]["id"],b.id)
 
+    def test_authenticated_one_use_handoff_token_round_trip(self):
+        token = "ab" * 16
+        consumed = set()
+
+        def reply(f, connection, response):
+            if f["stage"] == "handoff":
+                response["handoff_token"] = token
+            elif f["stage"] == "begin" and f.get("handoff_token"):
+                if f["handoff_token"] in consumed:
+                    return {"sequence":f["sequence"], "accepted":False, "error":"handoff token already consumed"}
+                consumed.add(f["handoff_token"])
+            return response
+
+        with PacketServer(reply) as server, server.reporter() as reporter:
+            parent = reporter.begin("job", "dispatch", "worker")
+            target = {"organization":"org", "tenant":"tenant", "application":"worker", "role":"batch"}
+            issued = reporter.handoff(parent, target)
+            self.assertEqual(issued, token)
+            reporter.end(parent)
+            reporter.close()
+            # Queue only the opaque value; a reporter configured for the
+            # explicitly delegated workload scope consumes it.
+            with server.reporter(scope=target) as child_reporter:
+                child = child_reporter.begin_with_handoff("job", "dispatch", "worker", issued)
+                child_reporter.end(child)
+            with server.reporter(scope=target) as replay_reporter:
+                with self.assertRaises(TelemetryError):
+                    replay_reporter.begin_with_handoff("job", "dispatch", "worker", issued)
+            handoff_frame = server.frames[1]
+            child_frame = server.frames[3]
+            self.assertEqual(handoff_frame["stage"], "handoff")
+            self.assertEqual(handoff_frame["handoff_target"], target)
+            self.assertNotIn("handoff_token", handoff_frame)
+            self.assertEqual(child_frame["stage"], "begin")
+            self.assertEqual(child_frame["handoff_token"], token)
+            replay_frame = server.frames[5]
+            self.assertEqual(replay_frame["handoff_token"], token)
+            # Ordinary trace/request identifiers cannot be supplied as authority.
+            with self.assertRaises(ValueError):
+                reporter.begin_with_handoff("job", "dispatch", "worker", "request-123")
+
+    def test_handoff_requires_ack_token_and_rejects_unexpected_tokens(self):
+        def no_token(f, connection, response):
+            return response
+
+        with PacketServer(no_token) as server, server.reporter() as reporter:
+            parent = reporter.begin("job", "dispatch", "worker")
+            with self.assertRaises(TelemetryError):
+                reporter.handoff(parent, {"organization":"org", "tenant":"tenant", "application":"shop"})
+            self.assertTrue(parent._invalid.is_set())
+
+        def unexpected(f, connection, response):
+            if f["stage"] != "handoff": response["handoff_token"] = "ab" * 16
+            return response
+
+        with PacketServer(unexpected) as server, server.reporter() as reporter:
+            with self.assertRaises(TelemetryError):
+                reporter.begin("job", "dispatch", "worker")
+
+    def test_handoff_schema_is_stage_bound_and_scope_bounded(self):
+        f = frame()
+        f["stage"] = "handoff"
+        with self.assertRaises(ValueError):
+            sign_frame(f, "adapter", SEED)
+        f["handoff_target"] = {"organization":"org", "tenant":"tenant", "application":"shop"}
+        self.assertEqual(sign_frame(f, "adapter", SEED)["frame"]["stage"], "handoff")
+        f["handoff_target"]["secret"] = "forbidden"
+        with self.assertRaises(ValueError):
+            sign_frame(f, "adapter", SEED)
+
     def test_uncertain_ack_invalidates_all_handles_and_never_replays(self):
         def reply(f,connection,response):
             if connection==1 and f["stage"]=="operation":return {"sequence":f["sequence"]+1,"accepted":True}

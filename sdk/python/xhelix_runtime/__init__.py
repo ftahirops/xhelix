@@ -240,9 +240,9 @@ def _http(value: dict) -> tuple[dict, str]:
 
 
 def normalize_frame(value: dict) -> dict:
-    value = _fields(value, {"version", "node_id", "boot_id", "scope", "generation", "process", "session", "sequence", "event_boot_ns", "http", "end_outcome", "stage", "context", "operation"})
+    value = _fields(value, {"version", "node_id", "boot_id", "scope", "generation", "process", "session", "sequence", "event_boot_ns", "http", "end_outcome", "stage", "context", "operation", "handoff_target", "handoff_token"})
     stage = value.get("stage")
-    if stage not in ("ping", "begin", "operation", "heartbeat", "end"):
+    if stage not in ("ping", "begin", "operation", "heartbeat", "end", "handoff"):
         raise ValueError("unsupported report stage")
     out = {"version": 1, "node_id": _text(value.get("node_id"), 128), "boot_id": _text(value.get("boot_id"), 36), "scope": _scope(value.get("scope")), "generation": _uint(value.get("generation"), minimum=1), "process": _process(value.get("process")), "session": _identifier(value.get("session")), "sequence": _uint(value.get("sequence"), minimum=1), "event_boot_ns": _uint(value.get("event_boot_ns"), minimum=1)}
     http = value.get("http")
@@ -264,6 +264,18 @@ def normalize_frame(value: dict) -> dict:
         raise ValueError("operation payload/stage mismatch")
     if operation is not None:
         out["operation"] = _operation(operation)
+    target = value.get("handoff_target")
+    token = value.get("handoff_token", "")
+    if stage == "handoff":
+        if target is None or token:
+            raise ValueError("handoff requires an exact target scope and no input token")
+        out["handoff_target"] = _scope(target)
+    elif target is not None:
+        raise ValueError("handoff target is only valid on handoff stage")
+    if token:
+        if stage != "begin":
+            raise ValueError("handoff token is only valid on begin")
+        out["handoff_token"] = _identifier(token)
     if stage == "begin" and context["begin_sequence"] != out["sequence"]:
         raise ValueError("begin sequence mismatch")
     return out
@@ -451,7 +463,7 @@ class Reporter:
             sock.close()
             raise
 
-    def _send(self, stage, handle=None, operation=None, *, outcome="", http=None):
+    def _send(self, stage, handle=None, operation=None, *, outcome="", http=None, handoff_target=None, handoff_token=""):
         if os.getpid() != self._pid:
             self._failure(handle)
             raise TelemetryError("runtime reporter cannot cross fork/process boundaries")
@@ -492,6 +504,8 @@ class Reporter:
             if stage == "end" and any(not done for _, done in handle._operations.values()):
                 raise TelemetryError("execution has pending operations")
             frame = {"node_id":self.node_id, "boot_id":self.boot_id, "scope":self.scope, "generation":self.generation, "process":self.process, "session":self._session, "sequence":sequence, "event_boot_ns":time.clock_gettime_ns(time.CLOCK_BOOTTIME), "stage":stage, "context":context}
+            if handoff_target is not None: frame["handoff_target"] = handoff_target
+            if handoff_token: frame["handoff_token"] = handoff_token
             if op_wire is not None: frame["operation"] = op_wire
             if outcome: frame["end_outcome"] = outcome
             if http is not None: frame["http"] = http
@@ -500,7 +514,12 @@ class Reporter:
             if self._socket.send(raw) != len(raw):
                 raise TelemetryError("runtime packet send was incomplete")
             ack, _ = self._receive(self._socket, deadline)
-            _fields(ack, {"sequence", "accepted", "error"})
+            _fields(ack, {"sequence", "accepted", "error", "handoff_token"})
+            ack_token = ack.get("handoff_token", "")
+            if stage == "handoff":
+                ack_token = _identifier(ack_token)
+            elif ack_token:
+                raise TelemetryError("unexpected handoff token in acknowledgement")
             if "error" in ack and type(ack["error"]) is not str:
                 raise TelemetryError("invalid runtime acknowledgement schema")
             if type(ack.get("accepted")) is not bool or not ack["accepted"] or _uint(ack.get("sequence"), minimum=1) != sequence:
@@ -518,7 +537,7 @@ class Reporter:
                 handle._operations[operation.id] = (identity, operation.outcome != "attempt")
             if stage == "end":
                 self._active.pop(handle.id); self._tracked -= len(handle._operations); handle._operations.clear(); handle._invalid.set()
-            return handle
+            return ack_token if stage == "handoff" else handle
         except (OSError, ValueError, TypeError, TelemetryError) as exc:
             self._drop()
             self._failure(handle if isinstance(handle, Execution) else None)
@@ -529,6 +548,20 @@ class Reporter:
 
     def begin(self, kind: str, workflow: str, module: str) -> Execution:
         return self._send("begin", (kind, workflow, module))
+
+    def begin_with_handoff(self, kind: str, workflow: str, module: str, token: str) -> Execution:
+        """Consume an opaque, one-use handoff token for this exact workload scope."""
+        token = _identifier(token)
+        return self._send("begin", (kind, workflow, module), handoff_token=token)
+
+    def handoff(self, handle: Execution, target_scope: dict) -> str:
+        """Issue a bounded opaque token for an explicitly authorized target scope."""
+        if not isinstance(handle, Execution):
+            raise ValueError("explicit execution handle required")
+        target = _scope(dict(target_scope)) if type(target_scope) is dict else None
+        if target is None:
+            raise ValueError("explicit target scope required")
+        return self._send("handoff", handle, handoff_target=target)
 
     def operation(self, handle: Execution, operation: Operation):
         if not isinstance(handle, Execution) or not isinstance(operation, Operation):

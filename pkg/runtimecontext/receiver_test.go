@@ -261,6 +261,121 @@ func TestCausalHandoffScopeExpiryReplayAndMissingContext(t *testing.T) {
 	}
 }
 
+func TestCausalHandoffCrossesAuthenticatedWorkloadRole(t *testing.T) {
+	deployerPub, deployerKey, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourcePub, sourceKey, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerPub, workerKey, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sourceScope := workloadidentity.Scope{Organization: "org", Tenant: "tenant", Application: "shop", Role: "web"}
+	workerScope := workloadidentity.Scope{Organization: "org", Tenant: "tenant", Application: "shop", Role: "worker"}
+	sourceRef := workloadidentity.ProcessRef{PID: uint32(os.Getpid()), StartBootNS: 10, CgroupID: 99}
+	workerRef := workloadidentity.ProcessRef{PID: uint32(os.Getpid()) + 1, StartBootNS: 11, CgroupID: 100}
+	identities, err := workloadidentity.Open(workloadidentity.Config{
+		Path: filepath.Join(t.TempDir(), "identity.json"), NodeID: "node", BootID: testBoot,
+		Policy: workloadidentity.Policy{Version: 1, Signers: map[string]workloadidentity.TrustGrant{"deployer": {
+			PublicKey: deployerPub,
+			Floors:    []workloadidentity.Floor{{Scope: sourceScope, BootID: testBoot, CgroupIDs: []uint64{99}}, {Scope: workerScope, BootID: testBoot, CgroupIDs: []uint64{100}}},
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer identities.Close()
+	observe := func(ref workloadidentity.ProcessRef) {
+		at, e := BootNS()
+		if e != nil {
+			t.Fatal(e)
+		}
+		ev := model.NewEvent("ebpf.proc", model.SeverityInfo)
+		ev.PID, ev.CGroupID = ref.PID, ref.CgroupID
+		ev.KernelIdentity = &model.KernelIdentity{Observed: true, BootID: testBoot, StartBootNS: ref.StartBootNS, EventBootNS: at}
+		identities.ObserveAndEnrich(&ev)
+	}
+	observe(sourceRef)
+	observe(workerRef)
+	now := time.Now().UTC()
+	for _, pair := range []struct {
+		scope workloadidentity.Scope
+		ref   workloadidentity.ProcessRef
+		role  string
+	}{{sourceScope, sourceRef, "web"}, {workerScope, workerRef, "worker"}} {
+		manifest, e := workloadidentity.Sign(workloadidentity.Manifest{NodeID: "node", BootID: testBoot, Scope: pair.scope, Generation: 1, DeploymentDigest: "sha256:" + strings.Repeat("a", 64), Role: pair.role, Action: "bind", Sequence: 1, IssuedAt: now.Add(-time.Second), ExpiresAt: now.Add(time.Hour), Processes: []workloadidentity.ProcessRef{pair.ref}}, "deployer", deployerKey)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if _, e = identities.Apply(manifest); e != nil {
+			t.Fatal(e)
+		}
+	}
+	policy := Policy{Version: 1, Signers: map[string]Grant{
+		"web-adapter":    {PublicKey: sourcePub, UIDs: []uint32{uint32(os.Geteuid())}, Scope: sourceScope, HandoffTargets: []workloadidentity.Scope{workerScope}, Modules: []ModuleRule{{Module: "http", Workflows: []string{"GET /orders"}}}},
+		"worker-adapter": {PublicKey: workerPub, UIDs: []uint32{uint32(os.Geteuid())}, Scope: workerScope, Modules: []ModuleRule{{Module: "queue", Workflows: []string{"orders"}}}},
+	}}
+	receiver, err := NewReceiver(policy, identities)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encode := func(key ed25519.PrivateKey, signer string, scope workloadidentity.Scope, ref workloadidentity.ProcessRef, session string, seq uint64, stage string, c Context, target *workloadidentity.Scope, token string) []byte {
+		t.Helper()
+		at, e := BootNS()
+		if e != nil {
+			t.Fatal(e)
+		}
+		if stage == "begin" {
+			c.BeginSequence = seq
+		}
+		frame, e := Sign(Frame{NodeID: "node", BootID: testBoot, Scope: scope, Generation: 1, Process: ref, Session: session, Sequence: seq, EventBootNS: at, Stage: stage, Context: c, HandoffTarget: target, HandoffToken: token}, signer, key)
+		if e != nil {
+			t.Fatal(e)
+		}
+		raw, e := json.Marshal(frame)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return raw
+	}
+	source, sourceHello, err := receiver.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	cred := Credentials{PID: sourceRef.PID, UID: uint32(os.Geteuid())}
+	request := Context{ID: strings.Repeat("1", 32), BeginSequence: 1, Kind: "request", Workflow: "GET /orders", Module: "http"}
+	begin, err := source.Accept(encode(sourceKey, "web-adapter", sourceScope, sourceRef, sourceHello.Session, 1, "begin", request, nil, ""), cred)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, ack, err := source.AcceptWithAck(encode(sourceKey, "web-adapter", sourceScope, sourceRef, sourceHello.Session, 2, "handoff", request, &workerScope, ""), cred)
+	if err != nil || !ack.Accepted || !validID(ack.HandoffToken) {
+		t.Fatalf("source handoff failed: ack=%+v err=%v", ack, err)
+	}
+	worker, workerHello, err := receiver.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer worker.Close()
+	job := Context{ID: strings.Repeat("2", 32), Kind: "job", Workflow: "orders", Module: "queue"}
+	workerCred := Credentials{PID: workerRef.PID, UID: uint32(os.Geteuid())}
+	child, err := worker.Accept(encode(workerKey, "worker-adapter", workerScope, workerRef, workerHello.Session, 1, "begin", job, nil, ack.HandoffToken), workerCred)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if child.Workload == nil || child.Workload.Role != "worker" || child.Workload.BindingRole != "worker" {
+		t.Fatalf("destination role identity missing: %+v", child.Workload)
+	}
+	if child.Execution.CausalContextState != "inherited" || child.Execution.CausalChainID != begin.Execution.Key {
+		t.Fatalf("cross-role causal link was not inherited exactly: source=%+v destination=%+v", begin.Execution, child.Execution)
+	}
+}
+
 func TestOperationPairingAndIncompleteEndGateLearning(t *testing.T) {
 	for _, mode := range []string{"clean", "missing-result", "unpaired", "changed-resource", "duplicate-result", "reused-attempt"} {
 		t.Run(mode, func(t *testing.T) {

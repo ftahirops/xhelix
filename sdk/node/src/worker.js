@@ -21,10 +21,13 @@ parentPort.on('message',message=>{
   else if(stage!=='ping'){context=active.get(message.execution);if(!context)throw new Error('original execution unavailable');}
   const frame={node_id:cfg.node_id,boot_id:cfg.boot_id,scope:cfg.scope,generation:cfg.generation,process:cfg.process,session,sequence:next,event_boot_ns:native.bootNS(),stage,context};
   if(stage==='operation')frame.operation=message.operation;
+  if(stage==='handoff')frame.handoff_target=message.target;
+  if(stage==='begin'&&message.handoff_token!==undefined)frame.handoff_token=message.handoff_token;
   if(stage==='end'){frame.end_outcome=message.outcome;if(message.http)frame.http=message.http;}
-  const signed=c.sign(frame,cfg.signer,key);const remaining=message.deadline_ns-process.hrtime.bigint();if(remaining<=0n||Atomics.load(abort,0)!==0)throw new Error('queued report canceled or deadline exceeded');const timeout=Math.min(cfg.timeout,Number((remaining+999999n)/1000000n));const ack=c.parse(native.exchange(socket,signed.raw,timeout));if(process.hrtime.bigint()>=message.deadline_ns)throw new Error('report result deadline exceeded');c.object(ack,['sequence','accepted','error'],'acknowledgement');
+  const signed=c.sign(frame,cfg.signer,key);const remaining=message.deadline_ns-process.hrtime.bigint();if(remaining<=0n||Atomics.load(abort,0)!==0)throw new Error('queued report canceled or deadline exceeded');const timeout=Math.min(cfg.timeout,Number((remaining+999999n)/1000000n));const ack=c.parse(native.exchange(socket,signed.raw,timeout));if(process.hrtime.bigint()>=message.deadline_ns)throw new Error('report result deadline exceeded');c.object(ack,['sequence','accepted','error','handoff_token'],'acknowledgement');
   if(ack.sequence!==next||ack.accepted!==true||(ack.error!==undefined&&typeof ack.error!=='string'))throw new Error('report rejected or acknowledgement uncertain');
+  if(stage==='handoff'){if(ack.handoff_token===undefined)throw new Error('handoff acknowledgement missing token');ack.handoff_token=c.hex(ack.handoff_token,32,'handoff token');}else if(ack.handoff_token!==undefined)throw new Error('unexpected handoff token in acknowledgement');
   sequence=next;if(stage==='begin')active.set(context.id,context);if(stage==='end')active.delete(context.id);
-  reply(message.id,stage==='begin'?{execution:context.id}:{accepted:true});
+  reply(message.id,stage==='begin'?{execution:context.id}:stage==='handoff'?{handoff_token:ack.handoff_token}:{accepted:true});
  }catch{stop();reply(message.id,null,'runtime delivery failed or acknowledgement uncertain; execution cannot be replayed');}
 });
