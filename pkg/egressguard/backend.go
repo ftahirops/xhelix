@@ -6,6 +6,8 @@ import (
 	"time"
 )
 
+var ErrKernelReadbackUnavailable = errors.New("egressguard: independent kernel-state readback unavailable")
+
 // Backend is the kernel enforcement plane abstraction.
 //
 // Implementations:
@@ -24,6 +26,125 @@ type Backend interface {
 	Remove(cgroupID uint64, dest Endpoint) error
 	Mode() Mode
 	SetMode(Mode)
+}
+
+// ReadbackStatus describes state observed independently after backend
+// submission. A successful map update or syscall is only submission evidence;
+// it is never an Installed/Removed readback by itself.
+type ReadbackStatus uint8
+
+const (
+	ReadbackNotPerformed ReadbackStatus = iota
+	ReadbackInstalled
+	ReadbackRemoved
+	ReadbackUnavailable
+	ReadbackFailed
+)
+
+// KernelReadback contains exact map and effective-hook observations. Program
+// IDs use connect4, connect6, sendmsg4, sendmsg6 order.
+type KernelReadback struct {
+	Status                ReadbackStatus
+	Key                   [48]byte
+	EntryPresent          bool
+	ExpectedExpiryNS      uint64
+	ObservedExpiryNS      uint64
+	ExpiryMatches         bool
+	EntryUnexpired        bool
+	HooksExpectedAttached bool
+	ExpectedProgramIDs    [4]uint32
+	ObservedProgramIDs    [4]uint32
+	HookOwnershipMatches  bool
+}
+
+func (r KernelReadback) Verified() bool {
+	switch r.Status {
+	case ReadbackInstalled:
+		return r.EntryPresent && r.ExpiryMatches && r.EntryUnexpired && r.HooksExpectedAttached &&
+			r.HookOwnershipMatches && nonzeroProgramIDs(r.ExpectedProgramIDs) && r.ExpectedProgramIDs == r.ObservedProgramIDs
+	case ReadbackRemoved:
+		if r.EntryPresent || !r.HookOwnershipMatches {
+			return false
+		}
+		if r.HooksExpectedAttached {
+			return nonzeroProgramIDs(r.ExpectedProgramIDs) && r.ExpectedProgramIDs == r.ObservedProgramIDs
+		}
+		return r.ObservedProgramIDs == [4]uint32{}
+	default:
+		return false
+	}
+}
+
+// MutationReport keeps the backend write result separate from kernel
+// readback. Submitted=true does not mean Verified(); callers must inspect
+// Readback.Status or Readback.Verified().
+type MutationReport struct {
+	Submitted bool
+	Readback  KernelReadback
+}
+
+// ReadbackBackend exposes independent kernel-state inspection around a
+// mutation. Implementations that cannot provide it must not claim verification.
+type ReadbackBackend interface {
+	PushWithReadback(cgroupID uint64, dest Endpoint, ttl time.Duration) (MutationReport, error)
+	RemoveWithReadback(cgroupID uint64, dest Endpoint) (MutationReport, error)
+	VerifyInstalled(cgroupID uint64, dest Endpoint) (KernelReadback, error)
+	VerifyRemoved(cgroupID uint64, dest Endpoint) (KernelReadback, error)
+}
+
+type mapEntryObservation struct {
+	present bool
+	key     [48]byte
+	expires uint64
+}
+
+func verifyInstalledReadback(key [48]byte, expiry, now uint64, entry mapEntryObservation, expectedHooks, observedHooks [4]uint32) KernelReadback {
+	r := KernelReadback{
+		Status:                ReadbackFailed,
+		Key:                   key,
+		EntryPresent:          entry.present && entry.key == key,
+		ExpectedExpiryNS:      expiry,
+		ObservedExpiryNS:      entry.expires,
+		ExpiryMatches:         entry.present && entry.key == key && entry.expires == expiry,
+		EntryUnexpired:        entry.present && entry.key == key && entry.expires > now,
+		HooksExpectedAttached: true,
+		ExpectedProgramIDs:    expectedHooks,
+		ObservedProgramIDs:    observedHooks,
+	}
+	r.HookOwnershipMatches = nonzeroProgramIDs(expectedHooks) && expectedHooks == observedHooks
+	if r.EntryPresent && r.ExpiryMatches && r.EntryUnexpired && r.HookOwnershipMatches {
+		r.Status = ReadbackInstalled
+	}
+	return r
+}
+
+func verifyRemovedReadback(key [48]byte, entry mapEntryObservation, hooksExpectedAttached bool, expectedHooks, observedHooks [4]uint32) KernelReadback {
+	r := KernelReadback{
+		Status:                ReadbackFailed,
+		Key:                   key,
+		EntryPresent:          entry.present,
+		HooksExpectedAttached: hooksExpectedAttached,
+		ExpectedProgramIDs:    expectedHooks,
+		ObservedProgramIDs:    observedHooks,
+	}
+	if hooksExpectedAttached {
+		r.HookOwnershipMatches = nonzeroProgramIDs(expectedHooks) && expectedHooks == observedHooks
+	} else {
+		r.HookOwnershipMatches = observedHooks == [4]uint32{}
+	}
+	if !entry.present && r.HookOwnershipMatches {
+		r.Status = ReadbackRemoved
+	}
+	return r
+}
+
+func nonzeroProgramIDs(ids [4]uint32) bool {
+	for _, id := range ids {
+		if id == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // SelectBackend picks the highest-fidelity available backend.

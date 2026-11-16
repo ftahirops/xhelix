@@ -1806,8 +1806,8 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	// For net_connect events only, build a Request from BRP+asset+secret
 	// context already stamped above and call Guard.Decide. The decision
 	// is stamped on the event tags; if mode==Enforce and decision==Deny,
-	// ApplyDeny submits to a scoped backend and the result is marked failed,
-	// vetoed, or unverified. Week 4: the
+	// ApplyDenyEndpointWithReadback submits to a scoped backend and records
+	// exact map/hook state separately from the requested decision. Week 4: the
 	// pre-computed egress_policy_action + trustzone_action tags are
 	// forwarded as PolicyCtx so signed policies actually enforce.
 	if p.EgressGuard != nil && ev.Sensor == "ebpf.net" &&
@@ -1845,10 +1845,11 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 		if d == egressguard.EgressDeny {
 			endpoint, endpointErr := egressEndpoint(req.DestIP, req.Protocol, req.DestPort)
 			var applyErr error
+			var mutation egressguard.MutationReport
 			if endpointErr != nil {
 				applyErr = endpointErr
 			} else {
-				applyErr = p.EgressGuard.ApplyDenyEndpoint(req.LineageID, req.CGroupID, endpoint, 5*time.Minute)
+				mutation, applyErr = p.EgressGuard.ApplyDenyEndpointWithReadback(req.LineageID, req.CGroupID, endpoint, 5*time.Minute)
 			}
 			if ev.Tags == nil {
 				ev.Tags = map[string]string{}
@@ -1868,10 +1869,24 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 				ev.Tags["egress_enforcement_error"] = message
 				alertRule = "egressguard.enforcement_failed"
 			case p.EgressGuard.Mode() == egressguard.ModeEnforce:
-				// Backend submission is not independent evidence that packets
-				// were blocked or that an already-open connection was stopped.
-				ev.Tags["egress_enforcement_state"] = "submitted_unverified"
-				alertRule = "egressguard.deny_unverified"
+				if mutation.Submitted && mutation.Readback.Verified() && mutation.Readback.Status == egressguard.ReadbackInstalled {
+					ev.Tags["egress_enforcement_state"] = "kernel_state_verified"
+					ev.Tags["egress_enforcement_evidence"] = "exact_map_expiry_and_effective_hook_readback"
+					// The enforcement event is asynchronous relative to the
+					// application's connect syscall. The newly installed map entry
+					// protects subsequent matching connect/sendmsg calls; it cannot
+					// retroactively deny this observation or close an existing socket.
+					ev.Tags["egress_enforcement_applies_to"] = "subsequent_matching_connect_sendmsg_calls"
+					ev.Tags["egress_hook_ownership_verified"] = strconv.FormatBool(mutation.Readback.HookOwnershipMatches)
+					ev.Tags["egress_deny_entry_unexpired"] = strconv.FormatBool(mutation.Readback.EntryUnexpired)
+					alertRule = "egressguard.deny_kernel_state_verified"
+				} else {
+					// Preserve an honest failure if a backend ever reports success
+					// without the complete exact-key and effective-hook receipt.
+					ev.Tags["egress_enforcement_state"] = "unverified"
+					ev.Tags["egress_enforcement_evidence"] = "matching_kernel_state_readback_missing"
+					alertRule = "egressguard.deny_unverified"
+				}
 			default:
 				ev.Tags["egress_enforcement_state"] = "shadow_only"
 			}

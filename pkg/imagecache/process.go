@@ -58,14 +58,24 @@ func (c *Cache) BindProcessExecutable(id ProcessIdentity, execBootNS uint64, ima
 	if !id.valid() || execBootNS < id.StartBootNS {
 		return errors.New("imagecache: complete kernel process identity required")
 	}
-	if image == nil || !image.Verified || image.Path == "" || image.Size < 0 || image.Size > MaxHashSize || !sha256HexPattern.MatchString(image.SHA256) {
+	if image == nil || !image.Verified || image.Path == "" || len(image.Path) > 4096 || strings.ContainsRune(image.Path, '\x00') || image.Size < 0 || image.Size > MaxHashSize || !sha256HexPattern.MatchString(image.SHA256) {
 		return errors.New("imagecache: verified complete executable digest required")
 	}
 	record := ProcessExecutable{SHA256: image.SHA256, Path: image.Path, ExecBootNS: execBootNS, Device: image.Device, Inode: image.Inode, Size: image.Size, ChangeNS: image.ChangeNS}
 
 	c.processMu.Lock()
 	defer c.processMu.Unlock()
+	if c.processJournalFailed {
+		return errors.New("imagecache: process journal unavailable")
+	}
 	c.pruneProcessBindingsLocked(execBootNS)
+	if err := c.persistProcessExecutable(id, execBootNS, image); err != nil {
+		if !errors.Is(err, errProcessJournalCapacity) {
+			c.processJournalFailed = true
+			c.processImages = make(map[ProcessIdentity]*processImageHistory)
+		}
+		return fmt.Errorf("imagecache: durable process executable binding failed: %w", err)
+	}
 	history := c.processImages[id]
 	if history == nil {
 		if len(c.processImages) >= maxProcessIdentityBindings {
@@ -100,6 +110,9 @@ func (c *Cache) ProcessExecutableAt(id ProcessIdentity, eventBootNS uint64) (Pro
 	}
 	c.processMu.Lock()
 	defer c.processMu.Unlock()
+	if c.processJournalFailed {
+		return ProcessExecutable{}, false
+	}
 	c.pruneProcessBindingsLocked(eventBootNS)
 	history := c.processImages[id]
 	if history == nil {
@@ -116,13 +129,19 @@ func (c *Cache) ProcessExecutableAt(id ProcessIdentity, eventBootNS uint64) (Pro
 }
 
 // ForgetProcessExecutable drops all exec generations for an exited process.
-func (c *Cache) ForgetProcessExecutable(id ProcessIdentity) {
+func (c *Cache) ForgetProcessExecutable(id ProcessIdentity) error {
 	if c == nil || !id.valid() {
-		return
+		return nil
 	}
 	c.processMu.Lock()
+	defer c.processMu.Unlock()
+	if err := c.deleteProcessJournalIdentity(id); err != nil {
+		c.processJournalFailed = true
+		c.processImages = make(map[ProcessIdentity]*processImageHistory)
+		return fmt.Errorf("imagecache: durable process binding deletion failed: %w", err)
+	}
 	delete(c.processImages, id)
-	c.processMu.Unlock()
+	return nil
 }
 
 func (c *Cache) pruneProcessBindingsLocked(nowBootNS uint64) {

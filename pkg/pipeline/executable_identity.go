@@ -92,7 +92,9 @@ func (p *Pipeline) enrichExecutableIdentity(ctx context.Context, ev *model.Event
 		ev.Tags["executable_identity"] = "verified_process_generation"
 	}
 	if isExit {
-		p.ImageCache.ForgetProcessExecutable(id)
+		if err := p.ImageCache.ForgetProcessExecutable(id); err != nil {
+			p.excludeExecutableLearning(ev, "durable executable identity journal unavailable")
+		}
 	}
 }
 

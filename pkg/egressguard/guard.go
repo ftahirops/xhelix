@@ -232,16 +232,27 @@ func (g *guard) ApplyDeny(lineageID, cgroupID uint64, destKey string, ttl time.D
 }
 
 func (g *guard) ApplyDenyEndpoint(lineageID, cgroupID uint64, endpoint Endpoint, ttl time.Duration) error {
+	_, err := g.ApplyDenyEndpointWithReadback(lineageID, cgroupID, endpoint, ttl)
+	return err
+}
+
+func (g *guard) ApplyDenyEndpointWithReadback(lineageID, cgroupID uint64, endpoint Endpoint, ttl time.Duration) (MutationReport, error) {
 	if err := endpoint.Validate(); err != nil {
-		return err
+		return MutationReport{}, err
 	}
 	ip := endpoint.IP.Unmap()
 	endpoint.IP = ip
 	destKey := fmt.Sprintf("%s:%d/%d", ip, endpoint.Port, endpoint.Protocol)
-	return g.applyDeny(lineageID, cgroupID, destKey, endpoint, ttl)
+	return g.applyDenyWithReadback(lineageID, cgroupID, destKey, endpoint, ttl)
 }
 
 func (g *guard) applyDeny(lineageID, cgroupID uint64, destKey string, endpoint Endpoint, ttl time.Duration) error {
+	_, err := g.applyDenyWithReadback(lineageID, cgroupID, destKey, endpoint, ttl)
+	return err
+}
+
+func (g *guard) applyDenyWithReadback(lineageID, cgroupID uint64, destKey string, endpoint Endpoint, ttl time.Duration) (MutationReport, error) {
+	var report MutationReport
 	// Safety-net veto — single source of truth across enforce planes.
 	// If the destination IP (when parseable) is on always-allow we
 	// suppress the push entirely.
@@ -253,7 +264,7 @@ func (g *guard) applyDeny(lineageID, cgroupID uint64, destKey string, endpoint E
 			if parsed := net.ParseIP(ipStr); parsed != nil && sn.AllowAlways(parsed) {
 				slog.Info("egressguard deny vetoed by safety net",
 					"lineage", lineageID, "dest", destKey)
-				return ErrSafetyNetVeto
+				return report, ErrSafetyNetVeto
 			}
 		}
 	}
@@ -263,36 +274,92 @@ func (g *guard) applyDeny(lineageID, cgroupID uint64, destKey string, endpoint E
 		slog.Info("egressguard shadow deny",
 			"lineage", lineageID, "cgroup", cgroupID, "dest", destKey,
 			"mode", mode.String(), "backend", g.backend.Name())
-		return nil
+		return report, nil
 	}
 	if cgroupID == 0 {
-		return fmt.Errorf("egressguard: scoped deny requires a nonzero cgroup ID")
+		return report, fmt.Errorf("egressguard: scoped deny requires a nonzero cgroup ID")
 	}
 	// Enforce: push to kernel backend.
 	dest := destKeyToIP(destKey)
 	if dest == "" {
-		return fmt.Errorf("egressguard: dest %q is not an IP", destKey)
+		return report, fmt.Errorf("egressguard: dest %q is not an IP", destKey)
 	}
 	if ttl <= 0 {
-		return fmt.Errorf("egressguard: deny TTL must be positive")
+		return report, fmt.Errorf("egressguard: deny TTL must be positive")
 	}
 	if g.cache.has(lineageID, cgroupID, destKey) {
-		return nil // already pushed successfully within TTL
+		readbackBackend, ok := g.backend.(ReadbackBackend)
+		if !ok {
+			report.Readback.Status = ReadbackUnavailable
+			g.cache.removeScope(cgroupID, destKey)
+			return report, ErrKernelReadbackUnavailable
+		}
+		readback, err := readbackBackend.VerifyInstalled(cgroupID, endpoint)
+		report.Readback = readback
+		if err != nil || !readback.Verified() || readback.Status != ReadbackInstalled {
+			g.cache.removeScope(cgroupID, destKey)
+			if err != nil {
+				return report, err
+			}
+			return report, errors.New("egressguard: cached deny lacks matching installed-state readback")
+		}
+		return report, nil
 	}
 	if endpoint.IP.IsValid() {
 		dest = endpoint.IP.String()
 	}
-	if err := g.backend.Push(cgroupID, endpoint, ttl); err != nil {
+	readbackBackend, ok := g.backend.(ReadbackBackend)
+	if !ok {
+		report.Readback.Status = ReadbackUnavailable
+		return report, ErrKernelReadbackUnavailable
+	}
+	mutation, err := readbackBackend.PushWithReadback(cgroupID, endpoint, ttl)
+	report = mutation
+	if err != nil {
 		slog.Warn("egressguard backend Push failed",
 			"backend", g.backend.Name(), "err", err)
-		return err
+		return report, err
+	}
+	if !report.Submitted || !report.Readback.Verified() || report.Readback.Status != ReadbackInstalled {
+		return report, errors.New("egressguard: deny submission lacks matching installed-state readback")
 	}
 	// Record only successful effects. Failed pushes must remain retryable.
 	g.cache.add(lineageID, cgroupID, destKey, ttl)
 	slog.Warn("egressguard real deny pushed to backend",
 		"lineage", lineageID, "cgroup", cgroupID, "dest", destKey,
-		"backend", g.backend.Name(), "ttl", ttl.String())
-	return nil
+		"backend", g.backend.Name(), "ttl", ttl.String(), "readback", "verified")
+	return report, nil
+}
+
+func (g *guard) RemoveDenyEndpointWithReadback(cgroupID uint64, endpoint Endpoint) (MutationReport, error) {
+	var report MutationReport
+	if cgroupID == 0 {
+		return report, errors.New("egressguard: nonzero cgroup ID required")
+	}
+	if err := endpoint.Validate(); err != nil {
+		return report, err
+	}
+	if g.Mode() != ModeEnforce {
+		report.Readback.Status = ReadbackUnavailable
+		return report, ErrEnforcementBackendUnavailable
+	}
+	readbackBackend, ok := g.backend.(ReadbackBackend)
+	if !ok {
+		report.Readback.Status = ReadbackUnavailable
+		return report, ErrKernelReadbackUnavailable
+	}
+	mutation, err := readbackBackend.RemoveWithReadback(cgroupID, endpoint)
+	report = mutation
+	if err != nil {
+		return report, err
+	}
+	if !report.Submitted || !report.Readback.Verified() || report.Readback.Status != ReadbackRemoved {
+		return report, errors.New("egressguard: remove submission lacks matching absent-state readback")
+	}
+	ip := endpoint.IP.Unmap()
+	destKey := fmt.Sprintf("%s:%d/%d", ip, endpoint.Port, endpoint.Protocol)
+	g.cache.removeScope(cgroupID, destKey)
+	return report, nil
 }
 
 // SetProtectedRoles replaces the protected-role allowlist at runtime.

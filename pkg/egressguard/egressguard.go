@@ -139,6 +139,13 @@ type Guard interface {
 	Decide(Request) (Decision, string)
 	ApplyDeny(lineageID, cgroupID uint64, destKey string, ttl time.Duration) error
 	ApplyDenyEndpoint(lineageID, cgroupID uint64, endpoint Endpoint, ttl time.Duration) error
+	// ApplyDenyEndpointWithReadback reports backend submission separately from
+	// independently observed kernel state. Enforce mode fails if readback is
+	// unavailable or does not match the requested deny.
+	ApplyDenyEndpointWithReadback(lineageID, cgroupID uint64, endpoint Endpoint, ttl time.Duration) (MutationReport, error)
+	// RemoveDenyEndpointWithReadback removes a scoped deny and verifies key
+	// absence plus the resulting effective hook state.
+	RemoveDenyEndpointWithReadback(cgroupID uint64, endpoint Endpoint) (MutationReport, error)
 	// Mode reports the current operating mode for telemetry.
 	Mode() Mode
 	// BackendName reports which backend is active (test/metrics helper).

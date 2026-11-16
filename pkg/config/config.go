@@ -20,32 +20,33 @@ import (
 
 // Config is the root document.
 type Config struct {
-	NativeRelease    NativeReleaseConfig    `yaml:"native_release"`
-	RuntimeAdapter   RuntimeAdapterConfig   `yaml:"runtime_adapter"`
-	WorkloadIdentity WorkloadIdentityConfig `yaml:"workload_identity"`
-	Preset           string                 `yaml:"preset"`
-	Logging          LoggingConfig          `yaml:"logging"`
-	Agent            AgentConfig            `yaml:"agent"`
-	Storage          StorageConfig          `yaml:"storage"`
-	Ruleset          RulesetConfig          `yaml:"ruleset"`
-	Sensors          SensorsConfig          `yaml:"sensors"`
-	Alerts           AlertsConfig           `yaml:"alerts"`
-	YARA             YARAConfig             `yaml:"yara"`
-	SBOM             SBOMConfig             `yaml:"sbom"`
-	Intel            IntelConfig            `yaml:"intel"`
-	ML               MLConfig               `yaml:"ml"`
-	Chain            ChainConfig            `yaml:"chain"`
-	Posture          PostureConfig          `yaml:"posture"`
-	SelfProtect      SelfProtectConfig      `yaml:"selfprotect"`
-	Response         ResponseConfig         `yaml:"response"`
-	Netban           NetbanConfig           `yaml:"netban"`
-	Remediate        RemediateConfig        `yaml:"remediate"`
-	Session          SessionConfig          `yaml:"session"`
-	UI               UIConfig               `yaml:"ui"`
-	Webhook          WebhookConfig          `yaml:"webhook"`
-	Credbroker       CredbrokerConfig       `yaml:"credbroker"`
-	SNICheck         SNICheckConfig         `yaml:"snicheck"`
-	TelemetryHealth  TelemetryHealthConfig  `yaml:"telemetry_health"`
+	NativeRelease      NativeReleaseConfig           `yaml:"native_release"`
+	RuntimeAdapter     RuntimeAdapterConfig          `yaml:"runtime_adapter"`
+	WorkloadIdentity   WorkloadIdentityConfig        `yaml:"workload_identity"`
+	Preset             string                        `yaml:"preset"`
+	Logging            LoggingConfig                 `yaml:"logging"`
+	Agent              AgentConfig                   `yaml:"agent"`
+	Storage            StorageConfig                 `yaml:"storage"`
+	Ruleset            RulesetConfig                 `yaml:"ruleset"`
+	Sensors            SensorsConfig                 `yaml:"sensors"`
+	Alerts             AlertsConfig                  `yaml:"alerts"`
+	YARA               YARAConfig                    `yaml:"yara"`
+	SBOM               SBOMConfig                    `yaml:"sbom"`
+	Intel              IntelConfig                   `yaml:"intel"`
+	ML                 MLConfig                      `yaml:"ml"`
+	Chain              ChainConfig                   `yaml:"chain"`
+	Posture            PostureConfig                 `yaml:"posture"`
+	SelfProtect        SelfProtectConfig             `yaml:"selfprotect"`
+	Response           ResponseConfig                `yaml:"response"`
+	Netban             NetbanConfig                  `yaml:"netban"`
+	Remediate          RemediateConfig               `yaml:"remediate"`
+	Session            SessionConfig                 `yaml:"session"`
+	UI                 UIConfig                      `yaml:"ui"`
+	Webhook            WebhookConfig                 `yaml:"webhook"`
+	Credbroker         CredbrokerConfig              `yaml:"credbroker"`
+	SNICheck           SNICheckConfig                `yaml:"snicheck"`
+	TelemetryHealth    TelemetryHealthConfig         `yaml:"telemetry_health"`
+	XGenStackIncidents XGenStackIncidentBridgeConfig `yaml:"xgenstack_incident_bridge"`
 
 	// v0.0.7: detect → snapshot → memscan → block → lockout → contain.
 	Forensic       ForensicConfig       `yaml:"forensic"`
@@ -154,6 +155,15 @@ type TelemetryHealthConfig struct {
 	Interval time.Duration `yaml:"interval"`
 	MinLost  uint64        `yaml:"min_lost"`
 	Cooldown time.Duration `yaml:"cooldown"`
+}
+
+// XGenStackIncidentBridgeConfig exposes only durable behavior-incident
+// restrictions to one explicitly selected local Unix peer. It is disabled by
+// default and uses a dedicated socket, not the root operator control socket.
+type XGenStackIncidentBridgeConfig struct {
+	Enabled    bool   `yaml:"enabled"`
+	SocketPath string `yaml:"socket_path"`
+	PeerUID    uint32 `yaml:"peer_uid"`
 }
 
 // RecorderConfig controls the SP-4 exemplar recorder.
@@ -1152,7 +1162,30 @@ func Load(path string) (Config, error) {
 	if err := cfg.validateNativeRelease(); err != nil {
 		return cfg, fmt.Errorf("config: %w", err)
 	}
+	if err := cfg.validateXGenStackIncidentBridge(); err != nil {
+		return cfg, fmt.Errorf("config: %w", err)
+	}
 	return cfg, nil
+}
+
+func (c Config) validateXGenStackIncidentBridge() error {
+	b := c.XGenStackIncidents
+	if !b.Enabled {
+		if b.SocketPath != "" || b.PeerUID != 0 {
+			return fmt.Errorf("xgenstack incident bridge fields require enabled=true")
+		}
+		return nil
+	}
+	if b.PeerUID == 0 {
+		return fmt.Errorf("xgenstack incident bridge requires a dedicated non-root peer_uid")
+	}
+	if !c.Baseline.Enabled {
+		return fmt.Errorf("xgenstack incident bridge requires baseline.enabled for durable incident state")
+	}
+	if b.SocketPath == "" || len(b.SocketPath) > 4096 || !filepath.IsAbs(b.SocketPath) || filepath.Clean(b.SocketPath) != b.SocketPath || filepath.Dir(b.SocketPath) != "/run/xhelix-runtime" || filepath.Base(b.SocketPath) != "xhelix-xgenstack-incidents.sock" || strings.ContainsAny(b.SocketPath, "\x00\r\n") {
+		return fmt.Errorf("xgenstack incident bridge socket_path must be /run/xhelix-runtime/xhelix-xgenstack-incidents.sock")
+	}
+	return nil
 }
 
 // NativeReleaseConfig opts into the independently provisioned native boundary.

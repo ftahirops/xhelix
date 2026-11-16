@@ -49,6 +49,36 @@ func TestLoadMissingFileReturnsDefault(t *testing.T) {
 	}
 }
 
+func TestXGenStackIncidentBridgeConfigIsExplicitAndNonRoot(t *testing.T) {
+	if got := Default().XGenStackIncidents; got.Enabled || got.SocketPath != "" || got.PeerUID != 0 {
+		t.Fatalf("bridge must default disabled: %+v", got)
+	}
+	valid := "baseline:\n  enabled: true\nxgenstack_incident_bridge:\n  enabled: true\n  socket_path: /run/xhelix-runtime/xhelix-xgenstack-incidents.sock\n  peer_uid: 1234\n"
+	path := filepath.Join(t.TempDir(), "bridge.yaml")
+	if err := os.WriteFile(path, []byte(valid), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.XGenStackIncidents.Enabled || cfg.XGenStackIncidents.PeerUID != 1234 || cfg.XGenStackIncidents.SocketPath != "/run/xhelix-runtime/xhelix-xgenstack-incidents.sock" {
+		t.Fatalf("bridge config not loaded: %+v", cfg.XGenStackIncidents)
+	}
+	for _, bad := range []string{
+		"xgenstack_incident_bridge:\n  enabled: true\n  socket_path: /run/xhelix-runtime/xhelix-xgenstack-incidents.sock\n  peer_uid: 0\n",
+		"baseline:\n  enabled: true\nxgenstack_incident_bridge:\n  enabled: true\n  socket_path: /run/xhelix/xgenstack.sock\n  peer_uid: 1234\n",
+		"xgenstack_incident_bridge:\n  enabled: false\n  socket_path: /run/xhelix-runtime/xhelix-xgenstack-incidents.sock\n  peer_uid: 1234\n",
+	} {
+		if err := os.WriteFile(path, []byte(bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(path); err == nil {
+			t.Fatalf("unsafe bridge configuration accepted:\n%s", bad)
+		}
+	}
+}
+
 func TestMirrorRequiresLocalChain(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "mirror.yaml")
 	if err := os.WriteFile(path, []byte("chain:\n  enabled: false\n  mirror:\n    url: https://mirror.example/v1/append\n"), 0600); err != nil {

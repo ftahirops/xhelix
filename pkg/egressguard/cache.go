@@ -2,6 +2,7 @@ package egressguard
 
 import (
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -73,6 +74,20 @@ func (c *denyCache) add(lineage, cgroup uint64, destKey string, ttl time.Duratio
 		}
 	}
 	c.entries[cacheKey(lineage, cgroup, destKey)] = time.Now().Add(ttl)
+}
+
+// removeScope drops cached entries for the same kernel scope and destination
+// after a separately verified backend removal.
+func (c *denyCache) removeScope(cgroup uint64, destKey string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cgroupText := strconv.FormatUint(cgroup, 10)
+	for key := range c.entries {
+		parts := strings.SplitN(key, ":", 3)
+		if len(parts) == 3 && parts[1] == cgroupText && parts[2] == destKey {
+			delete(c.entries, key)
+		}
+	}
 }
 
 // Size returns the current entry count (test/metrics helper).

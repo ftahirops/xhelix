@@ -29,6 +29,21 @@ type captureBackend struct {
 	err    error
 }
 
+type submissionOnlyBackend struct {
+	mode   Mode
+	pushes int
+}
+
+func (b *submissionOnlyBackend) Name() string                  { return "submission-only" }
+func (b *submissionOnlyBackend) Available() error              { return nil }
+func (b *submissionOnlyBackend) Mode() Mode                    { return b.mode }
+func (b *submissionOnlyBackend) SetMode(mode Mode)             { b.mode = mode }
+func (b *submissionOnlyBackend) Remove(uint64, Endpoint) error { return nil }
+func (b *submissionOnlyBackend) Push(uint64, Endpoint, time.Duration) error {
+	b.pushes++
+	return nil
+}
+
 type alwaysAllowVeto struct{}
 
 func (alwaysAllowVeto) AllowAlways(net.IP) bool { return true }
@@ -41,6 +56,39 @@ func (b *captureBackend) Remove(uint64, Endpoint) error { return nil }
 func (b *captureBackend) Push(cgroup uint64, _ Endpoint, _ time.Duration) error {
 	b.cgroup = cgroup
 	return b.err
+}
+
+func (b *captureBackend) PushWithReadback(cgroup uint64, ep Endpoint, ttl time.Duration) (MutationReport, error) {
+	if err := b.Push(cgroup, ep, ttl); err != nil {
+		return MutationReport{}, err
+	}
+	return MutationReport{Submitted: true, Readback: testInstalledReadback()}, nil
+}
+
+func (b *captureBackend) RemoveWithReadback(uint64, Endpoint) (MutationReport, error) {
+	return MutationReport{Submitted: true, Readback: testRemovedReadback(false)}, nil
+}
+
+func (b *captureBackend) VerifyInstalled(uint64, Endpoint) (KernelReadback, error) {
+	return testInstalledReadback(), nil
+}
+
+func (b *captureBackend) VerifyRemoved(uint64, Endpoint) (KernelReadback, error) {
+	return testRemovedReadback(false), nil
+}
+
+func testInstalledReadback() KernelReadback {
+	ids := [4]uint32{1, 2, 3, 4}
+	return KernelReadback{Status: ReadbackInstalled, EntryPresent: true, ExpiryMatches: true, EntryUnexpired: true, HooksExpectedAttached: true, ExpectedProgramIDs: ids, ObservedProgramIDs: ids, HookOwnershipMatches: true}
+}
+
+func testRemovedReadback(attached bool) KernelReadback {
+	r := KernelReadback{Status: ReadbackRemoved, HookOwnershipMatches: true, HooksExpectedAttached: attached}
+	if attached {
+		ids := [4]uint32{1, 2, 3, 4}
+		r.ExpectedProgramIDs, r.ObservedProgramIDs = ids, ids
+	}
+	return r
 }
 
 // ─────────────────────────────────────────────────────────────────
@@ -292,6 +340,21 @@ func TestApplyDenyPassesCgroupAndOnlyCachesSuccessfulEnforcement(t *testing.T) {
 	}
 	if g.cache.Size() != 1 {
 		t.Fatal("successful effect was not cached")
+	}
+}
+
+func TestApplyDenyFailsClosedWithoutIndependentReadback(t *testing.T) {
+	backend := &submissionOnlyBackend{mode: ModeEnforce}
+	g := NewGuard(backend, nil, ModeEnforce)
+	report, err := g.ApplyDenyEndpointWithReadback(1, 1234, testEndpoint(), time.Minute)
+	if !errors.Is(err, ErrKernelReadbackUnavailable) {
+		t.Fatalf("missing readback was not explicit: %v", err)
+	}
+	if report.Submitted || report.Readback.Status != ReadbackUnavailable {
+		t.Fatalf("readback absence was mislabeled: %+v", report)
+	}
+	if backend.pushes != 0 || g.(*guard).cache.Size() != 0 {
+		t.Fatal("unverifiable backend received an enforcement write or was cached")
 	}
 }
 

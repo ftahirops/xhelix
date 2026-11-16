@@ -75,19 +75,36 @@ func TestComputeRehashesSamePathAndMtimeAfterInPlaceReplacement(t *testing.T) {
 	if !first.Verified {
 		t.Fatal("complete digest was not marked verified")
 	}
+	beforeContent, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(path, []byte("other version"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chtimes(path, firstInfo.ModTime(), firstInfo.ModTime()); err != nil {
 		t.Fatal(err)
 	}
+	afterInfo, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterDevice, afterInode, afterChangeNS, err := fileIdentity(afterInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterContent, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("filesystem identity/content: before dev=%d ino=%d size=%d mtime_ns=%d ctime_ns=%d content=%q; after dev=%d ino=%d size=%d mtime_ns=%d ctime_ns=%d content=%q", first.Device, first.Inode, first.Size, first.Mtime.UnixNano(), first.ChangeNS, beforeContent, afterDevice, afterInode, afterInfo.Size(), afterInfo.ModTime().UnixNano(), afterChangeNS, afterContent)
 	second, err := c.Compute(context.Background(), path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := sha256.Sum256([]byte("other version"))
 	if second.SHA256 != hex.EncodeToString(want[:]) {
-		t.Fatalf("digest reused stale executable content: got %s want %x", second.SHA256, want)
+		t.Fatalf("digest reused stale executable content: got %s want %x; before dev=%d ino=%d size=%d mtime_ns=%d ctime_ns=%d content=%q; after dev=%d ino=%d size=%d mtime_ns=%d ctime_ns=%d content=%q", second.SHA256, want, first.Device, first.Inode, first.Size, first.Mtime.UnixNano(), first.ChangeNS, beforeContent, afterDevice, afterInode, afterInfo.Size(), afterInfo.ModTime().UnixNano(), afterChangeNS, afterContent)
 	}
 }
 

@@ -43,6 +43,10 @@ func (s IncidentScope) validate() error {
 	return fmt.Errorf("explicit host or application incident scope required")
 }
 
+// Validate checks that a restriction uses an explicit supported host or
+// application scope. It is exported for read-only protocol projections.
+func (s IncidentScope) Validate() error { return s.validate() }
+
 func (s IncidentScope) matches(subject *Subject) bool {
 	// Unattributed evidence cannot demonstrate that it is outside a restriction.
 	return s.Kind == "host" || subject == nil || subject.Application == "" || (subject.Application == s.Application && (s.Organization == "" || subject.Organization == "" || subject.Organization == s.Organization) && (subject.Tenant == s.Tenant || subject.Tenant == ""))
@@ -230,7 +234,31 @@ func (s *Scorer) IncidentState() (IncidentState, error) {
 	if err := s.ensureIncidentsLocked(); err != nil {
 		return IncidentState{}, err
 	}
-	state := s.incidents
+	return cloneIncidentState(s.incidents), nil
+}
+
+// IncidentBridgeState reloads and validates the durable restriction file for
+// an external read-only control-plane snapshot. Unlike IncidentState, it
+// refuses an unconfigured persistence directory and detects on-disk changes,
+// disappearance, corruption, and revision rollback on every call.
+func (s *Scorer) IncidentBridgeState() (IncidentState, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if strings.TrimSpace(s.cfg.BaselineDir) == "" {
+		return IncidentState{}, fmt.Errorf("incident bridge requires durable baseline storage")
+	}
+	if err := ValidateEvidenceDirectory(s.cfg.BaselineDir); err != nil {
+		s.incidentErr = fmt.Errorf("incident store unavailable: %w", err)
+		return IncidentState{}, s.incidentErr
+	}
+	s.incidentsLoaded = false
+	if err := s.loadIncidentsLocked(); err != nil {
+		return IncidentState{}, err
+	}
+	return cloneIncidentState(s.incidents), nil
+}
+
+func cloneIncidentState(state IncidentState) IncidentState {
 	state.Records = append([]LearningIncident(nil), state.Records...)
 	for i := range state.Records {
 		if state.Records[i].Release != nil {
@@ -239,7 +267,7 @@ func (s *Scorer) IncidentState() (IncidentState, error) {
 		}
 		state.Records[i].EvidenceIDs = append([]string(nil), state.Records[i].EvidenceIDs...)
 	}
-	return state, nil
+	return state
 }
 
 func (s *Scorer) OpenLearningIncident(scope IncidentScope, actor, reason, evidenceID string) (LearningIncident, error) {

@@ -201,21 +201,41 @@ func main() {
 	if name != "ebpf-cgroup-connect" {
 		panic("production backend selection did not choose eBPF: " + name)
 	}
-	closer, ok := backend.(interface{ Close() error })
+	guard := egressguard.NewGuard(backend, nil, egressguard.ModeEnforce)
+	closer, ok := guard.(interface{ Close() error })
 	if !ok {
-		panic("production eBPF backend does not expose Close")
+		panic("production egressguard does not expose Close")
 	}
 	defer func() { must(closer.Close()) }()
+	readbackBackend, ok := backend.(egressguard.ReadbackBackend)
+	if !ok {
+		panic("production eBPF backend lacks independent readback API")
+	}
 
 	denyTCP := egressguard.Endpoint{IP: netip.MustParseAddr("127.0.0.1"), Protocol: 6, Port: denyTCPPort}
 	denyUDP := egressguard.Endpoint{IP: netip.MustParseAddr("127.0.0.1"), Protocol: 17, Port: denyUDPPort}
-	must(backend.Push(uint64(st.Ino), denyTCP, time.Minute))
-	must(backend.Push(uint64(st.Ino), denyUDP, time.Minute))
+	denies := []egressguard.Endpoint{denyTCP, denyUDP}
 	if tcp6Err == nil {
-		must(backend.Push(uint64(st.Ino), egressguard.Endpoint{IP: netip.IPv6Loopback(), Protocol: 6, Port: denyTCP6Port}, time.Minute))
+		denies = append(denies, egressguard.Endpoint{IP: netip.IPv6Loopback(), Protocol: 6, Port: denyTCP6Port})
 	}
 	if udp6Err == nil {
-		must(backend.Push(uint64(st.Ino), egressguard.Endpoint{IP: netip.IPv6Loopback(), Protocol: 17, Port: denyUDP6Port}, time.Minute))
+		denies = append(denies, egressguard.Endpoint{IP: netip.IPv6Loopback(), Protocol: 17, Port: denyUDP6Port})
+	}
+	for i, endpoint := range denies {
+		mutation, err := guard.ApplyDenyEndpointWithReadback(uint64(i+1), uint64(st.Ino), endpoint, time.Minute)
+		must(err)
+		if !mutation.Submitted || !mutation.Readback.Verified() || mutation.Readback.Status != egressguard.ReadbackInstalled ||
+			!mutation.Readback.EntryPresent || !mutation.Readback.ExpiryMatches || !mutation.Readback.EntryUnexpired || !mutation.Readback.HookOwnershipMatches {
+			panic(fmt.Sprintf("install readback did not verify exact map entry and hook ownership: %+v", mutation))
+		}
+		fmt.Printf("EGRESSGUARD_INSTALL_READBACK=PASS protocol=%d family=%d expiry_ns=%d hook_ids=%v\n",
+			endpoint.Protocol, endpoint.IP.BitLen(), mutation.Readback.ObservedExpiryNS, mutation.Readback.ObservedProgramIDs)
+	}
+	for _, endpoint := range denies {
+		negative, err := readbackBackend.VerifyRemoved(uint64(st.Ino), endpoint)
+		if err == nil || negative.Verified() || negative.Status == egressguard.ReadbackRemoved {
+			panic("negative-control removal readback accepted a still-installed deny")
+		}
 	}
 
 	// The endpoint pushes force the production loader to load the packaged ELF and
@@ -244,7 +264,24 @@ func main() {
 		fmt.Println("EGRESSGUARD_IPV6_UDP=PASS")
 	}
 
-	// Explicitly release every attachment before reporting success.
+	// Remove each live deny and verify exact key absence. Effective hook IDs must
+	// remain ours until the final key, then all four hooks must be detached.
+	for i, endpoint := range denies {
+		mutation, err := guard.RemoveDenyEndpointWithReadback(uint64(st.Ino), endpoint)
+		must(err)
+		last := i == len(denies)-1
+		if !mutation.Submitted || !mutation.Readback.Verified() || mutation.Readback.Status != egressguard.ReadbackRemoved ||
+			mutation.Readback.EntryPresent || !mutation.Readback.HookOwnershipMatches || mutation.Readback.HooksExpectedAttached == last {
+			panic(fmt.Sprintf("remove readback did not verify key absence and expected hooks: %+v", mutation))
+		}
+		fmt.Printf("EGRESSGUARD_REMOVE_READBACK=PASS protocol=%d family=%d hooks_attached=%t hook_ids=%v\n",
+			endpoint.Protocol, endpoint.IP.BitLen(), mutation.Readback.HooksExpectedAttached, mutation.Readback.ObservedProgramIDs)
+		if _, err := readbackBackend.VerifyInstalled(uint64(st.Ino), endpoint); err == nil {
+			panic("negative-control installed readback accepted a removed deny")
+		}
+	}
+
+	// Explicitly release collection resources before reporting success.
 	must(closer.Close())
 	fmt.Println("EGRESSGUARD_ASSERTIONS=TCP4_DENIED,UDP4_SENDMSG_DENIED,TCP4_NONMATCH_ALLOWED,UDP4_NONMATCH_ALLOWED,TCP6_DENIED,UDP6_SENDMSG_DENIED,TCP6_NONMATCH_ALLOWED,UDP6_NONMATCH_ALLOWED,FOUR_HOOKS_ATTACHED_AND_CLOSED")
 	fmt.Println("XHELIX_VM_EGRESSGUARD_RESULT=PASS")

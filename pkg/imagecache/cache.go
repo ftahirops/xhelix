@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -39,13 +40,18 @@ const MaxHashSize = 256 * 1024 * 1024 // 256 MB
 
 // Cache is the public API.
 type Cache struct {
-	mu            sync.RWMutex
-	diskMu        sync.Mutex
-	processMu     sync.Mutex
-	diskRows      atomic.Int64
-	mem           map[string]*Image
-	processImages map[ProcessIdentity]*processImageHistory
-	db            *sql.DB
+	mu                     sync.RWMutex
+	diskMu                 sync.Mutex
+	processMu              sync.Mutex
+	diskRows               atomic.Int64
+	mem                    map[string]*Image
+	processImages          map[ProcessIdentity]*processImageHistory
+	processBootID          string
+	processJournal         bool
+	processJournalFailed   bool
+	processJournalMaxRows  int
+	processJournalMaxBytes int
+	db                     *sql.DB
 }
 
 // maxMemEntries bounds the in-memory (path|mtime)→Image accelerator. Without a
@@ -77,14 +83,39 @@ func (c *Cache) putMemLocked(key string, img *Image) {
 //
 // path == ":memory:" works for tests.
 func Open(path string) (*Cache, error) {
+	if path == ":memory:" {
+		return openForBoot(path, "")
+	}
+	bootID, err := readBootID()
+	if err != nil {
+		return nil, fmt.Errorf("open imagecache: current boot identity unavailable: %w", err)
+	}
+	return openForBoot(path, bootID)
+}
+
+func openForBoot(path, bootID string) (*Cache, error) {
+	if path != ":memory:" {
+		if !validBootID(bootID) {
+			return nil, errors.New("open imagecache: valid current boot identity required")
+		}
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return nil, err
+		}
+		path = abs
+		if err := prepareDatabasePath(path); err != nil {
+			return nil, fmt.Errorf("open imagecache: untrusted database path: %w", err)
+		}
+	}
 	dsn := path
 	if path != ":memory:" {
-		dsn = "file:" + path + "?_pragma=journal_mode(WAL)"
+		dsn = "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=synchronous(FULL)"
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open imagecache: %w", err)
 	}
+	db.SetMaxOpenConns(1)
 	if _, err := db.Exec(`
 		CREATE TABLE IF NOT EXISTS images (
 			path        TEXT NOT NULL,
@@ -120,7 +151,17 @@ func Open(path string) (*Cache, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("bound legacy image cache records: %w", err)
 	}
-	c := &Cache{db: db, mem: make(map[string]*Image, 256), processImages: make(map[ProcessIdentity]*processImageHistory)}
+	c := &Cache{db: db, mem: make(map[string]*Image, 256), processImages: make(map[ProcessIdentity]*processImageHistory), processBootID: bootID, processJournal: path != ":memory:", processJournalMaxRows: maxProcessJournalRows, processJournalMaxBytes: maxProcessJournalBytes}
+	if c.processJournal {
+		if err := c.initProcessJournal(); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("init process identity journal: %w", err)
+		}
+		if err := prepareDatabasePath(path); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("verify imagecache database trust: %w", err)
+		}
+	}
 	if err := c.refreshDiskRows(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("count image cache records: %w", err)
@@ -151,7 +192,10 @@ func (c *Cache) Lookup(path string, mtime time.Time) (*Image, bool) {
 }
 
 // Compute hashes the complete file when it is within MaxHashSize, verifies
-// the object stayed stable during hashing, and inserts a fresh entry.
+// the object stayed stable during hashing, and inserts a fresh entry. It does
+// not reuse a cached digest: filesystem timestamp/change tokens can be
+// unchanged across in-place writes on some filesystems and virtualization
+// layers, so cache identity alone cannot prove content freshness.
 func (c *Cache) Compute(ctx context.Context, path string) (*Image, error) {
 	if ctx == nil {
 		return nil, errors.New("imagecache: context required")
@@ -177,16 +221,6 @@ func (c *Cache) Compute(ctx context.Context, path string) (*Image, error) {
 	device, inode, changeNS, err := fileIdentity(st)
 	if err != nil {
 		return nil, err
-	}
-	if existing, ok := c.lookupIdentity(path, st.ModTime(), st.Size(), device, inode, changeNS); ok {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		pathNow, err := os.Stat(path)
-		if err != nil || !os.SameFile(st, pathNow) {
-			return nil, errors.New("imagecache: executable changed during cache lookup")
-		}
-		return existing, nil
 	}
 	h := sha256.New()
 	if _, err := io.Copy(h, &contextReader{ctx: ctx, r: io.LimitReader(f, st.Size()+1)}); err != nil {

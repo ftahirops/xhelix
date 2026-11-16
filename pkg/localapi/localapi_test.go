@@ -3,6 +3,7 @@ package localapi
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"sync"
@@ -191,6 +192,65 @@ func TestSocketChmodApplied(t *testing.T) {
 	}
 	if st.Mode().Perm() != 0o660 {
 		t.Errorf("socket mode = %o, want 0660", st.Mode().Perm())
+	}
+}
+
+func TestWorldConnectableSocketRequiresUIDAllowlistAndCanBeBounded(t *testing.T) {
+	unsafe := NewServer(tempSocket(t), OptionSocketMode(0o666), OptionWorldConnectForAllowlistedPeers())
+	if err := unsafe.Start(context.Background()); err == nil {
+		_ = unsafe.Stop()
+		t.Fatal("world-connectable socket started without explicit UID allowlist")
+	}
+
+	sock := tempSocket(t)
+	srv := NewServer(sock,
+		OptionAllowUIDs(uint32(os.Geteuid())),
+		OptionSocketMode(0o666),
+		OptionWorldConnectForAllowlistedPeers(),
+		OptionMaxConnections(1),
+		OptionIOTimeout(5*time.Second),
+	)
+	srv.RegisterHandler("echo", func(_ context.Context, raw json.RawMessage) (any, error) { return string(raw), nil })
+	if err := srv.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+	st, err := os.Stat(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o666 {
+		t.Fatalf("socket mode = %o, want 0666", st.Mode().Perm())
+	}
+	first, err := net.Dial("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close() // Hold one accepted slot without sending a frame.
+	deadline := time.Now().Add(time.Second)
+	for {
+		srv.mu.RLock()
+		active := 0
+		if srv.run != nil {
+			active = len(srv.run.conns)
+		}
+		srv.mu.RUnlock()
+		if active == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("first connection was not admitted")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	second, err := Dial(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	var response any
+	if err := second.Call("echo", "blocked", &response); err == nil {
+		t.Fatal("connection cap allowed a second live handler")
 	}
 }
 

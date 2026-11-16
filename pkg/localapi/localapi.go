@@ -39,13 +39,18 @@ import (
 
 // Server is the local-socket dispatcher.
 type Server struct {
-	path      string
-	allowUIDs map[uint32]struct{}
-	mu        sync.RWMutex
-	handlers  map[string]Handler
-	streamers map[string]Streamer
-	run       *serverRun
-	stopped   bool
+	path                 string
+	allowUIDs            map[uint32]struct{}
+	explicitUIDAllowlist bool
+	allowWorldConnect    bool
+	socketMode           os.FileMode
+	maxConnections       int
+	ioTimeout            time.Duration
+	mu                   sync.RWMutex
+	handlers             map[string]Handler
+	streamers            map[string]Streamer
+	run                  *serverRun
+	stopped              bool
 }
 
 type serverRun struct {
@@ -74,20 +79,46 @@ type Option func(*Server)
 // server accepts only its own uid (the running daemon's).
 func OptionAllowUIDs(uids ...uint32) Option {
 	return func(s *Server) {
+		s.explicitUIDAllowlist = true
 		for _, u := range uids {
 			s.allowUIDs[u] = struct{}{}
 		}
 	}
 }
 
+// OptionSocketMode sets the socket mode. The default remains 0660.
+func OptionSocketMode(mode os.FileMode) Option {
+	return func(s *Server) { s.socketMode = mode.Perm() }
+}
+
+// OptionWorldConnectForAllowlistedPeers permits mode 0666 only when an
+// explicit UID allowlist is configured. SO_PEERCRED authorization still runs
+// before request parsing; use a root-owned, non-writable socket directory.
+func OptionWorldConnectForAllowlistedPeers() Option {
+	return func(s *Server) { s.allowWorldConnect = true }
+}
+
+// OptionMaxConnections bounds accepted handlers for this server. Zero keeps
+// the legacy unbounded behavior; values above 4096 are rejected at Start.
+func OptionMaxConnections(max int) Option {
+	return func(s *Server) { s.maxConnections = max }
+}
+
+// OptionIOTimeout bounds a connection's read/write lifetime. Zero leaves the
+// legacy timeout behavior unchanged.
+func OptionIOTimeout(timeout time.Duration) Option {
+	return func(s *Server) { s.ioTimeout = timeout }
+}
+
 // NewServer returns a Server bound to path. Must be Start()ed
 // before it accepts connections.
 func NewServer(path string, opts ...Option) *Server {
 	s := &Server{
-		path:      path,
-		allowUIDs: map[uint32]struct{}{},
-		handlers:  map[string]Handler{},
-		streamers: map[string]Streamer{},
+		path:       path,
+		allowUIDs:  map[uint32]struct{}{},
+		handlers:   map[string]Handler{},
+		streamers:  map[string]Streamer{},
+		socketMode: 0o660,
 	}
 	for _, o := range opts {
 		o(s)
@@ -128,6 +159,19 @@ func (s *Server) Start(ctx context.Context) error {
 	if s.run != nil {
 		return nil
 	}
+	mode := s.socketMode.Perm()
+	if mode&0o200 == 0 {
+		return errors.New("localapi: socket mode must permit owner connection")
+	}
+	if mode&0o007 != 0 && (!s.allowWorldConnect || mode != 0o666 || !s.explicitUIDAllowlist) {
+		return errors.New("localapi: world-connectable socket requires mode 0666 and an explicit UID allowlist")
+	}
+	if s.maxConnections < 0 || s.maxConnections > 4096 {
+		return errors.New("localapi: connection limit must be between 0 and 4096")
+	}
+	if s.ioTimeout < 0 || s.ioTimeout > time.Minute {
+		return errors.New("localapi: I/O timeout must be between 0 and one minute")
+	}
 	// Never unlink an existing path, even a seemingly stale socket: probing
 	// and then removing it can race another server binding that path.
 	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: s.path, Net: "unix"})
@@ -140,7 +184,7 @@ func (s *Server) Start(ctx context.Context) error {
 		_ = ln.Close()
 		return fmt.Errorf("localapi: stat socket: %w", err)
 	}
-	if err := os.Chmod(s.path, 0o660); err != nil {
+	if err := os.Chmod(s.path, s.socketMode); err != nil {
 		_ = ln.Close()
 		removeSocket(s.path, info)
 		return fmt.Errorf("localapi: chmod: %w", err)
@@ -227,10 +271,22 @@ func (s *Server) serve(r *serverRun) {
 			return
 		}
 		s.mu.Lock()
-		if s.stopped || r.ctx.Err() != nil {
+		shuttingDown := s.stopped || r.ctx.Err() != nil
+		atCapacity := s.maxConnections > 0 && len(r.conns) >= s.maxConnections
+		if shuttingDown || atCapacity {
 			s.mu.Unlock()
 			_ = conn.Close()
-			return
+			if shuttingDown {
+				return
+			}
+			continue
+		}
+		if s.ioTimeout > 0 {
+			if err := conn.SetDeadline(time.Now().Add(s.ioTimeout)); err != nil {
+				s.mu.Unlock()
+				_ = conn.Close()
+				continue
+			}
 		}
 		r.conns[conn] = struct{}{}
 		r.wg.Add(1)

@@ -205,6 +205,7 @@ var predeclaredAuditKeys = []string{
 	// P-RF.9e forensic ingest
 	"forensic_ingest.enabled", "forensic_ingest.dir",
 	"forensic_ingest.scan_interval", "forensic_ingest.poll_interval",
+	"xgenstack_incident_bridge.enabled", "xgenstack_incident_bridge.socket_path", "xgenstack_incident_bridge.peer_uid",
 }
 
 // strictAuditFails reports whether a strict-mode startup should abort:
@@ -227,6 +228,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 
 	log := newLogger(cfg.Logging)
 	var apiSrv *localapi.Server
+	var xgenStackIncidentSrv *localapi.Server
 	var webServer *web.Server
 	var enterpriseSrv *http.Server
 	ctx, cancel := signal.NotifyContext(parent,
@@ -256,6 +258,12 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			if err := apiSrv.Shutdown(stopCtx); err != nil {
 				log.Warn("LocalAPI shutdown incomplete", "err", err)
 				_ = apiSrv.Shutdown(context.Background())
+			}
+		}
+		if xgenStackIncidentSrv != nil {
+			if err := xgenStackIncidentSrv.Shutdown(stopCtx); err != nil {
+				log.Warn("XGenStack incident bridge shutdown incomplete", "err", err)
+				_ = xgenStackIncidentSrv.Shutdown(context.Background())
 			}
 		}
 		for i := len(serviceStops) - 1; i >= 0; i-- {
@@ -3588,6 +3596,34 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		}
 		return nil
 	}, emit, learningControl)
+	for _, key := range []string{"xgenstack_incident_bridge.enabled", "xgenstack_incident_bridge.socket_path", "xgenstack_incident_bridge.peer_uid"} {
+		cfgAudit.Witness(key, "xgenstack-incident-bridge")
+	}
+	if cfg.XGenStackIncidents.Enabled {
+		bridgeCfg := cfg.XGenStackIncidents
+		if err := validateXGenStackIncidentSocketParent(bridgeCfg.SocketPath); err != nil {
+			return err
+		}
+		if learningControl == nil {
+			return fmt.Errorf("xgenstack incident bridge requires initialized durable incident state")
+		}
+		bridgeTarget := behaviorApprovalTarget()
+		if bridgeTarget == "" {
+			return fmt.Errorf("xgenstack incident bridge requires a stable machine identity")
+		}
+		xgenStackIncidentSrv = localapi.NewServer(bridgeCfg.SocketPath,
+			localapi.OptionAllowUIDs(bridgeCfg.PeerUID),
+			localapi.OptionSocketMode(0o666),
+			localapi.OptionWorldConnectForAllowlistedPeers(),
+			localapi.OptionMaxConnections(8),
+			localapi.OptionIOTimeout(5*time.Second),
+		)
+		registerXGenStackIncidentBridge(xgenStackIncidentSrv, learningControl, bridgeTarget)
+		if err := xgenStackIncidentSrv.Start(ctx); err != nil {
+			return fmt.Errorf("xgenstack incident bridge startup failed: %w", err)
+		}
+		log.Info("XGenStack incident bridge listening", "socket", bridgeCfg.SocketPath, "peer_uid", bridgeCfg.PeerUID)
+	}
 	startedSensors := sensorGroup.Started()
 	for _, name := range startedSensors {
 		log.Info("sensor started", "sensor", name)
