@@ -3527,7 +3527,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		if dedupe != nil {
 			dedupeHealth = dedupe.StateStats()
 		}
-		return map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "sources": lossMonitor.Snapshot(), "alerts": bus.Stats(), "alert_dedupe": dedupeHealth, "rate_detector": rateDetectorHealth(baselineRate)}, nil
+		return map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "sources": lossMonitor.Snapshot(), "alerts": bus.Stats(), "alert_dedupe": dedupeHealth, "rate_detector": rateDetectorHealth(baselineRate), "baseline_scorer": scorerTelemetryHealth(baselineScorer)}, nil
 	})
 	registerDurableAlertsAPI(apiSrv, durableAlerts)
 	registerNativeReleaseAPI(apiSrv, nativeRelease)

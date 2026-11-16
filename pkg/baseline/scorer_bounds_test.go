@@ -22,8 +22,8 @@ func TestScorerProfileCapacityBlocksNewLearningAndReview(t *testing.T) {
 	if got := len(s.baselines); got != 1 {
 		t.Fatalf("profile count grew past cap: %d", got)
 	}
-	if review := s.Review(); review.Ready {
-		t.Fatal("review became ready after scorer capacity loss")
+	if review := s.Review(); review.Ready || !review.CapacityBlocked || !strings.Contains(strings.Join(review.Blockers, " "), "scorer capacity exceeded") {
+		t.Fatalf("review failed to expose scorer capacity loss as a blocker: %+v", review)
 	}
 	if stats := s.Stats(now); !stats.CapacityBlocked || stats.Binaries != 1 {
 		t.Fatalf("capacity state not exposed: %+v", stats)
@@ -93,6 +93,9 @@ func TestFleetRareCacheRejectsCapacityOverflowAndReportsHealth(t *testing.T) {
 	stats := s.Stats(time.Now())
 	if stats.FleetRareEntries != 1 || stats.MaxFleetRareEntries != 2 || !stats.FleetRareBlocked {
 		t.Fatalf("fleet-rare bounds/health not reported: %+v", stats)
+	}
+	if review := s.Review(); !review.FleetRareBlocked || review.Ready || !strings.Contains(strings.Join(review.Blockers, " "), "fleet-rare enrichment capacity exceeded") {
+		t.Fatalf("review did not fail closed on fleet-rare capacity loss: %+v", review)
 	}
 	if len(s.fleetRare) != 1 || len(s.fleetRare["app"]) != 1 {
 		t.Fatal("failed fleet-rare update mutated existing state")

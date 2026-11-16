@@ -1,7 +1,7 @@
 #!/bin/sh
 # Guest-only egressguard regression entrypoint; never run this on the host.
 if [ "$$" != 1 ]; then echo 'REFUSED: disposable guest PID 1 required' >&2; exit 125; fi
-export PATH=/bin:/sbin:/usr/sbin LC_ALL=C XHELIX_DISPOSABLE_EGRESSGUARD=1
+export PATH=/bin:/sbin:/usr/sbin LC_ALL=C XHELIX_DISPOSABLE_EGRESSGUARD=1 XHELIX_VM_REQUIRE_IPV6=1
 mount -t proc proc /proc || exec /bin/busybox poweroff -f
 case " $(cat /proc/cmdline) " in *' xhelix_vm_egressguard=1 '*) ;; *) echo 'REFUSED: missing VM token'; exec /bin/busybox poweroff -f ;; esac
 mount -t sysfs sysfs /sys || exec /bin/busybox poweroff -f

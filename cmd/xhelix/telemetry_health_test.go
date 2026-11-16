@@ -93,3 +93,32 @@ func TestRateDetectorStaleWindowsAreVisibleInHealth(t *testing.T) {
 		t.Fatalf("rate profile capacity loss not surfaced: %+v", got)
 	}
 }
+
+func TestScorerCapacityHealthIsVisibleInDaemonTelemetry(t *testing.T) {
+	if got := scorerTelemetryHealth(nil); got["enabled"] != false {
+		t.Fatalf("disabled scorer health = %+v", got)
+	}
+
+	now := time.Now().UTC().Truncate(time.Hour)
+	capacity := baseline.NewScorer(baseline.ScorerConfig{MaxProfiles: 1})
+	capacity.Score(&baseline.Window{Binary: "app-a", Hour: now}, now)
+	capacity.Score(&baseline.Window{Binary: "app-b", Hour: now}, now)
+	health := scorerTelemetryHealth(capacity)
+	stats, ok := health["stats"].(baseline.ScorerStats)
+	if !ok || health["enabled"] != true || !stats.CapacityBlocked {
+		t.Fatalf("scorer capacity health not exposed: %+v", health)
+	}
+
+	fleet := baseline.NewScorer(baseline.ScorerConfig{MaxProfiles: 1})
+	if err := fleet.SetFleetRare("app-a", []string{"tcp://192.0.2.1:443"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := fleet.SetFleetRare("app-b", []string{"tcp://198.51.100.1:443"}); err == nil {
+		t.Fatal("expected fleet-rare profile capacity rejection")
+	}
+	health = scorerTelemetryHealth(fleet)
+	stats, ok = health["stats"].(baseline.ScorerStats)
+	if !ok || !stats.FleetRareBlocked {
+		t.Fatalf("fleet-rare capacity health not exposed: %+v", health)
+	}
+}

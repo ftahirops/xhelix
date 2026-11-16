@@ -777,19 +777,19 @@ func (s *Scorer) MarkBenign(binary, featureClass, value string) error {
 
 // Stats reports current scorer state for the dashboard.
 type ScorerStats struct {
-	Binaries            int
-	Warmed              int
-	UnderWarmup         int
-	StateEntries        int
-	MaxStateEntries     int
-	RepeatEntries       int
-	MaxRepeatEntries    int
-	FleetRareEntries    int
-	MaxFleetRareEntries int
-	CapacityBlocked     bool
-	FleetRareBlocked    bool
-	OldestWindow        time.Time
-	NewestWindow        time.Time
+	Binaries            int       `json:"binaries"`
+	Warmed              int       `json:"warmed"`
+	UnderWarmup         int       `json:"under_warmup"`
+	StateEntries        int       `json:"state_entries"`
+	MaxStateEntries     int       `json:"max_state_entries"`
+	RepeatEntries       int       `json:"repeat_entries"`
+	MaxRepeatEntries    int       `json:"max_repeat_entries"`
+	FleetRareEntries    int       `json:"fleet_rare_entries"`
+	MaxFleetRareEntries int       `json:"max_fleet_rare_entries"`
+	CapacityBlocked     bool      `json:"capacity_blocked"`
+	FleetRareBlocked    bool      `json:"fleet_rare_blocked"`
+	OldestWindow        time.Time `json:"oldest_window,omitempty"`
+	NewestWindow        time.Time `json:"newest_window,omitempty"`
 }
 
 func (s *Scorer) Stats(now time.Time) ScorerStats {

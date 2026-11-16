@@ -20,6 +20,8 @@ type Review struct {
 	Revision          uint64                    `json:"revision"`
 	ApprovedHash      string                    `json:"approved_hash,omitempty"`
 	ApprovalBlocked   bool                      `json:"approval_blocked"`
+	CapacityBlocked   bool                      `json:"capacity_blocked"`
+	FleetRareBlocked  bool                      `json:"fleet_rare_blocked"`
 	Ready             bool                      `json:"ready"`
 	Blockers          []string                  `json:"blockers"`
 	Binaries          map[string]ApprovedBinary `json:"binaries"`
@@ -34,7 +36,7 @@ func copySet(in map[string]struct{}) map[string]struct{} {
 }
 
 func (s *Scorer) reviewLocked() Review {
-	r := Review{ProposalRevision: s.proposals.Revision, AdmittedProposals: append([]string(nil), s.approvedProposals...), IncidentRevision: s.incidents.Revision, Target: s.cfg.ApprovalTarget, RequiresSignature: s.cfg.RequireSignedApprovals, Revision: s.approvedRevision, ApprovedHash: s.approvedHash, ApprovalBlocked: s.approvalBlocked, Binaries: map[string]ApprovedBinary{}, Blockers: []string{}}
+	r := Review{ProposalRevision: s.proposals.Revision, AdmittedProposals: append([]string(nil), s.approvedProposals...), IncidentRevision: s.incidents.Revision, Target: s.cfg.ApprovalTarget, RequiresSignature: s.cfg.RequireSignedApprovals, Revision: s.approvedRevision, ApprovedHash: s.approvedHash, ApprovalBlocked: s.approvalBlocked, CapacityBlocked: s.capacityBlocked, FleetRareBlocked: s.fleetRareBlocked, Binaries: map[string]ApprovedBinary{}, Blockers: []string{}}
 	if stamp, err := s.currentEvidenceHash(); err != nil {
 		r.Blockers = append(r.Blockers, "required evidence unavailable")
 	} else {
@@ -76,6 +78,12 @@ func (s *Scorer) reviewLocked() Review {
 	}
 	if s.evidenceBlocked {
 		r.Blockers = append(r.Blockers, "incomplete observed evidence")
+	}
+	if s.capacityBlocked {
+		r.Blockers = append(r.Blockers, "scorer capacity exceeded; candidate evidence is incomplete")
+	}
+	if s.fleetRareBlocked {
+		r.Blockers = append(r.Blockers, "fleet-rare enrichment capacity exceeded; review confidence is incomplete")
 	}
 	if s.approvalBlocked {
 		r.Blockers = append(r.Blockers, "approval state invalid")
