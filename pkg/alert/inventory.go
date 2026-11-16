@@ -205,3 +205,18 @@ func snapshotAlertTags(a model.Alert) model.Alert {
 	}
 	return a
 }
+
+// snapshotAlert detaches all caller-owned mutable evidence retained by an
+// inventory-backed asynchronous queue. Event.Snapshot stores Raw as JSON bytes
+// so numeric values are not rounded by an interface round-trip.
+func snapshotAlert(a model.Alert) (model.Alert, error) {
+	event, err := a.Event.Snapshot()
+	if err != nil {
+		return model.Alert{}, err
+	}
+	a.Event = event
+	if a.EvidenceIDs != nil {
+		a.EvidenceIDs = append(a.EvidenceIDs[:0:0], a.EvidenceIDs...)
+	}
+	return a, nil
+}

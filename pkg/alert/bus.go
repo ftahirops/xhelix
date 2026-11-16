@@ -190,8 +190,19 @@ func (b *Bus) enqueue(a model.Alert) bool {
 			b.dropped.Add(1)
 			return false
 		}
+		snapshot, snapshotErr := snapshotAlert(a)
+		if snapshotErr != nil {
+			b.adjustQueuedInventory(-payloadBytes, -1)
+			b.inventoryMu.Lock()
+			b.inventoryRejected++
+			b.inventoryMu.Unlock()
+			b.dropped.Add(1)
+			return false
+		}
+		a = snapshot
+	} else {
+		a = snapshotAlertTags(a)
 	}
-	a = snapshotAlertTags(a)
 	select {
 	case b.queue <- queuedAlert{alert: a, bytes: payloadBytes}:
 		b.accepted.Add(1)

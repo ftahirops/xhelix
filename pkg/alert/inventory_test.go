@@ -1,7 +1,9 @@
 package alert
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -129,6 +131,50 @@ func TestInventoryAlertPreflightRejectsOversizedAndCustomRawBeforeCopy(t *testin
 	assertAlertInventoryZero(t, inv, budget.EngineEstimatedBytesResource, busQueueItemsResource)
 }
 
+func TestInventoryBusSnapshotsAllMutableAlertEvidence(t *testing.T) {
+	inv := budget.NewInventory(8)
+	sink := &inventoryCaptureSink{alerts: make(chan model.Alert, 1)}
+	b, err := NewBusWithInventory([]model.Sink{sink}, 2, nil, inv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go b.Run(ctx)
+
+	raw := map[string]any{"large": uint64(18446744073709551615), "nested": map[string]string{"state": "before"}}
+	a := inventoryAlert("immutable evidence")
+	a.Event.Raw = raw
+	a.Event.ProcTree = []model.ProcNode{{Argv: []string{"original"}}}
+	if !b.Send(a) {
+		t.Fatal("alert was not accepted")
+	}
+	a.Event.Tags["app"] = "mutated"
+	raw["large"] = uint64(0)
+	raw["nested"].(map[string]string)["state"] = "mutated"
+	a.Event.ProcTree[0].Argv[0] = "mutated"
+
+	var got model.Alert
+	select {
+	case got = <-sink.alerts:
+	case <-time.After(time.Second):
+		t.Fatal("sink did not receive alert")
+	}
+	if got.Event.Tags["app"] != "api" || got.Event.ProcTree[0].Argv[0] != "original" {
+		t.Fatalf("mutable event data changed after admission: %+v", got.Event)
+	}
+	rawJSON, ok := got.Event.Raw.(json.RawMessage)
+	if !ok || !bytes.Contains(rawJSON, []byte(`18446744073709551615`)) || !bytes.Contains(rawJSON, []byte(`"state":"before"`)) {
+		t.Fatalf("raw evidence was not detached exactly: type=%T raw=%s", got.Event.Raw, rawJSON)
+	}
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), time.Second)
+	defer shutdownCancel()
+	if err := b.Shutdown(shutdownCtx); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	assertAlertInventoryZero(t, inv, budget.EngineEstimatedBytesResource, busQueueItemsResource)
+}
+
 func TestInventoryRingAccountsReplacementPressureAndClose(t *testing.T) {
 	first := inventoryAlert("first")
 	second := inventoryAlert("second")
@@ -182,6 +228,15 @@ type inventoryGateSink struct {
 	entered chan struct{}
 	release chan struct{}
 }
+
+type inventoryCaptureSink struct{ alerts chan model.Alert }
+
+func (s *inventoryCaptureSink) Name() string { return "inventory-capture" }
+func (s *inventoryCaptureSink) Send(_ context.Context, a model.Alert) error {
+	s.alerts <- a
+	return nil
+}
+func (s *inventoryCaptureSink) Close() error { return nil }
 
 type inventoryCustomRaw struct{ called *atomic.Bool }
 

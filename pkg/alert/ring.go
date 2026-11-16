@@ -104,7 +104,12 @@ func (r *RingSink) Send(_ context.Context, a model.Alert) error {
 			if err := r.adjustInventory(payloadBytes, 1); err != nil {
 				return err
 			}
-			a = snapshotAlertTags(a)
+			snapshot, err := snapshotAlert(a)
+			if err != nil {
+				r.inventoryRejected++
+				return errors.Join(err, r.adjustInventory(-payloadBytes, -1))
+			}
+			a = snapshot
 		}
 		r.buf = append(r.buf, ringEntry{alert: a, bytes: payloadBytes})
 		return nil
@@ -114,7 +119,12 @@ func (r *RingSink) Send(_ context.Context, a model.Alert) error {
 		if err := r.adjustInventory(payloadBytes-old, 0); err != nil {
 			return err
 		}
-		a = snapshotAlertTags(a)
+		snapshot, err := snapshotAlert(a)
+		if err != nil {
+			r.inventoryRejected++
+			return errors.Join(err, r.adjustInventory(old-payloadBytes, 0))
+		}
+		a = snapshot
 	}
 	// Slide left by one, append new.
 	copy(r.buf, r.buf[1:])
