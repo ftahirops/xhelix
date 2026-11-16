@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/xhelix/xhelix/pkg/dbsemantic"
 )
 
 // keepContextAlive is owned and joined by the instrumented invocation. It
@@ -102,7 +104,7 @@ type Execer interface {
 // Rows counts rows actually advanced by the application, not a native audit of
 // all server-side work. Principal/object correctness is adapter asserted.
 func (r *Reporter) Query(ctx context.Context, db Queryer, metadata Database, query string, args ...any) (*Rows, error) {
-	metadata = databaseAttempt(metadata, "consumed")
+	metadata = databaseStatement(databaseAttempt(metadata, "consumed"), query)
 	id := operationID()
 	r.Operation(ctx, Operation{ID: id, Kind: "database", Outcome: "attempt", Database: &metadata})
 	rows, err := db.QueryContext(ctx, query, args...)
@@ -113,7 +115,7 @@ func (r *Reporter) Query(ctx context.Context, db Queryer, metadata Database, que
 	return &Rows{rows: rows, reporter: r, ctx: ctx, metadata: metadata, operationID: id}, nil
 }
 func (r *Reporter) Exec(ctx context.Context, db Execer, metadata Database, query string, args ...any) (sql.Result, error) {
-	metadata = databaseAttempt(metadata, "affected")
+	metadata = databaseStatement(databaseAttempt(metadata, "affected"), query)
 	id := operationID()
 	r.Operation(ctx, Operation{ID: id, Kind: "database", Outcome: "attempt", Database: &metadata})
 	result, err := db.ExecContext(ctx, query, args...)
@@ -127,6 +129,11 @@ func databaseAttempt(d Database, kind string) Database {
 	d.BytesKnown = false
 	d.ResultState = ""
 	d.RowsKind = kind
+	return d
+}
+
+func databaseStatement(d Database, query string) Database {
+	d.StatementShape = dbsemantic.StatementShape(query)
 	return d
 }
 func (r *Reporter) reportExec(ctx context.Context, id string, d Database, result sql.Result, err error) {
@@ -277,6 +284,7 @@ type Prepared struct {
 }
 
 func (r *Reporter) Prepare(ctx context.Context, db *sql.DB, metadata Database, query string) (*Prepared, error) {
+	metadata = databaseStatement(metadata, query)
 	stmt, err := db.PrepareContext(ctx, query)
 	if err != nil {
 		return nil, err

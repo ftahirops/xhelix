@@ -29,7 +29,7 @@ func (a *Aggregator) observeDatabaseUsage(w *Window, e model.Event) {
 	}
 	u := w.DatabaseUsage[key]
 	if u == nil {
-		reserve := uint64(512 + len(key) + len(d.System) + len(d.Database) + len(d.Principal) + len(d.Object) + len(d.Verb) + len(d.RowsKind))
+		reserve := uint64(512 + len(key) + len(d.System) + len(d.Database) + len(d.Principal) + len(d.Object) + len(d.Verb) + len(d.RowsKind) + len(d.StatementShape))
 		if len(key) > 4096 || len(w.DatabaseUsage) >= a.cfg.MaxKeysPerWindow || a.memoryBytes+reserve > uint64(a.cfg.MaxBytes) {
 			a.lostFeature(w)
 			return

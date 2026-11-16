@@ -322,6 +322,14 @@ func validDatabaseResource(r model.DatabaseMeasurement) bool {
 	if r.Scope != "" && r.Scope != "database_aggregate_v1" {
 		return false
 	}
+	if r.StatementShape != "" {
+		if len(r.StatementShape) != 64 {
+			return false
+		}
+		if _, err := hex.DecodeString(r.StatementShape); err != nil {
+			return false
+		}
+	}
 	return r.RowsKind == "" || r.RowsKind == "consumed" || r.RowsKind == "affected"
 }
 func (d *DatabaseVolumeDetector) validateState(s databaseVolumeState) error {
@@ -433,6 +441,7 @@ func (d *DatabaseVolumeDetector) Observe(w *Window, allowLearning bool) ([]Datab
 			resource := u.Resource
 			resource.Object = "<all-objects>"
 			resource.Scope = "database_aggregate_v1"
+			resource.StatementShape = "" // retain the cross-query extraction aggregate
 			agg = &DatabaseUsage{Resource: resource}
 			aggregates[g] = agg
 		}

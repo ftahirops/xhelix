@@ -501,7 +501,7 @@ func TestCausalHandoffCrossesAuthenticatedWorkloadRole(t *testing.T) {
 }
 
 func TestOperationPairingAndIncompleteEndGateLearning(t *testing.T) {
-	for _, mode := range []string{"clean", "missing-result", "unpaired", "changed-resource", "duplicate-result", "reused-attempt"} {
+	for _, mode := range []string{"clean", "missing-result", "unpaired", "changed-resource", "changed-shape", "duplicate-result", "reused-attempt"} {
 		t.Run(mode, func(t *testing.T) {
 			r, key, ref, scope := runtimeFixture(t)
 			s, h, err := r.NewSession()
@@ -522,7 +522,7 @@ func TestOperationPairingAndIncompleteEndGateLearning(t *testing.T) {
 				return e
 			}
 			send("begin", nil)
-			op := Operation{ID: strings.Repeat("c", 32), Kind: "database", Outcome: "attempt", Database: &Database{System: "postgres", Database: "app", Principal: "reader", Object: "orders", Verb: "SELECT", RowsKind: "consumed"}}
+			op := Operation{ID: strings.Repeat("c", 32), Kind: "database", Outcome: "attempt", Database: &Database{System: "postgres", Database: "app", Principal: "reader", Object: "orders", Verb: "SELECT", StatementShape: strings.Repeat("a", 64), RowsKind: "consumed"}}
 			if mode != "unpaired" {
 				send("operation", &op)
 			}
@@ -533,6 +533,9 @@ func TestOperationPairingAndIncompleteEndGateLearning(t *testing.T) {
 				op.Database.ResultState = "complete"
 				if mode == "changed-resource" {
 					op.Database.Principal = "admin"
+				}
+				if mode == "changed-shape" {
+					op.Database.StatementShape = strings.Repeat("b", 64)
 				}
 				send("operation", &op)
 			}
@@ -558,6 +561,48 @@ func TestOperationPairingAndIncompleteEndGateLearning(t *testing.T) {
 				t.Fatal("end leaked operation tracking", s.tracked)
 			}
 		})
+	}
+}
+
+func TestAuthenticatedDatabaseShapeReachesStatisticsButNotPermissionKey(t *testing.T) {
+	r, key, ref, scope := runtimeFixture(t)
+	session, hello, err := r.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	cred := Credentials{PID: ref.PID, UID: uint32(os.Geteuid())}
+	ctx := Context{ID: strings.Repeat("a", 32), BeginSequence: 1, Kind: "request", Workflow: "GET /orders", Module: "orders"}
+	if _, err := session.Accept(frameFor(t, key, ref, scope, hello.Session, 1, "begin", ctx, nil), cred); err != nil {
+		t.Fatal(err)
+	}
+	shape := strings.Repeat("a", 64)
+	op := Operation{ID: strings.Repeat("d", 32), Kind: "database", Outcome: "success", Database: &Database{
+		System: "postgres", Database: "app", Principal: "reader", Object: "orders", Verb: "SELECT",
+		StatementShape: shape, RowsKnown: true, RowsKind: "consumed", ResultState: "complete",
+	}}
+	event, err := session.Accept(frameFor(t, key, ref, scope, hello.Session, 2, "operation", ctx, &op), cred)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if event.Tags["db_statement_shape"] != shape || event.Tags["db_query_fingerprint"] != "sql1:"+shape {
+		t.Fatalf("authenticated shape did not reach the event: %#v", event.Tags)
+	}
+	_, permissionKey, ok := model.RuntimeFeature(*event)
+	measurement, statisticalKey, measured := model.RuntimeDatabaseMeasurement(*event)
+	if !ok || !measured || measurement.StatementShape != shape {
+		t.Fatalf("authenticated database measurement missing: %+v", measurement)
+	}
+	changedEvent := *event
+	changedEvent.Tags = make(map[string]string, len(event.Tags))
+	for k, v := range event.Tags {
+		changedEvent.Tags[k] = v
+	}
+	changedEvent.Tags["db_statement_shape"] = strings.Repeat("b", 64)
+	_, changedPermissionKey, changedOK := model.RuntimeFeature(changedEvent)
+	_, changedStatisticalKey, changedMeasured := model.RuntimeDatabaseMeasurement(changedEvent)
+	if !changedOK || !changedMeasured || changedPermissionKey != permissionKey || changedStatisticalKey == statisticalKey {
+		t.Fatal("query shape must refine statistical identity without expanding permission identity")
 	}
 }
 

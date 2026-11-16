@@ -2,9 +2,11 @@ package baseline
 
 import (
 	"fmt"
-	"github.com/xhelix/xhelix/pkg/model"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/xhelix/xhelix/pkg/model"
 )
 
 func databaseWindow(hour time.Time, rows uint64) *Window {
@@ -72,13 +74,16 @@ func TestDatabaseVolumeDetectsExtractionSplitAcrossObjects(t *testing.T) {
 		for _, u := range w.DatabaseUsage {
 			base = u.Resource
 		}
+		base.StatementShape = strings.Repeat("a", 64)
 		audit := base
 		audit.Object = "audit_events"
+		audit.StatementShape = strings.Repeat("b", 64)
 		w.DatabaseUsage[audit.ResourceKey()] = &DatabaseUsage{Resource: audit, Results: 1, Rows: established, UnknownBytes: 1}
 		if newObject > 0 {
-			for _, object := range []string{"customer_notes", "token_cache"} {
+			for i, object := range []string{"customer_notes", "token_cache"} {
 				other := base
 				other.Object = object
+				other.StatementShape = strings.Repeat(string(rune('c'+i)), 64)
 				w.DatabaseUsage[other.ResourceKey()] = &DatabaseUsage{Resource: other, Results: 1, Rows: newObject, UnknownBytes: 1}
 			}
 		}
@@ -250,6 +255,44 @@ func TestDatabaseUsageCardinalityBudget(t *testing.T) {
 		if len(w.DatabaseUsage) > 2 || !w.Incomplete {
 			t.Fatal("usage map unbounded or incomplete omitted")
 		}
+	}
+}
+
+func TestDatabaseUsageTracksQueryShapeAndSurfacesCardinalityLoss(t *testing.T) {
+	now := time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC)
+	a := NewAggregator(Config{MaxKeysPerWindow: 2, MaxBytes: 8192})
+	for i := 0; i < 3; i++ {
+		e := coverageEvent("operation", "request", now)
+		e.Tags["runtime_operation_kind"] = "database"
+		e.Tags["runtime_outcome"] = "success"
+		e.Tags["db_system"] = "postgres"
+		e.Tags["db_name"] = "shop"
+		e.Tags["db_principal"] = "reader"
+		e.Tags["db_object"] = "orders"
+		e.Tags["db_verb"] = "SELECT"
+		e.Tags["db_statement_shape"] = strings.Repeat(string(rune('a'+i)), 64)
+		e.Tags["db_rows_kind"] = "consumed"
+		e.Tags["db_rows_known"] = "true"
+		e.Tags["db_rows"] = "1"
+		e.Tags["db_result_state"] = "complete"
+		a.Observe(e)
+	}
+	windows := a.FlushAll()
+	if len(windows) != 1 || len(windows[0].DatabaseUsage) != 2 || !windows[0].Incomplete {
+		t.Fatalf("query shape cardinality was not bounded and marked incomplete: %+v", windows)
+	}
+	shapes := map[string]bool{}
+	for _, usage := range windows[0].DatabaseUsage {
+		if usage.Resource.StatementShape == "" {
+			t.Fatal("database usage omitted the query shape")
+		}
+		shapes[usage.Resource.StatementShape] = true
+	}
+	if len(shapes) != 2 {
+		t.Fatalf("shape-specific statistics collapsed: %v", shapes)
+	}
+	if a.Stats().MemoryBytes != 0 {
+		t.Fatal("shape-specific usage reservations were not released")
 	}
 }
 

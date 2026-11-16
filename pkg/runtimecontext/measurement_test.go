@@ -2,6 +2,7 @@ package runtimecontext
 
 import (
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -54,5 +55,21 @@ func TestDatabaseMeasurementSchemaSeparatesMissingUnknownAndKnownZero(t *testing
 				t.Fatal("invalid measurement acceptance", mode, err)
 			}
 		})
+	}
+}
+
+func TestDatabaseStatementCaptureUsesOnlyRedactedShape(t *testing.T) {
+	metadata := Database{System: "postgres", Database: "app", Principal: "reader", Object: "orders", Verb: "SELECT"}
+	first := databaseStatement(databaseAttempt(metadata, "consumed"), "SELECT * FROM orders WHERE email='alice@example.test' AND id=$1")
+	second := databaseStatement(databaseAttempt(metadata, "consumed"), "select  * from orders where email='bob@example.test' and id=$1")
+	if len(first.StatementShape) != 64 || first.StatementShape != second.StatementShape {
+		t.Fatalf("query wrappers did not capture equivalent redacted shape: %q != %q", first.StatementShape, second.StatementShape)
+	}
+	if strings.Contains(first.StatementShape, "alice") || strings.Contains(first.StatementShape, "example") {
+		t.Fatalf("literal entered statement shape: %q", first.StatementShape)
+	}
+	oversized := databaseStatement(metadata, strings.Repeat("x", 16<<10+1))
+	if oversized.StatementShape != "" {
+		t.Fatalf("oversized query was fingerprinted: %q", oversized.StatementShape)
 	}
 }

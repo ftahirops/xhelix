@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -425,6 +426,11 @@ func (s *Session) AcceptWithAck(raw []byte, cred Credentials) (*model.Event, Ack
 				}
 			}
 			e.Tags["db_system"], e.Tags["db_name"], e.Tags["db_principal"], e.Tags["db_object"], e.Tags["db_verb"] = d.System, d.Database, d.Principal, d.Object, d.Verb
+			if d.StatementShape != "" {
+				shape := strings.ToLower(d.StatementShape)
+				e.Tags["db_statement_shape"] = shape
+				e.Tags["db_query_fingerprint"] = "sql1:" + shape
+			}
 			e.Tags["db_rows_known"], e.Tags["db_bytes_known"] = strconv.FormatBool(d.RowsKnown), strconv.FormatBool(d.BytesKnown)
 			e.Tags["db_rows_kind"], e.Tags["db_result_state"] = d.RowsKind, d.ResultState
 			if d.RowsKnown {

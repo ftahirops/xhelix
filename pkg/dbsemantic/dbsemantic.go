@@ -24,6 +24,11 @@ import (
 // parsing a prefix as a complete operation would create misleading evidence.
 const MaxMessageBytes = 192
 
+// MaxFingerprintSQLBytes bounds SQL supplied directly by an in-process
+// runtime adapter. This is larger than packet captures, but still caps parser
+// work and excludes huge statements from shape-level statistics.
+const MaxFingerprintSQLBytes = 16 << 10
+
 // Result is the coarse semantic classification of a DB/cache request.
 type Result struct {
 	Engine           string // "mysql" | "postgres" | "redis"
@@ -107,16 +112,27 @@ func parsePostgres(b []byte) (Result, bool) {
 // feature can correlate query shapes without retaining query values. It is a
 // coarse packet-derived fingerprint, not a database audit identity.
 func normalizedSQLFingerprint(sql string) string {
-	normalized, ok := normalizeSQL(sql)
+	return fingerprintSQL(sql, MaxMessageBytes, "sql1:")
+}
+
+// StatementShape returns a lowercase SHA-256 digest of normalized SQL tokens,
+// or an empty string when the statement is oversized, malformed, ambiguous,
+// or unsupported. Literal and bind values are removed before hashing.
+func StatementShape(sql string) string {
+	return fingerprintSQL(sql, MaxFingerprintSQLBytes, "")
+}
+
+func fingerprintSQL(sql string, maxBytes int, prefix string) string {
+	normalized, ok := normalizeSQL(sql, maxBytes)
 	if !ok || normalized == "" {
 		return ""
 	}
 	digest := sha256.Sum256([]byte(normalized))
-	return "sql1:" + hex.EncodeToString(digest[:])
+	return prefix + hex.EncodeToString(digest[:])
 }
 
-func normalizeSQL(sql string) (string, bool) {
-	if len(sql) == 0 || len(sql) > MaxMessageBytes {
+func normalizeSQL(sql string, maxBytes int) (string, bool) {
+	if len(sql) == 0 || len(sql) > maxBytes {
 		return "", false
 	}
 	var out strings.Builder

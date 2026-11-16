@@ -2706,3 +2706,25 @@ absence of plaintext values or a fabricated principal. `go vet ./...`,
 and `make static-check` (all 13 binaries static) pass. F01 remains partial:
 principal/schema truth, encrypted or binary/prepared traffic, complete
 multipacket semantics, and provider audit remain unimplemented or unqualified.
+
+### Route authenticated query shapes into database behavior statistics (2026-11-16)
+
+The signed `statement_shape` field already present in the runtime protocol is
+now populated automatically by Go `Reporter.Query`, `Exec`, and `Prepare`.
+The bounded SQL normalizer emits only a 64-character SHA-256 digest; raw SQL
+and bound arguments remain local. Prepared-statement attempt/result pairing
+continues to bind the shape exactly. The receiver exposes the shape and a
+versioned `db_query_fingerprint` on authenticated events. Model projection
+uses it as a separate statistical dimension for bounded database usage and
+volume profiles, while `RuntimeFeature` and approved-permission identity
+remain unchanged. Cross-object/cross-query aggregate volume tracks explicitly
+drop the shape so extraction spread across statement shapes still aggregates.
+
+Regression tests prove signed event propagation, exact attempt/result shape
+pairing, shape-specific statistical identity without permission-key changes,
+high-cardinality loss signaling, and retained cross-query aggregate behavior.
+Focused race/vet checks and repository-wide `go vet ./...`,
+`XHELIX_DISPOSABLE_KERNEL=0 go test -race -count=1 -p 2 ./...`, `make build`,
+and `make static-check` (all 13 binaries static) passed. F01 remains partial: the metadata is still adapter assertion rather than native
+DB audit, and broad language/driver instrumentation, schema authorization,
+prepared/encrypted traffic, and authoritative principal attribution are open.

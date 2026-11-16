@@ -96,6 +96,7 @@ func (d *DatabaseVolumeDetector) ObserveRuntimeOperation(ev model.Event, now tim
 	aggregate := measurement
 	aggregate.Object = "<all-objects>"
 	aggregate.Scope = "database_aggregate_v1"
+	aggregate.StatementShape = ""
 	if _, exists := d.state.Tracks[databaseTrackKey(profile, aggregate.ResourceKey(), "rows")]; exists || d.state.Tracks[databaseTrackKey(profile, aggregate.ResourceKey(), "bytes")] != nil {
 		resources = append(resources, aggregate)
 	}
