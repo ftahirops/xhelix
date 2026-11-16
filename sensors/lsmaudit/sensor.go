@@ -29,7 +29,13 @@ type Tailer struct {
 	out     chan<- model.Event
 	cancel  context.CancelFunc
 	running atomic.Bool
+	dropped atomic.Uint64
 }
+
+const (
+	maxAuditLineBytes = 64 << 10
+	auditReaderBytes  = 4 << 10
+)
 
 // NewTailer constructs a tailer. path == "" auto-selects.
 func NewTailer(path, host string) *Tailer {
@@ -88,7 +94,12 @@ func (t *Tailer) Stop(ctx context.Context) error {
 
 // Health implements sensors.Sensor.
 func (t *Tailer) Health() sensors.Health {
-	return sensors.Health{Healthy: t.running.Load()}
+	dropped := t.dropped.Load()
+	health := sensors.Health{Healthy: t.running.Load(), DropCount: dropped}
+	if dropped > 0 {
+		health.Reason = "oversized LSM audit lines dropped"
+	}
+	return health
 }
 
 func (t *Tailer) run(ctx context.Context) {
@@ -109,9 +120,12 @@ func (t *Tailer) run(ctx context.Context) {
 }
 
 func (t *Tailer) tail(ctx context.Context, f *os.File) {
-	r := bufio.NewReader(f)
+	r := bufio.NewReaderSize(f, auditReaderBytes)
 	for ctx.Err() == nil {
-		line, err := r.ReadString('\n')
+		line, complete, oversized, err := readAuditLine(r, maxAuditLineBytes)
+		if oversized {
+			t.dropped.Add(1)
+		}
 		if errors.Is(err, io.EOF) {
 			select {
 			case <-ctx.Done():
@@ -123,11 +137,44 @@ func (t *Tailer) tail(ctx context.Context, f *os.File) {
 		if err != nil {
 			return
 		}
-		v, ok := Parse(line)
+		if !complete || oversized {
+			continue
+		}
+		v, ok := Parse(string(line))
 		if !ok {
 			continue
 		}
 		t.deliver(ctx, ToEvent(v, t.Host))
+	}
+}
+
+// readAuditLine bounds retained line memory and drains oversized lines through
+// their newline so one malformed record does not desynchronize later records.
+// An unterminated final record is discarded, matching the tailer's prior EOF
+// behavior.
+func readAuditLine(r *bufio.Reader, max int) ([]byte, bool, bool, error) {
+	line := make([]byte, 0, min(max, auditReaderBytes))
+	oversized := false
+	for {
+		fragment, err := r.ReadSlice('\n')
+		if !oversized {
+			if len(line)+len(fragment) > max {
+				oversized = true
+				line = nil
+			} else {
+				line = append(line, fragment...)
+			}
+		}
+		if err == nil {
+			return line, true, oversized, nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) {
+			return nil, false, oversized, io.EOF
+		}
+		return nil, false, oversized, err
 	}
 }
 

@@ -1,6 +1,9 @@
 package lsmaudit
 
 import (
+	"bufio"
+	"io"
+	"strings"
 	"testing"
 
 	"github.com/xhelix/xhelix/pkg/model"
@@ -34,6 +37,38 @@ func TestParseAppArmorDenied(t *testing.T) {
 	}
 	if ev.Tags["lsm"] != "apparmor" {
 		t.Errorf("tag lsm = %q", ev.Tags["lsm"])
+	}
+}
+
+func TestReadAuditLineBoundsAndResynchronizes(t *testing.T) {
+	r := bufio.NewReaderSize(strings.NewReader("01234567890123456789\nvalid\n"), 8)
+	line, complete, oversized, err := readAuditLine(r, 12)
+	if err != nil || !complete || !oversized || len(line) != 0 {
+		t.Fatalf("oversized line = (%q, %v, %v, %v)", line, complete, oversized, err)
+	}
+	line, complete, oversized, err = readAuditLine(r, 12)
+	if err != nil || !complete || oversized || string(line) != "valid\n" {
+		t.Fatalf("following line = (%q, %v, %v, %v)", line, complete, oversized, err)
+	}
+}
+
+func TestReadAuditLineDiscardsUnterminatedFinalRecord(t *testing.T) {
+	r := bufio.NewReaderSize(strings.NewReader("partial"), 4)
+	line, complete, oversized, err := readAuditLine(r, 8)
+	if line != nil || complete || oversized || err != io.EOF {
+		t.Fatalf("unterminated line = (%q, %v, %v, %v)", line, complete, oversized, err)
+	}
+}
+
+func TestTailerHealthSurfacesOversizedLineLoss(t *testing.T) {
+	tailer := NewTailer("", "host")
+	if got := tailer.Health(); got.DropCount != 0 || got.Healthy {
+		t.Fatalf("initial health = %+v", got)
+	}
+	tailer.dropped.Add(2)
+	got := tailer.Health()
+	if got.DropCount != 2 || got.Reason == "" {
+		t.Fatalf("loss not surfaced in health: %+v", got)
 	}
 }
 
