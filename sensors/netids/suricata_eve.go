@@ -14,6 +14,11 @@ import (
 	"github.com/xhelix/xhelix/pkg/model"
 )
 
+const (
+	maxEVELineBytes = 256 << 10
+	eveReaderBytes  = 4 << 10
+)
+
 // EveRecord is the subset of Suricata's EVE JSON we consume.
 //
 // Suricata's EVE schema is large; we project to the fields rules
@@ -54,10 +59,11 @@ type EveRecord struct {
 type EveTailer struct {
 	Path string
 
-	closed    atomic.Bool
-	lines     atomic.Uint64
-	delivered atomic.Uint64
-	dropped   atomic.Uint64
+	closed        atomic.Bool
+	lines         atomic.Uint64
+	delivered     atomic.Uint64
+	dropped       atomic.Uint64
+	decodeDropped atomic.Uint64
 }
 
 // NewEveTailer constructs a tailer for the given EVE path.
@@ -117,10 +123,17 @@ func (t *EveTailer) deliveryCounts() (attempted, dropped uint64) {
 	return delivered + dropped, dropped
 }
 
+// DecodeDropped reports oversized complete EVE records rejected before JSON
+// parsing. Consumer-full drops are reported separately by deliveryCounts.
+func (t *EveTailer) DecodeDropped() uint64 { return t.decodeDropped.Load() }
+
 func (t *EveTailer) tail(ctx context.Context, f *os.File, out chan<- model.Event) error {
-	r := bufio.NewReader(f)
+	r := bufio.NewReaderSize(f, eveReaderBytes)
+	var pending []byte
+	discarding := false
 	for ctx.Err() == nil {
-		line, err := r.ReadBytes('\n')
+		line, complete, oversized, nextDiscarding, err := readEVELine(r, pending, discarding, maxEVELineBytes)
+		pending, discarding = line, nextDiscarding
 		if errors.Is(err, io.EOF) {
 			select {
 			case <-ctx.Done():
@@ -132,7 +145,15 @@ func (t *EveTailer) tail(ctx context.Context, f *os.File, out chan<- model.Event
 		if err != nil {
 			return err
 		}
+		if !complete {
+			continue
+		}
+		pending, discarding = nil, false
 		t.lines.Add(1)
+		if oversized {
+			t.decodeDropped.Add(1)
+			continue
+		}
 		var rec EveRecord
 		if err := json.Unmarshal(line, &rec); err != nil {
 			continue
@@ -151,6 +172,37 @@ func (t *EveTailer) tail(ctx context.Context, f *os.File, out chan<- model.Event
 		}
 	}
 	return nil
+}
+
+// readEVELine bounds retained record memory and keeps partial records across
+// EOF polls while Suricata is still writing. Oversized records are drained to
+// their newline and reported without retaining their contents.
+func readEVELine(r *bufio.Reader, pending []byte, discarding bool, maxBytes int) (line []byte, complete, oversized, nextDiscarding bool, err error) {
+	line = pending
+	oversized = discarding
+	nextDiscarding = discarding
+	for {
+		fragment, readErr := r.ReadSlice('\n')
+		if !nextDiscarding {
+			if len(line)+len(fragment) > maxBytes {
+				line = nil
+				nextDiscarding = true
+				oversized = true
+			} else {
+				line = append(line, fragment...)
+			}
+		}
+		if readErr == nil {
+			return line, true, oversized, false, nil
+		}
+		if errors.Is(readErr, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(readErr, io.EOF) {
+			return line, false, oversized, nextDiscarding, io.EOF
+		}
+		return line, false, oversized, nextDiscarding, readErr
+	}
 }
 
 func projectEve(rec EveRecord) (model.Event, bool) {

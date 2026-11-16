@@ -122,14 +122,17 @@ func (s *Sensor) Health() sensors.Health {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var dropped, received uint64
+	var decodeDropped uint64
 	if s.tailer != nil {
 		received, dropped = s.tailer.deliveryCounts()
+		decodeDropped = s.tailer.DecodeDropped()
 	}
 	return sensors.Health{
 		Healthy:          s.healthy.Load(),
 		Reason:           s.reason,
-		DropCount:        dropped,
+		DropCount:        dropped + decodeDropped,
 		DropConsumerFull: dropped,
-		EventsReceived:   received,
+		DropDecode:       decodeDropped,
+		EventsReceived:   received + decodeDropped,
 	}
 }

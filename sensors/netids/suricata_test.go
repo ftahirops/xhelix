@@ -1,14 +1,77 @@
 package netids
 
 import (
+	"bufio"
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/model"
 )
+
+func TestReadEVELineRetainsPartialAndBoundsOversizedRecords(t *testing.T) {
+	first := bufio.NewReaderSize(strings.NewReader("part"), 4)
+	line, complete, oversized, discarding, err := readEVELine(first, nil, false, 16)
+	if !errors.Is(err, io.EOF) || complete || oversized || discarding || string(line) != "part" {
+		t.Fatalf("partial record = (%q, %v, %v, %v, %v)", line, complete, oversized, discarding, err)
+	}
+	second := bufio.NewReaderSize(strings.NewReader("ial\n"), 4)
+	line, complete, oversized, discarding, err = readEVELine(second, line, discarding, 16)
+	if err != nil || !complete || oversized || discarding || string(line) != "partial\n" {
+		t.Fatalf("completed record = (%q, %v, %v, %v, %v)", line, complete, oversized, discarding, err)
+	}
+
+	large := bufio.NewReaderSize(strings.NewReader("123456789012345\nnext\n"), 4)
+	line, complete, oversized, discarding, err = readEVELine(large, nil, false, 8)
+	if err != nil || !complete || !oversized || discarding || line != nil {
+		t.Fatalf("oversized record = (%q, %v, %v, %v, %v)", line, complete, oversized, discarding, err)
+	}
+	line, complete, oversized, discarding, err = readEVELine(large, nil, discarding, 8)
+	if err != nil || !complete || oversized || discarding || string(line) != "next\n" {
+		t.Fatalf("record after oversized = (%q, %v, %v, %v, %v)", line, complete, oversized, discarding, err)
+	}
+}
+
+func TestEveTailerBoundsOversizedRecordAndSurfacesDecodeLoss(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "eve.json")
+	contents := fmt.Sprintf("%s\n{\"event_type\":\"flow\"}\n", strings.Repeat("x", maxEVELineBytes+1))
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tailer := NewEveTailer(path)
+	out := make(chan model.Event, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- tailer.tail(ctx, f, out) }()
+	deadline := time.Now().Add(time.Second)
+	for tailer.LinesRead() != 2 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	if tailer.DecodeDropped() != 1 {
+		t.Fatalf("decode dropped=%d, want 1", tailer.DecodeDropped())
+	}
+	sensor := NewSensor("", "", "", "test")
+	sensor.tailer = tailer
+	health := sensor.Health()
+	if health.DropDecode != 1 || health.DropCount != 1 || health.EventsReceived != 2 || len(out) != 1 {
+		t.Fatalf("health=%+v events=%d", health, len(out))
+	}
+}
 
 func TestSuricataSupervisorMissingBinaryIsNoOp(t *testing.T) {
 	s := &SuricataSupervisor{
