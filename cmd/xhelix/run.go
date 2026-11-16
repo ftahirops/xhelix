@@ -1764,7 +1764,10 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	}
 
 	// ProcTree
-	procTree := proctree.New(0)
+	procTree, procTreeErr := proctree.NewWithInventory(0, foundation.EngineResources)
+	if procTreeErr != nil {
+		return fmt.Errorf("initialize process tree resource accounting: %w", procTreeErr)
+	}
 	// Bootstrap from /proc so pre-existing PIDs (nginx, sshd, systemd…)
 	// are visible to ancestor lookups from the first event. Without this,
 	// any process started before xhelix is invisible until it spawns a

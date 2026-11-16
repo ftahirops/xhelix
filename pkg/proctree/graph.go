@@ -8,9 +8,11 @@ package proctree
 
 import (
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/budget"
 	"github.com/xhelix/xhelix/pkg/lineage"
 	"github.com/xhelix/xhelix/pkg/model"
 	"github.com/xhelix/xhelix/pkg/source"
@@ -81,21 +83,55 @@ func IdentityFromEvent(ev model.Event) (ProcessIdentity, bool) {
 
 // Graph is the live view of all known pids.
 type Graph struct {
-	mu             sync.RWMutex
-	nodes          map[ProcessIdentity]*Node
-	active         map[uint32]ProcessIdentity
-	cap            int
-	evictionCount  uint64
-	admissionDrops uint64
+	mu               sync.RWMutex
+	nodes            map[ProcessIdentity]*Node
+	active           map[uint32]ProcessIdentity
+	cap              int
+	inventory        *budget.Inventory
+	evictionCount    uint64
+	admissionDrops   uint64
+	accountingFaults uint64
+	fieldTruncations uint64
 }
 
-// New returns a Graph with the given soft cap. cap <= 0 selects
+const (
+	graphNodeResource       = "proctree.nodes"
+	graphBaseEstimatedBytes = uint64(128 << 10)
+	graphNodeEstimatedBytes = uint64(20 << 10)
+	maxGraphCommBytes       = 256
+	maxGraphImageBytes      = 4096
+	maxGraphContainerBytes  = 256
+	maxGraphArgvCount       = 64
+	maxGraphArgvBytes       = 8 << 10
+)
+
+// New returns a Graph with the given hard cap. cap <= 0 selects
 // 50 000 (Phase 2 default).
 func New(cap int) *Graph {
+	g, _ := NewWithInventory(cap, nil)
+	return g
+}
+
+// NewWithInventory creates a graph charged to the shared daemon resource
+// inventory. Byte reservations are conservative estimates, not measured RSS.
+func NewWithInventory(cap int, inventory *budget.Inventory) (*Graph, error) {
 	if cap <= 0 {
 		cap = 50_000
 	}
-	return &Graph{nodes: make(map[ProcessIdentity]*Node, 1024), active: make(map[uint32]ProcessIdentity, 1024), cap: cap}
+	g := &Graph{nodes: make(map[ProcessIdentity]*Node, 1024), active: make(map[uint32]ProcessIdentity, 1024), cap: cap, inventory: inventory}
+	if inventory == nil {
+		return g, nil
+	}
+	if err := inventory.RegisterCeiling(budget.EngineEstimatedBytesResource, "bytes", budget.DefaultEngineEstimatedBytes); err != nil {
+		return nil, err
+	}
+	if err := inventory.RegisterCeiling(graphNodeResource, "entries", uint64(cap)); err != nil {
+		return nil, err
+	}
+	if err := inventory.Acquire(map[string]uint64{budget.EngineEstimatedBytesResource: graphBaseEstimatedBytes}); err != nil {
+		return nil, err
+	}
+	return g, nil
 }
 
 // OnSpawn records a new process.
@@ -108,16 +144,33 @@ func New(cap int) *Graph {
 // SourceAnchorID (e.g. the sshd login that spawns the shell) override
 // inheritance by populating n.PrimarySource before calling OnSpawn.
 func (g *Graph) OnSpawn(n Node) bool {
+	if n.PID == 0 {
+		g.mu.Lock()
+		g.admissionDrops++
+		g.mu.Unlock()
+		return false
+	}
 	if n.Identity.PID == 0 {
 		n.Identity.PID = n.PID
 	}
 	if n.Identity.PID != n.PID {
+		g.mu.Lock()
+		g.admissionDrops++
+		g.mu.Unlock()
+		return false
+	}
+	validFields, truncatedFields := boundNodeFields(&n)
+	if !validFields {
+		g.mu.Lock()
+		g.admissionDrops++
+		g.mu.Unlock()
 		return false
 	}
 	key := n.Identity
 	n.Parent, n.HasParent = ProcessIdentity{}, false
 	n.Children = make(map[ProcessIdentity]struct{})
 	now := time.Now()
+	preserveExistingFirstSeen := n.FirstSeen.IsZero()
 	if n.FirstSeen.IsZero() {
 		n.FirstSeen = now
 	}
@@ -127,9 +180,13 @@ func (g *Graph) OnSpawn(n Node) bool {
 
 	if previous, ok := g.active[n.PID]; ok && previous != key {
 		if !key.Valid() && previous.Valid() {
+			g.admissionDrops++
 			return false // incomplete telemetry cannot replace a trusted generation
 		}
-		g.retireLocked(previous, true)
+		if !g.retireLocked(previous, true) {
+			g.admissionDrops++
+			return false
+		}
 	}
 	if g.nodes[key] == nil && len(g.nodes) >= g.cap {
 		g.evictToLocked(g.cap - 1)
@@ -138,10 +195,19 @@ func (g *Graph) OnSpawn(n Node) bool {
 			return false
 		}
 	}
+	if g.nodes[key] == nil && g.inventory != nil {
+		if err := g.inventory.Acquire(map[string]uint64{
+			budget.EngineEstimatedBytesResource: graphNodeEstimatedBytes,
+			graphNodeResource:                   1,
+		}); err != nil {
+			g.admissionDrops++
+			return false
+		}
+	}
 	if old := g.nodes[key]; old != nil {
 		// Duplicate bootstrap/exec records for one exact lifetime refresh the
 		// node without discarding accumulated causal state or children.
-		if n.FirstSeen.IsZero() {
+		if preserveExistingFirstSeen {
 			n.FirstSeen = old.FirstSeen
 		}
 		if n.PrimarySource == 0 {
@@ -150,8 +216,10 @@ func (g *Graph) OnSpawn(n Node) bool {
 		if n.CausalSet.IsEmpty() {
 			n.CausalSet = old.CausalSet
 		}
-		if len(n.Children) == 0 {
-			n.Children = old.Children
+		for childKey := range old.Children {
+			if child := g.nodes[childKey]; child != nil && child.HasParent && child.Parent == key {
+				n.Children[childKey] = struct{}{}
+			}
 		}
 		if n.Workload == nil {
 			n.Workload = old.Workload
@@ -192,6 +260,10 @@ func (g *Graph) OnSpawn(n Node) bool {
 	// an explicit spawn-time stamp.
 	if n.PrimarySource != 0 {
 		n.CausalSet.Add(n.PrimarySource)
+	}
+	n.CausalSet = source.NewCausalSet(n.CausalSet.Slice()...)
+	if truncatedFields {
+		g.fieldTruncations++
 	}
 	g.nodes[key] = &n
 	g.active[n.PID] = key
@@ -320,7 +392,7 @@ func (g *Graph) SourceOfProcess(id ProcessIdentity, cgroupID uint64) (lineage.Li
 // BindWorkload stores a direct authenticated binding on its exact process
 // generation. It does not propagate the signed scope to children.
 func (g *Graph) BindWorkload(id ProcessIdentity, cgroupID uint64, workload *model.WorkloadContext) bool {
-	if !id.Valid() || cgroupID == 0 || workload == nil || !workload.Authenticated {
+	if !id.Valid() || cgroupID == 0 || workload == nil || !workload.Authenticated || !validGraphWorkload(workload) {
 		return false
 	}
 	g.mu.Lock()
@@ -373,8 +445,7 @@ func (g *Graph) OnExitProcess(id ProcessIdentity, cgroupID uint64) bool {
 	if !ok || n == nil || n.Identity != id || n.CGroupID != cgroupID {
 		return false
 	}
-	g.retireLocked(id, false)
-	return true
+	return g.retireLocked(id, false)
 }
 
 // Touch updates LastEvent for pid (called on every event for that
@@ -427,7 +498,7 @@ func (g *Graph) Ancestors(pid uint32, depth int) []model.ProcNode {
 		out = append(out, model.ProcNode{
 			PID:         n.PID,
 			Comm:        n.Comm,
-			Argv:        n.Argv,
+			Argv:        append([]string(nil), n.Argv...),
 			UID:         n.UID,
 			StartNs:     n.StartNs,
 			Image:       n.Image,
@@ -443,12 +514,14 @@ func (g *Graph) Ancestors(pid uint32, depth int) []model.ProcNode {
 
 // Stats returns a small status snapshot for the TUI.
 type Stats struct {
-	NodeCount      int
-	MaxDepthSeen   int
-	EvictionCount  uint64
-	AdmissionDrops uint64
-	Capacity       int
-	AtCapacity     bool
+	NodeCount        int
+	MaxDepthSeen     int
+	EvictionCount    uint64
+	AdmissionDrops   uint64
+	Capacity         int
+	AtCapacity       bool
+	AccountingFaults uint64
+	FieldTruncations uint64
 }
 
 // Stats returns bounded graph size and the evidence-loss counters caused by
@@ -457,11 +530,13 @@ func (g *Graph) Stats() Stats {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	return Stats{
-		NodeCount:      len(g.nodes),
-		EvictionCount:  g.evictionCount,
-		AdmissionDrops: g.admissionDrops,
-		Capacity:       g.cap,
-		AtCapacity:     len(g.nodes) >= g.cap,
+		NodeCount:        len(g.nodes),
+		EvictionCount:    g.evictionCount,
+		AdmissionDrops:   g.admissionDrops,
+		Capacity:         g.cap,
+		AtCapacity:       len(g.nodes) >= g.cap,
+		AccountingFaults: g.accountingFaults,
+		FieldTruncations: g.fieldTruncations,
 	}
 }
 
@@ -498,6 +573,9 @@ func (g *Graph) evictToLocked(target int) {
 	for _, l := range leaves {
 		n := g.nodes[l.id]
 		if n == nil {
+			continue
+		}
+		if !g.releaseNodeBudgetLocked(l.id) {
 			continue
 		}
 		if n.HasParent {
@@ -552,10 +630,13 @@ func processScopeCompatible(parent, child *Node, hasParent bool) bool {
 	return true
 }
 
-func (g *Graph) retireLocked(id ProcessIdentity, reused bool) {
+func (g *Graph) retireLocked(id ProcessIdentity, reused bool) bool {
 	n := g.nodes[id]
 	if n == nil {
-		return
+		return false
+	}
+	if !g.releaseNodeBudgetLocked(id) {
+		return false
 	}
 	if n.HasParent {
 		if parent := g.nodes[n.Parent]; parent != nil {
@@ -591,6 +672,56 @@ func (g *Graph) retireLocked(id ProcessIdentity, reused bool) {
 		// reused PID invalidates that chain until fresh direct evidence arrives.
 		g.markDescendantsUncertainLocked(n.Children)
 	}
+	return true
+}
+
+func (g *Graph) releaseNodeBudgetLocked(id ProcessIdentity) bool {
+	if g.inventory == nil {
+		return true
+	}
+	if err := g.inventory.Adjust(map[string]uint64{
+		budget.EngineEstimatedBytesResource: graphNodeEstimatedBytes,
+		graphNodeResource:                   1,
+	}, nil); err != nil {
+		g.accountingFaults++
+		return false
+	}
+	return true
+}
+
+func boundNodeFields(n *Node) (bool, bool) {
+	if n == nil || len(n.Identity.BootID) > 64 || len(n.Comm) > maxGraphCommBytes || len(n.Image) > maxGraphImageBytes || len(n.Container) > maxGraphContainerBytes || !validGraphWorkload(n.Workload) {
+		return false, false
+	}
+	argvBytes := 0
+	truncated := len(n.Argv) > maxGraphArgvCount
+	if !truncated {
+		for _, arg := range n.Argv {
+			if len(arg) > maxGraphArgvBytes-argvBytes {
+				truncated = true
+				break
+			}
+			argvBytes += len(arg)
+		}
+	}
+	if truncated {
+		n.Argv = nil
+	} else {
+		n.Argv = append([]string(nil), n.Argv...)
+	}
+	if n.Workload != nil {
+		copyWorkload := *n.Workload
+		n.Workload = &copyWorkload
+	}
+	n.CausalSet = source.NewCausalSet(n.CausalSet.Slice()...)
+	return true, truncated
+}
+
+func validGraphWorkload(w *model.WorkloadContext) bool {
+	if w == nil {
+		return true
+	}
+	return len(w.Organization) <= 256 && len(w.Tenant) <= 256 && len(w.Application) <= 256 && len(w.DeploymentDigest) <= 71 && len(w.Role) <= 128 && len(w.BindingRole) <= 128 && len(w.ManifestHash) <= 64 && len(w.Signer) <= 128 && !strings.ContainsAny(w.Organization+w.Tenant+w.Application+w.Role+w.BindingRole, "\x00\r\n")
 }
 
 func (g *Graph) markDescendantsUncertainLocked(children map[ProcessIdentity]struct{}) {

@@ -5,6 +5,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/xhelix/xhelix/pkg/budget"
 	"github.com/xhelix/xhelix/pkg/lineage"
 	"github.com/xhelix/xhelix/pkg/model"
 	"github.com/xhelix/xhelix/pkg/source"
@@ -332,5 +333,107 @@ func TestGraphAdmissionFailsClosedWhenNoLeafCanBeEvicted(t *testing.T) {
 	stats := g.Stats()
 	if stats.NodeCount != 1 || stats.Capacity != 1 || !stats.AtCapacity || stats.AdmissionDrops != 1 {
 		t.Fatalf("failed admission was not reflected in graph stats: %+v", stats)
+	}
+}
+
+func TestGraphSharedBudgetBoundsStateAndReleasesOnExit(t *testing.T) {
+	inventory := budget.NewInventory(8)
+	byteLimit := graphBaseEstimatedBytes + graphNodeEstimatedBytes
+	if err := inventory.Register(budget.EngineEstimatedBytesResource, "bytes", byteLimit); err != nil {
+		t.Fatal(err)
+	}
+	g, err := NewWithInventory(5, inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := generation("01234567-89ab-cdef-0123-456789abcdef", 41, 100, 7)
+	argv := []string{"/usr/bin/worker", "--mode=serve"}
+	workload := &model.WorkloadContext{Authenticated: true, Organization: "org", Tenant: "tenant", Application: "app"}
+	if !g.OnSpawn(Node{PID: 41, Identity: id, CGroupID: 9, Comm: "worker", Argv: argv, Workload: workload}) {
+		t.Fatal("first node should fit shared budget")
+	}
+	argv[0] = "mutated"
+	workload.Application = "mutated"
+	ancestors := g.Ancestors(41, 1)
+	if len(ancestors) != 1 || ancestors[0].Argv[0] != "/usr/bin/worker" {
+		t.Fatalf("graph retained caller-mutable argv: %+v", ancestors)
+	}
+	ancestors[0].Argv[0] = "mutated-return"
+	if got := g.Ancestors(41, 1); len(got) != 1 || got[0].Argv[0] != "/usr/bin/worker" {
+		t.Fatalf("ancestor query exposed mutable graph argv: %+v", got)
+	}
+	boundWorkload, ok := g.WorkloadOfProcess(id, 9)
+	if !ok || boundWorkload.Application != "app" {
+		t.Fatalf("graph retained caller-mutable workload context: %+v, %v", boundWorkload, ok)
+	}
+	if g.OnSpawn(Node{PID: 42, Comm: "second"}) {
+		t.Fatal("node admitted beyond shared estimated-byte budget")
+	}
+	stats := g.Stats()
+	if stats.NodeCount != 1 || stats.AdmissionDrops != 1 || stats.AccountingFaults != 0 {
+		t.Fatalf("budget rejection stats = %+v", stats)
+	}
+	if !g.OnExitProcess(id, 9) {
+		t.Fatal("process exit failed to release graph reservation")
+	}
+	for _, resource := range inventory.Snapshot() {
+		switch resource.Name {
+		case budget.EngineEstimatedBytesResource:
+			if resource.Used != graphBaseEstimatedBytes {
+				t.Fatalf("process node bytes leaked after exit: %+v", resource)
+			}
+		case graphNodeResource:
+			if resource.Used != 0 {
+				t.Fatalf("process node entry leaked after exit: %+v", resource)
+			}
+		}
+	}
+}
+
+func TestGraphSharedBudgetReleasesOnEviction(t *testing.T) {
+	inventory := budget.NewInventory(8)
+	g, err := NewWithInventory(1, inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !g.OnSpawn(Node{PID: 1, Comm: "first"}) || !g.OnSpawn(Node{PID: 2, Comm: "second"}) {
+		t.Fatal("graph failed to evict within its node cap")
+	}
+	if stats := g.Stats(); stats.NodeCount != 1 || stats.EvictionCount != 1 {
+		t.Fatalf("unexpected graph stats after eviction: %+v", stats)
+	}
+	for _, resource := range inventory.Snapshot() {
+		if resource.Name == graphNodeResource && resource.Used != 1 {
+			t.Fatalf("eviction did not release prior node entry: %+v", resource)
+		}
+		if resource.Name == budget.EngineEstimatedBytesResource && resource.Used != graphBaseEstimatedBytes+graphNodeEstimatedBytes {
+			t.Fatalf("eviction did not replace prior node byte charge: %+v", resource)
+		}
+	}
+	g.OnExit(2)
+	for _, resource := range inventory.Snapshot() {
+		if resource.Name == graphNodeResource && resource.Used != 0 {
+			t.Fatalf("exit leaked node entry after eviction test: %+v", resource)
+		}
+	}
+}
+
+func TestGraphRejectsUnboundedRetainedFields(t *testing.T) {
+	g := New(2)
+	if g.OnSpawn(Node{PID: 1, Comm: string(make([]byte, maxGraphCommBytes+1))}) {
+		t.Fatal("oversized process comm admitted")
+	}
+	if stats := g.Stats(); stats.NodeCount != 0 || stats.AdmissionDrops != 1 {
+		t.Fatalf("oversized field rejection not surfaced: %+v", stats)
+	}
+	argv := make([]string, maxGraphArgvCount+1)
+	if !g.OnSpawn(Node{PID: 2, Comm: "worker", Argv: argv}) {
+		t.Fatal("oversized argv should drop argument metadata without losing process ancestry")
+	}
+	if stats := g.Stats(); stats.NodeCount != 1 || stats.FieldTruncations != 1 {
+		t.Fatalf("argv omission not surfaced: %+v", stats)
+	}
+	if ancestors := g.Ancestors(2, 1); len(ancestors) != 1 || len(ancestors[0].Argv) != 0 {
+		t.Fatalf("oversized argv was retained: %+v", ancestors)
 	}
 }

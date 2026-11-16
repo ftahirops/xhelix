@@ -58,7 +58,7 @@ func (g *Graph) BootstrapFromProc() int {
 				}
 			}
 		}
-		g.OnSpawn(Node{
+		if g.OnSpawn(Node{
 			PID:       pid,
 			PPID:      ppid,
 			Comm:      comm,
@@ -67,8 +67,9 @@ func (g *Graph) BootstrapFromProc() int {
 			Argv:      argv,
 			FirstSeen: now, // best-effort — real start time isn't critical for ancestor lookup
 			LastEvent: now,
-		})
-		count++
+		}) {
+			count++
+		}
 	}
 	return count
 }
