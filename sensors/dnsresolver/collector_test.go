@@ -5,6 +5,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/xhelix/xhelix/pkg/budget"
 )
 
 type fakeResolver struct {
@@ -53,7 +55,7 @@ func TestObserveAttributesByPort(t *testing.T) {
 	c.now = func() time.Time { return now }
 
 	ok := c.Observe(Observation{
-		Query: Query{At: now, QName: "example.com", QType: "A", SrcPort: 49152},
+		Query:  Query{At: now, QName: "example.com", QType: "A", SrcPort: 49152},
 		Answer: Answer{IPs: []string{"1.2.3.4"}, TTL: 30 * time.Second},
 	})
 	if !ok {
@@ -107,6 +109,93 @@ func TestDedupeWithinWindow(t *testing.T) {
 	if got := cap.snapshot(); len(got) != 2 {
 		t.Fatalf("sink got %d, want 2", len(got))
 	}
+}
+
+func TestDedupeCacheCapacityPreservesObservations(t *testing.T) {
+	cap := &capturingSink{}
+	c := NewCollector(nil, cap.Sink())
+	c.maxEntries = 2
+	base := time.Unix(1000, 0)
+	for i, name := range []string{"one.example", "two.example", "three.example"} {
+		if !c.Observe(Observation{Query: Query{At: base.Add(time.Duration(i) * time.Millisecond), QName: name, QType: "A"}}) {
+			t.Fatalf("observation %q was not forwarded", name)
+		}
+	}
+	stats := c.Stats()
+	if stats.DedupeEntries != 2 || stats.DedupeCapacity != 2 || stats.DedupeAdmissionRejected != 1 {
+		t.Fatalf("unexpected bounded cache stats: %+v", stats)
+	}
+	if got := len(cap.snapshot()); got != 3 {
+		t.Fatalf("forwarded %d observations, want 3", got)
+	}
+}
+
+func TestDedupeInventoryChargesAndReleasesRetainedEntries(t *testing.T) {
+	inv := budget.NewInventory(4)
+	cap := &capturingSink{}
+	c, err := NewCollectorWithInventory(nil, cap.Sink(), inv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Unix(1000, 0)
+	for i, name := range []string{"one.example", "two.example"} {
+		if !c.Observe(Observation{Query: Query{At: base.Add(time.Duration(i) * time.Second), QName: name, QType: "A"}}) {
+			t.Fatalf("observation %q was not forwarded", name)
+		}
+	}
+	if got := inventoryUsage(t, inv, dedupeEntriesResource); got != 2 {
+		t.Fatalf("charged entries=%d, want 2", got)
+	}
+	if got := inventoryUsage(t, inv, budget.EngineEstimatedBytesResource); got != 2*dedupeEntryBytes {
+		t.Fatalf("charged bytes=%d, want %d", got, 2*dedupeEntryBytes)
+	}
+	if removed := c.Sweep(base.Add(10 * time.Second)); removed != 2 {
+		t.Fatalf("swept %d entries, want 2", removed)
+	}
+	if got := inventoryUsage(t, inv, dedupeEntriesResource); got != 0 {
+		t.Fatalf("entry reservation after sweep=%d, want 0", got)
+	}
+	if got := inventoryUsage(t, inv, budget.EngineEstimatedBytesResource); got != 0 {
+		t.Fatalf("byte reservation after sweep=%d, want 0", got)
+	}
+}
+
+func TestDedupeInventoryRejectionStillForwardsObservation(t *testing.T) {
+	inv := budget.NewInventory(4)
+	if err := inv.RegisterCeiling(budget.EngineEstimatedBytesResource, "bytes", dedupeEntryBytes); err != nil {
+		t.Fatal(err)
+	}
+	cap := &capturingSink{}
+	c, err := NewCollectorWithInventory(nil, cap.Sink(), inv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := time.Unix(1000, 0)
+	for i, name := range []string{"one.example", "two.example"} {
+		if !c.Observe(Observation{Query: Query{At: base.Add(time.Duration(i) * time.Millisecond), QName: name, QType: "A"}}) {
+			t.Fatalf("observation %q was not forwarded", name)
+		}
+	}
+	if got := len(cap.snapshot()); got != 2 {
+		t.Fatalf("forwarded %d observations, want 2", got)
+	}
+	if got := c.Stats().DedupeAdmissionRejected; got != 1 {
+		t.Fatalf("cache admission rejections=%d, want 1", got)
+	}
+	if got := inventoryUsage(t, inv, dedupeEntriesResource); got != 1 {
+		t.Fatalf("charged entries=%d, want 1", got)
+	}
+}
+
+func inventoryUsage(t *testing.T, inv *budget.Inventory, name string) uint64 {
+	t.Helper()
+	for _, row := range inv.Snapshot() {
+		if row.Name == name {
+			return row.Used
+		}
+	}
+	t.Fatalf("resource %q not registered", name)
+	return 0
 }
 
 func TestDedupeDistinctQNames(t *testing.T) {

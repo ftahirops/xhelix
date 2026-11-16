@@ -1875,14 +1875,18 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// stream; a built-in DoH/DoT shim lands in a follow-up (T0.7b).
 	// The Sink feeds connstate.RecordDNS so the next outbound
 	// connect by the same pid to a resolved IP picks up the qname.
-	dnsCollector := dnsresolver.NewCollector(
+	dnsCollector, err := dnsresolver.NewCollectorWithInventory(
 		nil, // PIDResolver — netids events already carry pid; resolver runs only when needed
 		func(obs dnsresolver.Observation) {
 			if obs.PID != 0 && obs.QName != "" && len(obs.IPs) > 0 {
 				connTable.RecordDNS(obs.PID, obs.QName, obs.IPs)
 			}
 		},
+		foundation.EngineResources,
 	)
+	if err != nil {
+		return fmt.Errorf("DNS collector inventory initialization: %w", err)
+	}
 	background.Go("connection-sweep", func(ctx context.Context) {
 		t := time.NewTicker(30 * time.Second)
 		defer t.Stop()
@@ -3570,7 +3574,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		if foundation.EngineResources != nil {
 			resources, resourceHealth = foundation.EngineResources.SnapshotWithHealth()
 		}
-		return map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "sources": lossMonitor.Snapshot(), "alerts": bus.Stats(), "alert_dedupe": dedupeHealth, "rate_detector": rateDetectorHealth(baselineRate), "baseline_scorer": scorerTelemetryHealth(baselineScorer), "process_tree": procTree.Stats(), "resource_budget_health": resourceHealth, "resource_budgets": resources}, nil
+		return map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "sources": lossMonitor.Snapshot(), "alerts": bus.Stats(), "alert_dedupe": dedupeHealth, "rate_detector": rateDetectorHealth(baselineRate), "baseline_scorer": scorerTelemetryHealth(baselineScorer), "process_tree": procTree.Stats(), "dns_collector": dnsCollector.Stats(), "resource_budget_health": resourceHealth, "resource_budgets": resources}, nil
 	})
 	registerDurableAlertsAPI(apiSrv, durableAlerts)
 	registerNativeReleaseAPI(apiSrv, nativeRelease)

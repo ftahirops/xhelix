@@ -1,8 +1,18 @@
 package dnsresolver
 
 import (
+	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/xhelix/xhelix/pkg/budget"
+)
+
+const (
+	defaultMaxDedupeEntries = 32_768
+	dedupeEntryBytes        = 512 // Conservative allowance for key, map entry, and timestamp.
+	dedupeEntriesResource   = "dns.dedupe.entries"
 )
 
 // PIDResolver looks up the pid (and optionally exe) that owns a
@@ -38,6 +48,17 @@ type Collector struct {
 	mu         sync.Mutex
 	recentSeen map[string]time.Time // key: qname+":"+qtype+":"+pid
 	now        func() time.Time
+	maxEntries uint64
+	inventory  *budget.Inventory
+	rejected   atomic.Uint64
+}
+
+// CollectorStats reports bounded cache occupancy and admissions bypassed
+// because the cache or shared inventory had no capacity.
+type CollectorStats struct {
+	DedupeEntries           int    `json:"dedupe_entries"`
+	DedupeCapacity          uint64 `json:"dedupe_capacity"`
+	DedupeAdmissionRejected uint64 `json:"dedupe_admission_rejected"`
 }
 
 // NewCollector returns a ready collector. resolver and sink may
@@ -51,7 +72,34 @@ func NewCollector(resolver PIDResolver, sink Sink) *Collector {
 		AttributionWindow: 2 * time.Second,
 		recentSeen:        map[string]time.Time{},
 		now:               time.Now,
+		maxEntries:        defaultMaxDedupeEntries,
 	}
+}
+
+// NewCollectorWithInventory returns a collector whose retained dedupe state
+// is bounded and charged to the shared engine inventory. Observations continue
+// to reach the sink when the cache is full; only deduplication is bypassed.
+func NewCollectorWithInventory(resolver PIDResolver, sink Sink, inventory *budget.Inventory) (*Collector, error) {
+	if inventory == nil {
+		return nil, errors.New("dnsresolver: resource inventory required")
+	}
+	if err := inventory.RegisterCeiling(budget.EngineEstimatedBytesResource, "bytes", budget.DefaultEngineEstimatedBytes); err != nil {
+		return nil, err
+	}
+	if err := inventory.RegisterCeiling(dedupeEntriesResource, "entries", defaultMaxDedupeEntries); err != nil {
+		return nil, err
+	}
+	c := NewCollector(resolver, sink)
+	c.inventory = inventory
+	return c, nil
+}
+
+// Stats returns a bounded snapshot of the collector's dedupe state.
+func (c *Collector) Stats() CollectorStats {
+	c.mu.Lock()
+	entries := len(c.recentSeen)
+	c.mu.Unlock()
+	return CollectorStats{DedupeEntries: entries, DedupeCapacity: c.maxEntries, DedupeAdmissionRejected: c.rejected.Load()}
 }
 
 // Observe ingests one Observation. The Collector fills PID and Exe
@@ -96,11 +144,25 @@ func (c *Collector) Sweep(now time.Time) int {
 	cutoff := now.Add(-w * 2)
 	removed := 0
 	c.mu.Lock()
+	var expired []string
 	for k, t := range c.recentSeen {
 		if t.Before(cutoff) {
-			delete(c.recentSeen, k)
-			removed++
+			expired = append(expired, k)
 		}
+	}
+	if len(expired) > 0 && c.inventory != nil {
+		release := uint64(len(expired))
+		if err := c.inventory.Adjust(map[string]uint64{
+			budget.EngineEstimatedBytesResource: release * dedupeEntryBytes,
+			dedupeEntriesResource:               release,
+		}, nil); err != nil {
+			c.mu.Unlock()
+			return 0
+		}
+	}
+	for _, k := range expired {
+		delete(c.recentSeen, k)
+		removed++
 	}
 	c.mu.Unlock()
 	return removed
@@ -114,11 +176,30 @@ func (c *Collector) isDuplicate(obs Observation) bool {
 		w = time.Second
 	}
 	key := dedupeKey(obs)
+	if key == "" {
+		return false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if last, ok := c.recentSeen[key]; ok {
 		if obs.At.Sub(last) < w {
 			return true
+		}
+	} else {
+		if uint64(len(c.recentSeen)) >= c.maxEntries {
+			// Preserve the event by skipping cache insertion. Stats makes this
+			// loss of dedupe coverage visible without misreporting event loss.
+			c.rejected.Add(1)
+			return false
+		}
+		if c.inventory != nil {
+			if err := c.inventory.Acquire(map[string]uint64{
+				budget.EngineEstimatedBytesResource: dedupeEntryBytes,
+				dedupeEntriesResource:               1,
+			}); err != nil {
+				c.rejected.Add(1)
+				return false
+			}
 		}
 	}
 	c.recentSeen[key] = obs.At
@@ -126,6 +207,12 @@ func (c *Collector) isDuplicate(obs Observation) bool {
 }
 
 func dedupeKey(obs Observation) string {
+	// DNS names are at most 255 wire-format octets and QTYPE labels are
+	// short. Bypass dedupe for malformed oversized metadata rather than
+	// retaining attacker-controlled unbounded strings in the cache.
+	if len(obs.QName) == 0 || len(obs.QName) > 255 || len(obs.QType) > 16 {
+		return ""
+	}
 	// Compact key: 1-3 fields, separated. Allocation-friendly.
 	pid := ""
 	if obs.PID != 0 {
