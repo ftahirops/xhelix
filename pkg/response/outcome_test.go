@@ -123,19 +123,20 @@ func TestEffectVerificationBindsPlanActionAndFreshObservationTime(t *testing.T) 
 	attempted := time.Now().Add(-time.Second)
 	now := time.Now()
 	valid := EffectVerification{PlanID: "p", Action: "kill_process", Verified: true, Target: "process:stable", Verifier: "proc-readback", EvidenceID: "readback", ObservedAt: now}
-	if err := valid.validate("p", "kill_process", attempted, now); err != nil {
+	if err := valid.validate("p", "kill_process", "process:stable", attempted, now); err != nil {
 		t.Fatalf("valid verification rejected: %v", err)
 	}
 	for name, mutate := range map[string]func(*EffectVerification){
 		"wrong-plan":           func(v *EffectVerification) { v.PlanID = "other" },
 		"wrong-action":         func(v *EffectVerification) { v.Action = "snapshot" },
+		"wrong-target":         func(v *EffectVerification) { v.Target = "process:other" },
 		"stale-before-attempt": func(v *EffectVerification) { v.ObservedAt = attempted.Add(-time.Nanosecond) },
 		"future":               func(v *EffectVerification) { v.ObservedAt = now.Add(time.Nanosecond) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			v := valid
 			mutate(&v)
-			if err := v.validate("p", "kill_process", attempted, now); err == nil {
+			if err := v.validate("p", "kill_process", "process:stable", attempted, now); err == nil {
 				t.Fatal("invalid verification accepted")
 			}
 		})

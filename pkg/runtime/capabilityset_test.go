@@ -104,6 +104,7 @@ func TestCanExecute_AllPresent(t *testing.T) {
 	// Force kernel-feature flags directly (Discover() would read /proc).
 	c.HasCgroupV2 = true
 	c.HasNFTables = true
+	c.HasNetAdmin = true
 
 	p := decision.NewSuspend("a", "p", 80)
 	if w := c.CanExecute(p); len(w) != 0 {
@@ -116,6 +117,7 @@ func TestCanExecute_IsolateHostNeedsTwoBastions(t *testing.T) {
 	c.MarkNetbanReady()
 	c.MarkOffHostMirror()
 	c.HasNFTables = true
+	c.HasNetAdmin = true
 	c.HasCgroupV2 = true
 	c.MarkQuarantineReady()
 	c.MarkCgroupIsolationReady()
@@ -194,7 +196,7 @@ func TestDiscover_DoesNotPanic(t *testing.T) {
 
 func TestIsolationRequiresIndependentBackend(t *testing.T) {
 	c := New()
-	c.HasCgroupV2, c.HasNFTables = true, true
+	c.HasCgroupV2, c.HasNFTables, c.HasNetAdmin = true, true, true
 	c.MarkQuarantineReady()
 	plan := &decision.ActionPlan{IsolateCgroup: true}
 	if len(c.CanExecute(plan)) == 0 {
@@ -206,5 +208,31 @@ func TestIsolationRequiresIndependentBackend(t *testing.T) {
 	c.MarkCgroupIsolationReady()
 	if len(c.CanExecute(plan)) != 0 || !c.Snapshot().CgroupIsolationReady {
 		t.Fatal("explicit backend readiness not represented")
+	}
+}
+
+func TestNetworkEnforcementRequiresEffectiveCapability(t *testing.T) {
+	c := New()
+	c.MarkNetbanReady()
+	c.HasNFTables = true
+	p := &decision.ActionPlan{BanRemoteIP: true}
+	warnings := strings.Join(c.CanExecute(p), "|")
+	if !strings.Contains(warnings, "effective CAP_NET_ADMIN") {
+		t.Fatalf("binary presence alone was treated as network enforcement authority: %v", warnings)
+	}
+	c.HasNetAdmin = true
+	if warnings := c.CanExecute(p); len(warnings) != 0 {
+		t.Fatalf("capability-complete network plan unexpectedly blocked: %v", warnings)
+	}
+}
+
+func TestDiscoverDoesNotInferOverrideReturnFromBPFStatisticsSysctl(t *testing.T) {
+	c := New()
+	c.Discover()
+	if c.BPFOverrideRet {
+		t.Fatal("BPF statistics sysctl must not claim verifier helper availability")
+	}
+	if c.GOOS == "linux" && !strings.Contains(strings.Join(c.Notes, "|"), "not verifier-probed") {
+		t.Fatalf("unverified helper limitation was not surfaced: %v", c.Notes)
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -34,7 +35,8 @@ type CapabilitySet struct {
 	// Kernel features — gates the most powerful actions.
 	EBPFLoaded     bool `json:"ebpf_loaded"`      // ebpf-progs.o loaded successfully
 	BPFLSM         bool `json:"bpf_lsm"`          // kernel cmdline has lsm=...,bpf
-	HasNFTables    bool `json:"has_nftables"`     // nft binary present + writable
+	HasNFTables    bool `json:"has_nftables"`     // nft executable is present; does not imply permission to change rules
+	HasNetAdmin    bool `json:"has_net_admin"`    // effective CAP_NET_ADMIN in the current process
 	HasCgroupV2    bool `json:"has_cgroup_v2"`    // /sys/fs/cgroup is cgroup2
 	HasUserNS      bool `json:"has_user_ns"`      // unprivileged user namespaces enabled
 	BPFSendSignal  bool `json:"bpf_send_signal"`  // kernel ≥ 5.3 bpf_send_signal helper
@@ -210,6 +212,7 @@ func (c *CapabilitySet) Discover() {
 	// Kernel features. Each probe is best-effort.
 	c.HasCgroupV2 = isCgroupV2()
 	c.HasNFTables = binaryExists("/usr/sbin/nft") || binaryExists("/sbin/nft")
+	c.HasNetAdmin = hasEffectiveCapability(12) // CAP_NET_ADMIN
 	c.HasUserNS = readBoolSysctl("/proc/sys/kernel/unprivileged_userns_clone", true)
 	c.BPFLSM = kernelHasBPFLSM()
 
@@ -218,7 +221,10 @@ func (c *CapabilitySet) Discover() {
 	if kernelAtLeast(c.Kernel, 5, 3) {
 		c.BPFSendSignal = true
 	}
-	c.BPFOverrideRet = readBoolSysctl("/proc/sys/kernel/bpf_stats_enabled", false) // proxy probe; real check needs verifier load
+	// bpf_stats_enabled is unrelated to BPF_FUNC_override_return. Keep this
+	// capability false until a verifier-load probe can establish the helper.
+	c.BPFOverrideRet = false
+	c.Notes = append(c.Notes, "BPF override-return helper is not verifier-probed; reported unavailable")
 
 	// Subsystem readiness — set by the daemon at start via Mark*.
 	// Discover() doesn't flip these; they default false and become
@@ -295,15 +301,18 @@ func (c *CapabilitySet) CanExecute(p *decision.ActionPlan) []string {
 		require(c.CgroupIsolationReady, "isolate_cgroup", "verified workload-scoped isolation backend")
 		require(c.HasCgroupV2, "isolate_cgroup", "cgroup v2")
 		require(c.HasNFTables, "isolate_cgroup", "nftables binary")
+		require(c.HasNetAdmin, "isolate_cgroup", "effective CAP_NET_ADMIN")
 		require(c.QuarantineReady, "isolate_cgroup", "pkg/quarantine ready")
 	}
 	if p.BanRemoteIP {
 		require(c.NetbanReady, "ban_remote_ip", "pkg/netban ready")
 		require(c.HasNFTables, "ban_remote_ip", "nftables binary")
+		require(c.HasNetAdmin, "ban_remote_ip", "effective CAP_NET_ADMIN")
 	}
 	if p.Tarpit {
 		require(c.TarpitReady, "tarpit", "pkg/tarpit ready")
 		require(c.HasNFTables, "tarpit", "nftables binary")
+		require(c.HasNetAdmin, "tarpit", "effective CAP_NET_ADMIN")
 	}
 	if p.IsolateHost {
 		// Host isolation is the most dangerous action — needs ALL of
@@ -311,6 +320,7 @@ func (c *CapabilitySet) CanExecute(p *decision.ActionPlan) []string {
 		require(c.BastionCount >= 2, "isolate_host", "BastionCount>=2")
 		require(c.OffHostMirror, "isolate_host", "off-host evidence mirror")
 		require(c.NetbanReady, "isolate_host", "pkg/netban ready")
+		require(c.HasNetAdmin, "isolate_host", "effective CAP_NET_ADMIN")
 	}
 	if p.RemediateFile {
 		require(c.RemediateReady, "remediate_file", "pkg/remediate ready")
@@ -346,6 +356,7 @@ type SnapshotData struct {
 	EBPFLoaded           bool                              `json:"ebpf_loaded"`
 	BPFLSM               bool                              `json:"bpf_lsm"`
 	HasNFTables          bool                              `json:"has_nftables"`
+	HasNetAdmin          bool                              `json:"has_net_admin"`
 	HasCgroupV2          bool                              `json:"has_cgroup_v2"`
 	HasUserNS            bool                              `json:"has_user_ns"`
 	BPFSendSignal        bool                              `json:"bpf_send_signal"`
@@ -372,7 +383,7 @@ func (c *CapabilitySet) Snapshot() SnapshotData {
 		CgroupIsolationReady: c.CgroupIsolationReady,
 		DiscoveredAt:         c.DiscoveredAt, Kernel: c.Kernel, GOOS: c.GOOS,
 		EBPFLoaded: c.EBPFLoaded, BPFLSM: c.BPFLSM,
-		HasNFTables: c.HasNFTables, HasCgroupV2: c.HasCgroupV2,
+		HasNFTables: c.HasNFTables, HasNetAdmin: c.HasNetAdmin, HasCgroupV2: c.HasCgroupV2,
 		HasUserNS: c.HasUserNS, BPFSendSignal: c.BPFSendSignal,
 		BPFOverrideRet:  c.BPFOverrideRet,
 		NetbanReady:     c.NetbanReady,
@@ -432,6 +443,28 @@ func readBoolSysctl(path string, def bool) bool {
 	}
 	s := strings.TrimSpace(string(b))
 	return s != "" && s != "0"
+}
+
+// hasEffectiveCapability reports whether the current process has a Linux
+// capability in CapEff. Presence of an executable or kernel feature alone
+// does not establish that this process can apply the corresponding policy.
+func hasEffectiveCapability(capability uint) bool {
+	if capability >= 64 {
+		return false
+	}
+	raw, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		key, value, ok := strings.Cut(line, ":")
+		if !ok || key != "CapEff" {
+			continue
+		}
+		mask, err := strconv.ParseUint(strings.TrimSpace(value), 16, 64)
+		return err == nil && mask&(uint64(1)<<capability) != 0
+	}
+	return false
 }
 
 func kernelHasBPFLSM() bool {

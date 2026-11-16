@@ -94,6 +94,12 @@ type Engine struct {
 	// MaxReasons — bounded sample. <=0 selects 5.
 	MaxReasons int
 
+	// MaxClusters bounds unique alert-key state, up to the hard default maximum.
+	// One slot is reserved for an overflow summary so saturation remains
+	// visible without discarding all evidence silently. Set before first use;
+	// values <= 0 use the safe default.
+	MaxClusters int
+
 	// DefaultWeight when Alert.Weight is 0. <=0 selects 1.0.
 	DefaultWeight float64
 
@@ -106,9 +112,28 @@ type Engine struct {
 	// Default: rule_id + exe_sha + dst_ip.
 	KeyFunc func(Alert) string
 
-	mu       sync.Mutex
-	clusters map[string]*Cluster
-	now      func() time.Time
+	mu         sync.Mutex
+	clusters   map[string]*Cluster
+	uniqueKeys uint64
+	overflowed uint64
+	now        func() time.Time
+}
+
+const (
+	defaultMaxClusters = 8192
+	overflowClusterKey = "\x00xhelix.alertdedupe.capacity-overflow"
+)
+
+// Stats reports bounded-state health. NewKeyObservations counts key misses
+// that attempted to allocate a cluster, and OverflowedObservations counts
+// those observations routed to the summary after capacity was reached. Those
+// alerts are still delivered through the normal alert bus.
+type Stats struct {
+	Clusters               int
+	MaxClusters            int
+	NewKeyObservations     uint64
+	OverflowedObservations uint64
+	Degraded               bool
 }
 
 // Threshold pairs a Score cutoff with the Severity bucket.
@@ -124,6 +149,7 @@ func NewEngine() *Engine {
 		DecayHalfLife: 5 * time.Minute,
 		WindowDrop:    time.Hour,
 		MaxReasons:    5,
+		MaxClusters:   defaultMaxClusters,
 		DefaultWeight: 1.0,
 		Thresholds: []Threshold{
 			{1, SeverityInfo},
@@ -158,9 +184,28 @@ func (e *Engine) Observe(a Alert) *Cluster {
 		keyFn = defaultKey
 	}
 	key := keyFn(a)
+	if key == overflowClusterKey {
+		// Reserve the internal capacity summary key even when a custom key
+		// function happens to return the same string.
+		key = "\x00xhelix.alertdedupe.user:" + key
+	}
 
 	c, ok := e.clusters[key]
 	if !ok {
+		if e.uniqueKeys < ^uint64(0) {
+			e.uniqueKeys++
+		}
+		maxClusters := e.maxClusters()
+		// Opportunistically expire stale entries on insertion too. Without
+		// this, a long-running process that receives alerts but whose UI never
+		// calls Promote could retain every historical key indefinitely.
+		e.dropStaleLocked(a.At)
+		if len(e.clusters) >= maxClusters-1 {
+			if e.overflowed < ^uint64(0) {
+				e.overflowed++
+			}
+			return e.observeOverflowLocked(a)
+		}
 		c = &Cluster{
 			Key:       key,
 			RuleID:    a.RuleID,
@@ -191,6 +236,52 @@ func (e *Engine) Observe(a Alert) *Cluster {
 	}
 	cp := *c
 	return &cp
+}
+
+// StateStats returns a snapshot of the dedupe working set and capacity loss.
+func (e *Engine) StateStats() Stats {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return Stats{Clusters: len(e.clusters), MaxClusters: e.maxClusters(), NewKeyObservations: e.uniqueKeys, OverflowedObservations: e.overflowed, Degraded: e.overflowed > 0}
+}
+
+func (e *Engine) observeOverflowLocked(a Alert) *Cluster {
+	c := e.clusters[overflowClusterKey]
+	if c == nil {
+		c = &Cluster{Key: overflowClusterKey, RuleID: "alertdedupe.capacity", Exe: "multiple", FirstSeen: a.At, LastSeen: a.At}
+		e.clusters[overflowClusterKey] = c
+	}
+	c.Score = decay(c.Score, c.LastSeen, a.At, e.halflife())
+	c.Count++
+	c.LastSeen = a.At
+	w := a.Weight
+	if w <= 0 {
+		w = e.DefaultWeight
+	}
+	if w <= 0 {
+		w = 1
+	}
+	c.Score += w
+	c.Severity = e.severityFor(c.Score)
+	if len(c.Reasons) < e.maxReasons() {
+		c.Reasons = append(c.Reasons, "alert cluster capacity reached; individual clusters omitted")
+	}
+	cp := *c
+	return &cp
+}
+
+func (e *Engine) maxClusters() int {
+	if e.MaxClusters > 0 && e.MaxClusters < defaultMaxClusters {
+		return e.MaxClusters
+	}
+	return defaultMaxClusters
+}
+
+func (e *Engine) maxReasons() int {
+	if e.MaxReasons > 0 {
+		return e.MaxReasons
+	}
+	return 5
 }
 
 // Promote returns all clusters whose current decayed Score puts
@@ -232,6 +323,8 @@ func (e *Engine) Buckets(now time.Time) map[Severity][]Cluster {
 func (e *Engine) Reset() {
 	e.mu.Lock()
 	e.clusters = make(map[string]*Cluster, 128)
+	e.uniqueKeys = 0
+	e.overflowed = 0
 	e.mu.Unlock()
 }
 

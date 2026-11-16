@@ -3511,7 +3511,11 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		cfgAudit.Witness(key, "telemetry-health")
 	}
 	apiSrv.RegisterHandler("telemetry.health", func(context.Context, json.RawMessage) (any, error) {
-		return map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "sources": lossMonitor.Snapshot(), "alerts": bus.Stats(), "rate_detector": rateDetectorHealth(baselineRate)}, nil
+		var dedupeHealth alertdedupe.Stats
+		if dedupe != nil {
+			dedupeHealth = dedupe.StateStats()
+		}
+		return map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "sources": lossMonitor.Snapshot(), "alerts": bus.Stats(), "alert_dedupe": dedupeHealth, "rate_detector": rateDetectorHealth(baselineRate)}, nil
 	})
 	registerDurableAlertsAPI(apiSrv, durableAlerts)
 	registerNativeReleaseAPI(apiSrv, nativeRelease)
@@ -4308,6 +4312,10 @@ func runDaemon(parent context.Context, cfgPath string) error {
 						lost++
 					}
 					counters = append(counters, telemetryhealth.Counter{Name: "baseline:database-volume", Total: s.Revision, Lost: lost})
+				}
+				if dedupe != nil {
+					s := dedupe.StateStats()
+					counters = append(counters, telemetryhealth.Counter{Name: "alert-dedupe:clusters", Total: s.NewKeyObservations, Lost: s.OverflowedObservations})
 				}
 				return counters
 			}, bus, func(ev model.Event) error {

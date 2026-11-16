@@ -260,13 +260,9 @@ func (x *Executor) run(ctx context.Context, plan *decision.ActionPlan, alert mod
 		verification, verifyErr := x.Verifier.VerifyEffect(ctx, plan, alert, name, target)
 		if verifyErr != nil {
 			receipt.State, receipt.Reason = EffectUncertain, verifyErr.Error()
-		} else if err := verification.validate(plan.PlanID, name, receipt.AttemptedAt, time.Now()); err != nil || verification.Target != target {
+		} else if err := verification.validate(plan.PlanID, name, target, receipt.AttemptedAt, time.Now()); err != nil {
 			receipt.State = EffectUncertain
-			if err != nil {
-				receipt.Reason = err.Error()
-			} else {
-				receipt.Reason = "verifier evidence target does not match requested target"
-			}
+			receipt.Reason = err.Error()
 		} else {
 			receipt.State = EffectVerified
 			receipt.Target, receipt.Verifier, receipt.EvidenceID = target, verification.Verifier, verification.EvidenceID

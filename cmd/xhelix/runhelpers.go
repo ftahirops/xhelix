@@ -819,7 +819,7 @@ func registerLocalAPIHandlers(srv *localapi.Server, hist *storehistory.Store,
 				"reasons":  c.Reasons,
 			})
 		}
-		return map[string]any{"alerts": out}, nil
+		return map[string]any{"alerts": out, "dedupe_health": dedupe.StateStats()}, nil
 	})
 
 	srv.RegisterHandler("suppression.add", func(ctx context.Context, raw json.RawMessage) (any, error) {

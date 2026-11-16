@@ -65,12 +65,12 @@ type EffectVerification struct {
 	ObservedAt time.Time
 }
 
-func (v EffectVerification) validate(planID, action string, attemptedAt, now time.Time) error {
+func (v EffectVerification) validate(planID, action, expectedTarget string, attemptedAt, now time.Time) error {
 	if !v.Verified || v.PlanID == "" || v.Action == "" || v.Target == "" || v.Verifier == "" || v.EvidenceID == "" || v.ObservedAt.IsZero() {
 		return errors.New("effect verifier returned incomplete evidence")
 	}
-	if v.PlanID != planID || v.Action != action {
-		return errors.New("effect verifier evidence is bound to a different plan or action")
+	if v.PlanID != planID || v.Action != action || expectedTarget == "" || v.Target != expectedTarget {
+		return errors.New("effect verifier evidence is bound to a different plan, action, or target")
 	}
 	if attemptedAt.IsZero() || v.ObservedAt.Before(attemptedAt) || v.ObservedAt.After(now) {
 		return errors.New("effect verifier observation time is outside the action interval")

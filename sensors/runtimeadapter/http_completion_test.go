@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/baseline"
+	"github.com/xhelix/xhelix/pkg/model"
 	"github.com/xhelix/xhelix/pkg/pipeline"
 	"github.com/xhelix/xhelix/pkg/recorder"
 	"github.com/xhelix/xhelix/pkg/recordwindow"
@@ -148,5 +149,40 @@ func TestRealHTTPCompletionControlsWholeExecutionLearning(t *testing.T) {
 				t.Fatal("clean HTTP execution lost coverage", windows[0])
 			}
 		})
+	}
+}
+
+// Cancellation commonly happens at the end of a request (client disconnect,
+// timeout, or server shutdown). The terminal execution report must still be
+// sent on its bounded background context so the receiver can close the active
+// request and mark its evidence canceled rather than leaving it open until
+// session expiry.
+func TestCanceledHTTPRequestStillReportsTerminalExecution(t *testing.T) {
+	_, reporter, out, _ := transportFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	handler := reporter.HTTP("GET /orders", "orders", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		cancel()
+		w.WriteHeader(http.StatusRequestTimeout)
+	}))
+	request := httptest.NewRequest(http.MethodGet, "/orders", nil).WithContext(ctx)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusRequestTimeout {
+		t.Fatalf("instrumentation changed application response: %d", response.Code)
+	}
+	var events []model.Event
+	for len(events) < 2 {
+		select {
+		case event := <-out:
+			events = append(events, event)
+		case <-time.After(2 * time.Second):
+			t.Fatal("canceled request did not deliver begin and terminal reports")
+		}
+	}
+	if events[0].Execution == nil || events[0].Execution.Stage != "begin" || events[1].Execution == nil || events[1].Execution.Stage != "end" {
+		t.Fatalf("unexpected execution report lifecycle: %+v %+v", events[0].Execution, events[1].Execution)
+	}
+	if events[1].Execution.EndOutcome != "canceled" || events[1].Tags["learning_exclusion"] == "" {
+		t.Fatalf("canceled execution was not excluded from clean learning: %+v", events[1].Execution)
 	}
 }

@@ -169,3 +169,42 @@ func TestDefaultWeightApplied(t *testing.T) {
 		t.Fatalf("score = %v, want 7", c.Score)
 	}
 }
+
+func TestClusterCardinalityIsBoundedAndOverflowIsVisible(t *testing.T) {
+	e := NewEngine()
+	e.MaxClusters = 3 // two ordinary clusters plus one reserved summary slot
+	e.DecayHalfLife = time.Hour
+	t0 := time.Unix(1000, 0)
+	for i := 0; i < 20; i++ {
+		_ = e.Observe(mk(t0.Add(time.Duration(i)*time.Second), "rule", "sha", string(rune('a'+i)), 1, "saturated"))
+	}
+	stats := e.StateStats()
+	if stats.Clusters != 3 || stats.MaxClusters != 3 || stats.OverflowedObservations != 18 || !stats.Degraded {
+		t.Fatalf("capacity health = %+v, want bounded/degraded with 18 overflowed keys", stats)
+	}
+	clusters := e.Promote(t0.Add(time.Minute), SeverityNone)
+	var summary *Cluster
+	for i := range clusters {
+		if clusters[i].Key == overflowClusterKey {
+			summary = &clusters[i]
+		}
+	}
+	if summary == nil || summary.Count != 18 || summary.RuleID != "alertdedupe.capacity" {
+		t.Fatalf("overflow summary missing or inaccurate: %+v", clusters)
+	}
+}
+
+func TestStaleClusterIsExpiredDuringObserveWithoutPromote(t *testing.T) {
+	e := NewEngine()
+	e.MaxClusters = 2
+	e.WindowDrop = time.Second
+	t0 := time.Unix(1000, 0)
+	e.Observe(mk(t0, "old", "sha", "one", 1, ""))
+	// Insertion itself reclaims stale state, even when callers never invoke
+	// Promote (which is normally driven by the UI/API polling loop).
+	e.Observe(mk(t0.Add(2*time.Second), "new", "sha", "two", 1, ""))
+	stats := e.StateStats()
+	if stats.Clusters != 1 || stats.OverflowedObservations != 0 || stats.Degraded {
+		t.Fatalf("stale state was not reclaimed on insertion: %+v", stats)
+	}
+}
