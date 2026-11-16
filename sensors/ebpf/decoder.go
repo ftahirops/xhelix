@@ -419,6 +419,9 @@ func decodeDBQueryEvent(b []byte, ev *model.Event) {
 	}
 	ev.Tags["db_engine"] = res.Engine
 	ev.Tags["db_verb"] = res.Verb
+	if res.QueryFingerprint != "" {
+		ev.Tags["db_query_fingerprint"] = res.QueryFingerprint
+	}
 	if res.Object != "" {
 		ev.Tags["db_object"] = res.Object
 	}

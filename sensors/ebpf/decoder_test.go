@@ -81,6 +81,30 @@ func TestDecodeNetConnectV4(t *testing.T) {
 	}
 }
 
+func TestDecodeDBQueryEmitsOnlyNormalizedFingerprint(t *testing.T) {
+	sql := "SELECT * FROM users WHERE email='user-secret@example.test'"
+	command := append([]byte{0x03}, []byte(sql)...)
+	packet := make([]byte, 4, 4+len(command))
+	packet[0], packet[1], packet[2] = byte(len(command)), byte(len(command)>>8), byte(len(command)>>16)
+	packet = append(packet, command...)
+	payload := make([]byte, 4, 4+len(packet))
+	binary.LittleEndian.PutUint16(payload[0:2], 3306)
+	binary.LittleEndian.PutUint16(payload[2:4], uint16(len(packet)))
+	payload = append(payload, packet...)
+	ev := model.NewEvent("ebpf.db", model.SeverityInfo)
+	decodeDBQueryEvent(payload, &ev)
+	if ev.Tags["db_verb"] != "SELECT" || ev.Tags["db_object"] != "users" {
+		t.Fatalf("missing coarse query semantics: %#v", ev.Tags)
+	}
+	fingerprint := ev.Tags["db_query_fingerprint"]
+	if !strings.HasPrefix(fingerprint, "sql1:") || strings.Contains(fingerprint, "user-secret") {
+		t.Fatalf("missing safe normalized fingerprint: %q", fingerprint)
+	}
+	if _, exists := ev.Tags["db_principal"]; exists {
+		t.Fatal("network parser must not claim a database principal")
+	}
+}
+
 func TestDecodeProcCredUidEscalation(t *testing.T) {
 	hdr := buildHdr(KindProcCred, 100, 1, 1000, "exploit")
 	var payload bytes.Buffer

@@ -13,6 +13,8 @@
 package dbsemantic
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"strconv"
 	"strings"
 )
@@ -24,9 +26,10 @@ const MaxMessageBytes = 192
 
 // Result is the coarse semantic classification of a DB/cache request.
 type Result struct {
-	Engine string // "mysql" | "postgres" | "redis"
-	Verb   string // SELECT/INSERT/UPDATE/DELETE/... | GET/SET/DEL/... (upper-case)
-	Object string // table (SQL) or key prefix (redis); "" if not extractable
+	Engine           string // "mysql" | "postgres" | "redis"
+	Verb             string // SELECT/INSERT/UPDATE/DELETE/... | GET/SET/DEL/... (upper-case)
+	Object           string // table (SQL) or key prefix (redis); "" if not extractable
+	QueryFingerprint string // normalized SQL SHA-256; empty when safe normalization is unavailable
 }
 
 // EngineForPort maps a well-known backing-store port to its engine, so the
@@ -76,7 +79,7 @@ func parseMySQL(b []byte) (Result, bool) {
 	if verb == "" {
 		return Result{}, false
 	}
-	return Result{Engine: "mysql", Verb: verb, Object: obj}, true
+	return Result{Engine: "mysql", Verb: verb, Object: obj, QueryFingerprint: normalizedSQLFingerprint(sql)}, true
 }
 
 // parsePostgres reads a Postgres simple-query message: 'Q' [len:4] [sql...\0].
@@ -96,7 +99,212 @@ func parsePostgres(b []byte) (Result, bool) {
 	if verb == "" {
 		return Result{}, false
 	}
-	return Result{Engine: "postgres", Verb: verb, Object: obj}, true
+	return Result{Engine: "postgres", Verb: verb, Object: obj, QueryFingerprint: normalizedSQLFingerprint(string(sqlBytes))}, true
+}
+
+// normalizedSQLFingerprint hashes a bounded canonical token stream. String
+// and numeric literals and bind values are replaced before hashing, so this
+// feature can correlate query shapes without retaining query values. It is a
+// coarse packet-derived fingerprint, not a database audit identity.
+func normalizedSQLFingerprint(sql string) string {
+	normalized, ok := normalizeSQL(sql)
+	if !ok || normalized == "" {
+		return ""
+	}
+	digest := sha256.Sum256([]byte(normalized))
+	return "sql1:" + hex.EncodeToString(digest[:])
+}
+
+func normalizeSQL(sql string) (string, bool) {
+	if len(sql) == 0 || len(sql) > MaxMessageBytes {
+		return "", false
+	}
+	var out strings.Builder
+	out.Grow(len(sql))
+	write := func(token string) {
+		if out.Len() > 0 {
+			out.WriteByte(' ')
+		}
+		out.WriteString(token)
+	}
+	for i := 0; i < len(sql); {
+		c := sql[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' {
+			i++
+			continue
+		}
+		if c < 0x20 || c == 0x7f {
+			return "", false
+		}
+		if c == '-' && i+1 < len(sql) && sql[i+1] == '-' || c == '#' {
+			return "", false // dialect-specific line-comment rules are ambiguous here
+		}
+		if c == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+			if i+2 < len(sql) && (sql[i+2] == '!' || sql[i+2] == '+') {
+				return "", false // executable MySQL comments and optimizer hints
+			}
+			end := strings.Index(sql[i+2:], "*/")
+			if end < 0 {
+				return "", false
+			}
+			if strings.Contains(sql[i+2:i+2+end], "/*") {
+				return "", false // nested comments are dialect-dependent
+			}
+			i += end + 4
+			continue
+		}
+		if c == '\'' {
+			i++
+			closed := false
+			for i < len(sql) {
+				if sql[i] == '\\' {
+					return "", false // SQL mode changes backslash-escape semantics
+				}
+				if sql[i] == '\'' {
+					if i+1 < len(sql) && sql[i+1] == '\'' {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return "", false
+			}
+			write("?s")
+			continue
+		}
+		if c == '$' && i+1 < len(sql) && (sql[i+1] == '$' || isSQLWordStart(sql[i+1])) {
+			j := i + 1
+			if sql[j] != '$' {
+				j++
+				for j < len(sql) && (isSQLWordStart(sql[j]) || isSQLDigit(sql[j])) {
+					j++
+				}
+			}
+			if j < len(sql) && sql[j] == '$' {
+				delimiter := sql[i : j+1]
+				end := strings.Index(sql[j+1:], delimiter)
+				if end < 0 {
+					return "", false
+				}
+				i = j + 1 + end + len(delimiter)
+				write("?s")
+				continue
+			}
+		}
+		if c == '`' || c == '"' {
+			quote := c
+			start := i
+			i++
+			closed := false
+			for i < len(sql) {
+				if sql[i] == quote {
+					if i+1 < len(sql) && sql[i+1] == quote {
+						i += 2
+						continue
+					}
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return "", false
+			}
+			write(sql[start:i])
+			continue
+		}
+		if isSQLDigit(c) || c == '.' && i+1 < len(sql) && isSQLDigit(sql[i+1]) {
+			if c == '0' && i+2 < len(sql) && (sql[i+1] == 'x' || sql[i+1] == 'X') && isSQLHex(sql[i+2]) {
+				i += 3
+				for i < len(sql) && isSQLHex(sql[i]) {
+					i++
+				}
+				write("?n")
+				continue
+			}
+			i++
+			for i < len(sql) && (isSQLDigit(sql[i]) || sql[i] == '.' || sql[i] == 'e' || sql[i] == 'E' || sql[i] == '+' || sql[i] == '-') {
+				if (sql[i] == '+' || sql[i] == '-') && sql[i-1] != 'e' && sql[i-1] != 'E' {
+					break
+				}
+				i++
+			}
+			write("?n")
+			continue
+		}
+		if c == '?' || c == '$' && i+1 < len(sql) && isSQLDigit(sql[i+1]) {
+			i++
+			if c == '$' {
+				for i < len(sql) && isSQLDigit(sql[i]) {
+					i++
+				}
+			}
+			write("?p")
+			continue
+		}
+		if isSQLWord(c) {
+			start := i
+			for i < len(sql) && isSQLWord(sql[i]) {
+				i++
+			}
+			word := sql[start:i]
+			if strings.EqualFold(word, "true") || strings.EqualFold(word, "false") {
+				write("?b")
+				continue
+			}
+			if isSQLKeyword(word) {
+				word = strings.ToLower(word)
+			}
+			write(word)
+			continue
+		}
+		if c == ';' {
+			if strings.TrimSpace(sql[i+1:]) != "" {
+				return "", false
+			}
+			break
+		}
+		if c == ':' && i+1 < len(sql) && sql[i+1] != ':' && isSQLWordStart(sql[i+1]) {
+			i += 2
+			for i < len(sql) && isSQLWord(sql[i]) {
+				i++
+			}
+			write("?p")
+			continue
+		}
+		// Keep punctuation and operators as tokens; this preserves query
+		// shape while whitespace and literal spelling are normalized.
+		write(string(c))
+		i++
+	}
+	return out.String(), true
+}
+
+func isSQLDigit(c byte) bool { return c >= '0' && c <= '9' }
+
+func isSQLHex(c byte) bool {
+	return isSQLDigit(c) || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+func isSQLWordStart(c byte) bool {
+	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+}
+
+func isSQLWord(c byte) bool { return isSQLWordStart(c) || isSQLDigit(c) || c == '$' }
+
+func isSQLKeyword(word string) bool {
+	switch strings.ToUpper(word) {
+	case "SELECT", "INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "DROP", "ALTER", "TRUNCATE", "GRANT", "SET", "SHOW", "CALL", "FROM", "WHERE", "AND", "OR", "NOT", "IN", "IS", "NULL", "LIKE", "ILIKE", "BETWEEN", "AS", "DISTINCT", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "ON", "USING", "GROUP", "BY", "ORDER", "HAVING", "LIMIT", "OFFSET", "UNION", "ALL", "EXCEPT", "INTERSECT", "WITH", "RECURSIVE", "VALUES", "INTO", "TABLE", "RETURNING", "ASC", "DESC", "CASE", "WHEN", "THEN", "ELSE", "END", "EXISTS", "PRIMARY", "KEY", "INDEX", "FOR", "OF", "LOCK", "SHARE", "BEGIN", "COMMIT", "ROLLBACK", "EXPLAIN", "ANALYZE", "TEMP", "TEMPORARY", "VIEW", "DATABASE", "SCHEMA", "DEFAULT", "CONFLICT", "DO", "NOTHING", "CONSTRAINT", "REFERENCES", "CASCADE":
+		return true
+	default:
+		return false
+	}
 }
 
 // parseRedis reads a RESP array command: *N\r\n$len\r\nCMD\r\n$len\r\nkey\r\n...

@@ -2,6 +2,7 @@ package dbsemantic
 
 import (
 	"encoding/binary"
+	"strings"
 	"testing"
 )
 
@@ -37,6 +38,87 @@ func TestParsePostgres(t *testing.T) {
 	r, ok := Parse("postgres", b)
 	if !ok || r.Verb != "DELETE" || r.Object != "users" {
 		t.Errorf("pg DELETE = %+v ok=%v", r, ok)
+	}
+}
+
+func TestSQLFingerprintNormalizesWhitespaceAndLiteralValues(t *testing.T) {
+	queries := []string{
+		"SELECT * FROM users WHERE email = 'alice@example.test' AND id = 123",
+		"select  *  from users where email='bob@example.test' and id=987654",
+		"SELECT /* request marker */ * FROM users WHERE email='secret''value' AND id=4",
+	}
+	var fingerprint string
+	for i, query := range queries {
+		result, ok := Parse("mysql", mysqlQuery(query))
+		if !ok {
+			t.Fatalf("query %d not parsed", i)
+		}
+		if !strings.HasPrefix(result.QueryFingerprint, "sql1:") {
+			t.Fatalf("query %d missing versioned fingerprint: %+v", i, result)
+		}
+		if strings.Contains(result.QueryFingerprint, "alice") || strings.Contains(result.QueryFingerprint, "secret") {
+			t.Fatalf("fingerprint exposed query literal: %q", result.QueryFingerprint)
+		}
+		if i == 0 {
+			fingerprint = result.QueryFingerprint
+		} else if result.QueryFingerprint != fingerprint {
+			t.Fatalf("equivalent query shapes differ: %q != %q", result.QueryFingerprint, fingerprint)
+		}
+	}
+}
+
+func TestSQLFingerprintOmitsMalformedLiteralShape(t *testing.T) {
+	result, ok := Parse("mysql", mysqlQuery("SELECT * FROM users WHERE name='truncated"))
+	if !ok {
+		t.Fatal("coarse verb/object parsing should remain available")
+	}
+	if result.QueryFingerprint != "" {
+		t.Fatalf("fingerprint should be omitted for unterminated literal: %q", result.QueryFingerprint)
+	}
+}
+
+func TestSQLFingerprintRedactsPostgresDollarAndHexLiterals(t *testing.T) {
+	first := normalizedSQLFingerprint("SELECT data FROM users WHERE token=$secret$first-private-value$secret$ AND id=0xdeadbeef")
+	second := normalizedSQLFingerprint("select data from users where token=$secret$second-private-value$secret$ and id=0xfeed1234")
+	if first == "" || first != second {
+		t.Fatalf("literal values must not affect normalized fingerprint: %q != %q", first, second)
+	}
+	if got := normalizedSQLFingerprint("SELECT data FROM users WHERE token=$secret$unterminated"); got != "" {
+		t.Fatalf("unterminated dollar literal should not be fingerprinted: %q", got)
+	}
+	for _, query := range []string{"SELECT * FROM users /*! FORCE INDEX (x) */", "SELECT * FROM users /*+ INDEX(x) */"} {
+		if got := normalizedSQLFingerprint(query); got != "" {
+			t.Fatalf("semantics-bearing comment should disable fingerprint: %q", got)
+		}
+	}
+	for _, query := range []string{"SELECT * FROM users -- dialect comment", "SELECT * FROM users WHERE name='escaped\\'value'", "SELECT * FROM users /* outer /* nested */ comment */"} {
+		if got := normalizedSQLFingerprint(query); got != "" {
+			t.Fatalf("ambiguous SQL syntax should disable fingerprint: %q", got)
+		}
+	}
+}
+
+func TestSQLFingerprintRedactsEmptyTagDollarQuotedLiteral(t *testing.T) {
+	first := normalizedSQLFingerprint("SELECT data FROM users WHERE token=$$private-one$$")
+	second := normalizedSQLFingerprint("SELECT data FROM users WHERE token=$$private-two$$")
+	if first == "" || first != second {
+		t.Fatalf("empty-tag dollar literal values must be redacted: %q != %q", first, second)
+	}
+}
+
+func TestSQLFingerprintPreservesIdentifierCase(t *testing.T) {
+	upper := normalizedSQLFingerprint(`SELECT * FROM "User" WHERE id=1`)
+	lower := normalizedSQLFingerprint(`SELECT * FROM "user" WHERE id=1`)
+	if upper == "" || lower == "" || upper == lower {
+		t.Fatalf("case-sensitive identifiers were conflated: %q %q", upper, lower)
+	}
+}
+
+func TestSQLFingerprintRedactsBooleanLiteralValues(t *testing.T) {
+	first := normalizedSQLFingerprint("SELECT * FROM users WHERE enabled=true")
+	second := normalizedSQLFingerprint("SELECT * FROM users WHERE enabled=FALSE")
+	if first == "" || first != second {
+		t.Fatalf("boolean literal values must be redacted: %q != %q", first, second)
 	}
 }
 
