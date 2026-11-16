@@ -82,6 +82,41 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'required payload'):
             release.manifest(self.root, 'full', '1.0', 'abc', 123)
 
+    def test_full_mode_cannot_omit_egressguard_object(self):
+        for name in release.OBJECTS:
+            if name == 'xhelix-egressguard.o':
+                continue
+            path = self.root / 'usr/lib/xhelix' / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'BPF fixture')
+        with self.assertRaisesRegex(ValueError, 'required payload'):
+            release.manifest(self.root, 'full', '1.0', 'abc', 123)
+
+    def test_bpf_compiler_includes_egressguard_as_fourth_object(self):
+        calls = []
+
+        def fake_run(*args, **kwargs):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0, stdout='ELF Header: Linux BPF\n')
+
+        with patch.object(release.shutil, 'which', return_value='/usr/bin/clang'), \
+             patch.object(release, 'run', side_effect=fake_run):
+            release.compile_bpf(self.root, 'clang')
+        compile_calls = [call for call in calls if '-c' in call]
+        self.assertEqual(len(compile_calls), 4)
+        self.assertIn('sensors/ebpf/progs/egressguard.bpf.c', compile_calls[-1])
+        self.assertEqual(compile_calls[-1][-1], self.root / 'xhelix-egressguard.o')
+
+    def test_egressguard_has_connect_and_udp_sendmsg_hooks(self):
+        source = (release.ROOT / 'sensors/ebpf/progs/egressguard.bpf.c').read_text()
+        for section, symbol in (('cgroup/connect4', 'xh_egress_connect4'),
+                                ('cgroup/connect6', 'xh_egress_connect6'),
+                                ('cgroup/sendmsg4', 'xh_egress_sendmsg4'),
+                                ('cgroup/sendmsg6', 'xh_egress_sendmsg6')):
+            with self.subTest(section=section):
+                self.assertIn(f'SEC("{section}")', source)
+                self.assertIn(f'int {symbol}(', source)
+
     def test_cannot_hide_missing_binary_by_rehashing(self):
         (self.root / 'usr/local/bin/xhub').unlink()
         with self.assertRaisesRegex(ValueError, 'required payload'):

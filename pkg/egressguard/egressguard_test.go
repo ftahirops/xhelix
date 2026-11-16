@@ -1,6 +1,7 @@
 package egressguard
 
 import (
+	"net/netip"
 	"testing"
 	"time"
 )
@@ -43,11 +44,12 @@ func TestObserveBackend_AlwaysAvailable(t *testing.T) {
 	if o.Name() != "observe" {
 		t.Errorf("observe Name = %q", o.Name())
 	}
-	if err := o.Push(0, "1.2.3.4", time.Minute); err != nil {
+	ep := Endpoint{IP: netip.MustParseAddr("1.2.3.4"), Protocol: 6, Port: 80}
+	if err := o.Push(0, ep, time.Minute); err != nil {
 		t.Errorf("observe Push err = %v", err)
 	}
 	o.SetMode(ModeEnforce)
-	if err := o.Push(10, "1.2.3.4", time.Minute); err == nil {
+	if err := o.Push(10, ep, time.Minute); err == nil {
 		t.Fatal("enforcing observe backend must report that no deny was applied")
 	}
 }
@@ -56,16 +58,17 @@ func TestObserveBackend_AlwaysAvailable(t *testing.T) {
 // eBPF backend (v0 scaffold)
 // ─────────────────────────────────────────────────────────────────
 
-func TestEBPFBackend_NotImplementedYet(t *testing.T) {
+func TestEBPFBackend_ShadowDoesNotLoadOrAttach(t *testing.T) {
 	e := newEBPFBackend(ModeShadow)
+	ep := Endpoint{IP: netip.MustParseAddr("1.2.3.4"), Protocol: 6, Port: 80}
 	if err := e.Available(); err == nil {
 		t.Error("v0 eBPF backend should report not-implemented")
 	}
 	if e.Name() != "ebpf-cgroup-connect" {
 		t.Errorf("ebpf Name = %q", e.Name())
 	}
-	if err := e.Push(0, "1.2.3.4", time.Minute); err == nil {
-		t.Error("v0 eBPF Push should error")
+	if err := e.Push(0, ep, time.Minute); err != nil {
+		t.Errorf("shadow eBPF Push must be a no-op: %v", err)
 	}
 }
 
@@ -87,10 +90,11 @@ func TestNFTBackend_ShadowModeDoesNotTouchKernel(t *testing.T) {
 	// In shadow mode, Push is a no-op and must not error even if nft
 	// isn't installed.
 	n := newNFTBackend(ModeShadow)
-	if err := n.Push(0, "192.0.2.5", time.Minute); err != nil {
+	ep := Endpoint{IP: netip.MustParseAddr("192.0.2.5"), Protocol: 6, Port: 443}
+	if err := n.Push(0, ep, time.Minute); err != nil {
 		t.Errorf("shadow-mode Push should be no-op, got %v", err)
 	}
-	if err := n.Remove(0, "192.0.2.5"); err != nil {
+	if err := n.Remove(0, ep); err != nil {
 		t.Errorf("shadow-mode Remove should be no-op, got %v", err)
 	}
 }
@@ -100,20 +104,21 @@ func TestNFTBackend_RefusesHostWideEnforcement(t *testing.T) {
 	if err := n.Available(); err == nil {
 		t.Fatal("destination-only nft backend advertised scoped enforcement")
 	}
-	if err := n.Push(123, "203.0.113.5", time.Minute); err == nil {
+	ep := Endpoint{IP: netip.MustParseAddr("203.0.113.5"), Protocol: 6, Port: 443}
+	if err := n.Push(123, ep, time.Minute); err == nil {
 		t.Fatal("destination-only nft backend installed a host-wide deny")
 	}
-	if err := n.Push(0, "203.0.113.5", time.Minute); err == nil {
+	if err := n.Push(0, ep, time.Minute); err == nil {
 		t.Fatal("nft backend accepted missing cgroup identity")
 	}
-	if err := n.Remove(123, "203.0.113.5"); err == nil {
+	if err := n.Remove(123, ep); err == nil {
 		t.Fatal("nft backend performed an unscoped remove")
 	}
 }
 
 func TestNFTBackend_ObserveModeAlsoNoop(t *testing.T) {
 	n := newNFTBackend(ModeObserve)
-	if err := n.Push(0, "192.0.2.5", time.Minute); err != nil {
+	if err := n.Push(0, Endpoint{IP: netip.MustParseAddr("192.0.2.5"), Protocol: 6, Port: 443}, time.Minute); err != nil {
 		t.Errorf("observe-mode Push should be no-op, got %v", err)
 	}
 }

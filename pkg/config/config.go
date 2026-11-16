@@ -801,6 +801,9 @@ type LandlockConfig struct {
 type EgressguardConfig struct {
 	// Mode is "observe" | "shadow" | "enforce". Empty = "observe".
 	Mode string `yaml:"mode"`
+	// DedicatedCgroupRoot is an operator-asserted cgroup-v2 subtree reserved
+	// for Xhelix-owned connect hooks. Empty disables scoped BPF enforcement.
+	DedicatedCgroupRoot string `yaml:"dedicated_cgroup_root"`
 	// ProtectedRoles overrides the default protected-role allowlist
 	// (nginx-*, apache-*, mysql-*, sshd-*, etc.). When non-empty,
 	// replaces the default. When empty, the default is used.

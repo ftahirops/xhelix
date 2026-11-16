@@ -3,6 +3,7 @@ package egressguard
 import (
 	"errors"
 	"net"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -32,12 +33,12 @@ type alwaysAllowVeto struct{}
 
 func (alwaysAllowVeto) AllowAlways(net.IP) bool { return true }
 
-func (b *captureBackend) Name() string                { return "capture" }
-func (b *captureBackend) Available() error            { return nil }
-func (b *captureBackend) Mode() Mode                  { return b.mode }
-func (b *captureBackend) SetMode(mode Mode)           { b.mode = mode }
-func (b *captureBackend) Remove(uint64, string) error { return nil }
-func (b *captureBackend) Push(cgroup uint64, _ string, _ time.Duration) error {
+func (b *captureBackend) Name() string                  { return "capture" }
+func (b *captureBackend) Available() error              { return nil }
+func (b *captureBackend) Mode() Mode                    { return b.mode }
+func (b *captureBackend) SetMode(mode Mode)             { b.mode = mode }
+func (b *captureBackend) Remove(uint64, Endpoint) error { return nil }
+func (b *captureBackend) Push(cgroup uint64, _ Endpoint, _ time.Duration) error {
 	b.cgroup = cgroup
 	return b.err
 }
@@ -276,7 +277,7 @@ func TestApplyDeny_DenyCacheExpiry(t *testing.T) {
 func TestApplyDenyPassesCgroupAndOnlyCachesSuccessfulEnforcement(t *testing.T) {
 	backend := &captureBackend{err: errors.New("simulated backend failure")}
 	g := NewGuard(backend, nil, ModeEnforce).(*guard)
-	if err := g.ApplyDeny(99, 1234, "203.0.113.5:443", time.Minute); err == nil {
+	if err := g.ApplyDenyEndpoint(99, 1234, testEndpoint(), time.Minute); err == nil {
 		t.Fatal("backend failure was hidden")
 	}
 	if backend.cgroup != 1234 {
@@ -286,7 +287,7 @@ func TestApplyDenyPassesCgroupAndOnlyCachesSuccessfulEnforcement(t *testing.T) {
 		t.Fatal("failed effect was cached and would suppress retry")
 	}
 	backend.err = nil
-	if err := g.ApplyDeny(99, 1234, "203.0.113.5:443", time.Minute); err != nil {
+	if err := g.ApplyDenyEndpoint(99, 1234, testEndpoint(), time.Minute); err != nil {
 		t.Fatalf("retry after backend recovery failed: %v", err)
 	}
 	if g.cache.Size() != 1 {
@@ -297,7 +298,7 @@ func TestApplyDenyPassesCgroupAndOnlyCachesSuccessfulEnforcement(t *testing.T) {
 func TestApplyDenyRejectsMissingCgroupIdentityInEnforceMode(t *testing.T) {
 	backend := &captureBackend{}
 	g := NewGuard(backend, nil, ModeEnforce).(*guard)
-	if err := g.ApplyDeny(99, 0, "203.0.113.5:443", time.Minute); err == nil {
+	if err := g.ApplyDenyEndpoint(99, 0, testEndpoint(), time.Minute); err == nil {
 		t.Fatal("enforcement accepted missing cgroup identity")
 	}
 	if backend.cgroup != 0 || g.cache.Size() != 0 {
@@ -309,13 +310,17 @@ func TestApplyDenySafetyVetoIsExplicitAndNotCached(t *testing.T) {
 	backend := &captureBackend{}
 	g := NewGuard(backend, nil, ModeEnforce).(*guard)
 	g.SetSafetyNet(alwaysAllowVeto{})
-	err := g.ApplyDeny(99, 1234, "203.0.113.5:443", time.Minute)
+	err := g.ApplyDenyEndpoint(99, 1234, testEndpoint(), time.Minute)
 	if !errors.Is(err, ErrSafetyNetVeto) {
 		t.Fatalf("safety-net veto was not explicit: %v", err)
 	}
 	if backend.cgroup != 0 || g.cache.Size() != 0 {
 		t.Fatal("vetoed deny reached backend or retry cache")
 	}
+}
+
+func testEndpoint() Endpoint {
+	return Endpoint{IP: netip.MustParseAddr("203.0.113.5"), Protocol: 6, Port: 443}
 }
 
 // ─────────────────────────────────────────────────────────────────

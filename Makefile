@@ -31,7 +31,7 @@ vmlinux:
 	  > sensors/ebpf/progs/headers/vmlinux.h
 	@echo "vmlinux.h: $$(wc -l < sensors/ebpf/progs/headers/vmlinux.h) lines"
 
-# Freshly compile the sensor, LSM and native task-probe objects under $(DIST)/bpf. Requires clang's
+# Freshly compile the sensor, LSM, native task-probe and egressguard objects under $(DIST)/bpf. Requires clang's
 # BPF backend and libbpf headers; CLANG and BPF_CPPFLAGS may point at a local toolchain.
 ebpf:
 	BPF_CPPFLAGS='$(BPF_CPPFLAGS)' $(RELEASE) bpf --clang '$(CLANG)' --output '$(DIST)/bpf'

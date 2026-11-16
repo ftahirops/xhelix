@@ -27,8 +27,33 @@
 package egressguard
 
 import (
+	"errors"
+	"io"
+	"net/netip"
 	"time"
 )
+
+// Endpoint is an exact L4 destination suitable for scoped kernel enforcement.
+// Protocol is the IP protocol number (TCP=6, UDP=17); names and hostnames are
+// intentionally excluded because cgroup/connect hooks see only socket tuples.
+type Endpoint struct {
+	IP       netip.Addr
+	Protocol uint8
+	Port     uint16
+}
+
+func (e Endpoint) Validate() error {
+	if !e.IP.IsValid() || e.IP.Zone() != "" {
+		return errors.New("egressguard: endpoint requires a valid unzoned IP address")
+	}
+	if e.Protocol != 6 && e.Protocol != 17 {
+		return errors.New("egressguard: endpoint protocol must be TCP(6) or UDP(17)")
+	}
+	if e.Port == 0 {
+		return errors.New("egressguard: endpoint port must be nonzero")
+	}
+	return nil
+}
 
 // Decision is the per-event verdict from Guard.Decide.
 type Decision uint8
@@ -73,6 +98,7 @@ type Request struct {
 	AppRole     string // BRP profile role
 	DestIP      string
 	DestPort    uint16
+	Protocol    string // IP protocol name or number from the authenticated sensor event
 	SNI         string
 	DNSName     string
 	DestClass   string // pkg/destclass output ("private", "cdn", etc.)
@@ -112,11 +138,15 @@ type PolicyContext struct {
 type Guard interface {
 	Decide(Request) (Decision, string)
 	ApplyDeny(lineageID, cgroupID uint64, destKey string, ttl time.Duration) error
+	ApplyDenyEndpoint(lineageID, cgroupID uint64, endpoint Endpoint, ttl time.Duration) error
 	// Mode reports the current operating mode for telemetry.
 	Mode() Mode
 	// BackendName reports which backend is active (test/metrics helper).
 	BackendName() string
+	Close() error
 }
+
+var _ io.Closer = (Guard)(nil)
 
 // Mode is the operating mode of the guard.
 type Mode uint8

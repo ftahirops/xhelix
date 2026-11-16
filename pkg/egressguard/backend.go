@@ -20,8 +20,8 @@ import (
 type Backend interface {
 	Name() string
 	Available() error
-	Push(cgroupID uint64, dest string, ttl time.Duration) error
-	Remove(cgroupID uint64, dest string) error
+	Push(cgroupID uint64, dest Endpoint, ttl time.Duration) error
+	Remove(cgroupID uint64, dest Endpoint) error
 	Mode() Mode
 	SetMode(Mode)
 }
@@ -35,9 +35,13 @@ type Backend interface {
 //
 // Returns the chosen backend + the chosen name for logging. Never
 // returns a nil backend.
-func SelectBackend(mode Mode) (Backend, string) {
+func SelectBackend(mode Mode) (Backend, string) { return SelectBackendWithDedicatedRoot(mode, "") }
+
+// SelectBackendWithDedicatedRoot enables scoped BPF only when the operator
+// explicitly supplies a cgroup subtree dedicated to Xhelix connect policy.
+func SelectBackendWithDedicatedRoot(mode Mode, dedicatedRoot string) (Backend, string) {
 	candidates := []Backend{
-		newEBPFBackend(mode),
+		newEBPFBackendForRoot(mode, dedicatedRoot),
 		newNFTBackend(mode),
 		newObserveBackend(mode),
 	}
@@ -70,60 +74,18 @@ func (o *observeBackend) Available() error { return nil }
 func (o *observeBackend) Mode() Mode       { return o.mode }
 func (o *observeBackend) SetMode(m Mode)   { o.mode = m }
 
-func (o *observeBackend) Push(cgroup uint64, dest string, ttl time.Duration) error {
+func (o *observeBackend) Push(cgroup uint64, dest Endpoint, ttl time.Duration) error {
 	if o.mode == ModeEnforce {
 		return ErrEnforcementBackendUnavailable
 	}
 	return nil
 }
 
-func (o *observeBackend) Remove(cgroup uint64, dest string) error {
+func (o *observeBackend) Remove(cgroup uint64, dest Endpoint) error {
 	return nil
 }
 
-// ─────────────────────────────────────────────────────────────────
-// eBPF cgroup/connect-family backend
-// ─────────────────────────────────────────────────────────────────
-//
-// Status (2026-05-26): SCAFFOLD ONLY. The C program + cilium/ebpf
-// loader is multi-day kernel work (per Phase C.1 spec §3.3 "primary
-// backend"). v0 of this package ships the scaffold + capability probe
-// so the selector returns "unavailable" and falls back to nftables.
-// The full implementation lands in a focused C.1 follow-on session.
-
-type ebpfBackend struct {
-	mode Mode
-}
-
-func newEBPFBackend(mode Mode) *ebpfBackend {
-	return &ebpfBackend{mode: mode}
-}
-
-func (e *ebpfBackend) Name() string   { return "ebpf-cgroup-connect" }
-func (e *ebpfBackend) Mode() Mode     { return e.mode }
-func (e *ebpfBackend) SetMode(m Mode) { e.mode = m }
-
-// Available probes for eBPF cgroup/connect capability. Returns an error
-// describing why eBPF isn't usable on this host. Returns nil when ready.
-//
-// v0 always returns ErrEBPFNotImplemented — the C program loader is
-// the multi-day follow-on. Capability probing (kernel version, CAP_BPF,
-// cgroup_v2 mount) will be added when the loader lands.
-func (e *ebpfBackend) Available() error {
-	return ErrEBPFNotImplemented
-}
-
-func (e *ebpfBackend) Push(cgroup uint64, dest string, ttl time.Duration) error {
-	return ErrEBPFNotImplemented
-}
-
-func (e *ebpfBackend) Remove(cgroup uint64, dest string) error {
-	return ErrEBPFNotImplemented
-}
-
-// ErrEBPFNotImplemented is returned until the scoped cilium/ebpf loader and
-// cgroup/connect program are implemented.
-var ErrEBPFNotImplemented = errors.New("egressguard: eBPF backend not yet implemented (cilium/ebpf cgroup_connect loader pending)")
+// eBPF backend implementation is in ebpf_loader_linux.go.
 
 // ErrEnforcementBackendUnavailable means no selected backend can safely
 // enforce the requested application/cgroup-scoped deny. Callers must surface
@@ -166,7 +128,7 @@ func (n *nftBackend) Available() error {
 	return nil
 }
 
-func (n *nftBackend) Push(cgroup uint64, _ string, _ time.Duration) error {
+func (n *nftBackend) Push(cgroup uint64, _ Endpoint, _ time.Duration) error {
 	if n.mode == ModeObserve || n.mode == ModeShadow {
 		// Don't touch kernel state in shadow mode; caller logs.
 		return nil
@@ -177,7 +139,7 @@ func (n *nftBackend) Push(cgroup uint64, _ string, _ time.Duration) error {
 	return ErrNFTScopedCgroupUnsupported
 }
 
-func (n *nftBackend) Remove(_ uint64, _ string) error {
+func (n *nftBackend) Remove(_ uint64, _ Endpoint) error {
 	if n.mode == ModeObserve || n.mode == ModeShadow {
 		return nil
 	}

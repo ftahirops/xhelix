@@ -24,7 +24,8 @@ BINS = sorted(('xhelix xhelixctl xhelix-verify xhelix-launch-helper xhelix-honey
                'xhelix-dnspoison xhelix-watchdog xhelix-replay xhub mynetgate '
                'xhelix-bridge xhelix-graph-server').split())
 META = 'usr/share/xhelix/release-manifest.json'
-OBJECTS = ('xhelix-progs.o', 'xhelix-lsm.o', 'xhelix-taskprobe.o')
+BPF_SOURCES = ('all.bpf.c', 'bpflsm.bpf.c', 'taskprobe.bpf.c', 'egressguard.bpf.c')
+OBJECTS = ('xhelix-progs.o', 'xhelix-lsm.o', 'xhelix-taskprobe.o', 'xhelix-egressguard.o')
 
 
 def run(*args, **kw):
@@ -88,7 +89,7 @@ def compile_bpf(dest, clang):
         raise ValueError(f'full release requires clang with BPF backend: {clang}; '
                          'set CLANG=/path/to/clang (no cached objects accepted)')
     dest.mkdir(parents=True, exist_ok=True)
-    for source, obj in zip(('all.bpf.c', 'bpflsm.bpf.c', 'taskprobe.bpf.c'), OBJECTS):
+    for source, obj in zip(BPF_SOURCES, OBJECTS):
         run(clang, '-O2', '-g', '-Wall', '-Werror', '-target', 'bpfel',
             '-D__TARGET_ARCH_x86', '-ffile-prefix-map=' + str(ROOT) + '=.',
             '-fdebug-prefix-map=' + str(ROOT) + '=.', '-I', 'sensors/ebpf/progs',

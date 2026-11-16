@@ -585,7 +585,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	if foundation.EgressGuard != nil && cfg.Hardening.Egressguard.Mode != "" {
 		mode := parseEgressguardMode(cfg.Hardening.Egressguard.Mode)
 		if mode != egressguard.ModeObserve {
-			backend, name := egressguard.SelectBackend(mode)
+			backend, name := egressguard.SelectBackendWithDedicatedRoot(mode, cfg.Hardening.Egressguard.DedicatedCgroupRoot)
 			profiles := egressguard.NewBRPProfileLookup(foundation.BRPMatcher)
 			foundation.EgressGuard = egressguard.NewGuard(backend, profiles, mode)
 			log.Info("egressguard mode promoted from config",
@@ -596,6 +596,13 @@ func runDaemon(parent context.Context, cfgPath string) error {
 					"reason", "no scoped enforcement backend is available; nftables host-wide fallback is disabled")
 			}
 		}
+	}
+	if foundation.EgressGuard != nil {
+		defer func() {
+			if err := foundation.EgressGuard.Close(); err != nil {
+				log.Warn("close egressguard backend", "err", err)
+			}
+		}()
 	}
 
 	// Bus pump

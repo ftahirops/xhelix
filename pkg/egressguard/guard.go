@@ -139,6 +139,13 @@ func (g *guard) BackendName() string {
 	return g.backend.Name()
 }
 
+func (g *guard) Close() error {
+	if closer, ok := g.backend.(interface{ Close() error }); ok {
+		return closer.Close()
+	}
+	return nil
+}
+
 // Decide is the per-event verdict. Read-mostly; takes RLock.
 func (g *guard) Decide(r Request) (Decision, string) {
 	// (0) Policy + trust-zone override (Week 4). When the pipeline has
@@ -218,6 +225,23 @@ func (g *guard) Decide(r Request) (Decision, string) {
 // logged but not pushed to kernel. The deny cache prevents duplicate
 // successful pushes for the same lineage, cgroup, and destination within TTL.
 func (g *guard) ApplyDeny(lineageID, cgroupID uint64, destKey string, ttl time.Duration) error {
+	if g.Mode() == ModeEnforce {
+		return fmt.Errorf("egressguard: protocol is required for scoped enforcement; use ApplyDenyEndpoint")
+	}
+	return g.applyDeny(lineageID, cgroupID, destKey, Endpoint{}, ttl)
+}
+
+func (g *guard) ApplyDenyEndpoint(lineageID, cgroupID uint64, endpoint Endpoint, ttl time.Duration) error {
+	if err := endpoint.Validate(); err != nil {
+		return err
+	}
+	ip := endpoint.IP.Unmap()
+	endpoint.IP = ip
+	destKey := fmt.Sprintf("%s:%d/%d", ip, endpoint.Port, endpoint.Protocol)
+	return g.applyDeny(lineageID, cgroupID, destKey, endpoint, ttl)
+}
+
+func (g *guard) applyDeny(lineageID, cgroupID uint64, destKey string, endpoint Endpoint, ttl time.Duration) error {
 	// Safety-net veto — single source of truth across enforce planes.
 	// If the destination IP (when parseable) is on always-allow we
 	// suppress the push entirely.
@@ -255,7 +279,10 @@ func (g *guard) ApplyDeny(lineageID, cgroupID uint64, destKey string, ttl time.D
 	if g.cache.has(lineageID, cgroupID, destKey) {
 		return nil // already pushed successfully within TTL
 	}
-	if err := g.backend.Push(cgroupID, dest, ttl); err != nil {
+	if endpoint.IP.IsValid() {
+		dest = endpoint.IP.String()
+	}
+	if err := g.backend.Push(cgroupID, endpoint, ttl); err != nil {
 		slog.Warn("egressguard backend Push failed",
 			"backend", g.backend.Name(), "err", err)
 		return err

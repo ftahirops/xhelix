@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -1818,6 +1819,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 			AppName:     ev.Tags["app_name"],
 			AppRole:     ev.Tags["app_role"],
 			DestIP:      ev.Tags["dst_ip"],
+			Protocol:    ev.Tags["protocol"],
 			SNI:         ev.Tags["sni"],
 			DNSName:     ev.Tags["dst_dns"],
 			DestClass:   ev.Tags["dest_class"],
@@ -1841,8 +1843,13 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 		ev.Tags["egress_decision"] = d.String()
 		ev.Tags["egress_reason"] = reason
 		if d == egressguard.EgressDeny {
-			destKey := fmt.Sprintf("%s:%d", req.DestIP, req.DestPort)
-			applyErr := p.EgressGuard.ApplyDeny(req.LineageID, req.CGroupID, destKey, 5*time.Minute)
+			endpoint, endpointErr := egressEndpoint(req.DestIP, req.Protocol, req.DestPort)
+			var applyErr error
+			if endpointErr != nil {
+				applyErr = endpointErr
+			} else {
+				applyErr = p.EgressGuard.ApplyDenyEndpoint(req.LineageID, req.CGroupID, endpoint, 5*time.Minute)
+			}
 			if ev.Tags == nil {
 				ev.Tags = map[string]string{}
 			}
@@ -3022,6 +3029,30 @@ func firstNonEmpty(ss ...string) string {
 		}
 	}
 	return ""
+}
+
+func egressEndpoint(ip, protocol string, port uint16) (egressguard.Endpoint, error) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil || addr.Zone() != "" {
+		return egressguard.Endpoint{}, fmt.Errorf("egressguard: exact destination IP unavailable")
+	}
+	var proto uint64
+	switch strings.ToLower(strings.TrimSpace(protocol)) {
+	case "tcp":
+		proto = 6
+	case "udp":
+		proto = 17
+	default:
+		proto, err = strconv.ParseUint(strings.TrimSpace(protocol), 10, 8)
+		if err != nil || (proto != 6 && proto != 17) {
+			return egressguard.Endpoint{}, fmt.Errorf("egressguard: unsupported or missing IP protocol")
+		}
+	}
+	e := egressguard.Endpoint{IP: addr.Unmap(), Protocol: uint8(proto), Port: port}
+	if err := e.Validate(); err != nil {
+		return egressguard.Endpoint{}, err
+	}
+	return e, nil
 }
 
 // parseIPOrNil parses an IP string or returns nil.
