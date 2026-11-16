@@ -12,6 +12,8 @@ func (s *Sensor) startInotify(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	s.dropped.Add(w.DropCount()) // include watch admission failures before Run.
+	w.onDrop = func() { s.dropped.Add(1) }
 	s.workers.Add(1)
 	go func() {
 		defer s.workers.Done()

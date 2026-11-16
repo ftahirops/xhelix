@@ -4,6 +4,7 @@ package fim
 
 import (
 	"context"
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,7 +14,30 @@ import (
 
 	baseline "github.com/xhelix/xhelix/pkg/fim"
 	"github.com/xhelix/xhelix/pkg/model"
+	"golang.org/x/sys/unix"
 )
+
+func TestInotifyLossAndKernelOverflowAreCounted(t *testing.T) {
+	var callbackDrops uint64
+	w := &inotifyWatcher{
+		out:           make(chan model.Event),
+		host:          "test",
+		watches:       map[int]string{1: t.TempDir()},
+		dirWatchedFor: map[string]map[string]bool{},
+		onDrop:        func() { callbackDrops++ },
+	}
+	w.handle(1, unix.IN_CREATE, "new-file") // full event channel
+	if w.DropCount() != 1 || callbackDrops != 1 {
+		t.Fatalf("channel loss not counted: drops=%d callback=%d", w.DropCount(), callbackDrops)
+	}
+	overflow := make([]byte, inotifyHeaderLen)
+	binary.NativeEndian.PutUint32(overflow[0:4], ^uint32(0))
+	binary.NativeEndian.PutUint32(overflow[4:8], unix.IN_Q_OVERFLOW)
+	w.decode(overflow)
+	if w.DropCount() != 2 || callbackDrops != 2 {
+		t.Fatalf("kernel queue overflow not counted: drops=%d callback=%d", w.DropCount(), callbackDrops)
+	}
+}
 
 func awaitFIM(t *testing.T, out <-chan model.Event, path, reason string) model.Event {
 	t.Helper()

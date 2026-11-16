@@ -35,6 +35,7 @@ type Sensor struct {
 	running  atomic.Bool
 	baseline *fim.Baseline
 	healthy  atomic.Bool
+	dropped  atomic.Uint64
 	reason   string
 
 	// inotifyArmed records how many paths the real-time watcher
@@ -188,8 +189,9 @@ func (s *Sensor) Health() sensors.Health {
 		r = fmt.Sprintf("%s; inotify=%d paths", r, s.inotifyArmed)
 	}
 	return sensors.Health{
-		Healthy: s.healthy.Load(),
-		Reason:  r,
+		Healthy:   s.healthy.Load(),
+		Reason:    r,
+		DropCount: s.dropped.Load(),
 	}
 }
 

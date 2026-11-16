@@ -28,6 +28,7 @@ type Sensor struct {
 	reason  string
 
 	lastFindings atomic.Uint64
+	dropped      atomic.Uint64
 }
 
 // NewSensor creates a procmem sensor.
@@ -77,8 +78,9 @@ func (s *Sensor) Health() sensors.Health {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return sensors.Health{
-		Healthy: s.healthy.Load(),
-		Reason:  fmt.Sprintf("%s; last_scan_findings=%d", s.reason, s.lastFindings.Load()),
+		Healthy:   s.healthy.Load(),
+		Reason:    fmt.Sprintf("%s; last_scan_findings=%d", s.reason, s.lastFindings.Load()),
+		DropCount: s.dropped.Load(),
 	}
 }
 
@@ -111,8 +113,7 @@ func (s *Sensor) runOne(ctx context.Context, out chan<- model.Event) {
 			return
 		case out <- ev:
 		default:
-			// Drop on full channel — losing one procmem finding
-			// is preferable to blocking the scanner.
+			s.dropped.Add(1)
 		}
 	}
 }

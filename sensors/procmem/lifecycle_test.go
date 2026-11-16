@@ -88,3 +88,22 @@ func TestConcurrentLifecycleAndHealth(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestDroppedFindingsAreVisibleInSensorHealth(t *testing.T) {
+	s := NewSensor("test", time.Hour, nil)
+	s.scanner = scanFunc(func() []pmem.Finding {
+		return []pmem.Finding{{Kind: "deleted_binary"}, {Kind: "thread_outside_module"}}
+	})
+	if err := s.Start(context.Background(), make(chan model.Event)); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if s.Health().DropCount == 2 {
+			_ = s.Stop(context.Background())
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("dropped findings not visible: %+v", s.Health())
+}

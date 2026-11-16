@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -43,6 +44,7 @@ func (w *inotifyWatcher) addOne(target string, dir bool) bool {
 	full := len(w.watches) >= maxFIMWatches
 	w.mu.Unlock()
 	if full {
+		w.noteDrop()
 		return false
 	}
 	m := inotifyMask
@@ -52,6 +54,7 @@ func (w *inotifyWatcher) addOne(target string, dir bool) bool {
 	wd, err := unix.InotifyAddWatch(w.fd, target, m)
 	if err != nil {
 		// Permission, ENOENT, ENOTDIR — softfail; periodic verifier covers it.
+		w.noteDrop()
 		return false
 	}
 	w.mu.Lock()
@@ -75,12 +78,16 @@ func (w *inotifyWatcher) armDirTree(root string) int {
 	n := 0
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || !d.IsDir() {
+			if err != nil {
+				w.noteDrop()
+			}
 			return nil
 		}
 		w.mu.Lock()
 		full := len(w.watches) >= maxFIMWatches
 		w.mu.Unlock()
 		if full {
+			w.noteDrop()
 			return filepath.SkipAll
 		}
 		if w.addOne(p, true) {
@@ -90,6 +97,15 @@ func (w *inotifyWatcher) armDirTree(root string) int {
 	})
 	return n
 }
+
+func (w *inotifyWatcher) noteDrop() {
+	w.dropped.Add(1)
+	if w.onDrop != nil {
+		w.onDrop()
+	}
+}
+
+func (w *inotifyWatcher) DropCount() uint64 { return w.dropped.Load() }
 
 // inotifyWatcher provides real-time file-change detection on top of
 // the periodic FIM baseline-hasher. Inotify gives us sub-second
@@ -111,10 +127,12 @@ func (w *inotifyWatcher) armDirTree(root string) int {
 //
 // Linux-only. Build-tagged to keep the dev-build green on macOS.
 type inotifyWatcher struct {
-	fd     int
-	out    chan<- model.Event
-	host   string
-	cancel context.CancelFunc
+	fd      int
+	out     chan<- model.Event
+	host    string
+	cancel  context.CancelFunc
+	dropped atomic.Uint64
+	onDrop  func()
 
 	mu      sync.Mutex
 	watches map[int]string // wd → path
@@ -161,6 +179,7 @@ func newInotify(patterns []string, out chan<- model.Event, host string) (*inotif
 		}
 		seen[target] = true
 		if len(w.watches) >= maxFIMWatches {
+			w.noteDrop()
 			return
 		}
 		m := mask
@@ -171,6 +190,7 @@ func newInotify(patterns []string, out chan<- model.Event, host string) (*inotif
 		if err != nil {
 			// Permission, ENOENT, ENOTDIR — softfail; the periodic
 			// verifier still covers this.
+			w.noteDrop()
 			return
 		}
 		w.mu.Lock()
@@ -271,7 +291,13 @@ func (w *inotifyWatcher) decode(buf []byte) {
 		nameStart := off + inotifyHeaderLen
 		nameEnd := nameStart + nameLen
 		if nameEnd > len(buf) {
+			w.noteDrop()
 			return
+		}
+		if mask&unix.IN_Q_OVERFLOW != 0 {
+			w.noteDrop()
+			off = nameEnd
+			continue
 		}
 		name := ""
 		if nameLen > 0 {
@@ -377,6 +403,7 @@ func (w *inotifyWatcher) handle(wd int, mask uint32, name string) {
 		// reader — losing one fim event is preferable to falling
 		// behind on the kernel queue (which would overflow into
 		// IN_Q_OVERFLOW and lose far more).
+		w.noteDrop()
 	}
 }
 
