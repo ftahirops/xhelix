@@ -1,17 +1,69 @@
 package identity
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/model"
 )
+
+func TestReadPAMRecordBoundsAndResynchronizes(t *testing.T) {
+	r := bufio.NewReaderSize(strings.NewReader(strings.Repeat("x", maxPAMRecordBytes+100)+"\n{\"type\":\"session\"}\n"), pamReaderBytes)
+	line, oversized, complete, err := readPAMRecord(r, maxPAMRecordBytes)
+	if err != nil || !oversized || !complete || line != nil {
+		t.Fatalf("oversized record result line=%q oversized=%v complete=%v err=%v", line, oversized, complete, err)
+	}
+	line, oversized, complete, err = readPAMRecord(r, maxPAMRecordBytes)
+	if err != nil || oversized || !complete || string(line) != "{\"type\":\"session\"}\n" {
+		t.Fatalf("following record line=%q oversized=%v complete=%v err=%v", line, oversized, complete, err)
+	}
+}
+
+func TestReadPAMRecordDiscardsPartialEOF(t *testing.T) {
+	r := bufio.NewReader(strings.NewReader(`{"type":"session"}`))
+	line, oversized, complete, err := readPAMRecord(r, maxPAMRecordBytes)
+	if !errors.Is(err, io.EOF) || oversized || complete || line != nil {
+		t.Fatalf("partial record result line=%q oversized=%v complete=%v err=%v", line, oversized, complete, err)
+	}
+}
+
+func TestPAMBridgeCapsIdleConnectionsAndReportsLoss(t *testing.T) {
+	b := NewPAMBridge(filepath.Join(t.TempDir(), "pam.sock"), "test")
+	if err := b.Start(context.Background(), make(chan model.Event)); err != nil {
+		t.Fatal(err)
+	}
+	clients := make([]net.Conn, 0, maxPAMConnections+1)
+	defer func() {
+		for _, c := range clients {
+			_ = c.Close()
+		}
+		_ = b.Stop(context.Background())
+	}()
+	for i := 0; i < maxPAMConnections+1; i++ {
+		c, err := net.Dial("unix", b.SocketPath)
+		if err != nil {
+			t.Fatalf("connect %d: %v", i, err)
+		}
+		clients = append(clients, c)
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if b.Health().DropCount > 0 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("connection limit did not report loss: %+v", b.Health())
+}
 
 func TestPAMBridgeJoinsIdleClientsAndRestarts(t *testing.T) {
 	b := NewPAMBridge(filepath.Join(t.TempDir(), "pam.sock"), "test")

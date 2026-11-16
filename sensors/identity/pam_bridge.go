@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/xhelix/xhelix/pkg/model"
 	"github.com/xhelix/xhelix/sensors"
@@ -23,10 +25,18 @@ type PAMBridge struct {
 	SocketPath string
 	Host       string
 
-	mu   sync.Mutex
-	out  chan<- model.Event
-	life lifecycle
+	mu      sync.Mutex
+	out     chan<- model.Event
+	life    lifecycle
+	dropped atomic.Uint64
 }
+
+const (
+	maxPAMConnections = 64
+	maxPAMRecordBytes = 4096
+	pamReaderBytes    = 1024
+	pamRecordTimeout  = 30 * time.Second
+)
 
 // NewPAMBridge constructs a bridge bound to socketPath.
 func NewPAMBridge(socketPath, host string) *PAMBridge {
@@ -82,7 +92,12 @@ func (b *PAMBridge) Stop(ctx context.Context) error {
 
 // Health implements sensors.Sensor.
 func (b *PAMBridge) Health() sensors.Health {
-	return sensors.Health{Healthy: b.life.running.Load()}
+	dropped := b.dropped.Load()
+	health := sensors.Health{Healthy: b.life.running.Load(), DropCount: dropped}
+	if dropped > 0 {
+		health.Reason = "PAM input exceeded connection or record limits"
+	}
+	return health
 }
 
 func (b *PAMBridge) accept(ctx context.Context, ln net.Listener) {
@@ -117,6 +132,12 @@ func (b *PAMBridge) accept(ctx context.Context, ln net.Listener) {
 			_ = c.Close()
 			return
 		}
+		if len(conns) >= maxPAMConnections {
+			mu.Unlock()
+			b.dropped.Add(1)
+			_ = c.Close()
+			continue
+		}
 		conns[c] = struct{}{}
 		readers.Add(1)
 		mu.Unlock()
@@ -130,15 +151,54 @@ func (b *PAMBridge) accept(ctx context.Context, ln net.Listener) {
 
 func (b *PAMBridge) handle(ctx context.Context, c net.Conn) {
 	defer c.Close()
-	r := bufio.NewReader(c)
+	r := bufio.NewReaderSize(c, pamReaderBytes)
 	for ctx.Err() == nil {
-		line, err := r.ReadBytes('\n')
-		if len(line) > 0 {
+		// Bound both idle peers and slow streams that never finish a record.
+		if err := c.SetReadDeadline(time.Now().Add(pamRecordTimeout)); err != nil {
+			b.dropped.Add(1)
+			return
+		}
+		line, oversized, complete, err := readPAMRecord(r, maxPAMRecordBytes)
+		if oversized {
+			b.dropped.Add(1)
+		}
+		if complete && !oversized {
 			b.deliver(ctx, line)
 		}
 		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() && ctx.Err() == nil {
+				b.dropped.Add(1)
+			}
 			return
 		}
+	}
+}
+
+// readPAMRecord retains at most maxBytes while draining an oversized record
+// through its delimiter. Partial records at EOF are discarded so truncated
+// JSON cannot be interpreted as a complete identity observation.
+func readPAMRecord(r *bufio.Reader, maxBytes int) (line []byte, oversized, complete bool, err error) {
+	if maxBytes <= 0 {
+		return nil, false, false, os.ErrInvalid
+	}
+	line = make([]byte, 0, min(maxBytes, r.Size()))
+	for {
+		part, readErr := r.ReadSlice('\n')
+		if !oversized {
+			if len(part) > maxBytes-len(line) {
+				oversized = true
+				line = nil
+			} else {
+				line = append(line, part...)
+			}
+		}
+		if readErr == bufio.ErrBufferFull {
+			continue
+		}
+		if readErr != nil {
+			return nil, oversized, false, readErr
+		}
+		return line, oversized, true, nil
 	}
 }
 
