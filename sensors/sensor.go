@@ -39,6 +39,11 @@ type Health struct {
 	KernelAttempts   uint64
 	DropKernel       uint64
 	KernelLossKnown  bool
+	// ProcessAncestryAvailable is true only when the kernel event ABI
+	// provides enough authenticated generation data to verify parent edges.
+	// False means callers must treat process-tree ancestry as incomplete.
+	ProcessAncestryAvailable bool
+	ProcessAncestryReason    string
 
 	// Drop breakdown by cause (eBPF sensor; other sensors leave these 0).
 	// DropCount remains the combined total for backward compatibility.

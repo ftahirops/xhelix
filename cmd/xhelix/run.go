@@ -539,7 +539,10 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	sinks := buildSinks(cfg.Alerts.Sinks, log)
 	// Always-on ring buffer for the TUI Alerts view. Independent of
 	// operator-configured sinks; holds last 1024 alerts in memory.
-	alertRing := alert.NewRingSink(1024)
+	alertRing, err := alert.NewRingSinkWithInventory(1024, foundation.EngineResources)
+	if err != nil {
+		return fmt.Errorf("alert ring inventory initialization: %w", err)
+	}
 	sinks = append(sinks, alertRing)
 	// Soak tracker — single instance shared between the bus sink
 	// (advances Track on every alert), the web UI, and the
@@ -556,7 +559,10 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	}
 	ss := newSoakSink(soak, soakPath)
 	sinks = append(sinks, ss)
-	bus := alert.NewBus(sinks, 4096, log)
+	bus, err := alert.NewBusWithInventory(sinks, 4096, log, foundation.EngineResources)
+	if err != nil {
+		return fmt.Errorf("alert bus inventory initialization: %w", err)
+	}
 	defer bus.Close()
 
 	background.Go("soak-flusher", func(ctx context.Context) { ss.runFlusher(ctx, time.Minute) })
@@ -1931,7 +1937,10 @@ func runDaemon(parent context.Context, cfgPath string) error {
 
 	// Alert dedupe + scoring — composes individual rule fires
 	// into clusters before promotion.
-	dedupe = alertdedupe.NewEngine()
+	dedupe, err = alertdedupe.NewEngineWithInventory(foundation.EngineResources)
+	if err != nil {
+		return fmt.Errorf("alert dedupe inventory initialization: %w", err)
+	}
 
 	// Live event hub — emit() and the dispatch loop publish here;
 	// stream.events subscribers receive their own bounded channel.

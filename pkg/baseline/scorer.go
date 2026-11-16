@@ -64,18 +64,20 @@ type Scorer struct {
 	capacityBlocked    bool
 	fleetRareBlocked   bool
 
-	mu               sync.RWMutex
-	baselines        map[string]*binaryBaseline
-	repeats          map[string]map[string]int      // binary → feature → consecutive seen
-	fleetRare        map[string]map[string]struct{} // binary → set of fleet-rare endpoints
-	fleetRareEntries int
-	stateEntries     int // features retained across all profiles
-	repeatEntries    int
-	capacityRevision uint64
-	inventory        *budget.Inventory
-	inventoryBytes   int64
-	inventoryEntries uint64
-	inventoryErr     error
+	mu                       sync.RWMutex
+	baselines                map[string]*binaryBaseline
+	repeats                  map[string]map[string]int      // binary → feature → consecutive seen
+	fleetRare                map[string]map[string]struct{} // binary → set of fleet-rare endpoints
+	fleetRareEntries         int
+	stateEntries             int // features retained across all profiles
+	repeatEntries            int
+	capacityRevision         uint64
+	inventory                *budget.Inventory
+	inventoryBytes           int64
+	inventoryEntries         uint64
+	inventoryErr             error
+	incidentInventoryBytes   int64
+	incidentInventoryEntries uint64
 }
 
 // ScorerConfig tunes the scorer.

@@ -149,6 +149,8 @@ func (b *linuxBackend) Health() sensors.Health {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	h := b.status
+	h.ProcessAncestryAvailable = false
+	h.ProcessAncestryReason = "eBPF event ABI lacks kernel PID-namespace and parent-generation fields; verified ancestry is omitted"
 	h.KernelLossKnown = b.readKernelCounters()
 	h.Healthy = b.healthy.Load()
 	h.DropRingbuf, h.DropConsumerFull, h.DropDecode = b.DropRingbuf(), b.DropConsumerFull(), b.DropDecode()

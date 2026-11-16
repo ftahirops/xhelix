@@ -197,6 +197,10 @@ func (s *Scorer) loadIncidentsLocked() error {
 			return s.incidentErr
 		}
 	}
+	if err := s.accountIncidentStateLocked(state); err != nil {
+		s.incidentErr = fmt.Errorf("incident restore exceeds shared inventory: %w", err)
+		return s.incidentErr
+	}
 	s.incidents, s.incidentsLoaded = state, true
 	return nil
 }
@@ -221,10 +225,34 @@ func (s *Scorer) saveIncidentsLocked(state IncidentState) error {
 	if err != nil || len(raw) > maxIncidentBytes {
 		return fmt.Errorf("incident store size limit")
 	}
+	nextBytes, nextEntries, err := incidentStateInventoryUsage(state)
+	if err != nil {
+		return err
+	}
+	oldBytes, oldEntries := s.incidentInventoryBytes, s.incidentInventoryEntries
+	reserveBytes, reserveEntries := oldBytes, oldEntries
+	if nextBytes > reserveBytes {
+		reserveBytes = nextBytes
+	}
+	if nextEntries > reserveEntries {
+		reserveEntries = nextEntries
+	}
+	if err := s.reserveIncidentInventoryLocked(reserveBytes, reserveEntries); err != nil {
+		return err
+	}
 	if err := s.replaceCheckpoint(s.incidentPath(), raw); err != nil {
+		// Keep the larger reservation after an ambiguous durable error. The
+		// caller latches incidentErr, so this conservative charge stays until
+		// startup validates which durable state actually survived.
 		return err
 	}
 	s.incidents = state
+	if err := s.reserveIncidentInventoryLocked(nextBytes, nextEntries); err != nil {
+		// Durable state advanced but shared accounting could not shrink/settle;
+		// retain fail-closed health and keep the prior conservative charge.
+		s.incidentErr = fmt.Errorf("incident post-write inventory reconciliation failed: %w", err)
+		return s.incidentErr
+	}
 	return nil
 }
 

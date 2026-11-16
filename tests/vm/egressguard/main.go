@@ -5,11 +5,13 @@
 package main
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"net"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -135,7 +137,97 @@ func expectAllowedUDP(network, host string, target uint16, receiver *net.UDPConn
 	}
 }
 
+func sendRawUDP4(port uint16) error {
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.IPPROTO_UDP)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	packet := make([]byte, 8+len("raw-v4"))
+	binary.BigEndian.PutUint16(packet[0:2], 40000)
+	binary.BigEndian.PutUint16(packet[2:4], port)
+	binary.BigEndian.PutUint16(packet[4:6], uint16(len(packet)))
+	copy(packet[8:], "raw-v4") // IPv4 permits a zero UDP checksum.
+	err = unix.Sendto(fd, packet, 0, &unix.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}})
+	return err
+}
+
+func sendRawUDP6(port uint16) error {
+	fd, err := unix.Socket(unix.AF_INET6, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.IPPROTO_UDP)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	packet := make([]byte, 8+len("raw-v6"))
+	binary.BigEndian.PutUint16(packet[0:2], 40001)
+	binary.BigEndian.PutUint16(packet[2:4], port)
+	binary.BigEndian.PutUint16(packet[4:6], uint16(len(packet)))
+	copy(packet[8:], "raw-v6")
+	// IPv6 UDP checksums are mandatory. Raw IPv6 sockets leave the IPv6 header
+	// to the kernel, but the UDP checksum covers the selected loopback address.
+	var pseudo [40]byte
+	loopback := netip.IPv6Loopback().As16()
+	copy(pseudo[0:16], loopback[:])
+	copy(pseudo[16:32], loopback[:])
+	binary.BigEndian.PutUint32(pseudo[32:36], uint32(len(packet)))
+	pseudo[39] = unix.IPPROTO_UDP
+	packet[6], packet[7] = checksum(append(pseudo[:], packet...))
+	err = unix.Sendto(fd, packet, 0, &unix.SockaddrInet6{Addr: loopback})
+	return err
+}
+
+func checksum(data []byte) (byte, byte) {
+	var sum uint32
+	for len(data) >= 2 {
+		sum += uint32(binary.BigEndian.Uint16(data[:2]))
+		data = data[2:]
+	}
+	if len(data) != 0 {
+		sum += uint32(data[0]) << 8
+	}
+	for sum>>16 != 0 {
+		sum = (sum & 0xffff) + (sum >> 16)
+	}
+	value := ^uint16(sum)
+	return byte(value >> 8), byte(value)
+}
+
+func assertNoUDP(receiver *net.UDPConn, label string) {
+	_ = receiver.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+	buf := make([]byte, 64)
+	if n, _, err := receiver.ReadFromUDP(buf); err == nil {
+		panic(fmt.Sprintf("%s packet reached UDP listener (%d bytes)", label, n))
+	} else if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		panic(fmt.Sprintf("%s receive failed unexpectedly: %v", label, err))
+	}
+}
+
+func assertUDPReceived(receiver *net.UDPConn, expected, label string) {
+	_ = receiver.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 64)
+	n, _, err := receiver.ReadFromUDP(buf)
+	must(err)
+	if string(buf[:n]) != expected {
+		panic(fmt.Sprintf("%s payload=%q, want %q", label, string(buf[:n]), expected))
+	}
+}
+
 func main() {
+	if fdText := os.Getenv("XHELIX_EGRESSGUARD_INHERITED_FD"); fdText != "" {
+		fd, err := strconv.Atoi(fdText)
+		must(err)
+		file := os.NewFile(uintptr(fd), "inherited-egress-socket")
+		if file == nil {
+			panic("inherited socket fd missing")
+		}
+		conn, err := net.FileConn(file)
+		must(err)
+		must(file.Close())
+		_, err = conn.Write([]byte("inherited-socket-packet"))
+		must(err)
+		must(conn.Close())
+		return
+	}
 	if os.Getppid() != 1 || os.Getenv("XHELIX_DISPOSABLE_EGRESSGUARD") != "1" {
 		fmt.Println("REFUSED: egressguard fixture requires disposable guest init parent")
 		os.Exit(125)
@@ -223,7 +315,13 @@ func main() {
 	if udp6Err == nil {
 		denies = append(denies, egressguard.Endpoint{IP: netip.IPv6Loopback(), Protocol: 17, Port: denyUDP6Port})
 	}
+	installed := make(map[egressguard.Endpoint]bool)
 	for i, endpoint := range denies {
+		// Keep TCP4 absent until after an established socket exists; its later
+		// payload must be caught by cgroup_skb rather than connect4.
+		if endpoint == denyTCP {
+			continue
+		}
 		mutation, err := guard.ApplyDenyEndpointWithReadback(uint64(i+1), uint64(st.Ino), endpoint, time.Minute)
 		must(err)
 		if !mutation.Submitted || !mutation.Readback.Verified() || mutation.Readback.Status != egressguard.ReadbackInstalled ||
@@ -232,8 +330,12 @@ func main() {
 		}
 		fmt.Printf("EGRESSGUARD_INSTALL_READBACK=PASS protocol=%d family=%d expiry_ns=%d hook_ids=%v\n",
 			endpoint.Protocol, endpoint.IP.BitLen(), mutation.Readback.ObservedExpiryNS, mutation.Readback.ObservedProgramIDs)
+		installed[endpoint] = true
 	}
 	for _, endpoint := range denies {
+		if !installed[endpoint] {
+			continue
+		}
 		negative, err := readbackBackend.VerifyRemoved(uint64(st.Ino), endpoint)
 		if err == nil || negative.Verified() || negative.Status == egressguard.ReadbackRemoved {
 			panic("negative-control removal readback accepted a still-installed deny")
@@ -241,7 +343,7 @@ func main() {
 	}
 
 	// The endpoint pushes force the production loader to load the packaged ELF and
-	// attach all four connect/sendmsg hooks before this process enters the cgroup.
+	// attach all five connect/sendmsg/packet hooks before this process enters the cgroup.
 	must(os.WriteFile(filepath.Join(child, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0200))
 	members, err := os.ReadFile(filepath.Join(child, "cgroup.procs"))
 	must(err)
@@ -251,6 +353,63 @@ func main() {
 	joinedCgroup, err := os.ReadFile("/proc/self/cgroup")
 	must(err)
 	fmt.Printf("EGRESSGUARD_JOINED_CGROUP=%s\n", strings.TrimSpace(string(joinedCgroup)))
+	// Establish TCP before its exact deny exists, then pass the live socket to an
+	// exec'd child after installing the deny. Only the packet hook can stop data.
+	preconnected, err := net.DialTimeout("tcp4", net.JoinHostPort("127.0.0.1", fmt.Sprint(denyTCPPort)), time.Second)
+	must(err)
+	tcpDenyIndex := 0
+	for i, endpoint := range denies {
+		if endpoint == denyTCP {
+			tcpDenyIndex = i
+			break
+		}
+	}
+	tcpMutation, err := guard.ApplyDenyEndpointWithReadback(uint64(tcpDenyIndex+1), uint64(st.Ino), denyTCP, time.Minute)
+	must(err)
+	if !tcpMutation.Submitted || !tcpMutation.Readback.Verified() || !tcpMutation.Readback.HookOwnershipMatches {
+		panic(fmt.Sprintf("established TCP deny readback failed: %+v", tcpMutation))
+	}
+	tcpFile, err := preconnected.(*net.TCPConn).File()
+	must(err)
+	childCmd := exec.Command(os.Args[0])
+	childCmd.Env = append(os.Environ(), "XHELIX_EGRESSGUARD_INHERITED_FD=3")
+	childCmd.ExtraFiles = []*os.File{tcpFile}
+	must(childCmd.Start())
+	must(tcpFile.Close())
+	must(childCmd.Wait())
+	accepted, err := deniedTCP.Accept()
+	must(err)
+	_ = accepted.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+	buf := make([]byte, 64)
+	establishedTCPBlocked := true
+	if n, readErr := accepted.Read(buf); readErr == nil && n > 0 {
+		establishedTCPBlocked = false
+	}
+	_ = accepted.Close()
+	_ = preconnected.Close()
+	if establishedTCPBlocked {
+		fmt.Println("EGRESSGUARD_ESTABLISHED_INHERITED_TCP=PASS")
+	} else {
+		panic("already-connected inherited TCP socket bypassed cgroup_skb deny")
+	}
+
+	// Raw sockets bypass connect/sendmsg address hooks. These crafted UDP
+	// packets must still match the same IP/protocol/port deny at packet egress.
+	if err := sendRawUDP4(denyUDPPort); err != nil && !isPolicyDeny(err) {
+		panic(fmt.Sprintf("raw IPv4 send failed outside policy: %v", err))
+	}
+	assertNoUDP(deniedUDP, "raw IPv4")
+	must(sendRawUDP4(allowUDPPort))
+	assertUDPReceived(allowedUDP, "raw-v4", "raw IPv4 allowed control")
+	if udp6Err == nil {
+		if err := sendRawUDP6(denyUDP6Port); err != nil && !isPolicyDeny(err) {
+			panic(fmt.Sprintf("raw IPv6 send failed outside policy: %v", err))
+		}
+		assertNoUDP(deniedUDP6, "raw IPv6")
+		must(sendRawUDP6(allowUDP6Port))
+		assertUDPReceived(allowedUDP6, "raw-v6", "raw IPv6 allowed control")
+	}
+	fmt.Println("EGRESSGUARD_RAW_UDP4_IPV6=PASS")
 	expectDenied("tcp4", "127.0.0.1", denyTCPPort)
 	expectDenied("udp4", "127.0.0.1", denyUDPPort)
 	expectAllowedTCP("tcp4", "127.0.0.1", allowTCPPort)
@@ -290,7 +449,7 @@ func main() {
 	fmt.Println("EGRESSGUARD_DESCENDANT_SCOPE=PASS")
 
 	// Remove each live deny and verify exact key absence. Effective hook IDs must
-	// remain ours until the final key, then all four hooks must be detached.
+	// remain ours until the final key, then all five hooks must be detached.
 	for i, endpoint := range denies {
 		mutation, err := guard.RemoveDenyEndpointWithReadback(uint64(st.Ino), endpoint)
 		must(err)
@@ -308,6 +467,6 @@ func main() {
 
 	// Explicitly release collection resources before reporting success.
 	must(closer.Close())
-	fmt.Println("EGRESSGUARD_ASSERTIONS=TCP4_DENIED,UDP4_SENDMSG_DENIED,TCP4_NONMATCH_ALLOWED,UDP4_NONMATCH_ALLOWED,TCP6_DENIED,UDP6_SENDMSG_DENIED,TCP6_NONMATCH_ALLOWED,UDP6_NONMATCH_ALLOWED,FOUR_HOOKS_ATTACHED_AND_CLOSED")
+	fmt.Println("EGRESSGUARD_ASSERTIONS=TCP4_DENIED,UDP4_SENDMSG_DENIED,TCP4_NONMATCH_ALLOWED,UDP4_NONMATCH_ALLOWED,TCP6_DENIED,UDP6_SENDMSG_DENIED,TCP6_NONMATCH_ALLOWED,UDP6_NONMATCH_ALLOWED,RAW_IPV4_UDP_DENIED,RAW_IPV6_UDP_DENIED,ESTABLISHED_INHERITED_TCP_DENIED,FIVE_HOOKS_ATTACHED_AND_CLOSED")
 	fmt.Println("XHELIX_VM_EGRESSGUARD_RESULT=PASS")
 }

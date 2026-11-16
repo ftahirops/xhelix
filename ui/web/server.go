@@ -348,21 +348,23 @@ func (s *Server) handleSensors(w http.ResponseWriter, r *http.Request) {
 	for _, sn := range s.Sensors {
 		h := sn.Health()
 		out = append(out, map[string]interface{}{
-			"name":               sn.Name(),
-			"healthy":            h.Healthy,
-			"reason":             h.Reason,
-			"drop_count":         h.DropCount,
-			"drop_ringbuf":       h.DropRingbuf,
-			"drop_consumer_full": h.DropConsumerFull,
-			"drop_decode":        h.DropDecode,
-			"last_event":         h.LastEvent,
-			"object_path":        h.ObjectPath,
-			"attached_programs":  h.AttachedPrograms,
-			"skipped_programs":   h.SkippedPrograms,
-			"events_received":    h.EventsReceived,
-			"kernel_attempts":    h.KernelAttempts,
-			"drop_kernel":        h.DropKernel,
-			"kernel_loss_known":  h.KernelLossKnown,
+			"name":                       sn.Name(),
+			"healthy":                    h.Healthy,
+			"reason":                     h.Reason,
+			"drop_count":                 h.DropCount,
+			"drop_ringbuf":               h.DropRingbuf,
+			"drop_consumer_full":         h.DropConsumerFull,
+			"drop_decode":                h.DropDecode,
+			"last_event":                 h.LastEvent,
+			"object_path":                h.ObjectPath,
+			"attached_programs":          h.AttachedPrograms,
+			"skipped_programs":           h.SkippedPrograms,
+			"events_received":            h.EventsReceived,
+			"kernel_attempts":            h.KernelAttempts,
+			"drop_kernel":                h.DropKernel,
+			"kernel_loss_known":          h.KernelLossKnown,
+			"process_ancestry_available": h.ProcessAncestryAvailable,
+			"process_ancestry_reason":    h.ProcessAncestryReason,
 		})
 	}
 	writeJSON(w, out)

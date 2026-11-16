@@ -21,7 +21,8 @@
 //
 // Backend selection (locked in build spec §0 + C.1 spec):
 //
-//  1. eBPF cgroup/connect-family — primary, when kernel ≥ 5.15 + CAP_BPF
+//  1. eBPF cgroup connect/sendmsg plus cgroup_skb/egress — scoped endpoint
+//     enforcement for TCP/UDP IP/protocol/port tuples, when supported
 //  2. nftables host-wide set — observe/shadow only (not scope-safe)
 //  3. Observe-only — explicit degradation when scoped enforcement is absent
 package egressguard
@@ -33,9 +34,10 @@ import (
 	"time"
 )
 
-// Endpoint is an exact L4 destination suitable for scoped kernel enforcement.
-// Protocol is the IP protocol number (TCP=6, UDP=17); names and hostnames are
-// intentionally excluded because cgroup/connect hooks see only socket tuples.
+// Endpoint is an exact visible TCP/UDP destination suitable for scoped kernel
+// enforcement. Protocol is the IP protocol number (TCP=6, UDP=17); names and
+// hostnames are intentionally excluded. Packet enforcement matches the visible
+// IP/protocol/port tuple and does not inspect QUIC semantics or other payloads.
 type Endpoint struct {
 	IP       netip.Addr
 	Protocol uint8

@@ -25,6 +25,7 @@ const (
 	egressProg6Name  = "xh_egress_connect6"
 	egressSend4Name  = "xh_egress_sendmsg4"
 	egressSend6Name  = "xh_egress_sendmsg6"
+	egressSKBName    = "xh_egress_skb"
 	egressMapLimit   = 32768
 	cgroup2Magic     = 0x63677270
 )
@@ -45,11 +46,12 @@ type egressHookSpec struct {
 	attach ebpf.AttachType
 }
 
-var egressHooks = [4]egressHookSpec{
+var egressHooks = [5]egressHookSpec{
 	{name: egressProg4Name, attach: ebpf.AttachCGroupInet4Connect},
 	{name: egressProg6Name, attach: ebpf.AttachCGroupInet6Connect},
 	{name: egressSend4Name, attach: ebpf.AttachCGroupUDP4Sendmsg},
 	{name: egressSend6Name, attach: ebpf.AttachCGroupUDP6Sendmsg},
+	{name: egressSKBName, attach: ebpf.AttachCGroupInetEgress},
 }
 
 func newEBPFBackend(mode Mode) *ebpfBackend { return newEBPFBackendForRoot(mode, "") }
@@ -289,7 +291,7 @@ func (e *ebpfBackend) VerifyRemoved(cgroupID uint64, endpoint Endpoint) (KernelR
 			break
 		}
 	}
-	var expected [4]uint32
+	var expected [5]uint32
 	if expectAttached {
 		expected, err = e.expectedProgramIDsLocked()
 		if err != nil {
@@ -318,8 +320,8 @@ func (e *ebpfBackend) observeMapEntryLocked(key [48]byte) (mapEntryObservation, 
 	return mapEntryObservation{present: true, key: key, expires: value}, nil
 }
 
-func (e *ebpfBackend) expectedProgramIDsLocked() ([4]uint32, error) {
-	var ids [4]uint32
+func (e *ebpfBackend) expectedProgramIDsLocked() ([5]uint32, error) {
+	var ids [5]uint32
 	for i, hook := range egressHooks {
 		prog := e.collection.Programs[hook.name]
 		if prog == nil {
@@ -338,8 +340,8 @@ func (e *ebpfBackend) expectedProgramIDsLocked() ([4]uint32, error) {
 	return ids, nil
 }
 
-func (e *ebpfBackend) observeHookProgramIDsLocked(cgroupID uint64) ([4]uint32, error) {
-	var ids [4]uint32
+func (e *ebpfBackend) observeHookProgramIDsLocked(cgroupID uint64) ([5]uint32, error) {
+	var ids [5]uint32
 	root, err := cleanDedicatedRoot(e.root)
 	if err != nil {
 		return ids, err
@@ -379,8 +381,8 @@ func (e *ebpfBackend) ensureLoadedLocked() error {
 	if ms == nil || ms.MaxEntries != egressMapLimit || ms.KeySize != 48 || ms.ValueSize != 8 {
 		return errors.New("egressguard: BPF object has unexpected bounded map layout")
 	}
-	if spec.Programs[egressProg4Name] == nil || spec.Programs[egressProg6Name] == nil || spec.Programs[egressSend4Name] == nil || spec.Programs[egressSend6Name] == nil {
-		return errors.New("egressguard: BPF object lacks connect4/connect6/sendmsg4/sendmsg6 programs")
+	if spec.Programs[egressProg4Name] == nil || spec.Programs[egressProg6Name] == nil || spec.Programs[egressSend4Name] == nil || spec.Programs[egressSend6Name] == nil || spec.Programs[egressSKBName] == nil {
+		return errors.New("egressguard: BPF object lacks connect/sendmsg and cgroup_skb egress programs")
 	}
 	coll, err := ebpf.NewCollection(spec)
 	if err != nil {
@@ -396,7 +398,7 @@ func (e *ebpfBackend) ensureLoadedLocked() error {
 }
 
 func (e *ebpfBackend) ensureAttachedLocked(cgroupID uint64) error {
-	if len(e.links[cgroupID]) == 4 {
+	if len(e.links[cgroupID]) == 5 {
 		return nil
 	}
 	root, err := cleanDedicatedRoot(e.root)

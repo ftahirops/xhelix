@@ -21,7 +21,10 @@ func (s *Scorer) initScorerInventory() error {
 	if err := ensureScorerInventoryCeiling(s.inventory, budget.EngineEstimatedBytesResource, "bytes", budget.DefaultEngineEstimatedBytes); err != nil {
 		return err
 	}
-	return ensureScorerInventoryCeiling(s.inventory, scorerEntriesResource, "entries", scorerEntriesLimit)
+	if err := ensureScorerInventoryCeiling(s.inventory, scorerEntriesResource, "entries", scorerEntriesLimit); err != nil {
+		return err
+	}
+	return ensureScorerInventoryCeiling(s.inventory, incidentEntriesResource, "entries", incidentEntriesLimit)
 }
 
 func ensureScorerInventoryCeiling(i *budget.Inventory, name, unit string, limit uint64) error {
@@ -124,6 +127,7 @@ func (s *Scorer) replaceScorerInventoryLocked(baselines map[string]*binaryBaseli
 	if s.inventory == nil {
 		return nil
 	}
-	bytes, entries := scorerStateUsage(baselines, repeats, fleet)
-	return s.adjustScorerInventoryLocked(bytes-s.inventoryBytes, int64(entries)-int64(s.inventoryEntries))
+	bytes, entries := scorerStateUsage(s.baselines, s.repeats, s.fleetRare)
+	nextBytes, nextEntries := scorerStateUsage(baselines, repeats, fleet)
+	return s.adjustScorerInventoryLocked(nextBytes-bytes, int64(nextEntries)-int64(entries))
 }

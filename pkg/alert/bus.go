@@ -9,8 +9,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/budget"
 	"github.com/xhelix/xhelix/pkg/model"
 )
+
+type queuedAlert struct {
+	alert model.Alert
+	bytes int64
+}
 
 // Bus is a bounded fan-out channel into one or more sinks.
 //
@@ -18,30 +24,36 @@ import (
 // and the drop counter is incremented. Sensors must never block on
 // alert delivery.
 type Bus struct {
-	sinks          []model.Sink
-	queue          chan model.Alert
-	dropped        atomic.Uint64
-	submitted      atomic.Uint64
-	accepted       atomic.Uint64
-	sinkAttempts   atomic.Uint64
-	sinkSucceeded  atomic.Uint64
-	suppressed     atomic.Uint64
-	sinkDropped    atomic.Uint64
-	sinkFailed     atomic.Uint64
-	gate           func(model.Alert) bool
-	router         func(model.Alert) (emit bool, synth *model.Alert)
-	routingMu      sync.RWMutex
-	acceptMu       sync.RWMutex
-	senders        sync.WaitGroup
-	sealed         bool
-	stopping       atomic.Bool
-	runOnce        sync.Once
-	done           chan struct{}
-	deliveryCtx    context.Context
-	cancelDelivery context.CancelFunc
-	closeMu        sync.Mutex
-	closeErr       error
-	log            *slog.Logger
+	sinks             []model.Sink
+	queue             chan queuedAlert
+	dropped           atomic.Uint64
+	submitted         atomic.Uint64
+	accepted          atomic.Uint64
+	sinkAttempts      atomic.Uint64
+	sinkSucceeded     atomic.Uint64
+	suppressed        atomic.Uint64
+	sinkDropped       atomic.Uint64
+	sinkFailed        atomic.Uint64
+	gate              func(model.Alert) bool
+	router            func(model.Alert) (emit bool, synth *model.Alert)
+	routingMu         sync.RWMutex
+	acceptMu          sync.RWMutex
+	senders           sync.WaitGroup
+	sealed            bool
+	stopping          atomic.Bool
+	runOnce           sync.Once
+	done              chan struct{}
+	deliveryCtx       context.Context
+	cancelDelivery    context.CancelFunc
+	closeMu           sync.Mutex
+	closeErr          error
+	log               *slog.Logger
+	inventory         *budget.Inventory
+	inventoryMu       sync.Mutex
+	inventoryBytes    int64
+	inventoryItems    uint64
+	inventoryErr      error
+	inventoryRejected uint64
 }
 
 // NewBus creates a bus with the given sinks and a queue capacity.
@@ -57,12 +69,37 @@ func NewBus(sinks []model.Sink, capacity int, log *slog.Logger) *Bus {
 	deliveryCtx, cancelDelivery := context.WithCancel(context.Background())
 	return &Bus{
 		sinks:          sinks,
-		queue:          make(chan model.Alert, capacity),
+		queue:          make(chan queuedAlert, capacity),
 		log:            log,
 		done:           make(chan struct{}),
 		deliveryCtx:    deliveryCtx,
 		cancelDelivery: cancelDelivery,
 	}
+}
+
+// NewBusWithInventory creates a bus that reserves alert payload bytes for the
+// main and per-sink queues. Budget pressure is reported as explicit alert
+// loss; it never blocks the sensor's Send path.
+func NewBusWithInventory(sinks []model.Sink, capacity int, log *slog.Logger, inventory *budget.Inventory) (*Bus, error) {
+	if inventory == nil {
+		return nil, errors.New("alert bus inventory unavailable")
+	}
+	if capacity <= 0 {
+		capacity = 4096
+	}
+	if capacity > maxInventoryQueueCap || len(sinks) > maxInventorySinks {
+		return nil, errors.New("alert bus inventory queue bounds exceeded")
+	}
+	if err := registerAlertInventoryCeiling(inventory, budget.EngineEstimatedBytesResource, "bytes", budget.DefaultEngineEstimatedBytes); err != nil {
+		return nil, err
+	}
+	itemsLimit := uint64(capacity)*(uint64(len(sinks))+1) + uint64(len(sinks))
+	if err := registerAlertInventoryCeiling(inventory, busQueueItemsResource, "alerts", itemsLimit); err != nil {
+		return nil, err
+	}
+	b := NewBus(sinks, capacity, log)
+	b.inventory = inventory
+	return b, nil
 }
 
 // SetGate installs an emission predicate. When set, Send drops any
@@ -138,18 +175,31 @@ func (b *Bus) enqueue(a model.Alert) bool {
 		b.dropped.Add(1)
 		return false
 	}
-	if a.Event.Tags != nil {
-		snap := make(map[string]string, len(a.Event.Tags))
-		for k, v := range a.Event.Tags {
-			snap[k] = v
+	var payloadBytes int64
+	if b.inventory != nil {
+		var err error
+		payloadBytes, err = estimateAlertPayloadBytes(a)
+		if err != nil {
+			b.inventoryMu.Lock()
+			b.inventoryRejected++
+			b.inventoryMu.Unlock()
+			b.dropped.Add(1)
+			return false
 		}
-		a.Event.Tags = snap
+		if !b.adjustQueuedInventory(payloadBytes, 1) {
+			b.dropped.Add(1)
+			return false
+		}
 	}
+	a = snapshotAlertTags(a)
 	select {
-	case b.queue <- a:
+	case b.queue <- queuedAlert{alert: a, bytes: payloadBytes}:
 		b.accepted.Add(1)
 		return true
 	default:
+		if b.inventory != nil {
+			b.adjustQueuedInventory(-payloadBytes, -1)
+		}
 		b.dropped.Add(1)
 		return false
 	}
@@ -208,13 +258,13 @@ func (b *Bus) run(ctx context.Context) {
 
 	// Per-sink buffered queue + worker. Buffer matches the main queue so a
 	// transient sink stall is absorbed rather than immediately lossy.
-	sinkChans := make([]chan model.Alert, len(b.sinks))
+	sinkChans := make([]chan queuedAlert, len(b.sinks))
 	var workers sync.WaitGroup
 	for i, s := range b.sinks {
-		ch := make(chan model.Alert, cap(b.queue))
+		ch := make(chan queuedAlert, cap(b.queue))
 		sinkChans[i] = ch
 		workers.Add(1)
-		go func(s model.Sink, ch chan model.Alert) {
+		go func(s model.Sink, ch chan queuedAlert) {
 			defer workers.Done()
 			defer func() {
 				if err := s.Close(); err != nil {
@@ -223,39 +273,59 @@ func (b *Bus) run(ctx context.Context) {
 					b.closeMu.Unlock()
 				}
 			}()
-			for a := range ch {
+			for queued := range ch {
 				if b.deliveryCtx.Err() != nil {
 					b.sinkDropped.Add(1)
+					if b.inventory != nil {
+						b.adjustQueuedInventory(-queued.bytes, -1)
+					}
 					continue
 				}
-				if err := s.Send(b.deliveryCtx, a); err != nil {
+				if err := s.Send(b.deliveryCtx, queued.alert); err != nil {
 					b.sinkFailed.Add(1)
 					b.log.Warn("sink send failed", "sink", s.Name(), "err", err)
 				} else {
 					b.sinkSucceeded.Add(1)
 				}
+				if b.inventory != nil {
+					b.adjustQueuedInventory(-queued.bytes, -1)
+				}
 			}
 		}(s, ch)
 	}
 
-	for a := range b.queue {
+	for queued := range b.queue {
 		for _, ch := range sinkChans {
 			b.sinkAttempts.Add(1)
+			if b.inventory != nil && !b.adjustQueuedInventory(queued.bytes, 1) {
+				b.sinkDropped.Add(1)
+				continue
+			}
+			delivered := false
+			item := queued
 			if b.stopping.Load() {
 				// On shutdown allow queued deliveries to finish without
 				// overflowing each sink's bounded queue.
 				select {
-				case ch <- a:
+				case ch <- item:
+					delivered = true
 				case <-b.deliveryCtx.Done():
 					b.sinkDropped.Add(1)
 				}
 			} else {
 				select {
-				case ch <- a:
+				case ch <- item:
+					delivered = true
 				default:
 					b.sinkDropped.Add(1)
 				}
 			}
+			if b.inventory != nil && !delivered {
+				b.adjustQueuedInventory(-queued.bytes, -1)
+			}
+		}
+		if b.inventory != nil {
+			b.adjustQueuedInventory(-queued.bytes, -1)
 		}
 	}
 	b.senders.Wait()
@@ -276,25 +346,58 @@ func (b *Bus) SinkFailed() uint64 { return b.sinkFailed.Load() }
 
 // Stats exposes queue pressure and distinct loss causes without scanning logs.
 type Stats struct {
-	Submitted     uint64 `json:"submitted"`
-	Accepted      uint64 `json:"accepted"`
-	Dropped       uint64 `json:"dropped"`
-	Suppressed    uint64 `json:"suppressed"`
-	SinkAttempts  uint64 `json:"sink_attempts"`
-	SinkSucceeded uint64 `json:"sink_succeeded"`
-	SinkDropped   uint64 `json:"sink_dropped"`
-	SinkFailed    uint64 `json:"sink_failed"`
-	QueueDepth    int    `json:"queue_depth"`
-	QueueCapacity int    `json:"queue_capacity"`
+	Submitted         uint64 `json:"submitted"`
+	Accepted          uint64 `json:"accepted"`
+	Dropped           uint64 `json:"dropped"`
+	Suppressed        uint64 `json:"suppressed"`
+	SinkAttempts      uint64 `json:"sink_attempts"`
+	SinkSucceeded     uint64 `json:"sink_succeeded"`
+	SinkDropped       uint64 `json:"sink_dropped"`
+	SinkFailed        uint64 `json:"sink_failed"`
+	QueueDepth        int    `json:"queue_depth"`
+	QueueCapacity     int    `json:"queue_capacity"`
+	InventoryBlocked  bool   `json:"inventory_blocked"`
+	InventoryRejected uint64 `json:"inventory_rejected"`
+	InventoryDegraded bool   `json:"inventory_degraded"`
 }
 
 func (b *Bus) Stats() Stats {
+	b.inventoryMu.Lock()
+	blocked, rejected := b.inventoryErr != nil, b.inventoryRejected
+	b.inventoryMu.Unlock()
 	return Stats{
 		Submitted: b.submitted.Load(), Accepted: b.accepted.Load(),
 		Dropped: b.Dropped(), Suppressed: b.Suppressed(),
 		SinkAttempts: b.sinkAttempts.Load(), SinkSucceeded: b.sinkSucceeded.Load(), SinkDropped: b.SinkDropped(),
-		SinkFailed: b.SinkFailed(), QueueDepth: len(b.queue), QueueCapacity: cap(b.queue),
+		SinkFailed: b.SinkFailed(), QueueDepth: len(b.queue), QueueCapacity: cap(b.queue), InventoryBlocked: blocked, InventoryRejected: rejected, InventoryDegraded: blocked || rejected > 0,
 	}
+}
+
+func (b *Bus) adjustQueuedInventory(byteDelta int64, itemDelta int64) bool {
+	if b.inventory == nil {
+		return true
+	}
+	b.inventoryMu.Lock()
+	defer b.inventoryMu.Unlock()
+	if b.inventoryErr != nil {
+		return false
+	}
+	nextBytes := b.inventoryBytes + byteDelta
+	nextItems := int64(b.inventoryItems) + itemDelta
+	if nextBytes < 0 || nextItems < 0 {
+		b.inventoryErr = errors.New("alert bus inventory accounting underflow")
+		return false
+	}
+	if err := adjustAlertInventory(b.inventory, b.inventoryBytes, b.inventoryItems, nextBytes, uint64(nextItems), busQueueItemsResource); err != nil {
+		if errors.Is(err, budget.ErrCapacityExceeded) {
+			b.inventoryRejected++
+			return false
+		}
+		b.inventoryErr = fmt.Errorf("alert bus inventory accounting failed: %w", err)
+		return false
+	}
+	b.inventoryBytes, b.inventoryItems = nextBytes, uint64(nextItems)
+	return true
 }
 
 // Wait blocks until Run returns. Useful in tests.

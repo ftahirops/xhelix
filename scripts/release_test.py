@@ -107,15 +107,18 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn('sensors/ebpf/progs/egressguard.bpf.c', compile_calls[-1])
         self.assertEqual(compile_calls[-1][-1], self.root / 'xhelix-egressguard.o')
 
-    def test_egressguard_has_connect_and_udp_sendmsg_hooks(self):
+    def test_egressguard_has_connect_sendmsg_and_packet_egress_hooks(self):
         source = (release.ROOT / 'sensors/ebpf/progs/egressguard.bpf.c').read_text()
         for section, symbol in (('cgroup/connect4', 'xh_egress_connect4'),
                                 ('cgroup/connect6', 'xh_egress_connect6'),
                                 ('cgroup/sendmsg4', 'xh_egress_sendmsg4'),
-                                ('cgroup/sendmsg6', 'xh_egress_sendmsg6')):
+                                ('cgroup/sendmsg6', 'xh_egress_sendmsg6'),
+                                ('cgroup_skb/egress', 'xh_egress_skb')):
             with self.subTest(section=section):
                 self.assertIn(f'SEC("{section}")', source)
                 self.assertIn(f'int {symbol}(', source)
+        self.assertIn('ihl + 2, &key->user_port', source)
+        self.assertIn('offset + 2, &key->user_port', source)
 
     def test_cannot_hide_missing_binary_by_rehashing(self):
         (self.root / 'usr/local/bin/xhub').unlink()

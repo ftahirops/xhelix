@@ -5,7 +5,9 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net"
@@ -140,6 +142,110 @@ func TestXGenStackIncidentBridgeAcceptsOnlyBoundedEmptyObjectRequests(t *testing
 	}
 	if err := client.Call(xgenStackIncidentMethod, map[string]any{}, &response); err != nil {
 		t.Fatalf("empty object request rejected: %v", err)
+	}
+	if err := client.Call(xgenStackIncidentMethodV2, map[string]any{"actor": "caller"}, &response); err == nil {
+		t.Fatal("v2 bridge accepted caller-controlled fields")
+	}
+}
+
+func TestXGenStackIncidentBridgeV2BindsFreshnessWithoutChangingV1(t *testing.T) {
+	scorer := baseline.NewScorer(baseline.ScorerConfig{BaselineDir: t.TempDir(), ApprovalTarget: "machine:test"})
+	client, stop := startIncidentBridgeTestServer(t, scorer, "machine:test", uint32(os.Geteuid()))
+	defer stop()
+	var v1, v2 xgenStackIncidentSnapshot
+	if err := client.Call(xgenStackIncidentMethod, map[string]any{}, &v1); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Call(xgenStackIncidentMethodV2, map[string]any{}, &v2); err != nil {
+		t.Fatal(err)
+	}
+	if v1.Schema != xgenStackIncidentSchema || v1.ValidUntil != nil {
+		t.Fatalf("v1 response contract changed: %+v", v1)
+	}
+	legacyCanonical, err := json.Marshal(struct {
+		Domain       string                         `json:"domain"`
+		Schema       string                         `json:"schema"`
+		Target       string                         `json:"target"`
+		Revision     uint64                         `json:"revision"`
+		StateHash    string                         `json:"state_hash"`
+		ObservedAt   time.Time                      `json:"observed_at"`
+		Restrictions []xgenStackIncidentRestriction `json:"restrictions"`
+	}{"xhelix.xgenstack.incident-snapshot.v1", v1.Schema, v1.Target, v1.Revision, v1.StateHash, v1.ObservedAt, append([]xgenStackIncidentRestriction(nil), v1.Restrictions...)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyDigest := sha256.Sum256(legacyCanonical)
+	if v1.SnapshotHash != hex.EncodeToString(legacyDigest[:]) {
+		t.Fatalf("v1 hash changed from its pre-v2 contract: got=%s legacy=%s canonical=%s", v1.SnapshotHash, hex.EncodeToString(legacyDigest[:]), legacyCanonical)
+	}
+	if v2.Schema != xgenStackIncidentSchemaV2 || v2.ValidUntil == nil || v2.ValidUntil.Sub(v2.ObservedAt) != xgenStackIncidentFreshness {
+		t.Fatalf("v2 freshness contract invalid: %+v", v2)
+	}
+	computed, err := xgenStackIncidentSnapshotHash(v2)
+	if err != nil || computed != v2.SnapshotHash {
+		t.Fatalf("v2 hash did not bind freshness: computed=%s snapshot=%s err=%v", computed, v2.SnapshotHash, err)
+	}
+	changed := *v2.ValidUntil
+	changed = changed.Add(time.Second)
+	v2.ValidUntil = &changed
+	if _, err := xgenStackIncidentSnapshotHash(v2); err == nil {
+		t.Fatal("v2 hash accepted a deadline that violates its freshness contract")
+	}
+	v2.ValidUntil = nil
+	if _, err := xgenStackIncidentSnapshotHash(v2); err == nil {
+		t.Fatal("v2 hash accepted a missing freshness deadline")
+	}
+	v2.Schema = "xhelix.behavior.incidents.v3"
+	if _, err := xgenStackIncidentSnapshotHash(v2); err == nil {
+		t.Fatal("snapshot hash silently accepted an unsupported schema")
+	}
+}
+
+func TestXGenStackIncidentBridgeV2ConcurrentSocketReadsRemainBoundedAndConsistent(t *testing.T) {
+	baselineDir := t.TempDir()
+	scorer := baseline.NewScorer(baseline.ScorerConfig{BaselineDir: baselineDir, ApprovalTarget: "machine:test"})
+	path := filepath.Join(t.TempDir(), "bridge.sock")
+	server := localapi.NewServer(path,
+		localapi.OptionAllowUIDs(uint32(os.Geteuid())),
+		localapi.OptionMaxConnections(8),
+		localapi.OptionIOTimeout(2*time.Second),
+		localapi.OptionMaxFrameSize(maxXGenStackIncidentFrame),
+	)
+	registerXGenStackIncidentBridge(server, scorer, "machine:test")
+	if err := server.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer server.Stop()
+	type result struct {
+		snapshot xgenStackIncidentSnapshot
+		err      error
+	}
+	results := make(chan result, 4)
+	for i := 0; i < cap(results); i++ {
+		go func() {
+			client, err := localapi.Dial(path)
+			if err != nil {
+				results <- result{err: err}
+				return
+			}
+			defer client.Close()
+			var snapshot xgenStackIncidentSnapshot
+			err = client.Call(xgenStackIncidentMethodV2, map[string]any{}, &snapshot)
+			results <- result{snapshot: snapshot, err: err}
+		}()
+	}
+	for i := 0; i < cap(results); i++ {
+		got := <-results
+		if got.err != nil {
+			t.Fatal(got.err)
+		}
+		if got.snapshot.Target != "machine:test" || got.snapshot.Revision != 0 || got.snapshot.ValidUntil == nil {
+			t.Fatalf("concurrent response lost target/revision/freshness: %+v", got.snapshot)
+		}
+		hash, err := xgenStackIncidentSnapshotHash(got.snapshot)
+		if err != nil || hash != got.snapshot.SnapshotHash {
+			t.Fatalf("concurrent response hash mismatch: %v", err)
+		}
 	}
 }
 

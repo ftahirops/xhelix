@@ -1,8 +1,12 @@
 package alertdedupe
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/xhelix/xhelix/pkg/budget"
 )
 
 func mk(at time.Time, rule, exeSHA, dst string, w float64, reason string) Alert {
@@ -206,5 +210,134 @@ func TestStaleClusterIsExpiredDuringObserveWithoutPromote(t *testing.T) {
 	stats := e.StateStats()
 	if stats.Clusters != 1 || stats.OverflowedObservations != 0 || stats.Degraded {
 		t.Fatalf("stale state was not reclaimed on insertion: %+v", stats)
+	}
+}
+
+func TestInventoryChargesClustersAndReleasesStaleState(t *testing.T) {
+	inv := budget.NewInventory(8)
+	e, err := NewEngineWithInventory(inv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.WindowDrop = time.Second
+	t0 := time.Unix(1000, 0)
+	a := mk(t0, "rule", "sha", "192.0.2.1", 1, "reason")
+	e.Observe(a)
+	assertDedupeInventory(t, e, inv)
+	if e.inventoryBytes <= overflowClusterEstimate() {
+		t.Fatal("normal cluster did not consume inventory")
+	}
+	e.Promote(t0.Add(2*time.Second), SeverityNone)
+	assertDedupeInventory(t, e, inv)
+	if e.inventoryBytes != overflowClusterEstimate() || e.inventoryClusters != 1 || len(e.clusters) != 0 {
+		t.Fatalf("stale cluster was not released: bytes=%d clusters=%d state=%d", e.inventoryBytes, e.inventoryClusters, len(e.clusters))
+	}
+}
+
+func TestInventoryPressureKeepsAlertsRepresentedByOverflow(t *testing.T) {
+	first := mk(time.Unix(1000, 0), "rule", "sha", "192.0.2.1", 1, "")
+	firstCluster := &Cluster{Key: defaultKey(first), RuleID: first.RuleID, ExeSHA: first.ExeSHA, DstIP: first.DstIP}
+	limit := uint64(overflowClusterEstimate() + clusterEstimate(firstCluster))
+	inv := budget.NewInventory(8)
+	if err := inv.RegisterCeiling(budget.EngineEstimatedBytesResource, "bytes", limit); err != nil {
+		t.Fatal(err)
+	}
+	e, err := NewEngineWithInventory(inv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.MaxReasons = maxInventoryReasons + 100 // public tuning cannot exceed the reserved bound
+	if got := e.Observe(first); got == nil || got.Count != 1 {
+		t.Fatalf("first cluster rejected: %+v", got)
+	}
+	second := mk(first.At.Add(time.Second), "rule", "sha", "192.0.2.2", 1, "")
+	if got := e.Observe(second); got == nil || got.Key != overflowClusterKey || got.Count != 1 {
+		t.Fatalf("capacity pressure did not return an explicit overflow observation: %+v", got)
+	}
+	for i := 2; i < 24; i++ {
+		e.Observe(mk(first.At.Add(time.Duration(i)*time.Second), "rule", "sha", fmt.Sprintf("192.0.2.%d", i+1), 1, ""))
+	}
+	if summary := e.clusters[overflowClusterKey]; summary == nil || len(summary.Reasons) != e.maxReasons() {
+		t.Fatalf("reserved overflow summary did not honor bounded reason capacity: %+v", summary)
+	}
+	// Reason growth is best-effort under pressure, but the existing alert still
+	// advances its score/count and the rejection is visible in health.
+	update := first
+	update.At = first.At.Add(30 * time.Second)
+	update.Reason = "reason cannot fit in remaining shared budget"
+	got := e.Observe(update)
+	if got == nil || got.Count != 2 || got.Score <= 1 || got.Score > 2 || len(got.Reasons) != 0 {
+		t.Fatalf("reason pressure suppressed the existing cluster observation: %+v", got)
+	}
+	stats := e.StateStats()
+	if !stats.Degraded || stats.OverflowedObservations != 23 || stats.InventoryRejected < 2 {
+		t.Fatalf("budget pressure was not surfaced: %+v", stats)
+	}
+	assertDedupeInventory(t, e, inv)
+}
+
+func TestInventoryResetReleasesNormalClustersButKeepsSummaryReserve(t *testing.T) {
+	inv := budget.NewInventory(8)
+	e, err := NewEngineWithInventory(inv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		e.Observe(mk(time.Unix(1000+int64(i), 0), "rule", "sha", string(rune('a'+i)), 1, "reason"))
+	}
+	e.Reset()
+	assertDedupeInventory(t, e, inv)
+	if len(e.clusters) != 0 || e.inventoryBytes != overflowClusterEstimate() || e.inventoryClusters != 1 {
+		t.Fatalf("reset did not return to summary reserve: state=%d bytes=%d clusters=%d", len(e.clusters), e.inventoryBytes, e.inventoryClusters)
+	}
+}
+
+func TestInventoryDedupeObserveAndPromotionAreRaceSafe(t *testing.T) {
+	inv := budget.NewInventory(8)
+	e, err := NewEngineWithInventory(inv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for n := 0; n < 100; n++ {
+				at := time.Unix(int64(2000+n), 0)
+				e.Observe(mk(at, "rule", "sha", string(rune('a'+id%4)), 1, "bounded reason"))
+				e.Promote(at, SeverityNone)
+			}
+		}(i)
+	}
+	wg.Wait()
+	assertDedupeInventory(t, e, inv)
+}
+
+func assertDedupeInventory(t *testing.T, e *Engine, inv *budget.Inventory) {
+	t.Helper()
+	var wantBytes int64 = overflowClusterEstimate()
+	var wantClusters uint64 = 1
+	for key, cluster := range e.clusters {
+		if key == overflowClusterKey {
+			continue
+		}
+		wantBytes += clusterEstimate(cluster)
+		wantClusters++
+	}
+	if e.inventoryBytes != wantBytes || e.inventoryClusters != wantClusters {
+		t.Fatalf("local dedupe inventory=(%d,%d) want=(%d,%d)", e.inventoryBytes, e.inventoryClusters, wantBytes, wantClusters)
+	}
+	for _, resource := range inv.Snapshot() {
+		switch resource.Name {
+		case budget.EngineEstimatedBytesResource:
+			if resource.Used != uint64(wantBytes) {
+				t.Fatalf("shared dedupe byte usage=%d want=%d", resource.Used, wantBytes)
+			}
+		case clusterInventoryResource:
+			if resource.Used != wantClusters {
+				t.Fatalf("shared dedupe cluster usage=%d want=%d", resource.Used, wantClusters)
+			}
+		}
 	}
 }

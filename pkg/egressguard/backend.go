@@ -42,7 +42,7 @@ const (
 )
 
 // KernelReadback contains exact map and effective-hook observations. Program
-// IDs use connect4, connect6, sendmsg4, sendmsg6 order.
+// IDs use connect4, connect6, sendmsg4, sendmsg6, cgroup_skb/egress order.
 type KernelReadback struct {
 	Status                ReadbackStatus
 	Key                   [48]byte
@@ -52,8 +52,8 @@ type KernelReadback struct {
 	ExpiryMatches         bool
 	EntryUnexpired        bool
 	HooksExpectedAttached bool
-	ExpectedProgramIDs    [4]uint32
-	ObservedProgramIDs    [4]uint32
+	ExpectedProgramIDs    [5]uint32
+	ObservedProgramIDs    [5]uint32
 	HookOwnershipMatches  bool
 }
 
@@ -69,7 +69,7 @@ func (r KernelReadback) Verified() bool {
 		if r.HooksExpectedAttached {
 			return nonzeroProgramIDs(r.ExpectedProgramIDs) && r.ExpectedProgramIDs == r.ObservedProgramIDs
 		}
-		return r.ObservedProgramIDs == [4]uint32{}
+		return r.ObservedProgramIDs == [5]uint32{}
 	default:
 		return false
 	}
@@ -98,7 +98,7 @@ type mapEntryObservation struct {
 	expires uint64
 }
 
-func verifyInstalledReadback(key [48]byte, expiry, now uint64, entry mapEntryObservation, expectedHooks, observedHooks [4]uint32) KernelReadback {
+func verifyInstalledReadback(key [48]byte, expiry, now uint64, entry mapEntryObservation, expectedHooks, observedHooks [5]uint32) KernelReadback {
 	r := KernelReadback{
 		Status:                ReadbackFailed,
 		Key:                   key,
@@ -118,7 +118,7 @@ func verifyInstalledReadback(key [48]byte, expiry, now uint64, entry mapEntryObs
 	return r
 }
 
-func verifyRemovedReadback(key [48]byte, entry mapEntryObservation, hooksExpectedAttached bool, expectedHooks, observedHooks [4]uint32) KernelReadback {
+func verifyRemovedReadback(key [48]byte, entry mapEntryObservation, hooksExpectedAttached bool, expectedHooks, observedHooks [5]uint32) KernelReadback {
 	r := KernelReadback{
 		Status:                ReadbackFailed,
 		Key:                   key,
@@ -130,7 +130,7 @@ func verifyRemovedReadback(key [48]byte, entry mapEntryObservation, hooksExpecte
 	if hooksExpectedAttached {
 		r.HookOwnershipMatches = nonzeroProgramIDs(expectedHooks) && expectedHooks == observedHooks
 	} else {
-		r.HookOwnershipMatches = observedHooks == [4]uint32{}
+		r.HookOwnershipMatches = observedHooks == [5]uint32{}
 	}
 	if !entry.present && r.HookOwnershipMatches {
 		r.Status = ReadbackRemoved
@@ -138,7 +138,7 @@ func verifyRemovedReadback(key [48]byte, entry mapEntryObservation, hooksExpecte
 	return r
 }
 
-func nonzeroProgramIDs(ids [4]uint32) bool {
+func nonzeroProgramIDs(ids [5]uint32) bool {
 	for _, id := range ids {
 		if id == 0 {
 			return false

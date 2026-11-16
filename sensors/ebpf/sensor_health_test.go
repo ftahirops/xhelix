@@ -16,4 +16,7 @@ func TestSensorHealth_DropBreakdown(t *testing.T) {
 	if h.DropCount != 7 {
 		t.Fatalf("DropCount=%d want 7 (combined)", h.DropCount)
 	}
+	if h.ProcessAncestryAvailable || h.ProcessAncestryReason == "" {
+		t.Fatalf("missing explicit verified-ancestry capability status: %+v", h)
+	}
 }

@@ -59,6 +59,124 @@ static __always_inline int egress_allowed(struct egress_deny_key *key)
 	return bpf_get_current_ancestor_cgroup_id(EGRESS_ANCESTOR_SCAN) ? 0 : 1;
 }
 
+/* Packet hooks cover already-connected sockets and raw sockets that emit a
+ * TCP/UDP packet. The socket cgroup is kernel-owned and remains stable when a
+ * process inherits the socket or later moves cgroups. A zero socket cgroup ID
+ * is unidentifiable; the hook is attached only beneath an explicitly reserved
+ * cgroup, so fail closed there rather than falling back to current task state.
+ */
+static __always_inline int egress_allowed_skb(struct __sk_buff *skb,
+						     struct egress_deny_key *key)
+{
+	__u64 now = bpf_ktime_get_ns();
+	int saw_cgroup = 0;
+	for (int level = 0; level < EGRESS_ANCESTOR_SCAN; level++) {
+		__u64 cgroup_id = bpf_skb_ancestor_cgroup_id(skb, level);
+		if (!cgroup_id)
+			return saw_cgroup ? 1 : 0;
+		saw_cgroup = 1;
+		key->cgroup_id = cgroup_id;
+		struct egress_deny_value *value = bpf_map_lookup_elem(&xh_egress_denies, key);
+		if (value && value->expires_at_ns > now)
+			return 0;
+	}
+	return 0;
+}
+
+static __always_inline int egress_skb_endpoint(struct __sk_buff *skb,
+						       struct egress_deny_key *key)
+{
+	__u8 first[40] = {};
+	if (bpf_skb_load_bytes_relative(skb, 0, first, 1, BPF_HDR_START_NET))
+		return -1;
+	__u8 version = first[0] >> 4;
+	if (version == 4) {
+		if (bpf_skb_load_bytes_relative(skb, 0, first, 20, BPF_HDR_START_NET))
+			return -1;
+		__u32 ihl = (__u32)(first[0] & 0x0f) * 4;
+		if (ihl < 20 || ihl > 60)
+			return -1;
+		__u8 protocol = first[9];
+		if (protocol != 6 && protocol != 17)
+			return 0;
+		/* Non-initial fragments do not carry a transport destination port. */
+		if ((first[6] & 0x1f) || first[7])
+			return -1;
+		key->family = AF_INET;
+		key->protocol = protocol;
+		__builtin_memcpy(&key->user_ip4, &first[16], 4);
+		if (bpf_skb_load_bytes_relative(skb, ihl + 2, &key->user_port, 2, BPF_HDR_START_NET))
+			return -1;
+		return 1;
+	}
+	if (version != 6)
+		return -1;
+	if (bpf_skb_load_bytes_relative(skb, 0, first, 40, BPF_HDR_START_NET))
+		return -1;
+	__builtin_memcpy(key->user_ip6, &first[24], 16);
+	__u8 next = first[6];
+	__u32 offset = 40;
+	/* Bound extension-header traversal and fail closed if we cannot locate L4.
+	 * Standard Hop-by-Hop, Routing, Destination, Fragment and AH headers are
+	 * supported. Unknown chains are dropped only in the explicitly protected
+	 * cgroup subtree.
+	 */
+#pragma unroll
+	for (int i = 0; i < 6; i++) {
+		if (next == 6 || next == 17) {
+			key->family = AF_INET6;
+			key->protocol = next;
+			if (bpf_skb_load_bytes_relative(skb, offset + 2, &key->user_port, 2, BPF_HDR_START_NET))
+				return -1;
+			return 1;
+		}
+		if (next == 44) {
+			__u8 frag[8] = {};
+			if (bpf_skb_load_bytes_relative(skb, offset, frag, 8, BPF_HDR_START_NET))
+				return -1;
+			if ((frag[2] & 0xf8) || frag[3])
+				return -1;
+			next = frag[0];
+			offset += 8;
+			continue;
+		}
+		if (next == 0 || next == 43 || next == 60 || next == 51 ||
+		    next == 135 || next == 139 || next == 140) {
+			__u8 ext[2] = {};
+			if (bpf_skb_load_bytes_relative(skb, offset, ext, 2, BPF_HDR_START_NET))
+				return -1;
+			__u32 length = next == 51 ? ((__u32)ext[1] + 2) * 4 : ((__u32)ext[1] + 1) * 8;
+			if (length < 8 || offset + length > 2048)
+				return -1;
+			next = ext[0];
+			offset += length;
+			continue;
+		}
+		/* These are known non-TCP/UDP next-header values. They have no
+		 * endpoint representation in this policy. Unknown values may be a
+		 * future extension header hiding TCP/UDP, so fail closed.
+		 */
+		if (next == 50 || next == 58 || next == 59)
+			return 0;
+		return -1;
+	}
+	return -1;
+}
+
+SEC("cgroup_skb/egress")
+int xh_egress_skb(struct __sk_buff *skb)
+{
+	struct egress_deny_key key = {};
+	int parsed = egress_skb_endpoint(skb, &key);
+	if (!bpf_skb_cgroup_id(skb))
+		return 0;
+	if (parsed < 0)
+		return 0;
+	if (parsed == 0)
+		return 1;
+	return egress_allowed_skb(skb, &key);
+}
+
 SEC("cgroup/connect4")
 int xh_egress_connect4(struct bpf_sock_addr *ctx)
 {
