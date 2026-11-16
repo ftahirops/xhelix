@@ -19,6 +19,9 @@ struct egress_deny_key {
 	__u32 pad;
 	__u32 user_ip4;
 	__u32 user_ip6[4];
+	/* Explicitly initialize the ABI's four-byte alignment tail padding. BPF
+	 * map keys include those bytes, so implicit C padding cannot be left dirty. */
+	__u32 tail_pad;
 };
 
 struct egress_deny_value {
@@ -38,8 +41,9 @@ struct {
 static __always_inline int egress_allowed(struct egress_deny_key *key)
 {
 	struct egress_deny_value *value = bpf_map_lookup_elem(&xh_egress_denies, key);
-	if (!value)
+	if (!value) {
 		return 1;
+	}
 
 	if (value->expires_at_ns <= bpf_ktime_get_ns()) {
 		/* Leave deletion to userspace: deleting here can race with a refresh
@@ -72,9 +76,13 @@ int xh_egress_connect6(struct bpf_sock_addr *ctx)
 		.protocol = ctx->protocol,
 		.user_port = ctx->user_port,
 	};
-#pragma unroll
-	for (int i = 0; i < 4; i++)
-		key.user_ip6[i] = ctx->user_ip6[i];
+	/* Keep every context access at a compile-time offset: some supported
+	 * verifiers reject pointer arithmetic derived from the modified sock_addr
+	 * context, even when the loop is unrolled. */
+	key.user_ip6[0] = ctx->user_ip6[0];
+	key.user_ip6[1] = ctx->user_ip6[1];
+	key.user_ip6[2] = ctx->user_ip6[2];
+	key.user_ip6[3] = ctx->user_ip6[3];
 	return egress_allowed(&key);
 }
 
@@ -101,9 +109,10 @@ int xh_egress_sendmsg6(struct bpf_sock_addr *ctx)
 		.protocol = ctx->protocol,
 		.user_port = ctx->user_port,
 	};
-#pragma unroll
-	for (int i = 0; i < 4; i++)
-		key.user_ip6[i] = ctx->user_ip6[i];
+	key.user_ip6[0] = ctx->user_ip6[0];
+	key.user_ip6[1] = ctx->user_ip6[1];
+	key.user_ip6[2] = ctx->user_ip6[2];
+	key.user_ip6[3] = ctx->user_ip6[3];
 	return egress_allowed(&key);
 }
 

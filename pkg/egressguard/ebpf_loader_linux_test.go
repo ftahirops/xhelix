@@ -37,8 +37,14 @@ func TestEncodeEndpointKeyABIv6(t *testing.T) {
 		t.Fatalf("unexpected IPv6 scalar ABI: %x", key[:16])
 	}
 	ip := netip.MustParseAddr("2001:db8::9").As16()
-	if string(key[24:40]) != string(ip[:]) {
-		t.Fatalf("IPv6 bytes differ: %x", key[24:40])
+	if binary.LittleEndian.Uint32(key[24:28]) != 0 {
+		t.Fatalf("IPv4 field must be zero for IPv6 key: %x", key[24:28])
+	}
+	if string(key[28:44]) != string(ip[:]) {
+		t.Fatalf("IPv6 bytes differ: %x", key[28:44])
+	}
+	if binary.LittleEndian.Uint32(key[44:48]) != 0 {
+		t.Fatalf("tail padding must be zero: %x", key[44:48])
 	}
 }
 

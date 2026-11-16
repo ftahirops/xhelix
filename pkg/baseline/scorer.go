@@ -59,11 +59,17 @@ type Scorer struct {
 	evidenceBlocked    bool
 	approvedWorkflows  []string
 	authorization      *Authorization
+	capacityBlocked    bool
+	fleetRareBlocked   bool
 
-	mu        sync.RWMutex
-	baselines map[string]*binaryBaseline
-	repeats   map[string]map[string]int      // binary → feature → consecutive seen
-	fleetRare map[string]map[string]struct{} // binary → set of fleet-rare endpoints
+	mu               sync.RWMutex
+	baselines        map[string]*binaryBaseline
+	repeats          map[string]map[string]int      // binary → feature → consecutive seen
+	fleetRare        map[string]map[string]struct{} // binary → set of fleet-rare endpoints
+	fleetRareEntries int
+	stateEntries     int // features retained across all profiles
+	repeatEntries    int
+	capacityRevision uint64
 }
 
 // ScorerConfig tunes the scorer.
@@ -92,9 +98,30 @@ type ScorerConfig struct {
 	// MinFeatureClasses: a Verdict requires this many feature classes
 	// (endpoint / child / file_write) to be anomalous. Default 1.
 	MinFeatureClasses int
+	// MaxProfiles, MaxStateEntries and MaxStateKeyBytes bound the scorer's
+	// retained baseline state. Capacity loss blocks approval instead of
+	// silently truncating a candidate.
+	MaxProfiles         int
+	MaxStateEntries     int
+	MaxStateKeyBytes    int
+	MaxRepeatEntries    int
+	MaxFleetRareEntries int
 	// IgnoreBinaries are never scored. Default empty.
 	IgnoreBinaries map[string]bool
 }
+
+const (
+	defaultScorerMaxProfiles         = 512
+	maxScorerMaxProfiles             = 4096
+	defaultScorerMaxStateEntries     = 32768
+	maxScorerMaxStateEntries         = 65536
+	defaultScorerMaxKeyBytes         = 1024
+	maxScorerMaxKeyBytes             = 4096
+	defaultScorerMaxRepeatEntries    = 8192
+	maxScorerMaxRepeatEntries        = 16384
+	defaultScorerMaxFleetRareEntries = 8192
+	maxScorerMaxFleetRareEntries     = 16384
+)
 
 // binaryBaseline holds the learned "union of seen features" per binary.
 type binaryBaseline struct {
@@ -145,17 +172,47 @@ type Verdict struct {
 // confidence of the local set-diff verdict, but it doesn't itself
 // trigger alerts. We never auto-suppress on "common in the fleet"
 // either — being common doesn't make a behaviour benign.
-func (s *Scorer) SetFleetRare(binary string, rareEndpoints []string) {
+func (s *Scorer) SetFleetRare(binary string, rareEndpoints []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.fleetRare == nil {
-		s.fleetRare = map[string]map[string]struct{}{}
+	if binary == "" || len(binary) > s.cfg.MaxStateKeyBytes || len(rareEndpoints) > s.cfg.MaxFleetRareEntries {
+		s.fleetRareBlocked = true
+		return fmt.Errorf("fleet-rare input exceeds scorer capacity")
 	}
 	set := map[string]struct{}{}
 	for _, e := range rareEndpoints {
+		if e == "" || len(e) > s.cfg.MaxStateKeyBytes {
+			s.fleetRareBlocked = true
+			return fmt.Errorf("fleet-rare endpoint exceeds scorer capacity")
+		}
 		set[e] = struct{}{}
+		if len(set) > s.cfg.MaxFleetRareEntries {
+			s.fleetRareBlocked = true
+			return fmt.Errorf("fleet-rare endpoint capacity exceeded")
+		}
+	}
+	old := s.fleetRare[binary]
+	if len(set) == 0 {
+		if old != nil {
+			delete(s.fleetRare, binary)
+			s.fleetRareEntries -= len(old)
+		}
+		return nil
+	}
+	if old == nil && len(s.fleetRare) >= s.cfg.MaxProfiles {
+		s.fleetRareBlocked = true
+		return fmt.Errorf("fleet-rare profile capacity exceeded")
+	}
+	if s.fleetRareEntries-len(old)+len(set) > s.cfg.MaxFleetRareEntries {
+		s.fleetRareBlocked = true
+		return fmt.Errorf("fleet-rare aggregate capacity exceeded")
+	}
+	if s.fleetRare == nil {
+		s.fleetRare = map[string]map[string]struct{}{}
 	}
 	s.fleetRare[binary] = set
+	s.fleetRareEntries = s.fleetRareEntries - len(old) + len(set)
+	return nil
 }
 
 // NewScorer returns an unloaded scorer. Call LoadBaseline before
@@ -173,6 +230,36 @@ func NewScorer(cfg ScorerConfig) *Scorer {
 	}
 	if cfg.MinFeatureClasses <= 0 {
 		cfg.MinFeatureClasses = 1
+	}
+	if cfg.MaxProfiles <= 0 {
+		cfg.MaxProfiles = defaultScorerMaxProfiles
+	}
+	if cfg.MaxProfiles > maxScorerMaxProfiles {
+		cfg.MaxProfiles = maxScorerMaxProfiles
+	}
+	if cfg.MaxStateEntries <= 0 {
+		cfg.MaxStateEntries = defaultScorerMaxStateEntries
+	}
+	if cfg.MaxStateEntries > maxScorerMaxStateEntries {
+		cfg.MaxStateEntries = maxScorerMaxStateEntries
+	}
+	if cfg.MaxStateKeyBytes <= 0 {
+		cfg.MaxStateKeyBytes = defaultScorerMaxKeyBytes
+	}
+	if cfg.MaxStateKeyBytes > maxScorerMaxKeyBytes {
+		cfg.MaxStateKeyBytes = maxScorerMaxKeyBytes
+	}
+	if cfg.MaxRepeatEntries <= 0 {
+		cfg.MaxRepeatEntries = defaultScorerMaxRepeatEntries
+	}
+	if cfg.MaxRepeatEntries > maxScorerMaxRepeatEntries {
+		cfg.MaxRepeatEntries = maxScorerMaxRepeatEntries
+	}
+	if cfg.MaxFleetRareEntries <= 0 {
+		cfg.MaxFleetRareEntries = defaultScorerMaxFleetRareEntries
+	}
+	if cfg.MaxFleetRareEntries > maxScorerMaxFleetRareEntries {
+		cfg.MaxFleetRareEntries = maxScorerMaxFleetRareEntries
 	}
 	if cfg.IgnoreBinaries == nil {
 		cfg.IgnoreBinaries = map[string]bool{}
@@ -257,9 +344,10 @@ func (s *Scorer) LoadBaseline(now time.Time) (int, error) {
 	sort.Strings(files)
 
 	fresh := map[string]*binaryBaseline{}
+	stateEntries := 0
 	for _, metadataOnly := range []bool{true, false} {
 		for _, f := range files {
-			if err := s.loadFileInto(f, fresh, metadataOnly); err != nil {
+			if err := s.loadFileInto(f, fresh, metadataOnly, &stateEntries); err != nil {
 				return 0, fmt.Errorf("load baseline %s: %w", f, err)
 			}
 		}
@@ -286,7 +374,14 @@ func (s *Scorer) LoadBaseline(now time.Time) (int, error) {
 			fresh[binary] = old
 		}
 	}
+	stateEntries, err = scorerStateEntries(fresh, s.cfg)
+	if err != nil {
+		s.mu.Unlock()
+		return 0, fmt.Errorf("baseline state exceeds configured capacity: %w", err)
+	}
 	s.baselines = fresh
+	s.stateEntries = stateEntries
+	s.resetRepeatsLocked()
 	s.mu.Unlock()
 	return len(fresh), nil
 }
@@ -326,20 +421,30 @@ func walkHistoryBounded(path string, visit func(Window), decodedLimit int64) err
 	}
 }
 
-func (s *Scorer) loadFileInto(path string, into map[string]*binaryBaseline, metadataOnly bool) error {
+func (s *Scorer) loadFileInto(path string, into map[string]*binaryBaseline, metadataOnly bool, stateEntries *int) error {
+	var capacityErr error
 	// Establish the earliest timestamp before admitting features, even when
 	// windows were persisted out of order. Metadata is counted exactly once.
 	if metadataOnly {
-		return walkHistory(path, func(w Window) {
+		err := walkHistory(path, func(w Window) {
 			if w.Binary == "" || s.cfg.IgnoreBinaries[w.Binary] || !s.subjectLearningAllowed(w.Subject) || w.LearningExcluded || s.windowNegativeAllowed(&w) != nil || !s.windowPolicyEligible(&w) || runtimeEvidenceIncomplete(&w) || s.learningWindowAllowed(w.Subject, w.Hour) != nil {
 				return
 			}
-			b := into[ProfileKey(&w)]
+			profile, ok := boundedProfileKey(&w, s.cfg.MaxStateKeyBytes)
+			if !ok {
+				capacityErr = fmt.Errorf("scorer profile identity exceeds capacity")
+				return
+			}
+			b := into[profile]
 			if b == nil {
+				if len(into) >= s.cfg.MaxProfiles {
+					capacityErr = fmt.Errorf("scorer profile capacity exceeded")
+					return
+				}
 				b = &binaryBaseline{binary: w.Binary, subject: cloneSubject(w.Subject), firstSeen: w.Hour, lastSeen: w.Hour,
 					endpoints: map[string]struct{}{}, children: map[string]struct{}{},
 					fileWrites: map[string]struct{}{}, syscalls: map[string]struct{}{}}
-				into[ProfileKey(&w)] = b
+				into[profile] = b
 			}
 			if w.Hour.Before(b.firstSeen) {
 				b.firstSeen = w.Hour
@@ -350,30 +455,96 @@ func (s *Scorer) loadFileInto(path string, into map[string]*binaryBaseline, meta
 			if w.Incomplete {
 				b.incomplete = true
 			}
-			retainArtifactHashes(b, w.BinarySHAs)
-			retainArtifactHashes(b, w.RelatedSHAs)
+			for h := range w.BinarySHAs {
+				if !evidenceDigest(h) {
+					b.incomplete = true
+					continue
+				}
+				if _, exists := b.artifactSHAs[h]; exists {
+					continue
+				}
+				if len(b.artifactSHAs) >= maxArtifactHashes {
+					b.incomplete = true
+					continue
+				}
+				if b.artifactSHAs == nil {
+					b.artifactSHAs = map[string]struct{}{}
+				}
+				if !admitLoadedFeature(b.artifactSHAs, h, stateEntries, s.cfg) {
+					capacityErr = fmt.Errorf("scorer state-entry capacity exceeded")
+					b.incomplete = true
+				}
+			}
+			for h := range w.RelatedSHAs {
+				if !evidenceDigest(h) {
+					b.incomplete = true
+					continue
+				}
+				if _, exists := b.artifactSHAs[h]; exists {
+					continue
+				}
+				if len(b.artifactSHAs) >= maxArtifactHashes {
+					b.incomplete = true
+					continue
+				}
+				if b.artifactSHAs == nil {
+					b.artifactSHAs = map[string]struct{}{}
+				}
+				if !admitLoadedFeature(b.artifactSHAs, h, stateEntries, s.cfg) {
+					capacityErr = fmt.Errorf("scorer state-entry capacity exceeded")
+					b.incomplete = true
+				}
+			}
 			b.totalWindows++
 			b.totalEvents += w.Events
 		})
+		if err != nil {
+			return err
+		}
+		return capacityErr
 	}
-	return walkHistory(path, func(w Window) {
-		b := into[ProfileKey(&w)]
+	err := walkHistory(path, func(w Window) {
+		if w.Binary == "" || s.cfg.IgnoreBinaries[w.Binary] || !s.subjectLearningAllowed(w.Subject) {
+			return
+		}
+		profile, ok := boundedProfileKey(&w, s.cfg.MaxStateKeyBytes)
+		if !ok {
+			capacityErr = fmt.Errorf("scorer profile identity exceeds capacity")
+			return
+		}
+		b := into[profile]
 		if b == nil || !s.subjectLearningAllowed(w.Subject) || !windowEvidenceEligible(&w) || s.windowNegativeAllowed(&w) != nil || !s.windowPolicyEligible(&w) || s.learningWindowAllowed(w.Subject, w.Hour) != nil || w.Hour.Sub(b.firstSeen).Hours() >= float64(s.cfg.WarmupHours) {
 			return
 		}
 		for k := range scoringEndpoints(&w) {
-			b.endpoints[k] = struct{}{}
+			if !admitLoadedFeature(b.endpoints, k, stateEntries, s.cfg) {
+				capacityErr = fmt.Errorf("scorer state-entry capacity exceeded")
+				b.incomplete = true
+			}
 		}
 		for k := range w.Children {
-			b.children[k] = struct{}{}
+			if !admitLoadedFeature(b.children, k, stateEntries, s.cfg) {
+				capacityErr = fmt.Errorf("scorer state-entry capacity exceeded")
+				b.incomplete = true
+			}
 		}
 		for k := range w.FileWrites {
-			b.fileWrites[k] = struct{}{}
+			if !admitLoadedFeature(b.fileWrites, k, stateEntries, s.cfg) {
+				capacityErr = fmt.Errorf("scorer state-entry capacity exceeded")
+				b.incomplete = true
+			}
 		}
 		for k := range w.Syscalls {
-			b.syscalls[k] = struct{}{}
+			if !admitLoadedFeature(b.syscalls, k, stateEntries, s.cfg) {
+				capacityErr = fmt.Errorf("scorer state-entry capacity exceeded")
+				b.incomplete = true
+			}
 		}
 	})
+	if err != nil {
+		return err
+	}
+	return capacityErr
 }
 
 // Score compares one fresh window against the learned baseline. It
@@ -406,17 +577,27 @@ func (s *Scorer) Score(w *Window, now time.Time) *Verdict {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
 	if !s.subjectLearningAllowed(w.Subject) {
-		return &Verdict{AttributionUnknown: true, LearningFrozen: true, EvidenceIncomplete: true, ProfileID: ProfileKey(w), Subject: cloneSubject(w.Subject), Binary: w.Binary, Hour: w.Hour}
+		return &Verdict{AttributionUnknown: true, LearningFrozen: true, EvidenceIncomplete: true, Binary: w.Binary, Hour: w.Hour}
+	}
+	profileKey, profileOK := boundedProfileKey(w, s.cfg.MaxStateKeyBytes)
+	if !profileOK || !scorerWindowWithinLimits(w, s.cfg) {
+		s.evidenceBlocked = true
+		s.capacityBlocked = true
+		if w.Subject == nil && len(w.Binary) <= s.cfg.MaxStateKeyBytes {
+			if b := s.baselines[w.Binary]; b != nil {
+				b.incomplete = true
+			}
+		}
+		return &Verdict{EvidenceIncomplete: true, LearningFrozen: true, Subject: cloneSubject(w.Subject), Binary: w.Binary, Hour: w.Hour}
 	}
 	if w.Incomplete {
 		s.evidenceBlocked = true
 		return &Verdict{EvidenceIncomplete: true, Binary: w.Binary, ProfileID: ProfileKey(w), Subject: cloneSubject(w.Subject), Hour: w.Hour}
 	}
-	b, hasBaseline := s.baselines[ProfileKey(w)]
+	b, hasBaseline := s.baselines[profileKey]
 	runtimeIncomplete := runtimeEvidenceIncomplete(w)
-	frozen := s.windowNegativeAllowed(w) != nil || !s.windowPolicyEligible(w) || w.LearningExcluded || runtimeIncomplete || s.learningIncidentLocked(w.Subject, w.Hour, w.Hour.Add(time.Hour)) != nil
+	frozen := s.evidenceBlocked || s.windowNegativeAllowed(w) != nil || !s.windowPolicyEligible(w) || w.LearningExcluded || runtimeIncomplete || s.learningIncidentLocked(w.Subject, w.Hour, w.Hour.Add(time.Hour)) != nil
 	if frozen && !hasBaseline {
 		return &Verdict{ReferenceUnavailable: true, EvidenceIncomplete: runtimeIncomplete, LearningFrozen: true, ProfileID: ProfileKey(w), Subject: cloneSubject(w.Subject), Binary: w.Binary, Hour: w.Hour}
 	}
@@ -429,6 +610,11 @@ func (s *Scorer) Score(w *Window, now time.Time) *Verdict {
 		return &Verdict{Unprofiled: true, ProfileID: ProfileKey(w), Subject: cloneSubject(w.Subject), Binary: w.Binary, Hour: w.Hour, NewEndpoints: setDiff(scoringEndpoints(w), nil), NewChildren: setDiff(w.Children, nil), NewFileWrites: setDiff(w.FileWrites, nil), NewSyscalls: setDiff(w.Syscalls, nil)}
 	}
 	if !hasBaseline {
+		if len(s.baselines) >= s.cfg.MaxProfiles {
+			s.evidenceBlocked = true
+			s.capacityBlocked = true
+			return &Verdict{EvidenceIncomplete: true, LearningFrozen: true, ReferenceUnavailable: true, ProfileID: profileKey, Subject: cloneSubject(w.Subject), Binary: w.Binary, Hour: w.Hour}
+		}
 		s.absorbNewBinaryLocked(w)
 		return nil
 	}
@@ -462,17 +648,22 @@ func (s *Scorer) Score(w *Window, now time.Time) *Verdict {
 	}
 
 	// Apply hysteresis to each individual feature.
+	capacityBeforeHysteresis := s.capacityRevision
 	keptEndpoints := s.applyHysteresisLocked(ProfileKey(w), "endpoint", newEndpoints)
 	keptChildren := s.applyHysteresisLocked(ProfileKey(w), "child", newChildren)
 	keptFileWrites := s.applyHysteresisLocked(ProfileKey(w), "file_write", newFileWrites)
 	keptSyscalls := s.applyHysteresisLocked(ProfileKey(w), "syscall", newSyscalls)
+	if s.capacityRevision != capacityBeforeHysteresis {
+		b.incomplete = true
+		return &Verdict{EvidenceIncomplete: true, LearningFrozen: true, ProfileID: profileKey, Subject: cloneSubject(w.Subject), Binary: w.Binary, Hour: w.Hour}
+	}
 
 	// Reporting a deviation is not permission to learn it. Only explicit
 	// MarkBenign admission may expand a warmed baseline.
 	if !frozen {
 		if s.approvedRevision == 0 && !s.approvalBlocked {
-			retainArtifactHashes(b, w.BinarySHAs)
-			retainArtifactHashes(b, w.RelatedSHAs)
+			s.retainArtifactHashesLocked(b, w.BinarySHAs)
+			s.retainArtifactHashesLocked(b, w.RelatedSHAs)
 		}
 		if w.Hour.After(b.lastSeen) {
 			b.lastSeen = w.Hour
@@ -560,18 +751,24 @@ func (s *Scorer) MarkBenign(binary, featureClass, value string) error {
 	default:
 		return fmt.Errorf("unknown feature class")
 	}
+	if len(value) == 0 || len(value) > s.cfg.MaxStateKeyBytes {
+		return fmt.Errorf("feature value exceeds scorer capacity")
+	}
+	if _, exists := mapForFeature(b, featureClass)[value]; !exists && s.stateEntries >= s.cfg.MaxStateEntries {
+		return fmt.Errorf("scorer state-entry capacity exceeded")
+	}
 	if err := s.binaryNegativeAllowed(candidate); err != nil {
 		return fmt.Errorf("negative intelligence rejected explicit admission")
 	}
 	switch featureClass {
 	case "endpoint":
-		b.endpoints[value] = struct{}{}
+		s.addScorerFeatureLocked(b, b.endpoints, value)
 	case "child":
-		b.children[value] = struct{}{}
+		s.addScorerFeatureLocked(b, b.children, value)
 	case "file_write":
-		b.fileWrites[value] = struct{}{}
+		s.addScorerFeatureLocked(b, b.fileWrites, value)
 	case "syscall":
-		b.syscalls[value] = struct{}{}
+		s.addScorerFeatureLocked(b, b.syscalls, value)
 	default:
 		return fmt.Errorf("unknown feature class %q", featureClass)
 	}
@@ -580,17 +777,25 @@ func (s *Scorer) MarkBenign(binary, featureClass, value string) error {
 
 // Stats reports current scorer state for the dashboard.
 type ScorerStats struct {
-	Binaries     int
-	Warmed       int
-	UnderWarmup  int
-	OldestWindow time.Time
-	NewestWindow time.Time
+	Binaries            int
+	Warmed              int
+	UnderWarmup         int
+	StateEntries        int
+	MaxStateEntries     int
+	RepeatEntries       int
+	MaxRepeatEntries    int
+	FleetRareEntries    int
+	MaxFleetRareEntries int
+	CapacityBlocked     bool
+	FleetRareBlocked    bool
+	OldestWindow        time.Time
+	NewestWindow        time.Time
 }
 
 func (s *Scorer) Stats(now time.Time) ScorerStats {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	out := ScorerStats{Binaries: len(s.baselines)}
+	out := ScorerStats{Binaries: len(s.baselines), StateEntries: s.stateEntries, MaxStateEntries: s.cfg.MaxStateEntries, RepeatEntries: s.repeatEntries, MaxRepeatEntries: s.cfg.MaxRepeatEntries, FleetRareEntries: s.fleetRareEntries, MaxFleetRareEntries: s.cfg.MaxFleetRareEntries, CapacityBlocked: s.capacityBlocked, FleetRareBlocked: s.fleetRareBlocked}
 	for _, b := range s.baselines {
 		hoursSeen := now.Sub(b.firstSeen).Hours()
 		if hoursSeen >= float64(s.cfg.WarmupHours) {
@@ -626,23 +831,27 @@ func (s *Scorer) absorbNewBinaryLocked(w *Window) {
 		fileWrites: map[string]struct{}{},
 		syscalls:   map[string]struct{}{},
 	}
+	if len(ProfileKey(w)) > s.cfg.MaxStateKeyBytes {
+		s.evidenceBlocked = true
+		return
+	}
+	s.baselines[ProfileKey(w)] = b
 	for k := range scoringEndpoints(w) {
-		b.endpoints[k] = struct{}{}
+		s.addScorerFeatureLocked(b, b.endpoints, k)
 	}
 	for k := range w.Children {
-		b.children[k] = struct{}{}
+		s.addScorerFeatureLocked(b, b.children, k)
 	}
 	for k := range w.FileWrites {
-		b.fileWrites[k] = struct{}{}
+		s.addScorerFeatureLocked(b, b.fileWrites, k)
 	}
 	for k := range w.Syscalls {
-		b.syscalls[k] = struct{}{}
+		s.addScorerFeatureLocked(b, b.syscalls, k)
 	}
-	retainArtifactHashes(b, w.BinarySHAs)
-	retainArtifactHashes(b, w.RelatedSHAs)
+	s.retainArtifactHashesLocked(b, w.BinarySHAs)
+	s.retainArtifactHashesLocked(b, w.RelatedSHAs)
 	b.totalWindows = 1
 	b.totalEvents = w.Events
-	s.baselines[ProfileKey(w)] = b
 }
 
 // absorbIntoLocked folds every key of w into b. Caller must hold
@@ -650,24 +859,24 @@ func (s *Scorer) absorbNewBinaryLocked(w *Window) {
 // grow as fast as possible — there's no scoring during warmup, so
 // over-absorbing is correct.
 func (s *Scorer) absorbIntoLocked(b *binaryBaseline, w *Window) {
-	retainArtifactHashes(b, w.BinarySHAs)
-	retainArtifactHashes(b, w.RelatedSHAs)
+	s.retainArtifactHashesLocked(b, w.BinarySHAs)
+	s.retainArtifactHashesLocked(b, w.RelatedSHAs)
 	if w.Hour.After(b.lastSeen) {
 		b.lastSeen = w.Hour
 	}
 	b.totalWindows++
 	b.totalEvents += w.Events
 	for k := range scoringEndpoints(w) {
-		b.endpoints[k] = struct{}{}
+		s.addScorerFeatureLocked(b, b.endpoints, k)
 	}
 	for k := range w.Children {
-		b.children[k] = struct{}{}
+		s.addScorerFeatureLocked(b, b.children, k)
 	}
 	for k := range w.FileWrites {
-		b.fileWrites[k] = struct{}{}
+		s.addScorerFeatureLocked(b, b.fileWrites, k)
 	}
 	for k := range w.Syscalls {
-		b.syscalls[k] = struct{}{}
+		s.addScorerFeatureLocked(b, b.syscalls, k)
 	}
 }
 
@@ -688,6 +897,15 @@ func (s *Scorer) applyHysteresisLocked(binary, class string, candidates []string
 	for _, c := range candidates {
 		key := class + "|" + c
 		seen[key] = struct{}{}
+		if _, exists := rep[key]; !exists {
+			if s.repeatEntries >= s.cfg.MaxRepeatEntries {
+				s.evidenceBlocked = true
+				s.capacityBlocked = true
+				s.capacityRevision++
+				return nil
+			}
+			s.repeatEntries++
+		}
 		rep[key]++
 		if rep[key] >= s.cfg.HysteresisN {
 			kept = append(kept, c)
@@ -698,10 +916,16 @@ func (s *Scorer) applyHysteresisLocked(binary, class string, candidates []string
 		if _, ok := seen[key]; !ok {
 			if strings.HasPrefix(key, class+"|") {
 				delete(rep, key)
+				s.repeatEntries--
 			}
 		}
 	}
 	return kept
+}
+
+func (s *Scorer) resetRepeatsLocked() {
+	s.repeats = map[string]map[string]int{}
+	s.repeatEntries = 0
 }
 
 // setDiff returns keys in `current` that are not in `baseline`.

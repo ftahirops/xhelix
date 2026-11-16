@@ -113,19 +113,27 @@ func (s *Scorer) commitReviewLocked(r Review, actor, reason string) error {
 	s.reviewEvidenceHash = r.EvidenceHash
 	defer func() { s.reviewEvidenceHash, s.reviewEvidenceSet = oldEvidence, oldSet }()
 	old := s.baselines
+	oldStateEntries := s.stateEntries
 	oldProposals := s.approvedProposals
 	s.approvedProposals = append([]string(nil), r.AdmittedProposals...)
 	next := make(map[string]*binaryBaseline, len(r.Binaries))
 	for key, b := range r.Binaries {
 		next[key] = &binaryBaseline{artifactSHAs: copySet(b.ObservedSHAs), binary: b.Binary, subject: cloneSubject(b.Subject), firstSeen: b.FirstSeen, lastSeen: b.LastSeen, endpoints: b.Endpoints, children: b.Children, fileWrites: b.FileWrites, syscalls: b.Syscalls, totalEvents: b.TotalEvents, totalWindows: b.TotalWindows}
 	}
+	stateEntries, err := scorerStateEntries(next, s.cfg)
+	if err != nil {
+		s.approvedProposals = oldProposals
+		return fmt.Errorf("candidate scorer state exceeds capacity: %w", err)
+	}
 	s.baselines = next
+	s.stateEntries = stateEntries
 	if err := s.saveApprovedLocked(actor, reason); err != nil {
 		s.baselines = old
+		s.stateEntries = oldStateEntries
 		s.approvedProposals = oldProposals
 		return err
 	}
-	s.repeats = map[string]map[string]int{}
+	s.resetRepeatsLocked()
 	return nil
 }
 

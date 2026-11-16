@@ -152,8 +152,7 @@ func (s *Scorer) RestrictDetectedBehavior(subject *Subject, rule, evidenceID str
 	if s.approvedRevision == 0 {
 		for key, b := range s.baselines {
 			if scope.matches(b.subject) {
-				delete(s.baselines, key)
-				delete(s.repeats, key)
+				s.deleteProfileLocked(key)
 			}
 		}
 	}

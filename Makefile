@@ -155,10 +155,19 @@ deb:
 rpm:
 	BPF_CPPFLAGS='$(BPF_CPPFLAGS)' $(RELEASE) rpm --output '$(DIST)' --mode '$(PACKAGE_MODE)' --clang '$(CLANG)' $(RELEASE_FLAGS)
 
-.PHONY: packaging-test ebpf-lsm
+.PHONY: packaging-test ebpf-lsm vm-egressguard-build vm-egressguard
 packaging-test:
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'release_test.py' -v
 	go test -count=1 ./scripts
+
+# This compiles/stages a guest-only fixture, then loads/attaches the production
+# egressguard ELF only inside the disposable KVM guest. Requires root controller
+# access, /dev/kvm, the installed kernel image and an existing kvm group.
+vm-egressguard-build: ebpf
+	bash tests/vm/build_egressguard.sh
+
+vm-egressguard: vm-egressguard-build
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/vm/run_preflight.py --egressguard
 
 docs-pdf:
 	@which pandoc >/dev/null 2>&1 || (echo "pandoc required for PDF generation"; exit 1)

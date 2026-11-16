@@ -338,7 +338,7 @@ func encodeEndpointKey(cgroup uint64, ep Endpoint) ([48]byte, error) {
 		copy(key[24:28], a[:])
 	} else {
 		a := addr.As16()
-		copy(key[24:40], a[:])
+		copy(key[28:44], a[:])
 	}
 	return key, nil
 }

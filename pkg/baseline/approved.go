@@ -274,12 +274,18 @@ func (s *Scorer) loadApprovedLocked() (bool, error) {
 		}
 		fresh[key] = &binaryBaseline{artifactSHAs: copySet(b.ObservedSHAs), binary: binary, subject: cloneSubject(b.Subject), firstSeen: b.FirstSeen, lastSeen: b.LastSeen, endpoints: b.Endpoints, children: b.Children, fileWrites: b.FileWrites, syscalls: b.Syscalls, totalEvents: b.TotalEvents, totalWindows: b.TotalWindows}
 	}
+	stateEntries, err := scorerStateEntries(fresh, s.cfg)
+	if err != nil {
+		return false, fmt.Errorf("approved scorer state exceeds capacity: %w", err)
+	}
 	if p.Revision < s.approvedRevision || (p.Revision == s.approvedRevision && p.Hash != s.approvedHash && s.approvedHash != "") {
 		return false, fmt.Errorf("approval rollback or conflicting revision")
 	}
 	s.approvedWorkflows = append([]string(nil), p.Workflows...)
 	s.authorization = p.Authorization
 	s.baselines, s.approvedRevision, s.approvedHash = fresh, p.Revision, p.Hash
+	s.stateEntries = stateEntries
+	s.resetRepeatsLocked()
 	s.approvedProposals = append([]string(nil), p.AdmittedProposals...)
 	return true, nil
 }
