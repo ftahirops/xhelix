@@ -1,7 +1,9 @@
 package contractpropose
 
 import (
+	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -59,6 +61,21 @@ func TestDecide_InvalidStatus(t *testing.T) {
 	}
 }
 
+func TestDecide_RequiresReviewerIdentity(t *testing.T) {
+	s := openTmp(t)
+	p, err := s.Create(Proposal{App: "wp", DeclarationJSON: []byte(`{"name":"wp"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Decide("wp", p.ID, StatusRejected, " \t"); err == nil {
+		t.Fatal("decision without an attributable reviewer was accepted")
+	}
+	got, ok := s.Get("wp", p.ID)
+	if !ok || got.Status != StatusPending {
+		t.Fatalf("unaudited decision changed proposal: %+v", got)
+	}
+}
+
 func TestListForApp_NewestFirst(t *testing.T) {
 	s := openTmp(t)
 	_, _ = s.Create(Proposal{App: "wp", Reason: "first", DeclarationJSON: []byte("{}")})
@@ -84,5 +101,40 @@ func TestRandID_Unique(t *testing.T) {
 			t.Fatal("duplicate id generated")
 		}
 		seen[id] = true
+	}
+}
+
+func TestValidateDeclarationAppBindsApprovalToStoredApp(t *testing.T) {
+	if err := ValidateDeclarationApp("shop", []byte(`{"name":"shop","mode":"locked"}`)); err != nil {
+		t.Fatalf("valid declaration rejected: %v", err)
+	}
+	for _, raw := range [][]byte{
+		[]byte(`{"name":"other"}`),
+		[]byte(`{"mode":"locked"}`),
+		[]byte(`null`),
+		[]byte(`{"name":"shop"} trailing`),
+		[]byte(strings.Repeat("x", MaxDeclarationBytes+1)),
+	} {
+		if err := ValidateDeclarationApp("shop", raw); err == nil {
+			t.Fatalf("unsafe declaration accepted: %.60s", raw)
+		}
+	}
+}
+
+func TestVerifyTargetSHARequiresExactReviewedArtifact(t *testing.T) {
+	s := openTmp(t)
+	const target = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	p, err := s.Create(Proposal{App: "shop", TargetSHA: target, DeclarationJSON: []byte(`{"name":"shop"}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.VerifyTargetSHA("shop", p.ID, target); err != nil {
+		t.Fatalf("matching target rejected: %v", err)
+	}
+	if err := s.VerifyTargetSHA("shop", p.ID, strings.Repeat("a", 64)); !errors.Is(err, ErrTargetSHAChanged) {
+		t.Fatalf("changed target error = %v", err)
+	}
+	if err := s.VerifyTargetSHA("shop", p.ID, "short"); !errors.Is(err, ErrTargetSHAChanged) {
+		t.Fatalf("malformed target error = %v", err)
 	}
 }

@@ -107,6 +107,27 @@ func TestHoldoutAppPreventsSiblingVersionLeakage(t *testing.T) {
 	}
 }
 
+func TestHoldoutAppPreventsCrossRoleLeakage(t *testing.T) {
+	t0 := time.Date(2026, 2, 2, 0, 0, 0, 0, time.UTC)
+	cut := t0.Add(time.Hour)
+	sample := func(id, app, role string, at time.Time, label Label, incident string) Sample {
+		return Sample{EventID: id, At: at, Org: "o", Tenant: "t", App: app, Role: role, Version: "v1", Feature: "peer=203.0.113.20", Label: label, Evidence: Supported, Incident: incident}
+	}
+	samples := []Sample{
+		sample("target-web-before", "target", "web", t0, Normal, ""),
+		sample("target-worker-before", "target", "worker", t0.Add(time.Minute), Normal, ""),
+		sample("other-before", "other", "web", t0.Add(2*time.Minute), Normal, ""),
+		sample("target-web-test", "target", "web", cut, Malicious, "incident"),
+	}
+	train, test, err := SplitSamples(samples, Split{Cutoff: cut, Mode: HoldoutApp})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(train) != 1 || train[0].App != "other" || len(test) != 1 || test[0].App != "target" {
+		t.Fatalf("role sibling leaked across app holdout: train=%+v test=%+v", train, test)
+	}
+}
+
 func TestTemporalCutoffKeepsFutureOutOfTraining(t *testing.T) {
 	samples, split, _ := fixture()
 	train, test, err := SplitSamples(samples, split)

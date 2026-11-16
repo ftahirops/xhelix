@@ -3335,7 +3335,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		cfgAudit.Witness(key, "telemetry-health")
 	}
 	apiSrv.RegisterHandler("telemetry.health", func(context.Context, json.RawMessage) (any, error) {
-		return map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "sources": lossMonitor.Snapshot(), "alerts": bus.Stats()}, nil
+		return map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "sources": lossMonitor.Snapshot(), "alerts": bus.Stats(), "rate_detector": rateDetectorHealth(baselineRate)}, nil
 	})
 	registerDurableAlertsAPI(apiSrv, durableAlerts)
 	registerNativeReleaseAPI(apiSrv, nativeRelease)

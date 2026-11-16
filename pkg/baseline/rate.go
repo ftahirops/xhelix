@@ -27,8 +27,9 @@ import (
 type RateDetector struct {
 	cfg RateConfig
 
-	mu     sync.Mutex
-	tracks map[string]*rateTrack
+	mu           sync.Mutex
+	tracks       map[string]*rateTrack
+	staleWindows uint64
 }
 
 // RateConfig tunes the detector.
@@ -47,6 +48,15 @@ type RateConfig struct {
 	// events never fire even if statistically anomalous, because tiny
 	// counts have noisy variance. Default 100.
 	MinAbsoluteEvents uint64
+	// SeasonalMinHistory is the number of admitted samples required for an
+	// hour-of-week expectation. The model is fixed at 168 slots per profile.
+	SeasonalMinHistory int
+	// SeasonalSigmaThreshold scores supported slots in both directions. Zero
+	// inherits SigmaThreshold.
+	SeasonalSigmaThreshold float64
+	// MinSeasonalDelta is the minimum absolute difference from a seasonal
+	// expectation. Zero inherits MinAbsoluteEvents.
+	MinSeasonalDelta uint64
 }
 
 type rateTrack struct {
@@ -58,8 +68,15 @@ type rateTrack struct {
 	referenceMean  float64
 	referenceM2    float64
 	referenceReady bool
+	seasonal       [168]seasonalRate
 	last           time.Time
 	allHist        []uint64 // bounded history of admitted values for percentile reporting
+}
+
+type seasonalRate struct {
+	count uint32
+	mean  float64
+	varEW float64
 }
 
 // RateVerdict is what the detector returns when a window crosses the
@@ -79,6 +96,10 @@ type RateVerdict struct {
 	ReferenceSigmaAbove float64   `json:"reference_sigma_above,omitempty"`
 	ReferenceReady      bool      `json:"reference_ready,omitempty"`
 	ReferenceDrift      bool      `json:"reference_drift,omitempty"`
+	SeasonalExpected    float64   `json:"seasonal_expected,omitempty"`
+	SeasonalStdDev      float64   `json:"seasonal_stddev,omitempty"`
+	SeasonalSigma       float64   `json:"seasonal_sigma,omitempty"`
+	SeasonalDrift       bool      `json:"seasonal_drift,omitempty"`
 	HistoryWindows      int       `json:"history_windows"`
 	P95                 uint64    `json:"p95,omitempty"`
 }
@@ -96,6 +117,15 @@ func NewRateDetector(cfg RateConfig) *RateDetector {
 	}
 	if cfg.MinAbsoluteEvents == 0 {
 		cfg.MinAbsoluteEvents = 100
+	}
+	if cfg.SeasonalMinHistory <= 0 {
+		cfg.SeasonalMinHistory = 2
+	}
+	if cfg.SeasonalSigmaThreshold <= 0 {
+		cfg.SeasonalSigmaThreshold = cfg.SigmaThreshold
+	}
+	if cfg.MinSeasonalDelta == 0 {
+		cfg.MinSeasonalDelta = cfg.MinAbsoluteEvents
 	}
 	return &RateDetector{
 		cfg:    cfg,
@@ -136,13 +166,32 @@ func (d *RateDetector) observe(w *Window, learn bool) *RateVerdict {
 			last:           w.Hour,
 		}
 		t.referenceReady = d.cfg.MinHistory <= 1
+		t.seasonal[seasonalSlot(w.Hour)] = seasonalRate{count: 1, mean: float64(w.Events)}
 		d.tracks[ProfileKey(w)] = t
 		t.count = 1
 		t.allHist = append(t.allHist, w.Events)
 		return nil // no baseline yet
 	}
+	// Each learned profile/hour is one sample. Duplicate or reordered windows
+	// must not warm the detector or repeatedly train the same observation.
+	if learn && !w.Hour.IsZero() && !t.last.IsZero() && !w.Hour.After(t.last) {
+		d.staleWindows++
+		return nil
+	}
 	priorCount := t.count
 	x := float64(w.Events)
+	seasonal := &t.seasonal[seasonalSlot(w.Hour)]
+	seasonalSupported := int(seasonal.count) >= d.cfg.SeasonalMinHistory
+	seasonalMean, seasonalStdDev, seasonalSigma := seasonal.mean, 0.0, 0.0
+	seasonalDrift := false
+	if seasonalSupported {
+		seasonalStdDev = math.Sqrt(seasonal.varEW)
+		if seasonalStdDev < 1 {
+			seasonalStdDev = 1
+		}
+		seasonalSigma = (x - seasonalMean) / seasonalStdDev
+		seasonalDrift = math.Abs(x-seasonalMean) >= float64(d.cfg.MinSeasonalDelta) && math.Abs(seasonalSigma) >= d.cfg.SeasonalSigmaThreshold
+	}
 
 	// CRITICAL: compute sigmas BEFORE folding this observation into
 	// the EWMA. Otherwise a 100x spike inflates the variance enough
@@ -165,14 +214,14 @@ func (d *RateDetector) observe(w *Window, learn bool) *RateVerdict {
 			refStdDev = 1
 		}
 		refSigmas = (x - t.referenceMean) / refStdDev
-		referenceDrift = priorCount >= d.cfg.MinHistory && w.Events >= d.cfg.MinAbsoluteEvents && refSigmas >= d.cfg.SigmaThreshold
+		referenceDrift = priorCount >= d.cfg.MinHistory && w.Events >= d.cfg.MinAbsoluteEvents && refSigmas >= d.cfg.SigmaThreshold && !seasonalSupported
 	}
 
 	// Do not train expectations on a volume already judged anomalous.
 	// Repeated spikes must not inflate variance until they appear normal.
-	abnormal := t.count >= d.cfg.MinHistory && w.Events >= d.cfg.MinAbsoluteEvents && sigmas >= d.cfg.SigmaThreshold
+	abnormal := t.count >= d.cfg.MinHistory && w.Events >= d.cfg.MinAbsoluteEvents && sigmas >= d.cfg.SigmaThreshold && !seasonalSupported
 	// Now update the EWMA + variance proxy only for admitted observations.
-	if learn && !abnormal && !referenceDrift {
+	if learn && !abnormal && !referenceDrift && !seasonalDrift {
 		residual := x - t.mean
 		t.mean += d.cfg.Alpha * residual
 		t.varEW = (1 - d.cfg.Alpha) * (t.varEW + d.cfg.Alpha*residual*residual)
@@ -180,7 +229,7 @@ func (d *RateDetector) observe(w *Window, learn bool) *RateVerdict {
 	if learn {
 		t.count++
 		t.last = w.Hour
-		if !abnormal && !referenceDrift {
+		if !abnormal && !referenceDrift && !seasonalDrift {
 			t.allHist = append(t.allHist, w.Events)
 			if len(t.allHist) > 1024 {
 				t.allHist = t.allHist[len(t.allHist)-1024:]
@@ -194,15 +243,16 @@ func (d *RateDetector) observe(w *Window, learn bool) *RateVerdict {
 					t.referenceReady = true
 				}
 			}
+			updateSeasonal(seasonal, x, d.cfg.Alpha)
 		}
 	}
 	if priorCount < d.cfg.MinHistory {
 		return nil
 	}
-	if w.Events < d.cfg.MinAbsoluteEvents {
+	if w.Events < d.cfg.MinAbsoluteEvents && !seasonalDrift {
 		return nil
 	}
-	if sigmas < d.cfg.SigmaThreshold && !referenceDrift {
+	if sigmas < d.cfg.SigmaThreshold && !referenceDrift && !seasonalDrift {
 		return nil
 	}
 	v := &RateVerdict{
@@ -218,22 +268,45 @@ func (d *RateDetector) observe(w *Window, learn bool) *RateVerdict {
 		ReferenceSigmaAbove: refSigmas,
 		ReferenceReady:      t.referenceReady,
 		ReferenceDrift:      referenceDrift,
+		SeasonalExpected:    seasonalMean,
+		SeasonalStdDev:      seasonalStdDev,
+		SeasonalSigma:       seasonalSigma,
+		SeasonalDrift:       seasonalDrift,
 		HistoryWindows:      priorCount,
 	}
 	v.P95 = percentile(t.allHist, 95)
 	return v
 }
 
+func seasonalSlot(t time.Time) int {
+	t = t.UTC()
+	return int(t.Weekday())*24 + t.Hour()
+}
+
+func updateSeasonal(s *seasonalRate, x, alpha float64) {
+	if s.count == 0 {
+		s.count, s.mean = 1, x
+		return
+	}
+	residual := x - s.mean
+	s.mean += alpha * residual
+	s.varEW = (1 - alpha) * (s.varEW + alpha*residual*residual)
+	if s.count < 1<<30 {
+		s.count++
+	}
+}
+
 // Stats reports per-binary state.
 type RateDetectorStats struct {
-	Binaries int
-	Warmed   int
+	Binaries     int
+	Warmed       int
+	StaleWindows uint64
 }
 
 func (d *RateDetector) Stats() RateDetectorStats {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	out := RateDetectorStats{Binaries: len(d.tracks)}
+	out := RateDetectorStats{Binaries: len(d.tracks), StaleWindows: d.staleWindows}
 	for _, t := range d.tracks {
 		if t.count >= d.cfg.MinHistory {
 			out.Warmed++

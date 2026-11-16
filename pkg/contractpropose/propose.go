@@ -16,8 +16,10 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -31,6 +33,33 @@ const (
 	StatusApproved Status = "approved"
 	StatusRejected Status = "rejected"
 )
+
+const MaxDeclarationBytes = 1 << 20
+
+var ErrTargetSHAChanged = errors.New("contractpropose: reviewed target SHA does not match stored proposal")
+
+// ValidateDeclarationApp checks the app binding in an opaque declaration
+// before a caller applies it. The proposal's database app key is an
+// authorization boundary; the JSON body must not be able to redirect an
+// approval to a different registered application.
+func ValidateDeclarationApp(app string, raw []byte) error {
+	if strings.TrimSpace(app) == "" {
+		return errors.New("contractpropose: app required")
+	}
+	if len(raw) == 0 || len(raw) > MaxDeclarationBytes {
+		return fmt.Errorf("contractpropose: declaration size must be between 1 and %d bytes", MaxDeclarationBytes)
+	}
+	var binding struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(raw, &binding); err != nil {
+		return fmt.Errorf("contractpropose: invalid declaration JSON: %w", err)
+	}
+	if strings.TrimSpace(binding.Name) == "" || binding.Name != app {
+		return fmt.Errorf("contractpropose: declaration app %q does not match proposal app %q", binding.Name, app)
+	}
+	return nil
+}
 
 // Proposal is one CI-submitted deploy proposal.
 type Proposal struct {
@@ -136,6 +165,9 @@ func (s *Store) Decide(app, id string, status Status, by string) error {
 	if status != StatusApproved && status != StatusRejected {
 		return fmt.Errorf("contractpropose: invalid decision %q", status)
 	}
+	if strings.TrimSpace(by) == "" {
+		return errors.New("contractpropose: reviewer identity required")
+	}
 	res, err := s.db.ExecContext(context.Background(),
 		`UPDATE proposals SET status=?, decided_at=?, decided_by=?
 		 WHERE app=? AND id=? AND status=?`,
@@ -145,6 +177,28 @@ func (s *Store) Decide(app, id string, status Status, by string) error {
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return errors.New("contractpropose: proposal not found or not pending")
+	}
+	return nil
+}
+
+// VerifyTargetSHA confirms that the compiled artifact being reviewed is the
+// exact target hash captured when the proposal was created. It is intended to
+// run before applying the declaration; the proposal row is immutable after
+// creation, and Decide still performs a pending-only compare-and-swap.
+func (s *Store) VerifyTargetSHA(app, id, compiledSHA string) error {
+	if len(compiledSHA) != 64 {
+		return ErrTargetSHAChanged
+	}
+	if decoded, err := hex.DecodeString(compiledSHA); err != nil || len(decoded) != 32 {
+		return ErrTargetSHAChanged
+	}
+	var stored string
+	err := s.db.QueryRowContext(context.Background(), `SELECT target_sha FROM proposals WHERE app=? AND id=?`, app, id).Scan(&stored)
+	if err != nil {
+		return fmt.Errorf("contractpropose: target lookup: %w", err)
+	}
+	if stored != compiledSHA {
+		return fmt.Errorf("%w: stored=%q compiled=%q", ErrTargetSHAChanged, stored, compiledSHA)
 	}
 	return nil
 }

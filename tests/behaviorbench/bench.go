@@ -257,8 +257,10 @@ func SplitSamples(samples []Sample, split Split) (train, test []Sample, err erro
 	return train, test, nil
 }
 
-func appKey(s Sample) string      { return s.Org + "\x00" + s.Tenant + "\x00" + s.App + "\x00" + s.Role }
-func workloadKey(s Sample) string { return appKey(s) + "\x00" + s.Version }
+// appKey intentionally omits role and version: HoldoutApp must not leak any
+// sibling role or version of an application into training.
+func appKey(s Sample) string      { return s.Org + "\x00" + s.Tenant + "\x00" + s.App }
+func workloadKey(s Sample) string { return appKey(s) + "\x00" + s.Role + "\x00" + s.Version }
 func incidentKey(s Sample) string {
 	return workloadKey(s) + "\x00" + s.Incident
 }

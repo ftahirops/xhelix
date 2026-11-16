@@ -4,6 +4,7 @@ package alert
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -56,29 +57,51 @@ type FileSink struct {
 	writtenBytes atomic.Int64
 }
 
-// FileSinkOptions controls rotation behaviour. Zero values disable
-// rotation entirely (compatible with the Phase 0 callers).
+// FileSinkOptions controls bounded rotation. Zero values select safe defaults;
+// file sinks cannot disable rotation because they are part of a bounded
+// evidence path.
 type FileSinkOptions struct {
-	// MaxSizeBytes triggers rotation when exceeded. 0 = no rotation.
+	// MaxSizeBytes triggers rotation when exceeded. 0 selects the safe default.
 	MaxSizeBytes int64
 
 	// Keep is the number of rotated files retained (.1 .. .Keep).
-	// Must be >= 1 when MaxSizeBytes > 0; values < 1 default to 7.
+	// Must be >= 1 when MaxSizeBytes > 0; 0 selects the default of 7.
 	Keep int
 }
 
-// NewFileSink opens path for appending and returns an unbounded
-// FileSink. Preserved for compatibility with callers that don't
-// configure rotation. Equivalent to NewFileSinkWithOptions(path,
-// FileSinkOptions{}) — rotation disabled.
+const (
+	DefaultFileSinkMaxSizeBytes int64 = 64 << 20
+	MaxFileSinkMaxSizeBytes     int64 = 1 << 30
+	MaxFileSinkKeep                   = 64
+)
+
+var ErrAlertRecordTooLarge = errors.New("alert record exceeds file sink size limit")
+
+// NewFileSink opens path for appending with bounded rotation. Callers that
+// need a different retention policy can use NewFileSinkWithOptions.
 func NewFileSink(path string) (*FileSink, error) {
-	return NewFileSinkWithOptions(path, FileSinkOptions{})
+	return NewFileSinkWithOptions(path, FileSinkOptions{MaxSizeBytes: DefaultFileSinkMaxSizeBytes, Keep: 7})
 }
 
 // NewFileSinkWithOptions opens path for appending with rotation
 // controlled by opts. The directory is created (mode 0o750) if
 // missing.
 func NewFileSinkWithOptions(path string, opts FileSinkOptions) (*FileSink, error) {
+	if opts.MaxSizeBytes == 0 {
+		opts.MaxSizeBytes = DefaultFileSinkMaxSizeBytes
+	}
+	if opts.MaxSizeBytes < 0 {
+		return nil, fmt.Errorf("file sink max size must not be negative")
+	}
+	if opts.Keep == 0 {
+		opts.Keep = 7
+	}
+	if opts.MaxSizeBytes > MaxFileSinkMaxSizeBytes {
+		return nil, fmt.Errorf("file sink max size %d exceeds limit %d", opts.MaxSizeBytes, MaxFileSinkMaxSizeBytes)
+	}
+	if opts.Keep > MaxFileSinkKeep {
+		return nil, fmt.Errorf("file sink retention %d exceeds limit %d", opts.Keep, MaxFileSinkKeep)
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		return nil, fmt.Errorf("file sink mkdir: %w", err)
 	}
@@ -98,9 +121,12 @@ func NewFileSinkWithOptions(path string, opts FileSinkOptions) (*FileSink, error
 	}
 	// Seed the byte counter from the existing file size so rotation
 	// doesn't miss a file that was already large at startup.
-	if st, err := f.Stat(); err == nil {
-		s.writtenBytes.Store(st.Size())
+	st, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("file sink stat: %w", err)
 	}
+	s.writtenBytes.Store(st.Size())
 	return s, nil
 }
 
@@ -115,22 +141,39 @@ func (s *FileSink) Send(ctx context.Context, a model.Alert) error {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.w == nil {
+		if err := s.reopenLocked(); err != nil {
+			return err
+		}
+	}
+	if s.maxBytes > 0 && int64(len(line)) > s.maxBytes {
+		return fmt.Errorf("%w: %d bytes exceeds %d-byte file cap", ErrAlertRecordTooLarge, len(line), s.maxBytes)
+	}
 
 	// Rotate BEFORE writing if this line would push us over the cap.
 	// Done under the same lock so concurrent Sends can't race.
-	if s.maxBytes > 0 && s.writtenBytes.Load()+int64(len(line)) > s.maxBytes {
+	if s.maxBytes > 0 && s.writtenBytes.Load() > s.maxBytes-int64(len(line)) {
 		if err := s.rotateLocked(); err != nil {
-			// Rotation failure should not lose the alert — log it
-			// inline by best-effort writing to stderr and continue
-			// appending to the (oversized) current file.
-			fmt.Fprintf(os.Stderr, "xhelix file-sink rotate failed: %v\n", err)
+			// Do not turn a storage/rotation failure into unbounded disk growth.
+			// Reopen the active path so a later Send can retry; report that this
+			// alert was not persisted to the file sink.
+			if reopenErr := s.reopenLocked(); reopenErr != nil {
+				return errors.Join(fmt.Errorf("file sink rotate; alert not written: %w", err), reopenErr)
+			}
+			return fmt.Errorf("file sink rotate; alert not written: %w", err)
 		}
 	}
 
-	if _, err := s.w.Write(line); err != nil {
-		return fmt.Errorf("file sink write: %w", err)
+	n, writeErr := s.w.Write(line)
+	if n > 0 {
+		s.writtenBytes.Add(int64(n))
 	}
-	s.writtenBytes.Add(int64(len(line)))
+	if writeErr != nil {
+		return fmt.Errorf("file sink write after %d/%d bytes: %w", n, len(line), writeErr)
+	}
+	if n != len(line) {
+		return fmt.Errorf("file sink write: %w after %d/%d bytes", io.ErrShortWrite, n, len(line))
+	}
 	return nil
 }
 
@@ -150,7 +193,9 @@ func (s *FileSink) rotateLocked() error {
 		dst := s.path + "." + strconv.Itoa(i+1)
 		if i == s.keep {
 			// Delete the file that would otherwise overflow.
-			_ = os.Remove(src)
+			if err := os.Remove(src); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("rotate remove %s: %w", src, err)
+			}
 			continue
 		}
 		_, err := os.Stat(src)
@@ -158,7 +203,7 @@ func (s *FileSink) rotateLocked() error {
 			continue
 		}
 		if err != nil {
-			continue
+			return fmt.Errorf("rotate stat %s: %w", src, err)
 		}
 		if err := os.Rename(src, dst); err != nil {
 			return fmt.Errorf("rotate %s → %s: %w", src, dst, err)
@@ -179,6 +224,27 @@ func (s *FileSink) rotateLocked() error {
 	}
 	s.w = f
 	s.writtenBytes.Store(0)
+	return nil
+}
+
+// reopenLocked restores a usable writer after a partially failed rotation.
+// Caller must hold s.mu.
+func (s *FileSink) reopenLocked() error {
+	if s.w != nil {
+		return nil
+	}
+	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
+	if err != nil {
+		return fmt.Errorf("file sink reopen after failed rotation: %w", err)
+	}
+	s.w = f
+	st, statErr := f.Stat()
+	if statErr != nil {
+		_ = f.Close()
+		s.w = nil
+		return fmt.Errorf("file sink stat after rotation failure: %w", statErr)
+	}
+	s.writtenBytes.Store(st.Size())
 	return nil
 }
 

@@ -74,3 +74,16 @@ func TestRuntimeAbandonmentSurfacesAsQualifiedEvidenceLoss(t *testing.T) {
 		t.Fatal("runtime evidence loss not surfaced")
 	}
 }
+
+func TestRateDetectorStaleWindowsAreVisibleInHealth(t *testing.T) {
+	if got := rateDetectorHealth(nil); got != (baseline.RateDetectorStats{}) {
+		t.Fatalf("disabled detector health = %+v", got)
+	}
+	d := baseline.NewRateDetector(baseline.RateConfig{MinHistory: 2, MinAbsoluteEvents: 1})
+	hour := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	d.Observe(&baseline.Window{Binary: "worker", Hour: hour, Events: 1})
+	d.Observe(&baseline.Window{Binary: "worker", Hour: hour, Events: 1000})
+	if got := rateDetectorHealth(d); got.StaleWindows != 1 || got.Binaries != 1 {
+		t.Fatalf("stale-rate evidence not surfaced: %+v", got)
+	}
+}

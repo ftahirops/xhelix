@@ -6,6 +6,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
+	"github.com/xhelix/xhelix/pkg/baseline"
 	"github.com/xhelix/xhelix/pkg/localapi"
 	"github.com/xhelix/xhelix/pkg/telemetryhealth"
 )
@@ -23,9 +24,10 @@ func newTelemetryCmd() *cobra.Command {
 			}
 			defer client.Close()
 			var report struct {
-				Enabled bool                     `json:"enabled"`
-				Sources []telemetryhealth.Health `json:"sources"`
-				Alerts  json.RawMessage          `json:"alerts"`
+				Enabled      bool                       `json:"enabled"`
+				Sources      []telemetryhealth.Health   `json:"sources"`
+				Alerts       json.RawMessage            `json:"alerts"`
+				RateDetector baseline.RateDetectorStats `json:"rate_detector"`
 			}
 			if err := client.Call("telemetry.health", nil, &report); err != nil {
 				return err
@@ -35,9 +37,9 @@ func newTelemetryCmd() *cobra.Command {
 			}
 			if !report.Enabled {
 				fmt.Fprintln(cmd.OutOrStdout(), "Telemetry loss monitoring is disabled.")
-				return nil
 			}
 			w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
+			fmt.Fprintf(w, "RATE PROFILES\tWARMED\tSTALE WINDOWS\n%d\t%d\t%d\n\n", report.RateDetector.Binaries, report.RateDetector.Warmed, report.RateDetector.StaleWindows)
 			fmt.Fprintln(w, "SOURCE\tSTATE\tLOST/WINDOW\tLOST/SEC\tLOSS %\tQUEUE")
 			for _, s := range report.Sources {
 				state := "healthy"

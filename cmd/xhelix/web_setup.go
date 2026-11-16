@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -1132,6 +1133,9 @@ func (d *daemonProposalProvider) Diff(name, id string) (*web.ContractDiffView, e
 	if !ok {
 		return nil, nil
 	}
+	if err := contractpropose.ValidateDeclarationApp(name, p.DeclarationJSON); err != nil {
+		return nil, err
+	}
 	var proposed appregistry.App
 	if err := json.Unmarshal(p.DeclarationJSON, &proposed); err != nil {
 		return nil, fmt.Errorf("proposal declaration corrupt: %w", err)
@@ -1159,16 +1163,32 @@ func (d *daemonProposalProvider) Approve(name, id, by string) error {
 	if p.Status != contractpropose.StatusPending {
 		return fmt.Errorf("proposal already %s", p.Status)
 	}
+	if err := contractpropose.ValidateDeclarationApp(name, p.DeclarationJSON); err != nil {
+		return err
+	}
 	var proposed appregistry.App
 	if err := json.Unmarshal(p.DeclarationJSON, &proposed); err != nil {
 		return fmt.Errorf("proposal declaration corrupt: %w", err)
+	}
+	if proposed.Name != name {
+		return fmt.Errorf("proposal declaration app %q does not match requested app %q", proposed.Name, name)
+	}
+	if err := d.reg.ValidateApp(proposed); err != nil {
+		return fmt.Errorf("proposal declaration invalid: %w", err)
+	}
+	target := contractcompiler.Compile(proposed, nil)
+	if err := d.store.VerifyTargetSHA(name, id, target.ArtifactSHA); err != nil {
+		return fmt.Errorf("proposal target changed since review: %w", err)
 	}
 	// Apply the proposed declaration, then recompile. Mark decided only
 	// after the apply succeeds so a failed apply leaves it pending.
 	if err := d.reg.Update(proposed); err != nil {
 		return fmt.Errorf("apply proposal: %w", err)
 	}
-	d.compiler.Recompile(proposed)
+	compiled := d.compiler.Recompile(proposed)
+	if compiled == nil || compiled.ArtifactSHA != target.ArtifactSHA {
+		return errors.New("proposal recompile does not match reviewed target")
+	}
 	return d.store.Decide(name, id, contractpropose.StatusApproved, by)
 }
 

@@ -62,3 +62,54 @@ func TestIncompleteWindowCanBeScoredButCannotTrainRateReference(t *testing.T) {
 		t.Fatalf("incomplete window altered statistical state: before=(%d,%v,%d) after=(%d,%v,%d)", beforeCount, beforeMean, beforeReferenceCount, track.count, track.mean, track.referenceCount)
 	}
 }
+
+func TestRateDetectorScoresLowVolumeSeasonalDeviationWithoutLearningIt(t *testing.T) {
+	d := NewRateDetector(RateConfig{Alpha: 0.5, SigmaThreshold: 5, SeasonalSigmaThreshold: 3, MinHistory: 24, MinAbsoluteEvents: 100, MinSeasonalDelta: 10, SeasonalMinHistory: 2})
+	t0 := time.Date(2026, 7, 6, 0, 0, 0, 0, time.UTC) // Monday, UTC
+	for i := 0; i < 3*7*24; i++ {
+		count := uint64(100)
+		if i%(7*24) == 0 {
+			count = 1
+		} // consistently quiet Monday midnight
+		if v := d.Observe(&Window{Binary: "worker", Hour: t0.Add(time.Duration(i) * time.Hour), Events: count}); v != nil {
+			t.Fatalf("seasonal warmup unexpectedly alerted at hour %d: %+v", i, v)
+		}
+	}
+	track := d.tracks[ProfileKey(&Window{Binary: "worker"})]
+	seasonal := &track.seasonal[seasonalSlot(t0)]
+	if seasonal.count != 3 || seasonal.mean != 1 {
+		t.Fatalf("seasonal baseline not established from clean slots: %+v", *seasonal)
+	}
+	before := *seasonal
+	verdict := d.Observe(&Window{Binary: "worker", Hour: t0.Add(3 * 7 * 24 * time.Hour), Events: 50})
+	if verdict == nil || !verdict.SeasonalDrift || verdict.SeasonalSigma < 3 || verdict.CurrentEvents >= 100 {
+		t.Fatalf("low-volume seasonal deviation was not scored: %+v", verdict)
+	}
+	if got := *seasonal; got != before {
+		t.Fatalf("seasonal anomaly contaminated its reference: before=%+v after=%+v", before, got)
+	}
+}
+
+func TestRateDetectorRejectsDuplicateAndReorderedLearningWindows(t *testing.T) {
+	d := NewRateDetector(RateConfig{MinHistory: 3, MinAbsoluteEvents: 1, SigmaThreshold: 3})
+	t0 := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 3; i++ {
+		d.Observe(&Window{Binary: "worker", Hour: t0.Add(time.Duration(i) * time.Hour), Events: 10})
+	}
+	track := d.tracks[ProfileKey(&Window{Binary: "worker"})]
+	beforeCount, beforeMean, beforeHistory := track.count, track.mean, len(track.allHist)
+	for _, hour := range []time.Time{t0.Add(2 * time.Hour), t0.Add(time.Hour)} {
+		if v := d.Observe(&Window{Binary: "worker", Hour: hour, Events: 10000}); v != nil {
+			t.Fatalf("stale duplicate should not be rescored or admitted: %+v", v)
+		}
+	}
+	if track.count != beforeCount || track.mean != beforeMean || len(track.allHist) != beforeHistory {
+		t.Fatalf("stale windows changed baseline: count=%d mean=%v history=%d", track.count, track.mean, len(track.allHist))
+	}
+	if got := d.Stats().StaleWindows; got != 2 {
+		t.Fatalf("stale-window counter=%d, want 2", got)
+	}
+	if v := d.Observe(&Window{Binary: "worker", Hour: t0.Add(3 * time.Hour), Events: 10000}); v == nil {
+		t.Fatal("fresh hour after stale inputs was not scored")
+	}
+}

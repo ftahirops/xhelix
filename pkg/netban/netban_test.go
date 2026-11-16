@@ -225,3 +225,117 @@ func TestSafetyVetoIsNotReportedAsSuccessfulBan(t *testing.T) {
 		t.Fatalf("safety veto result = %v", err)
 	}
 }
+
+func TestNftAddRequiresExactElementReadback(t *testing.T) {
+	ip := net.ParseIP("198.51.100.18")
+	b := NewBanner(nil, true)
+	var calls []string
+	b.nftRun = func(_ context.Context, args ...string) ([]byte, error) {
+		cmd := strings.Join(args, " ")
+		calls = append(calls, cmd)
+		switch {
+		case strings.Contains(cmd, "add element"):
+			return nil, nil
+		case strings.Contains(cmd, "list set"):
+			return []byte("set bad_ips_v4 { elements = { 198.51.100.180 timeout 5m } }"), nil
+		case strings.Contains(cmd, "delete element"):
+			return nil, nil
+		default:
+			return nil, errors.New("unexpected nft command")
+		}
+	}
+	if err := b.nftAdd(ip, time.Minute); err == nil {
+		t.Fatal("substring address match must not verify target membership")
+	}
+	if len(calls) != 3 || !strings.Contains(calls[1], "list set") || !strings.Contains(calls[2], "delete element") {
+		t.Fatalf("failed readback should trigger cleanup: %v", calls)
+	}
+}
+
+func TestBanPublishesEntryOnlyAfterNftMembershipReadback(t *testing.T) {
+	ip := net.ParseIP("198.51.100.20")
+	b := NewBanner(nil, true)
+	var commands []string
+	b.nftRun = func(_ context.Context, args ...string) ([]byte, error) {
+		cmd := strings.Join(args, " ")
+		commands = append(commands, cmd)
+		if strings.Contains(cmd, "add element") {
+			return nil, nil
+		}
+		if strings.Contains(cmd, "list set") {
+			return []byte("set bad_ips_v4 { elements = { 198.51.100.20 timeout 59s } }"), nil
+		}
+		return nil, errors.New("unexpected nft command")
+	}
+	if err := b.Ban(ip, "test", time.Minute); err != nil {
+		t.Fatalf("verified ban failed: %v", err)
+	}
+	if len(commands) != 2 || !strings.Contains(commands[1], "list set") {
+		t.Fatalf("ban did not perform independent set membership readback: %v", commands)
+	}
+	if got, _ := b.List(); len(got) != 1 || got[0] != ip.String() {
+		t.Fatalf("verified ban missing from local state: %v", got)
+	}
+}
+
+func TestNftAddRetainsUncertainEffectWhenRollbackFails(t *testing.T) {
+	ip := net.ParseIP("198.51.100.19")
+	x := newFake()
+	b := NewBanner(x, true)
+	b.nftRun = func(_ context.Context, args ...string) ([]byte, error) {
+		cmd := strings.Join(args, " ")
+		switch {
+		case strings.Contains(cmd, "add element"):
+			return nil, nil
+		case strings.Contains(cmd, "list set"):
+			return []byte("set bad_ips_v4 { elements = { } }"), nil
+		case strings.Contains(cmd, "delete element"):
+			return []byte("operation not permitted"), errors.New("permission denied")
+		default:
+			return nil, errors.New("unexpected nft command")
+		}
+	}
+	err := b.Ban(ip, "test", time.Minute)
+	if err == nil || !errors.Is(err, ErrEffectUncertain) {
+		t.Fatalf("uncertain post-add state must be surfaced: %v", err)
+	}
+	if got, _ := b.List(); len(got) != 1 {
+		t.Fatalf("uncertain effect was not retained for retry: %v", got)
+	}
+}
+
+func TestNftAddDuplicateRequiresVerifiedExistingElement(t *testing.T) {
+	ip := net.ParseIP("2001:db8::8")
+	b := NewBanner(nil, true)
+	b.nftRun = func(_ context.Context, args ...string) ([]byte, error) {
+		cmd := strings.Join(args, " ")
+		if strings.Contains(cmd, "add element") {
+			return []byte("Error: File exists"), errors.New("exit status 1")
+		}
+		if strings.Contains(cmd, "list set") {
+			return []byte("set bad_ips_v6 { elements = { 2001:0db8:0:0:0:0:0:8 timeout 1m } }"), nil
+		}
+		return nil, errors.New("unexpected nft command")
+	}
+	if err := b.nftAdd(ip, time.Minute); err != nil {
+		t.Fatalf("canonical equivalent IPv6 address should verify: %v", err)
+	}
+}
+
+func TestNftAddCommandErrorCanSucceedOnlyAfterMembershipReadback(t *testing.T) {
+	ip := net.ParseIP("198.51.100.21")
+	b := NewBanner(nil, true)
+	b.nftRun = func(_ context.Context, args ...string) ([]byte, error) {
+		cmd := strings.Join(args, " ")
+		if strings.Contains(cmd, "add element") {
+			return []byte("command timed out after kernel update"), errors.New("deadline exceeded")
+		}
+		if strings.Contains(cmd, "list set") {
+			return []byte("set bad_ips_v4 { elements = { 198.51.100.21 timeout 50s } }"), nil
+		}
+		return nil, errors.New("unexpected nft command")
+	}
+	if err := b.nftAdd(ip, time.Minute); err != nil {
+		t.Fatalf("applied effect must be accepted only after readback confirms it: %v", err)
+	}
+}

@@ -44,6 +44,7 @@ type SafetyVeto interface {
 var (
 	ErrBackendUnavailable = errors.New("netban: no enforcement backend is configured")
 	ErrSafetyVetoed       = errors.New("netban: ban vetoed by safety allow-list")
+	ErrEffectUncertain    = errors.New("netban: enforcement effect could not be rolled back or confirmed")
 )
 
 // Banner is the public API.
@@ -178,7 +179,9 @@ func isNFTDuplicate(output []byte) bool {
 // ttl <= 0 selects 1 hour. nftables enforces the timeout natively;
 // XDP drops persist until Unban or restart.
 func (b *Banner) Ban(ip net.IP, reason string, ttl time.Duration) error {
-	if ip == nil || ip.To16() == nil {
+	var err error
+	ip, err = normalizeIP(ip)
+	if err != nil {
 		return errors.New("netban: invalid IP address")
 	}
 	if ttl <= 0 {
@@ -216,6 +219,9 @@ func (b *Banner) Ban(ip net.IP, reason string, ttl time.Duration) error {
 					rollback = append(rollback, "XDP rollback: "+rerr.Error())
 				}
 			}
+			if errors.Is(err, ErrEffectUncertain) {
+				rollback = append(rollback, "nftables effect is uncertain")
+			}
 			if len(rollback) > 0 {
 				b.entries[ip.String()] = &entry{ip: append(net.IP(nil), ip...), reason: reason, addedAt: time.Now(), expires: time.Now().Add(ttl)}
 				return fmt.Errorf("netban: nft add failed: %w; %s; entry retained for retry", err, strings.Join(rollback, "; "))
@@ -229,7 +235,9 @@ func (b *Banner) Ban(ip net.IP, reason string, ttl time.Duration) error {
 
 // Unban removes ip from both sets.
 func (b *Banner) Unban(ip net.IP) error {
-	if ip == nil || ip.To16() == nil {
+	var err error
+	ip, err = normalizeIP(ip)
+	if err != nil {
 		return errors.New("netban: invalid IP address")
 	}
 	b.mu.Lock()
@@ -250,6 +258,16 @@ func (b *Banner) Unban(ip net.IP) error {
 		delete(b.entries, ip.String())
 	}
 	return firstErr
+}
+
+func normalizeIP(ip net.IP) (net.IP, error) {
+	if ip == nil || ip.To16() == nil {
+		return nil, errors.New("invalid IP")
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return append(net.IP(nil), v4...), nil
+	}
+	return append(net.IP(nil), ip.To16()...), nil
 }
 
 // List returns a snapshot of current bans.
@@ -287,13 +305,44 @@ func (b *Banner) nftAdd(ip net.IP, ttl time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	out, err := b.runNFT(ctx, "nft", "add", "element", "inet", "xhelix", setName, fmt.Sprintf("{ %s timeout %ds }", ip.String(), max(1, int(ttl.Seconds()))))
-	if err != nil {
-		if isNFTDuplicate(out) {
-			return nil
-		}
-		return fmt.Errorf("nft add: %w (%s)", err, out)
+	addErr := err
+	duplicate := err != nil && isNFTDuplicate(out)
+	// An accepted nft command (or an idempotent duplicate) is not proof that
+	// the target element is present in the kernel set. Even when the command
+	// reports an error (for example, after timing out), read back because the
+	// kernel may already have applied it. Match the parsed address as an IP
+	// value, avoiding substring matches.
+	readback, readErr := b.runNFT(ctx, "nft", "list", "set", "inet", "xhelix", setName)
+	if readErr == nil && nftSetContainsIP(readback, ip) {
+		return nil
 	}
-	return nil
+	var verifyErr error
+	if readErr != nil {
+		verifyErr = fmt.Errorf("nft readback failed: %w (%s)", readErr, strings.TrimSpace(string(readback)))
+	} else {
+		verifyErr = fmt.Errorf("nft readback did not contain %s", ip.String())
+	}
+	if addErr != nil && !duplicate {
+		verifyErr = errors.Join(fmt.Errorf("nft add failed: %w (%s)", addErr, strings.TrimSpace(string(out))), verifyErr)
+	}
+	if cleanupErr := b.nftDel(ip); cleanupErr != nil {
+		return errors.Join(verifyErr, fmt.Errorf("%w: nftables rollback failed: %v", ErrEffectUncertain, cleanupErr))
+	}
+	return verifyErr
+}
+
+func nftSetContainsIP(output []byte, want net.IP) bool {
+	if want == nil {
+		return false
+	}
+	for _, token := range strings.Fields(string(output)) {
+		token = strings.Trim(token, "{}(),;\"'")
+		got := net.ParseIP(token)
+		if got != nil && got.Equal(want) {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *Banner) nftDel(ip net.IP) error {

@@ -94,6 +94,13 @@ func isTelemetryHealthAlert(a model.Alert) bool {
 		(a.RuleID == "selfcheck.telemetry_loss" || a.RuleID == "selfcheck.telemetry_recovered")
 }
 
+func rateDetectorHealth(rate *baseline.RateDetector) baseline.RateDetectorStats {
+	if rate == nil {
+		return baseline.RateDetectorStats{}
+	}
+	return rate.Stats()
+}
+
 func pollTelemetryHealth(ctx context.Context, interval time.Duration, monitor *telemetryhealth.Monitor, sample func() []telemetryhealth.Counter, bus *alert.Bus, record func(model.Event) error, log *slog.Logger) {
 	if interval <= 0 {
 		interval = 10 * time.Second
