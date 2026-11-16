@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -40,10 +41,16 @@ type SSHTailer struct {
 	Host string
 	open func(string) (*os.File, error) // optional source injection, set before Start
 
-	mu   sync.Mutex
-	out  chan<- model.Event
-	life lifecycle
+	mu      sync.Mutex
+	out     chan<- model.Event
+	life    lifecycle
+	dropped atomic.Uint64
 }
+
+const (
+	maxSSHLogRecordBytes = 64 * 1024
+	sshLogReaderBytes    = 4 * 1024
+)
 
 // NewSSHTailer returns a tailer for the given path. path == "" picks
 // /var/log/auth.log if it exists, else /var/log/secure.
@@ -84,7 +91,12 @@ func (s *SSHTailer) Stop(ctx context.Context) error {
 
 // Health implements sensors.Sensor.
 func (s *SSHTailer) Health() sensors.Health {
-	return sensors.Health{Healthy: s.life.running.Load()}
+	dropped := s.dropped.Load()
+	health := sensors.Health{Healthy: s.life.running.Load(), DropCount: dropped}
+	if dropped > 0 {
+		health.Reason = "SSH identity log input or event delivery was dropped"
+	}
+	return health
 }
 
 func (s *SSHTailer) run(ctx context.Context) {
@@ -108,10 +120,25 @@ func (s *SSHTailer) run(ctx context.Context) {
 }
 
 func (s *SSHTailer) tail(ctx context.Context, f *os.File) {
-	r := bufio.NewReader(f)
+	r := bufio.NewReaderSize(f, sshLogReaderBytes)
+	var pending []byte
+	discarding := false
 	for ctx.Err() == nil {
-		line, err := r.ReadString('\n')
+		line, complete, nextDiscarding, oversized, err := readSSHLogRecord(r, pending, discarding, maxSSHLogRecordBytes)
+		if oversized {
+			s.dropped.Add(1)
+		}
+		pending, discarding = line, nextDiscarding
+		if complete && !discarding {
+			if ev, ok := ParseSSHDLine(string(line), s.Host); ok {
+				s.deliver(ctx, ev)
+			}
+			pending = nil
+		}
 		if errors.Is(err, io.EOF) {
+			// bufio.Reader retains EOF. Reset after each poll so appended log
+			// bytes become visible while the partial record remains in pending.
+			r.Reset(f)
 			select {
 			case <-ctx.Done():
 				return
@@ -122,9 +149,37 @@ func (s *SSHTailer) tail(ctx context.Context, f *os.File) {
 		if err != nil {
 			return
 		}
-		if ev, ok := ParseSSHDLine(line, s.Host); ok {
-			s.deliver(ctx, ev)
+	}
+}
+
+// readSSHLogRecord retains a bounded partial line across EOF polls. Once a
+// line exceeds maxBytes it drains through newline without retaining the tail.
+func readSSHLogRecord(r *bufio.Reader, pending []byte, discarding bool, maxBytes int) (line []byte, complete, nextDiscarding, oversized bool, err error) {
+	if maxBytes <= 0 {
+		return nil, false, discarding, false, os.ErrInvalid
+	}
+	line = pending
+	for {
+		part, readErr := r.ReadSlice('\n')
+		if !discarding {
+			if len(part) > maxBytes-len(line) {
+				discarding = true
+				oversized = true
+				line = nil
+			} else {
+				line = append(line, part...)
+			}
 		}
+		if readErr == bufio.ErrBufferFull {
+			continue
+		}
+		if errors.Is(readErr, io.EOF) {
+			return line, false, discarding, oversized, readErr
+		}
+		if readErr != nil {
+			return nil, false, discarding, oversized, readErr
+		}
+		return line, true, false, oversized, nil
 	}
 }
 
@@ -133,12 +188,14 @@ func (s *SSHTailer) deliver(ctx context.Context, ev model.Event) {
 	out := s.out
 	s.mu.Unlock()
 	if out == nil {
+		s.dropped.Add(1)
 		return
 	}
 	select {
 	case out <- ev:
 	case <-ctx.Done():
 	default:
+		s.dropped.Add(1)
 	}
 }
 

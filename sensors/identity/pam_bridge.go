@@ -220,6 +220,7 @@ type pamMessage struct {
 func (b *PAMBridge) deliver(ctx context.Context, line []byte) {
 	var msg pamMessage
 	if err := json.Unmarshal(line, &msg); err != nil {
+		b.dropped.Add(1)
 		return
 	}
 	ev := model.NewEvent("identity.pam", model.SeverityInfo)
@@ -239,11 +240,13 @@ func (b *PAMBridge) deliver(ctx context.Context, line []byte) {
 	out := b.out
 	b.mu.Unlock()
 	if out == nil {
+		b.dropped.Add(1)
 		return
 	}
 	select {
 	case out <- ev:
 	case <-ctx.Done():
 	default:
+		b.dropped.Add(1)
 	}
 }
