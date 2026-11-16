@@ -629,6 +629,9 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 
 	// Armorer (P5a.2). Arms staged profiles via systemd unit drop-ins.
 	fc.Armorer = contractarm.New()
+	if err := fc.Armorer.Recover(); err != nil {
+		slog.Error("contractarm recovery failed; contract activation will remain blocked until recovery succeeds", "err", err)
+	}
 	slog.Info("contractarm ready",
 		"systemd_dir", fc.Armorer.SystemdDir, "apparmor", fc.Armorer.Apparmor)
 

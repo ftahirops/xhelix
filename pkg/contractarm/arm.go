@@ -1,11 +1,14 @@
 package contractarm
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/prevent/apparmor"
@@ -42,6 +45,7 @@ type ArmResult struct {
 // compiled contract. All systemd interaction goes through Runner so the
 // flow is unit-testable and the destructive op is isolated.
 type Armorer struct {
+	mu          sync.Mutex
 	SystemdDir  string // default /etc/systemd/system
 	ApparmorDir string // default apparmor.DefaultProfileDir
 	Apparmor    bool   // attempt AppArmor arming
@@ -85,10 +89,15 @@ func New() *Armorer {
 // before the error is returned, so a partial failure never leaves the
 // system in a split state (files present, systemd unaware).
 func (a *Armorer) Arm(app, mode string, svcs []ServiceSpec) (ArmResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	res := ArmResult{App: app}
 	var written []string // drop-in paths written this call
 	previous := make(map[string]dropInSnapshot)
 	var loadedAA []string // apparmor profile names loaded this call
+	if err := a.recoverLocked(); err != nil {
+		return res, fmt.Errorf("contractarm: recover interrupted transaction: %w", err)
+	}
 
 	rollback := func() error {
 		var failures []string
@@ -111,6 +120,11 @@ func (a *Armorer) Arm(app, mode string, svcs []ServiceSpec) (ArmResult, error) {
 		if len(written) > 0 {
 			if err := a.Runner("daemon-reload"); err != nil { // resync restored files
 				failures = append(failures, "daemon-reload restored policy: "+err.Error())
+			}
+		}
+		if len(failures) == 0 {
+			if err := a.clearRecoveryJournal(); err != nil {
+				failures = append(failures, "clear recovery journal: "+err.Error())
 			}
 		}
 		if len(failures) > 0 {
@@ -143,8 +157,8 @@ func (a *Armorer) Arm(app, mode string, svcs []ServiceSpec) (ArmResult, error) {
 
 		dir := a.dropInDir(svc.Unit)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
-			rollback()
-			return ArmResult{App: app}, fmt.Errorf("contractarm: mkdir %s: %w (rolled back)", dir, err)
+			rollbackErr := rollback()
+			return ArmResult{App: app}, withRollback(fmt.Errorf("contractarm: mkdir %s: %w", dir, err), rollbackErr)
 		}
 		path := filepath.Join(dir, DropInName(app))
 		snapshot, err := snapshotDropIn(path)
@@ -153,6 +167,13 @@ func (a *Armorer) Arm(app, mode string, svcs []ServiceSpec) (ArmResult, error) {
 			return ArmResult{App: app}, withRollback(fmt.Errorf("contractarm: inspect %s: %w", path, err), rollbackErr)
 		}
 		previous[path] = snapshot
+		// Persist the pre-image before changing this unit. The journal is
+		// rewritten atomically after every snapshot so a crash at any point
+		// can restore every path already touched by this transaction.
+		if err := a.writeRecoveryJournal(previous, written, path); err != nil {
+			rollbackErr := rollback()
+			return ArmResult{App: app}, withRollback(fmt.Errorf("contractarm: persist recovery journal: %w", err), rollbackErr)
+		}
 		// Record before replacement: atomicWrite can report a directory-sync
 		// error after rename, in which case rollback must still restore it.
 		written = append(written, path)
@@ -170,9 +191,227 @@ func (a *Armorer) Arm(app, mode string, svcs []ServiceSpec) (ArmResult, error) {
 			rollbackErr := rollback()
 			return ArmResult{App: app}, withRollback(fmt.Errorf("contractarm: daemon-reload: %w", err), rollbackErr)
 		}
+		if err := a.clearRecoveryJournal(); err != nil {
+			rollbackErr := rollback()
+			return ArmResult{App: app}, withRollback(fmt.Errorf("contractarm: clear committed recovery journal: %w", err), rollbackErr)
+		}
 		res.PendingRestart = true
 	}
 	return res, nil
+}
+
+type recoveryEntry struct {
+	Path   string `json:"path"`
+	Exists bool   `json:"exists"`
+	Data   []byte `json:"data"`
+	Mode   uint32 `json:"mode,omitempty"`
+}
+
+type recoveryJournal struct {
+	Version int             `json:"version"`
+	Entries []recoveryEntry `json:"entries"`
+}
+
+const maxRecoveryJournalBytes = 16 << 20
+
+func (a *Armorer) journalPath() string {
+	return filepath.Join(a.systemdDir(), ".xhelix-contractarm-recovery.json")
+}
+
+func (a *Armorer) systemdDir() string {
+	if a.SystemdDir == "" {
+		return "/etc/systemd/system"
+	}
+	return filepath.Clean(a.SystemdDir)
+}
+
+// writeRecoveryJournal durably records snapshots before their paths are
+// mutated. Existing journal entries are carried forward in transaction order.
+func (a *Armorer) writeRecoveryJournal(snapshots map[string]dropInSnapshot, touched []string, current string) error {
+	ordered := append(append([]string(nil), touched...), current)
+	journal := recoveryJournal{Version: 1, Entries: make([]recoveryEntry, 0, len(ordered))}
+	for _, path := range ordered {
+		snapshot, ok := snapshots[path]
+		if !ok {
+			return fmt.Errorf("missing snapshot for %s", path)
+		}
+		rel, err := filepath.Rel(a.systemdDir(), path)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return fmt.Errorf("unsafe managed path %s", path)
+		}
+		entry := recoveryEntry{Path: rel, Exists: snapshot.exists}
+		if snapshot.exists {
+			entry.Data = append([]byte{}, snapshot.data...)
+			entry.Mode = uint32(snapshot.mode.Perm())
+		}
+		journal.Entries = append(journal.Entries, entry)
+	}
+	if len(journal.Entries) > 256 {
+		return fmt.Errorf("recovery transaction exceeds entry limit")
+	}
+	raw, err := json.Marshal(journal)
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxRecoveryJournalBytes {
+		return fmt.Errorf("recovery transaction exceeds journal size limit")
+	}
+	return atomicWrite(a.journalPath(), raw, 0o600)
+}
+
+// Recover restores the filesystem pre-image of an interrupted Arm transaction.
+// It is safe to call at daemon startup and before every subsequent Arm.
+func (a *Armorer) Recover() error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.recoverLocked()
+}
+
+func (a *Armorer) recoverLocked() error {
+	path := a.journalPath()
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("recovery journal is not a regular file")
+	}
+	if info.Mode().Perm()&0o022 != 0 {
+		return fmt.Errorf("recovery journal is group/world writable")
+	}
+	if info.Size() <= 0 || info.Size() > maxRecoveryJournalBytes {
+		return fmt.Errorf("recovery journal size is outside supported bounds")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	var journal recoveryJournal
+	if err := json.Unmarshal(raw, &journal); err != nil {
+		return fmt.Errorf("invalid recovery journal: %w", err)
+	}
+	canonical, err := json.Marshal(journal)
+	if err != nil || !bytes.Equal(raw, canonical) {
+		return fmt.Errorf("recovery journal is not canonical")
+	}
+	if journal.Version != 1 || len(journal.Entries) == 0 || len(journal.Entries) > 256 {
+		return fmt.Errorf("unsupported or invalid recovery journal")
+	}
+	seen := make(map[string]struct{}, len(journal.Entries))
+	for _, entry := range journal.Entries {
+		if _, ok := seen[entry.Path]; ok {
+			return fmt.Errorf("duplicate recovery journal path")
+		}
+		seen[entry.Path] = struct{}{}
+		if entry.Exists {
+			if len(entry.Data) > 1<<20 || entry.Data == nil || entry.Mode&^uint32(0o777) != 0 || entry.Mode == 0 {
+				return fmt.Errorf("invalid recovery snapshot")
+			}
+		} else if len(entry.Data) != 0 || entry.Mode != 0 {
+			return fmt.Errorf("unexpected data for absent recovery snapshot")
+		}
+	}
+	for i := len(journal.Entries) - 1; i >= 0; i-- {
+		entry := journal.Entries[i]
+		target, err := a.recoveryTarget(entry.Path)
+		if err != nil {
+			return err
+		}
+		if entry.Exists {
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			if err := atomicWrite(target, entry.Data, os.FileMode(entry.Mode)); err != nil {
+				return fmt.Errorf("restore %s: %w", target, err)
+			}
+		} else {
+			if err := removeManagedFile(target); err != nil {
+				return fmt.Errorf("remove interrupted policy %s: %w", target, err)
+			}
+		}
+	}
+	if err := a.Runner("daemon-reload"); err != nil {
+		return fmt.Errorf("daemon-reload recovered policy: %w", err)
+	}
+	return a.clearRecoveryJournal()
+}
+
+func (a *Armorer) recoveryTarget(rel string) (string, error) {
+	clean := filepath.Clean(rel)
+	if clean == "." || clean == ".." || filepath.IsAbs(clean) || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("unsafe recovery journal path")
+	}
+	parts := strings.Split(clean, string(filepath.Separator))
+	if len(parts) != 2 || !strings.HasSuffix(parts[0], ".service.d") {
+		return "", fmt.Errorf("recovery journal path is outside managed service drop-ins")
+	}
+	unit := strings.TrimSuffix(parts[0], ".d")
+	app, ok := appFromDropIn(parts[1])
+	if unit == "" || safeUnit(unit) != unit || !ok || DropInName(app) != parts[1] {
+		return "", fmt.Errorf("recovery journal path is not a canonical managed drop-in")
+	}
+	root := a.systemdDir()
+	target := filepath.Join(root, clean)
+	if !strings.HasPrefix(target, root+string(filepath.Separator)) {
+		return "", fmt.Errorf("recovery path escaped systemd directory")
+	}
+	for current := root; ; {
+		info, err := os.Lstat(current)
+		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("symlink in recovery path %s", current)
+		}
+		if err != nil && !os.IsNotExist(err) {
+			return "", err
+		}
+		if current == target {
+			if err == nil && !info.Mode().IsRegular() {
+				return "", fmt.Errorf("recovery target is not a regular file")
+			}
+			break
+		}
+		relToTarget, _ := filepath.Rel(current, target)
+		part := strings.SplitN(relToTarget, string(filepath.Separator), 2)[0]
+		current = filepath.Join(current, part)
+	}
+	return target, nil
+}
+
+func removeManagedFile(path string) error {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("managed path is not a regular file")
+	}
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
+}
+
+func (a *Armorer) clearRecoveryJournal() error {
+	path := a.journalPath()
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	dir, err := os.Open(a.systemdDir())
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	return dir.Sync()
 }
 
 func snapshotDropIn(path string) (dropInSnapshot, error) {
@@ -240,6 +479,8 @@ func withRollback(cause, rollbackErr error) error {
 // and runs daemon-reload. Enforcement fully clears on the next restart;
 // removing the drop-in means a future start is unconstrained.
 func (a *Armorer) Disarm(app string, svcs []ServiceSpec) (ArmResult, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	res := ArmResult{App: app}
 	changed := false
 	for _, svc := range svcs {
@@ -268,6 +509,8 @@ func (a *Armorer) Disarm(app string, svcs []ServiceSpec) (ArmResult, error) {
 // step that makes an armed (or disarmed) policy take effect on the live
 // process. try-restart only restarts units that are currently running.
 func (a *Armorer) Restart(units []string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	for _, u := range units {
 		// "--" terminates option parsing so a unit name can never be
 		// interpreted as a systemctl flag (registry validation already
@@ -284,6 +527,8 @@ func (a *Armorer) Restart(units []string) error {
 // reconciler to clean up orphaned arms (deleted/downgraded apps) where
 // only the unit names are known, not the full ServiceSpecs.
 func (a *Armorer) DisarmUnits(app string, units []string) (int, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	removed := 0
 	for _, u := range units {
 		path := filepath.Join(a.dropInDir(u), DropInName(app))
@@ -317,6 +562,8 @@ type RolledBack struct {
 //
 // Returns the list of units that were rolled back (empty = all healthy).
 func (a *Armorer) RestartAndVerify(app string, units []string) ([]RolledBack, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	for _, u := range units {
 		if err := a.Runner("try-restart", "--", safeUnit(u)); err != nil {
 			return nil, fmt.Errorf("contractarm: try-restart %s: %w", u, err)
@@ -463,11 +710,7 @@ func (a *Armorer) Status(app string, units []string) []ServiceStatus {
 // registry already validates unit names — defense in depth for a write
 // performed as root.
 func (a *Armorer) dropInDir(unit string) string {
-	base := a.SystemdDir
-	if base == "" {
-		base = "/etc/systemd/system"
-	}
-	return filepath.Join(base, safeUnit(unit)+".d")
+	return filepath.Join(a.systemdDir(), safeUnit(unit)+".d")
 }
 
 // safeUnit strips any path component and rejects traversal tokens.

@@ -140,6 +140,41 @@ func TestTracker_AutoCreatesWithDefault(t *testing.T) {
 	}
 }
 
+func TestTracker_KeyCapacityFailsClosedWithoutEvictingLifetimeBudget(t *testing.T) {
+	tr := NewTrackerWithLimit(Caps{MaxPerOperation: 10}, 1)
+	first := tr.Add(t0, "request:first", 4)
+	if first.AnyExceeded() || first.OperationTotal != 4 {
+		t.Fatalf("first key was not tracked: %+v", first)
+	}
+	second := tr.Add(t0, "request:second", 1)
+	if !second.TrackingUnavailable || !second.AnyExceeded() {
+		t.Fatalf("capacity exhaustion must be explicit and fail-closed: %+v", second)
+	}
+	if tr.Size() != 1 {
+		t.Fatalf("capacity failure changed tracked keys: got %d", tr.Size())
+	}
+	first = tr.Add(t0.Add(time.Minute), "request:first", 7)
+	if !first.OperationExceeded || first.OperationTotal != 11 {
+		t.Fatalf("existing lifetime budget was evicted/reset: %+v", first)
+	}
+}
+
+func TestTracker_RejectsUnboundedKeysAndReportsRegistrationCapacity(t *testing.T) {
+	tr := NewTrackerWithLimit(Caps{}, 1)
+	if got := tr.Add(t0, "", 1); !got.TrackingUnavailable || !got.AnyExceeded() {
+		t.Fatalf("empty key must not become untracked acceptance: %+v", got)
+	}
+	if got := tr.Add(t0, string(make([]byte, MaxBudgetKeyBytes+1)), 1); !got.TrackingUnavailable || !got.AnyExceeded() {
+		t.Fatalf("oversized key must not become untracked acceptance: %+v", got)
+	}
+	if err := tr.Register("configured:first", Caps{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Register("configured:second", Caps{}); err == nil {
+		t.Fatal("registration beyond hard key limit succeeded")
+	}
+}
+
 func TestTracker_RegisterOverridesDefault(t *testing.T) {
 	tr := NewTracker(Caps{MaxPerHour: 50})
 	tr.Register("user:8821", Caps{MaxPerHour: 1000})

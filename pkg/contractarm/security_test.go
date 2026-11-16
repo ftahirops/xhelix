@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -155,6 +156,136 @@ func TestArm_RejectsSymlinkAtManagedDropInPath(t *testing.T) {
 	}
 	if string(got) != string(prior) {
 		t.Fatalf("symlink target was modified: %q", got)
+	}
+}
+
+func TestRecover_RestoresInterruptedArmTransaction(t *testing.T) {
+	dir := t.TempDir()
+	unitDir := filepath.Join(dir, "nginx.service.d")
+	if err := os.MkdirAll(unitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	priorPath := filepath.Join(unitDir, DropInName("app"))
+	prior := []byte("# approved before interrupted arm\n[Service]\nSystemCallFilter=~mount\n")
+	if err := os.WriteFile(priorPath, prior, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	newPath := filepath.Join(dir, "worker.service.d", DropInName("app"))
+	if err := os.MkdirAll(filepath.Dir(newPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var reloads int
+	a := &Armorer{SystemdDir: dir, Runner: func(args ...string) error {
+		if len(args) == 1 && args[0] == "daemon-reload" {
+			reloads++
+		}
+		return nil
+	}}
+	priorSnapshot, err := snapshotDropIn(priorPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterSnapshot := dropInSnapshot{}
+	if err := a.writeRecoveryJournal(map[string]dropInSnapshot{priorPath: priorSnapshot, newPath: afterSnapshot}, []string{priorPath}, newPath); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate power loss after both replacements, before daemon-reload or
+	// transaction commit. Recovery must restore prior state and delete new files.
+	if err := os.WriteFile(priorPath, []byte("new partial policy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(newPath, []byte("new partial policy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(priorPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(prior) {
+		t.Fatalf("prior contract not restored: %q", got)
+	}
+	info, err := os.Stat(priorPath)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("prior mode not restored: info=%v err=%v", info, err)
+	}
+	if _, err := os.Lstat(newPath); !os.IsNotExist(err) {
+		t.Fatalf("new policy should have been removed, err=%v", err)
+	}
+	if reloads != 1 {
+		t.Fatalf("recovery should re-sync systemd once, got %d reloads", reloads)
+	}
+	if _, err := os.Lstat(a.journalPath()); !os.IsNotExist(err) {
+		t.Fatalf("recovery journal should be cleared after success, err=%v", err)
+	}
+}
+
+func TestRecover_RejectsJournalTraversalAndKeepsJournal(t *testing.T) {
+	dir := t.TempDir()
+	a := &Armorer{SystemdDir: dir, Runner: func(...string) error { return nil }}
+	raw := []byte(`{"version":1,"entries":[{"path":"../../etc/passwd","exists":false}]}`)
+	if err := os.WriteFile(a.journalPath(), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Recover(); err == nil {
+		t.Fatal("unsafe path in recovery journal accepted")
+	}
+	if _, err := os.Stat(a.journalPath()); err != nil {
+		t.Fatalf("failed recovery must preserve journal for operator repair: %v", err)
+	}
+}
+
+func TestRecover_RejectsNoncanonicalJournalWithoutMutatingTargets(t *testing.T) {
+	dir := t.TempDir()
+	a := &Armorer{SystemdDir: dir, Runner: func(...string) error { t.Fatal("invalid journal reached systemd"); return nil }}
+	path := filepath.Join(dir, "nginx.service.d", DropInName("app"))
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	prior := []byte("keep this policy\n")
+	if err := os.WriteFile(path, prior, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte(`{"version":1,"version":1,"entries":[{"path":"nginx.service.d/50-xhelix-app.conf","exists":false}]}`)
+	if err := os.WriteFile(a.journalPath(), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Recover(); err == nil {
+		t.Fatal("duplicate-key journal accepted")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != string(prior) {
+		t.Fatalf("invalid journal changed target: got=%q err=%v", got, err)
+	}
+}
+
+func TestArmAndRecoverSerializeConcurrentTransactions(t *testing.T) {
+	a := &Armorer{SystemdDir: t.TempDir(), Apparmor: false, Now: fixedNow, Runner: func(...string) error { return nil }}
+	spec := []ServiceSpec{{Unit: "worker.service", SeccompDirective: "SystemCallFilter=~bpf"}}
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, err := a.Arm("app", "locked", spec)
+			if err != nil {
+				errCh <- err
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if err := a.Recover(); err != nil {
+				errCh <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Error(err)
 	}
 }
 

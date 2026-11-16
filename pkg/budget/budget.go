@@ -16,8 +16,17 @@
 package budget
 
 import (
+	"errors"
 	"sync"
 	"time"
+)
+
+const (
+	// DefaultMaxTrackedKeys caps the per-key ring-buffer map. Each Budget owns
+	// a fixed 1,440-entry uint64 ring, so a key limit is also a material heap
+	// limit rather than merely a cardinality metric.
+	DefaultMaxTrackedKeys = 4096
+	MaxBudgetKeyBytes     = 512
 )
 
 // Caps describes the enforcement limits for a single tracked key.
@@ -41,11 +50,14 @@ type AddResult struct {
 	OperationExceeded bool
 	HourExceeded      bool
 	DayExceeded       bool
+	// TrackingUnavailable means the key could not be admitted, so no budget
+	// check was performed. AnyExceeded treats this as fail-closed.
+	TrackingUnavailable bool
 }
 
 // AnyExceeded reports whether any configured cap was exceeded.
 func (r AddResult) AnyExceeded() bool {
-	return r.OperationExceeded || r.HourExceeded || r.DayExceeded
+	return r.TrackingUnavailable || r.OperationExceeded || r.HourExceeded || r.DayExceeded
 }
 
 // Budget tracks one key's running totals.
@@ -151,31 +163,59 @@ type Tracker struct {
 	mu       sync.RWMutex
 	budgets  map[string]*Budget
 	default_ Caps
+	maxKeys  int
 }
 
 // NewTracker constructs an empty Tracker. defaultCaps applies to
 // keys that haven't been explicitly Register'd; pass the zero value
 // to make unregistered keys count-only (no enforcement).
 func NewTracker(defaultCaps Caps) *Tracker {
+	return NewTrackerWithLimit(defaultCaps, DefaultMaxTrackedKeys)
+}
+
+// NewTrackerWithLimit constructs a tracker with a hard admission bound. When
+// the bound is reached, Add reports TrackingUnavailable; it does not evict a
+// key and silently reset a lifetime operation budget.
+func NewTrackerWithLimit(defaultCaps Caps, maxKeys int) *Tracker {
+	if maxKeys <= 0 {
+		maxKeys = DefaultMaxTrackedKeys
+	}
 	return &Tracker{
 		budgets:  make(map[string]*Budget),
 		default_: defaultCaps,
+		maxKeys:  maxKeys,
 	}
 }
 
 // Register associates explicit caps with a key. Replaces any existing
 // budget for that key (the running totals are reset). Typically
 // called from configuration load.
-func (t *Tracker) Register(key string, caps Caps) {
+func (t *Tracker) Register(key string, caps Caps) error {
+	return t.RegisterChecked(key, caps)
+}
+
+// RegisterChecked adds or replaces an explicitly configured key, reporting
+// invalid keys and capacity exhaustion to configuration callers.
+func (t *Tracker) RegisterChecked(key string, caps Caps) error {
+	if key == "" || len(key) > MaxBudgetKeyBytes {
+		return errors.New("budget key must be nonempty and within size limit")
+	}
 	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, exists := t.budgets[key]; !exists && len(t.budgets) >= t.maxKeys {
+		return errors.New("budget tracker key capacity exceeded")
+	}
 	t.budgets[key] = NewBudget(caps)
-	t.mu.Unlock()
+	return nil
 }
 
 // Add merges points into the budget for key, creating it on first
 // reference using the Tracker's default caps. Returns the post-add
 // totals and exceeded flags.
 func (t *Tracker) Add(now time.Time, key string, points uint64) AddResult {
+	if key == "" || len(key) > MaxBudgetKeyBytes {
+		return AddResult{TrackingUnavailable: true}
+	}
 	t.mu.RLock()
 	b, ok := t.budgets[key]
 	t.mu.RUnlock()
@@ -184,6 +224,10 @@ func (t *Tracker) Add(now time.Time, key string, points uint64) AddResult {
 		t.mu.Lock()
 		b, ok = t.budgets[key]
 		if !ok {
+			if len(t.budgets) >= t.maxKeys {
+				t.mu.Unlock()
+				return AddResult{TrackingUnavailable: true}
+			}
 			b = NewBudget(t.default_)
 			t.budgets[key] = b
 		}

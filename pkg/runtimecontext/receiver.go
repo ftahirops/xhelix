@@ -492,14 +492,21 @@ func (r *Receiver) issueHandoff(f Frame, a active, signer, session string) (stri
 		return "", err
 	}
 	token := hex.EncodeToString(raw[:])
-	contextRaw, _ := json.Marshal(struct {
-		Source, Session string
-		Context         Context
-		Scope           workloadidentity.Scope
-		Process         workloadidentity.ProcessRef
-	}{signer, session, a.context, f.Scope, f.Process})
-	contextHash := sha256.Sum256(append([]byte("xhelix.runtime.execution.v1\x00"), contextRaw...))
-	chain := hex.EncodeToString(contextHash[:])
+	// Keep a previously authenticated root chain stable through retries and
+	// dead-letter forwarding. The current execution key is the root only for
+	// the first handoff; replacing it at every hop would fragment one logical
+	// queue workflow into unrelated causal chains.
+	chain := a.causalChainID
+	if chain == "" {
+		contextRaw, _ := json.Marshal(struct {
+			Source, Session string
+			Context         Context
+			Scope           workloadidentity.Scope
+			Process         workloadidentity.ProcessRef
+		}{signer, session, a.context, f.Scope, f.Process})
+		contextHash := sha256.Sum256(append([]byte("xhelix.runtime.execution.v1\x00"), contextRaw...))
+		chain = hex.EncodeToString(contextHash[:])
+	}
 	r.handoffMu.Lock()
 	defer r.handoffMu.Unlock()
 	for k, v := range r.handoffs {

@@ -1,10 +1,8 @@
-// Package chainmirror implements the off-host chain mirror push
-// half (P-CJ.10). After every chain batch flush, xhelix sends a
-// (sequence, prev-hash, current-hash, signed-manifest) tuple to a
-// remote endpoint over mutually-authenticated TLS. The endpoint
-// (a separate small daemon, NOT shipped in this package) appends
-// the tuple to its own append-only log and returns the new tail's
-// hash. xhelix asserts the mirror's hash matches local.
+// Package chainmirror implements a client-side off-host chain mirror
+// prototype. A configured push sends a (sequence, prev-hash, current-hash,
+// signed-manifest) tuple over mutually-authenticated TLS and checks a bounded
+// receipt. This repository does not ship or wire an independent receiver, so
+// this package alone does not establish remote anchoring or completeness.
 //
 // Compromise of the victim host can no longer rewrite history
 // without ALSO compromising the mirror (different blast radius)
@@ -17,22 +15,24 @@
 //   - mTLS config with operator-supplied cert/key
 //   - Backoff + retry with bounded queue
 //
-// The remote receiver lives in `cmd/xhelix-chain-mirror` (separate
-// binary, separate host). Operators may also point the Pusher at
-// any HTTP-ish endpoint that follows the manifest protocol — S3
-// PUT, signed-blob storage, etc.
+// The receiver and its independently administered durable log remain an
+// external integration requirement.
 package chainmirror
 
 import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,22 +40,22 @@ import (
 
 // Manifest is the wire-format tuple pushed per batch.
 type Manifest struct {
-	Version     int       `json:"version"`       // protocol version (1)
-	HostID      string    `json:"host_id"`       // logical host name
-	Sequence    uint64    `json:"sequence"`      // batch # within the chain
-	PrevHashHex string    `json:"prev_hash_hex"` // hash of batch N-1 (or "")
-	HashHex     string    `json:"hash_hex"`      // hash of THIS batch
-	SignatureHex string   `json:"sig_hex"`       // ed25519 sig over hash
-	PubKeyHex   string    `json:"pub_hex"`       // matching pubkey (for rotation)
-	FlushedAt   time.Time `json:"flushed_at"`
+	Version      int       `json:"version"`       // protocol version (1)
+	HostID       string    `json:"host_id"`       // logical host name
+	Sequence     uint64    `json:"sequence"`      // batch # within the chain
+	PrevHashHex  string    `json:"prev_hash_hex"` // hash of batch N-1 (or "")
+	HashHex      string    `json:"hash_hex"`      // hash of THIS batch
+	SignatureHex string    `json:"sig_hex"`       // ed25519 sig over hash
+	PubKeyHex    string    `json:"pub_hex"`       // matching pubkey (for rotation)
+	FlushedAt    time.Time `json:"flushed_at"`
 }
 
 // Receipt is what the mirror returns after persisting a manifest.
 type Receipt struct {
-	Sequence       uint64    `json:"sequence"`
-	TailHashHex    string    `json:"tail_hash_hex"`    // mirror's own tail
-	StoredAt       time.Time `json:"stored_at"`
-	WarningGap     uint64    `json:"warning_gap,omitempty"` // if N seq > local prev
+	Sequence    uint64    `json:"sequence"`
+	TailHashHex string    `json:"tail_hash_hex"` // mirror's own tail
+	StoredAt    time.Time `json:"stored_at"`
+	WarningGap  uint64    `json:"warning_gap,omitempty"` // if N seq > local prev
 }
 
 // Config bundles the operator-supplied push targets.
@@ -77,6 +77,8 @@ type Config struct {
 	// pushes (when the mirror is unreachable). Excess pushes
 	// trigger a "mirror-backlog" alarm.
 	MaxQueue int `yaml:"max_queue"`
+	// MaxInFlight bounds asynchronous network calls made by Push.
+	MaxInFlight int `yaml:"max_in_flight"`
 }
 
 // Defaults applies a sane default config on top of user input.
@@ -86,6 +88,9 @@ func Defaults(c Config) Config {
 	}
 	if c.MaxQueue == 0 {
 		c.MaxQueue = 1024
+	}
+	if c.MaxInFlight == 0 {
+		c.MaxInFlight = 8
 	}
 	if c.HostID == "" {
 		c.HostID = "unknown-host"
@@ -103,8 +108,10 @@ type Pusher struct {
 	client *http.Client
 	alarm  AlarmFn
 
-	queueMu sync.Mutex
-	queue   []*Manifest
+	queueMu  sync.Mutex
+	queue    []*Manifest
+	drainMu  sync.Mutex
+	inFlight chan struct{}
 
 	stats struct {
 		pushed  atomic.Uint64
@@ -123,13 +130,36 @@ func New(cfg Config, alarm AlarmFn) (*Pusher, error) {
 		return p, nil
 	}
 
-	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS12}
-	if cfg.ClientCert != "" && cfg.ClientKey != "" {
-		// In production we'd load PEM files here. For the abstraction,
-		// the operator wires this through; we just declare intent.
-		// (Implementation TODO when the mirror endpoint exists.)
-		_ = tlsCfg
+	if cfg.MaxQueue < 1 || cfg.MaxQueue > 1<<20 || cfg.MaxInFlight < 1 || cfg.MaxInFlight > 128 || cfg.Timeout < time.Millisecond || cfg.Timeout > 5*time.Minute {
+		return nil, errors.New("invalid chain mirror queue or in-flight limit")
 	}
+	if strings.TrimSpace(cfg.HostID) == "" || len(cfg.HostID) > 256 || strings.ContainsAny(cfg.HostID, "\x00\r\n") {
+		return nil, errors.New("invalid chain mirror host id")
+	}
+	u, err := url.Parse(cfg.URL)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Fragment != "" {
+		return nil, errors.New("chain mirror URL must be an https URL without user info or fragment")
+	}
+	if (cfg.ClientCert == "") != (cfg.ClientKey == "") || cfg.ClientCert == "" {
+		return nil, errors.New("chain mirror requires a client certificate and key for mutual TLS")
+	}
+	cert, err := tls.LoadX509KeyPair(cfg.ClientCert, cfg.ClientKey)
+	if err != nil {
+		return nil, fmt.Errorf("load chain mirror client identity: %w", err)
+	}
+	tlsCfg := &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}}
+	if cfg.CABundle != "" {
+		pem, readErr := os.ReadFile(cfg.CABundle)
+		if readErr != nil {
+			return nil, fmt.Errorf("read chain mirror CA bundle: %w", readErr)
+		}
+		roots := x509.NewCertPool()
+		if !roots.AppendCertsFromPEM(pem) {
+			return nil, errors.New("chain mirror CA bundle contains no certificates")
+		}
+		tlsCfg.RootCAs = roots
+	}
+	p.inFlight = make(chan struct{}, cfg.MaxInFlight)
 	p.client = &http.Client{
 		Timeout: cfg.Timeout,
 		Transport: &http.Transport{
@@ -138,6 +168,7 @@ func New(cfg Config, alarm AlarmFn) (*Pusher, error) {
 			MaxIdleConns:       2,
 			IdleConnTimeout:    30 * time.Second,
 		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	return p, nil
 }
@@ -145,11 +176,9 @@ func New(cfg Config, alarm AlarmFn) (*Pusher, error) {
 // Disabled returns true if no URL is configured.
 func (p *Pusher) Disabled() bool { return p.cfg.URL == "" }
 
-// Push sends one manifest to the mirror. Errors are returned to the
-// caller AND raise the AlarmFn after a small grace period. Caller
-// SHOULD continue regardless — the chain is still locally signed.
-// Non-blocking: the actual HTTP request runs in a goroutine so the
-// daemon's chain.Flush() is not stalled by a slow mirror.
+// Push submits one manifest without blocking the caller. Failures are counted
+// and sent to AlarmFn; saturation enters the bounded retry queue. The local
+// signed chain remains authoritative while the mirror is unavailable.
 func (p *Pusher) Push(ctx context.Context, m Manifest) {
 	if p.Disabled() {
 		return
@@ -161,7 +190,22 @@ func (p *Pusher) Push(ctx context.Context, m Manifest) {
 	if m.FlushedAt.IsZero() {
 		m.FlushedAt = time.Now().UTC()
 	}
-	go p.pushOne(ctx, m)
+	if !validManifest(m) {
+		p.stats.failed.Add(1)
+		if p.alarm != nil {
+			p.alarm("invalid chain mirror manifest rejected", 0)
+		}
+		return
+	}
+	select {
+	case p.inFlight <- struct{}{}:
+		go func() {
+			defer func() { <-p.inFlight }()
+			p.pushOne(ctx, m)
+		}()
+	default:
+		p.enqueueRetry(m, errors.New("mirror in-flight capacity reached"))
+	}
 }
 
 func (p *Pusher) pushOne(ctx context.Context, m Manifest) {
@@ -190,15 +234,22 @@ func (p *Pusher) pushOne(ctx context.Context, m Manifest) {
 		p.enqueueRetry(m, fmt.Errorf("status %d: %s", resp.StatusCode, b))
 		return
 	}
+	receiptBody, err := io.ReadAll(io.LimitReader(resp.Body, (64<<10)+1))
+	if err != nil || len(receiptBody) > 64<<10 {
+		p.enqueueRetry(m, errors.New("mirror receipt exceeds response budget"))
+		return
+	}
+	decoder := json.NewDecoder(bytes.NewReader(receiptBody))
+	decoder.DisallowUnknownFields()
 	var r Receipt
-	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+	if err := decoder.Decode(&r); err != nil {
 		p.enqueueRetry(m, fmt.Errorf("decode receipt: %w", err))
 		return
 	}
-	if r.TailHashHex != "" && r.TailHashHex != m.HashHex {
+	if decoder.Decode(new(any)) != io.EOF || r.Sequence != m.Sequence || r.TailHashHex != m.HashHex || !validHash(r.TailHashHex) || r.StoredAt.IsZero() {
 		p.stats.failed.Add(1)
 		if p.alarm != nil {
-			p.alarm(fmt.Sprintf("mirror tail-hash mismatch seq=%d local=%s remote=%s",
+			p.alarm(fmt.Sprintf("mirror receipt mismatch seq=%d local=%s remote=%s",
 				m.Sequence, m.HashHex, r.TailHashHex), 0)
 		}
 		return
@@ -210,19 +261,22 @@ func (p *Pusher) pushOne(ctx context.Context, m Manifest) {
 func (p *Pusher) enqueueRetry(m Manifest, cause error) {
 	p.stats.failed.Add(1)
 	p.queueMu.Lock()
-	defer p.queueMu.Unlock()
 	if len(p.queue) >= p.cfg.MaxQueue {
+		queued := len(p.queue)
+		p.queueMu.Unlock()
 		p.stats.dropped.Add(1)
 		if p.alarm != nil {
 			p.alarm(fmt.Sprintf("mirror queue overflow (drop seq=%d): %v",
-				m.Sequence, cause), uint64(len(p.queue)))
+				m.Sequence, cause), uint64(queued))
 		}
 		return
 	}
 	p.queue = append(p.queue, &m)
-	if p.alarm != nil && len(p.queue) == 1 {
+	queued := len(p.queue)
+	p.queueMu.Unlock()
+	if p.alarm != nil && queued == 1 {
 		p.alarm(fmt.Sprintf("mirror unreachable, queueing (cause: %v)", cause),
-			uint64(len(p.queue)))
+			uint64(queued))
 	}
 }
 
@@ -233,6 +287,8 @@ func (p *Pusher) Drain(ctx context.Context) {
 	if p.Disabled() {
 		return
 	}
+	p.drainMu.Lock()
+	defer p.drainMu.Unlock()
 	p.queueMu.Lock()
 	pending := p.queue
 	p.queue = nil
@@ -240,6 +296,31 @@ func (p *Pusher) Drain(ctx context.Context) {
 	for _, m := range pending {
 		p.pushOne(ctx, *m)
 	}
+}
+
+func validHash(value string) bool {
+	if len(value) != 64 || strings.ToLower(value) != value {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
+}
+
+func validManifest(m Manifest) bool {
+	if m.Version != 1 || m.HostID == "" || len(m.HostID) > 256 || strings.ContainsAny(m.HostID, "\x00\r\n") || m.Sequence == 0 || m.FlushedAt.IsZero() || !validHash(m.HashHex) {
+		return false
+	}
+	if m.PrevHashHex != "" && !validHash(m.PrevHashHex) {
+		return false
+	}
+	if len(m.SignatureHex) != 128 || len(m.PubKeyHex) != 64 {
+		return false
+	}
+	if _, err := hex.DecodeString(m.SignatureHex); err != nil {
+		return false
+	}
+	_, err := hex.DecodeString(m.PubKeyHex)
+	return err == nil
 }
 
 // Stats exposes counters for the dashboard / Witness'd config.
@@ -261,7 +342,3 @@ func (p *Pusher) Stats() Stats {
 		QueueLen: qlen,
 	}
 }
-
-// helper to keep linters happy + show we'll use these later
-var _ = hex.EncodeToString
-var _ = errors.New
