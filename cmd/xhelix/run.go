@@ -1074,7 +1074,10 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		if cfg.DNSExfil.WindowSeconds > 0 {
 			dcfg.Window = time.Duration(cfg.DNSExfil.WindowSeconds) * time.Second
 		}
-		dnsexfilDet = dnsexfil.New(dcfg)
+		dnsexfilDet, err = dnsexfil.NewWithInventory(dcfg, foundation.EngineResources)
+		if err != nil {
+			return fmt.Errorf("DNS exfil detector inventory initialization: %w", err)
+		}
 		log.Info("dns-exfil detector enabled")
 	}
 
@@ -1866,6 +1869,9 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				return
 			case now := <-t.C:
 				connTable.Sweep(now, 2*time.Minute, 30*time.Minute)
+				if dnsexfilDet != nil {
+					dnsexfilDet.Sweep(now)
+				}
 			}
 		}
 	})
@@ -3574,7 +3580,11 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		if foundation.EngineResources != nil {
 			resources, resourceHealth = foundation.EngineResources.SnapshotWithHealth()
 		}
-		return map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "sources": lossMonitor.Snapshot(), "alerts": bus.Stats(), "alert_dedupe": dedupeHealth, "rate_detector": rateDetectorHealth(baselineRate), "baseline_scorer": scorerTelemetryHealth(baselineScorer), "process_tree": procTree.Stats(), "dns_collector": dnsCollector.Stats(), "resource_budget_health": resourceHealth, "resource_budgets": resources}, nil
+		var dnsExfilHealth any
+		if dnsexfilDet != nil {
+			dnsExfilHealth = dnsexfilDet.Stats()
+		}
+		return map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "sources": lossMonitor.Snapshot(), "alerts": bus.Stats(), "alert_dedupe": dedupeHealth, "rate_detector": rateDetectorHealth(baselineRate), "baseline_scorer": scorerTelemetryHealth(baselineScorer), "process_tree": procTree.Stats(), "dns_collector": dnsCollector.Stats(), "dns_exfil": dnsExfilHealth, "resource_budget_health": resourceHealth, "resource_budgets": resources}, nil
 	})
 	registerDurableAlertsAPI(apiSrv, durableAlerts)
 	registerNativeReleaseAPI(apiSrv, nativeRelease)
@@ -4404,6 +4414,13 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				if dedupe != nil {
 					s := dedupe.StateStats()
 					counters = append(counters, telemetryhealth.Counter{Name: "alert-dedupe:clusters", Total: s.NewKeyObservations, Lost: s.OverflowedObservations})
+				}
+				if dnsexfilDet != nil {
+					s := dnsexfilDet.Stats()
+					counters = append(counters,
+						telemetryhealth.Counter{Name: "detector:dns-exfil-domains", Total: s.DomainAdmissionAttempts, Lost: s.DomainAdmissionRejected},
+						telemetryhealth.Counter{Name: "detector:dns-exfil-malformed", Total: s.Observed + s.MalformedDomains, Lost: s.MalformedDomains},
+					)
 				}
 				return counters
 			}, bus, func(ev model.Event) error {
