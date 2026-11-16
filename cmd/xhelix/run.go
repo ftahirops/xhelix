@@ -3526,7 +3526,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		if socketPath == "" {
 			socketPath = "/run/xhelix-runtime/events.sock"
 		}
-		adapter, err := runtimeadapter.New(runtimeadapter.Config{Path: socketPath, Policy: policy}, workloadRegistry)
+		adapter, err := runtimeadapter.New(runtimeadapter.Config{Path: socketPath, Policy: policy, Inventory: foundation.EngineResources}, workloadRegistry)
 		if err != nil {
 			return err
 		}

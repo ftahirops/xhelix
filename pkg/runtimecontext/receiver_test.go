@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/budget"
 	"github.com/xhelix/xhelix/pkg/model"
 	"github.com/xhelix/xhelix/pkg/workloadidentity"
 )
@@ -122,6 +123,129 @@ func TestConcurrentContextsStaySeparateAndUnexpectedSecretIsDetected(t *testing.
 		t.Fatal("adapter assertion presented as kernel observation")
 	}
 }
+
+func TestRuntimeReceiverStateUsesSharedInventoryAndReleasesOnEndAndClose(t *testing.T) {
+	base, key, ref, scope := runtimeFixture(t)
+	inventory := budget.NewInventory(4)
+	receiver, err := NewReceiverWithInventory(base.policy, base.workloads, inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, hello, err := receiver.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred := Credentials{PID: ref.PID, UID: uint32(os.Geteuid())}
+	ctx := Context{ID: strings.Repeat("c", 32), BeginSequence: 1, Kind: "request", Workflow: "GET /orders", Module: "orders"}
+	if _, err := session.Accept(frameFor(t, key, ref, scope, hello.Session, 1, "begin", ctx, nil), cred); err != nil {
+		t.Fatal(err)
+	}
+	operation := Operation{ID: strings.Repeat("d", 32), Kind: "database", Outcome: "attempt", Database: &Database{System: "postgres", Database: "app", Principal: "reader", Object: "orders", Verb: "SELECT"}}
+	if _, err := session.Accept(frameFor(t, key, ref, scope, hello.Session, 2, "operation", ctx, &operation), cred); err != nil {
+		t.Fatal(err)
+	}
+	used := func() (uint64, uint64) {
+		t.Helper()
+		var bytes, entries uint64
+		for _, resource := range inventory.Snapshot() {
+			switch resource.Name {
+			case budget.EngineEstimatedBytesResource:
+				bytes = resource.Used
+			case runtimeEntriesResource:
+				entries = resource.Used
+			}
+		}
+		return bytes, entries
+	}
+	bytes, entries := used()
+	if bytes <= runtimeSessionBytes || entries != 3 {
+		t.Fatalf("session/context/operation state not accounted: bytes=%d entries=%d", bytes, entries)
+	}
+	if _, err := session.Accept(frameFor(t, key, ref, scope, hello.Session, 3, "end", ctx, nil), cred); err != nil {
+		t.Fatal(err)
+	}
+	bytes, entries = used()
+	if bytes != runtimeSessionBytes || entries != 1 {
+		t.Fatalf("execution end did not release context and operation state: bytes=%d entries=%d", bytes, entries)
+	}
+	session.Close()
+	bytes, entries = used()
+	if bytes != 0 || entries != 0 {
+		t.Fatalf("session close leaked shared budget: bytes=%d entries=%d", bytes, entries)
+	}
+}
+
+func TestRuntimeReceiverBudgetFailureRejectsBeginWithoutLeakingReservation(t *testing.T) {
+	base, key, ref, scope := runtimeFixture(t)
+	inventory := budget.NewInventory(4)
+	if err := inventory.Register(budget.EngineEstimatedBytesResource, "bytes", 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	if err := inventory.Register(runtimeEntriesResource, "entries", 1); err != nil {
+		t.Fatal(err)
+	}
+	receiver, err := NewReceiverWithInventory(base.policy, base.workloads, inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, hello, err := receiver.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := Context{ID: strings.Repeat("e", 32), BeginSequence: 1, Kind: "request", Workflow: "GET /orders", Module: "orders"}
+	raw := frameFor(t, key, ref, scope, hello.Session, 1, "begin", ctx, nil)
+	if _, err := session.Accept(raw, Credentials{PID: ref.PID, UID: uint32(os.Geteuid())}); err == nil {
+		t.Fatal("active context exceeded the shared entry budget")
+	}
+	if session.sequence != 0 || len(session.active) != 0 {
+		t.Fatal("failed active-context admission mutated session state")
+	}
+	session.Close()
+	for _, resource := range inventory.Snapshot() {
+		if resource.Used != 0 {
+			t.Fatalf("budget leak after rejected begin/close: %+v", resource)
+		}
+	}
+}
+
+func TestRuntimeHandoffReservationReleasedWhenTokenIsConsumed(t *testing.T) {
+	base, _, _, _ := runtimeFixture(t)
+	inventory := budget.NewInventory(4)
+	receiver, err := NewReceiverWithInventory(base.policy, base.workloads, inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := base.policy.Signers["adapter"].Scope
+	frame := Frame{Scope: scope, HandoffTarget: &scope}
+	activeContext := active{context: Context{ID: strings.Repeat("f", 32), Kind: "job", Workflow: "orders", Module: "queue"}}
+	token, err := receiver.issueHandoff(frame, activeContext, "adapter", "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entriesUsed := func() uint64 {
+		t.Helper()
+		for _, resource := range inventory.Snapshot() {
+			if resource.Name == runtimeEntriesResource {
+				return resource.Used
+			}
+		}
+		return 0
+	}
+	if entriesUsed() != 1 {
+		t.Fatalf("handoff token was not budgeted: entries=%d", entriesUsed())
+	}
+	now, err := BootNS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := receiver.consumeHandoff(token, scope, now); err != nil {
+		t.Fatal(err)
+	}
+	if entriesUsed() != 0 || len(receiver.handoffs) != 0 {
+		t.Fatalf("consumed handoff reservation leaked: entries=%d handoffs=%d", entriesUsed(), len(receiver.handoffs))
+	}
+}
+
 func TestReplayChangedModuleCredentialsAndUnknownContextAreRejected(t *testing.T) {
 	r, key, ref, scope := runtimeFixture(t)
 	s, h, err := r.NewSession()

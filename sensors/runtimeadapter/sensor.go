@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/budget"
 	"github.com/xhelix/xhelix/pkg/model"
 	"github.com/xhelix/xhelix/pkg/runtimecontext"
 	"github.com/xhelix/xhelix/pkg/workloadidentity"
@@ -20,8 +21,9 @@ import (
 )
 
 type Config struct {
-	Path   string
-	Policy runtimecontext.Policy
+	Path      string
+	Policy    runtimecontext.Policy
+	Inventory *budget.Inventory
 }
 type Sensor struct {
 	mu                                  sync.Mutex
@@ -45,7 +47,7 @@ func New(cfg Config, registry *workloadidentity.Registry) (*Sensor, error) {
 	if cfg.Path == "" {
 		return nil, fmt.Errorf("runtime socket path required")
 	}
-	r, err := runtimecontext.NewReceiver(cfg.Policy, registry)
+	r, err := runtimecontext.NewReceiverWithInventory(cfg.Policy, registry, cfg.Inventory)
 	if err != nil {
 		return nil, err
 	}

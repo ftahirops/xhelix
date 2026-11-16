@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/budget"
 	"github.com/xhelix/xhelix/pkg/model"
 	"github.com/xhelix/xhelix/pkg/workloadidentity"
 )
@@ -21,6 +22,7 @@ import (
 type Receiver struct {
 	policy    Policy
 	workloads *workloadidentity.Registry
+	inventory *budget.Inventory
 	sessions  chan struct{}
 	handoffMu sync.Mutex
 	handoffs  map[string]handoff
@@ -29,14 +31,18 @@ type handoff struct {
 	chain   string
 	target  workloadidentity.Scope
 	expires uint64 // CLOCK_BOOTTIME nanoseconds; same-node only
+	bytes   uint64
 }
 type active struct {
-	started       time.Time
-	context       Context
-	last          uint64
-	excluded      bool
-	causalChainID string
-	operations    map[string]string // bounded operation ID -> exact attempted identity, empty after completion
+	started        time.Time
+	context        Context
+	last           uint64
+	excluded       bool
+	causalChainID  string
+	operations     map[string]string // bounded operation ID -> exact attempted identity, empty after completion
+	stateBytes     uint64
+	operationBytes uint64
+	operationCount uint64
 }
 type Session struct {
 	mu       sync.Mutex
@@ -129,6 +135,10 @@ func clonePolicy(p Policy) (Policy, error) {
 	return out, nil
 }
 func NewReceiver(policy Policy, workloads *workloadidentity.Registry) (*Receiver, error) {
+	return NewReceiverWithInventory(policy, workloads, nil)
+}
+
+func NewReceiverWithInventory(policy Policy, workloads *workloadidentity.Registry, inventory *budget.Inventory) (*Receiver, error) {
 	p, err := clonePolicy(policy)
 	if err != nil {
 		return nil, err
@@ -136,7 +146,10 @@ func NewReceiver(policy Policy, workloads *workloadidentity.Registry) (*Receiver
 	if workloads == nil {
 		return nil, fmt.Errorf("runtime reports require authenticated workload registry")
 	}
-	return &Receiver{policy: p, workloads: workloads, sessions: make(chan struct{}, MaxSessions), handoffs: map[string]handoff{}}, nil
+	if err := initRuntimeInventory(inventory); err != nil {
+		return nil, err
+	}
+	return &Receiver{policy: p, workloads: workloads, inventory: inventory, sessions: make(chan struct{}, MaxSessions), handoffs: map[string]handoff{}}, nil
 }
 func (r *Receiver) AllowsUID(uid uint32) bool {
 	for _, g := range r.policy.Signers {
@@ -161,9 +174,16 @@ func (r *Receiver) NewSession() (*Session, Hello, error) {
 	default:
 		return nil, Hello{}, fmt.Errorf("runtime session capacity exceeded")
 	}
+	if err := r.reserveState(runtimeSessionBytes, 1); err != nil {
+		<-r.sessions
+		return nil, Hello{}, fmt.Errorf("runtime session resource budget: %w", err)
+	}
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		<-r.sessions
+		if releaseErr := r.releaseState(runtimeSessionBytes, 1); releaseErr != nil {
+			return nil, Hello{}, fmt.Errorf("session identifier generation: %v; release reservation: %w", err, releaseErr)
+		}
 		return nil, Hello{}, err
 	}
 	id := hex.EncodeToString(b[:])
@@ -177,8 +197,12 @@ func (s *Session) Close() int {
 	}
 	s.closed = true
 	n := len(s.active)
+	for _, a := range s.active {
+		_ = s.receiver.releaseActiveState(a)
+	}
 	s.active = map[string]active{}
 	<-s.receiver.sessions
+	_ = s.receiver.releaseState(runtimeSessionBytes, 1)
 	return n
 }
 func (s *Session) Signer() string { s.mu.Lock(); defer s.mu.Unlock(); return s.signer }
@@ -266,6 +290,9 @@ func (s *Session) AcceptWithAck(raw []byte, cred Credentials) (*model.Event, Ack
 	}
 	for id, a := range s.active {
 		if f.EventBootNS > a.last && f.EventBootNS-a.last > uint64(5*time.Minute) {
+			if err := s.receiver.releaseActiveState(a); err != nil {
+				return nil, ack, fmt.Errorf("release expired runtime context: %w", err)
+			}
 			s.tracked -= len(a.operations)
 			delete(s.active, id)
 		}
@@ -289,21 +316,31 @@ func (s *Session) AcceptWithAck(raw []byte, cred Credentials) (*model.Event, Ack
 		}
 	}
 	var inherited string
+	if f.Stage != "begin" {
+		inherited = previous.causalChainID
+	}
+	var receiverNow uint64
 	if f.Stage == "begin" && f.HandoffToken != "" {
-		receiverNow, clockErr := BootNS()
-		if clockErr != nil {
-			return nil, ack, clockErr
-		}
-		inherited, err = s.receiver.consumeHandoff(f.HandoffToken, f.Scope, receiverNow)
+		receiverNow, err = BootNS()
 		if err != nil {
 			return nil, ack, err
 		}
-	} else if f.Stage != "begin" {
-		inherited = previous.causalChainID
 	}
-	if f.Stage == "begin" && inherited == "" {
-		// Missing causal context is explicit; it is never silently inferred from
-		// caller-provided request IDs or tags.
+	if f.Stage == "begin" {
+		previous.started = time.Now().UTC()
+		previous.stateBytes = activeContextBytes(f.Context)
+		if err := s.receiver.reserveState(previous.stateBytes, 1); err != nil {
+			return nil, ack, fmt.Errorf("runtime active-context resource budget: %w", err)
+		}
+		if f.HandoffToken != "" {
+			inherited, err = s.receiver.consumeHandoff(f.HandoffToken, f.Scope, receiverNow)
+			if err != nil {
+				if releaseErr := s.receiver.releaseState(previous.stateBytes, 1); releaseErr != nil {
+					return nil, ack, fmt.Errorf("consume handoff: %v; release context reservation: %w", err, releaseErr)
+				}
+				return nil, ack, err
+			}
+		}
 	}
 	issuedToken := ""
 	if f.Stage == "handoff" {
@@ -312,18 +349,18 @@ func (s *Session) AcceptWithAck(raw []byte, cred Credentials) (*model.Event, Ack
 			return nil, Ack{}, err
 		}
 	}
-	if f.Stage == "begin" {
-		previous.started = time.Now().UTC()
+	if f.Stage == "end" {
+		if err := s.receiver.releaseActiveState(previous); err != nil {
+			return nil, ack, fmt.Errorf("release completed runtime context: %w", err)
+		}
+		s.tracked -= len(previous.operations)
+		delete(s.active, f.Context.ID)
+	} else {
+		s.active[f.Context.ID] = active{started: previous.started, context: f.Context, last: f.EventBootNS, excluded: previous.excluded, causalChainID: inherited, operations: previous.operations, stateBytes: previous.stateBytes, operationBytes: previous.operationBytes, operationCount: previous.operationCount}
 	}
 	s.signer = signed.Signer
 	s.binding = string(bindingRaw)
 	s.sequence = f.Sequence
-	if f.Stage == "end" {
-		s.tracked -= len(previous.operations)
-		delete(s.active, f.Context.ID)
-	} else {
-		s.active[f.Context.ID] = active{started: previous.started, context: f.Context, last: f.EventBootNS, excluded: previous.excluded, causalChainID: inherited, operations: previous.operations}
-	}
 	if f.Stage == "heartbeat" {
 		ack.Accepted, ack.Sequence = true, f.Sequence
 		return nil, ack, nil
@@ -431,14 +468,21 @@ func (s *Session) AcceptWithAck(raw []byte, cred Credentials) (*model.Event, Ack
 		if o.ID == "" {
 			e.Tags["learning_exclusion"] = "runtime operation lacks paired attempt identity"
 		} else if o.Outcome == "attempt" {
-			if state.operations == nil {
-				state.operations = make(map[string]string)
-			}
-			if _, exists := state.operations[o.ID]; exists || len(state.operations) >= 128 || s.tracked >= 1024 {
+			if _, exists := state.operations[o.ID]; exists || len(state.operations) >= 128 || s.tracked >= maxTrackedOperations {
 				e.Tags["learning_exclusion"] = "runtime operation identity reused or tracking capacity exceeded"
 			} else {
-				state.operations[o.ID] = identity
-				s.tracked++
+				bytes := operationStateBytes(o.ID, identity)
+				if err := s.receiver.reserveState(bytes, 1); err != nil {
+					e.Tags["learning_exclusion"] = "runtime operation resource budget exceeded"
+				} else {
+					if state.operations == nil {
+						state.operations = make(map[string]string)
+					}
+					state.operations[o.ID] = identity
+					state.operationBytes += bytes
+					state.operationCount++
+					s.tracked++
+				}
 			}
 		} else if expected, exists := state.operations[o.ID]; !exists || expected == "" || expected != identity {
 			e.Tags["learning_exclusion"] = "runtime result missing exact pending attempt"
@@ -511,13 +555,20 @@ func (r *Receiver) issueHandoff(f Frame, a active, signer, session string) (stri
 	defer r.handoffMu.Unlock()
 	for k, v := range r.handoffs {
 		if v.expires <= now {
+			if err := r.releaseState(v.bytes, 1); err != nil {
+				return "", fmt.Errorf("release expired handoff token: %w", err)
+			}
 			delete(r.handoffs, k)
 		}
 	}
-	if len(r.handoffs) >= 4096 {
+	if len(r.handoffs) >= maxHandoffTokens {
 		return "", fmt.Errorf("handoff token capacity exceeded")
 	}
-	r.handoffs[token] = handoff{chain: chain, target: *f.HandoffTarget, expires: now + uint64(5*time.Minute)}
+	bytes := handoffStateBytes(token, *f.HandoffTarget)
+	if err := r.reserveState(bytes, 1); err != nil {
+		return "", fmt.Errorf("runtime handoff resource budget: %w", err)
+	}
+	r.handoffs[token] = handoff{chain: chain, target: *f.HandoffTarget, expires: now + uint64(5*time.Minute), bytes: bytes}
 	return token, nil
 }
 func (r *Receiver) consumeHandoff(token string, target workloadidentity.Scope, now uint64) (string, error) {
@@ -528,6 +579,9 @@ func (r *Receiver) consumeHandoff(token string, target workloadidentity.Scope, n
 		return "", fmt.Errorf("causal context missing, expired or replayed")
 	}
 	delete(r.handoffs, token)
+	if err := r.releaseState(h.bytes, 1); err != nil {
+		return "", fmt.Errorf("release consumed handoff token: %w", err)
+	}
 	if h.expires <= now {
 		return "", fmt.Errorf("causal context expired")
 	}
