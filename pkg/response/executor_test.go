@@ -2,7 +2,9 @@ package response
 
 import (
 	"context"
+	"github.com/xhelix/xhelix/pkg/enforce"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -203,13 +205,15 @@ func TestExecutor_ActionOrderCanonical(t *testing.T) {
 	e, _, _, _, _, _ := newTestEngine(t)
 	x := NewExecutor(e)
 	plan := &decision.ActionPlan{
-		PlanID: "p1",
+		PlanID:   "p1",
 		Snapshot: true, Memscan: true,
 		SuspendProcess: true, IsolateCgroup: true,
 		BanRemoteIP: true, IsolateHost: true,
 		RemediateFile: true, LockLocalUser: true,
 		KillProcess: true, Reversible: false,
+		Preconditions: []string{"test bastion and evidence mirror"},
 	}
+	e.quarantine = enforce.NewQuarantine(func(int, os.Signal) error { return nil })
 	r := x.Execute(context.Background(), plan, mkAlert())
 
 	// snapshot MUST appear before kill_process in Ran order.
@@ -284,17 +288,14 @@ func TestExecutor_CapabilityWarningsPropagated(t *testing.T) {
 	}
 }
 
-func TestExecutor_IsolateCgroupAloneTriggersQuarantineRoute(t *testing.T) {
-	// IsolateCgroup is reported as "deferred (covered by suspend)" when
-	// SuspendProcess is also set; if it's the ONLY action, the executor
-	// runs the same code path. Verify the Ran list captures it
-	// under the proper name.
+func TestExecutor_IsolateCgroupDoesNotPretendSuspensionIsIsolation(t *testing.T) {
+	// Suspending one PID cannot establish workload network/filesystem isolation.
 	e, _, _, _, _, _ := newTestEngine(t)
 	x := NewExecutor(e)
 	plan := &decision.ActionPlan{PlanID: "p1", IsolateCgroup: true, Reversible: true}
 	r := x.Execute(context.Background(), plan, mkAlert())
-	if !containsAction(r.Ran, "isolate_cgroup") {
-		t.Fatalf("isolate_cgroup-alone should appear in Ran; got %v", r.Ran)
+	if containsAction(r.Ran, "isolate_cgroup") || !containsAction(r.Deferred, "isolate_cgroup") {
+		t.Fatalf("missing isolation backend reported success: %+v", r)
 	}
 }
 

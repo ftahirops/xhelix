@@ -17,10 +17,12 @@ import (
 type EdgeKind string
 
 const (
-	EdgeExec   EdgeKind = "exec"
-	EdgeEgress EdgeKind = "egress"
-	EdgeWrite  EdgeKind = "write"
-	EdgeRead   EdgeKind = "read"
+	EdgeExec     EdgeKind = "exec"
+	EdgeEgress   EdgeKind = "egress"
+	EdgeWrite    EdgeKind = "write"
+	EdgeRead     EdgeKind = "read"
+	EdgeDatabase EdgeKind = "database"
+	EdgeSecret   EdgeKind = "secret"
 )
 
 // Edge is one typed action in a workflow. Key is the coarsened identity used
@@ -36,6 +38,12 @@ type Edge struct {
 // one. Sensor names match those emitted in the pipeline (ebpf.spawn/proc,
 // ebpf.net/net_connect, fim.drift).
 func EdgeFromEvent(e model.Event) (Edge, bool) {
+	if kind, key, ok := model.RuntimeFeature(e); ok {
+		if kind == "database" {
+			return Edge{Kind: EdgeDatabase, Key: key, Raw: key}, true
+		}
+		return Edge{Kind: EdgeSecret, Key: key, Raw: key}, true
+	}
 	switch e.Sensor {
 	case "ebpf.spawn", "ebpf.proc":
 		child := e.Comm

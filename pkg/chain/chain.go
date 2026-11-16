@@ -106,11 +106,15 @@ func New(dir string, privKey ed25519.PrivateKey) (*Chain, error) {
 func (c *Chain) Add(ev model.Event) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	body, err := json.Marshal(ev)
+	snapshot, err := ev.Snapshot()
 	if err != nil {
 		return err
 	}
-	c.current = append(c.current, ev)
+	body, err := json.Marshal(snapshot)
+	if err != nil {
+		return err
+	}
+	c.current = append(c.current, snapshot)
 	c.bodyBytes += len(body) + 1
 	if len(c.current) >= c.BatchCap || c.bodyBytes >= c.BodyCap {
 		return c.finaliseLocked()

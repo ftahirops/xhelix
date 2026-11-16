@@ -15,6 +15,7 @@ package response
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/baselinegate"
 	"github.com/xhelix/xhelix/pkg/enforce"
 	"github.com/xhelix/xhelix/pkg/memscan"
 	"github.com/xhelix/xhelix/pkg/model"
@@ -254,11 +256,18 @@ type Engine struct {
 	// enforceRules: rules in this set bypass monitorMode. Built
 	// from cfg.EnforceRules at construction; lookup is a hash hit
 	// on the hot path (OnAlert), so this is a map not a slice.
-	enforceRules map[string]struct{}
+	enforceRules     map[string]struct{}
+	baselineEligible map[string]struct{}
 
-	mu      sync.RWMutex
-	running atomic.Bool
-	stopCh  chan struct{}
+	mu         sync.RWMutex
+	running    atomic.Bool
+	stopCh     chan struct{}
+	stopping   bool // guarded by mu; shutdown is terminal
+	work       sync.WaitGroup
+	done       chan struct{}
+	workCtx    context.Context
+	cancelWork context.CancelFunc
+	stopParent func() bool
 
 	netBan       NetBanner
 	hostBanner   HostBanner
@@ -334,20 +343,21 @@ type BlockConnectFn func(ip string) error
 
 // Config bundles dependencies.
 type Config struct {
-	Policy       Policy
-	NetBanner    NetBanner
-	HostBanner   HostBanner
-	HostAllowIPs []string
-	Remediator   Remediator
-	Snapshotter  Snapshotter
-	MemPatterns  []memscan.Pattern
-	LockUser     LockUserFn
-	BlockExec    BlockExecFn
-	BlockConnect BlockConnectFn
-	Quarantine   *enforce.Quarantine
-	PanicSwitch  *enforce.PanicSwitch
-	Webhook      WebhookFn
-	Logger       *slog.Logger
+	BaselineEligibleRules []string
+	Policy                Policy
+	NetBanner             NetBanner
+	HostBanner            HostBanner
+	HostAllowIPs          []string
+	Remediator            Remediator
+	Snapshotter           Snapshotter
+	MemPatterns           []memscan.Pattern
+	LockUser              LockUserFn
+	BlockExec             BlockExecFn
+	BlockConnect          BlockConnectFn
+	Quarantine            *enforce.Quarantine
+	PanicSwitch           *enforce.PanicSwitch
+	Webhook               WebhookFn
+	Logger                *slog.Logger
 
 	// MonitorMode forces the engine into observe-only mode — every
 	// per-alert action is masked to ActionLog|ActionWebhook before
@@ -373,31 +383,39 @@ func New(cfg Config) *Engine {
 		cfg.Logger = slog.Default()
 	}
 	e := &Engine{
-		policy:       cfg.Policy,
-		log:          cfg.Logger,
-		monitorMode:  cfg.MonitorMode,
-		enforceRules: ruleSet(cfg.EnforceRules),
-		netBan:       cfg.NetBanner,
-		hostBanner:   cfg.HostBanner,
-		remediator:   cfg.Remediator,
-		quarantine:   cfg.Quarantine,
-		panicSwitch:  cfg.PanicSwitch,
-		webhook:      cfg.Webhook,
-		snapshotter:  cfg.Snapshotter,
-		memPatterns:  cfg.MemPatterns,
-		lockUser:     cfg.LockUser,
-		blockExec:    cfg.BlockExec,
-		blockConnect: cfg.BlockConnect,
-		stopCh:       make(chan struct{}),
+		baselineEligible: ruleSet(cfg.BaselineEligibleRules),
+		policy:           cfg.Policy,
+		log:              cfg.Logger,
+		monitorMode:      cfg.MonitorMode,
+		enforceRules:     ruleSet(cfg.EnforceRules),
+		netBan:           cfg.NetBanner,
+		hostBanner:       cfg.HostBanner,
+		remediator:       cfg.Remediator,
+		quarantine:       cfg.Quarantine,
+		panicSwitch:      cfg.PanicSwitch,
+		webhook:          cfg.Webhook,
+		snapshotter:      cfg.Snapshotter,
+		memPatterns:      cfg.MemPatterns,
+		lockUser:         cfg.LockUser,
+		blockExec:        cfg.BlockExec,
+		blockConnect:     cfg.BlockConnect,
+		stopCh:           make(chan struct{}),
+		done:             make(chan struct{}),
 	}
+	e.workCtx, e.cancelWork = context.WithCancel(context.Background())
 	e.hostAllowIPs = cfg.HostAllowIPs
 	return e
 }
 
-// OnAlert is the bus subscriber callback. Non-blocking; actions
-// run synchronously but are bounded by per-action timeouts.
+// OnAlert runs response actions synchronously. Bus-dispatched calls are tracked
+// so Stop can join them. Calls after shutdown are rejected and counted dropped.
 func (e *Engine) OnAlert(a model.Alert) {
 	e.stats.alerts.Add(1)
+	if !e.beginWork() {
+		e.stats.dropped.Add(1)
+		return
+	}
+	defer e.work.Done()
 
 	if e.panicSwitch != nil && e.panicSwitch.Armed() {
 		e.log.Debug("response: panic armed; logging only", "rule", a.RuleID)
@@ -457,7 +475,7 @@ func (e *Engine) OnAlert(a model.Alert) {
 				mask = ActionLog
 			}
 			gateReason = "autobaseline:observe (day-0 learning; destructive suppressed)"
-		} else if tags["baseline_known"] == "true" {
+		} else if a.Class != 1 && tags["baseline_known"] == "true" && e.baselineMayGate(a.RuleID) {
 			// Keep evidence-collection actions, strip destructive.
 			mask &= ActionLog | ActionWebhook | ActionSnapshot | ActionMemScan
 			if mask == 0 {
@@ -490,8 +508,9 @@ func (e *Engine) OnAlert(a model.Alert) {
 	//      per-pid actions so the operator's own SSH session is the
 	//      established connection that survives the network cut.
 	//   5. Webhook last so it can include any errors above.
+	snapshotOK := false
 	if mask&ActionSnapshot != 0 {
-		e.doSnapshot(a)
+		snapshotOK = e.doSnapshot(a) == nil
 	}
 	if mask&ActionMemScan != 0 {
 		e.doMemScan(a)
@@ -512,7 +531,12 @@ func (e *Engine) OnAlert(a model.Alert) {
 		e.doQuarantine(a)
 	}
 	if mask&ActionKill != 0 {
-		e.doKill(a)
+		if snapshotOK {
+			e.doKill(a)
+		} else {
+			e.stats.dropped.Add(1)
+			e.log.Warn("kill deferred: evidence snapshot did not complete", "rule", a.RuleID)
+		}
 	}
 	if mask&ActionLockUser != 0 {
 		e.doLockUser(a)
@@ -570,25 +594,34 @@ func (e *Engine) doBlockConnect(a model.Alert) {
 		"ip", ip, "rule", a.RuleID)
 }
 
-func (e *Engine) doQuarantine(a model.Alert) {
-	if e.quarantine == nil || a.Event.PID == 0 {
+func (e *Engine) doQuarantine(a model.Alert) error {
+	if a.Event.PID == 0 {
 		e.stats.dropped.Add(1)
-		return
+		return ErrInvalidTarget
+	}
+	if e.quarantine == nil {
+		e.stats.dropped.Add(1)
+		return ErrBackendUnavailable
 	}
 	if _, err := e.quarantine.Stop(a.Event.PID, a.Event.Comm,
 		a.Event.Image, a.RuleID); err != nil {
 		e.log.Warn("quarantine failed", "pid", a.Event.PID, "err", err)
 		e.stats.dropped.Add(1)
-		return
+		return err
 	}
 	e.stats.quarantine.Add(1)
 	e.log.Info("response: quarantined", "pid", a.Event.PID, "rule", a.RuleID)
+	return nil
 }
 
-func (e *Engine) doKill(a model.Alert) {
-	if e.quarantine == nil || a.Event.PID == 0 {
+func (e *Engine) doKill(a model.Alert) error {
+	if a.Event.PID == 0 {
 		e.stats.dropped.Add(1)
-		return
+		return ErrInvalidTarget
+	}
+	if e.quarantine == nil {
+		e.stats.dropped.Add(1)
+		return ErrBackendUnavailable
 	}
 	err := e.quarantine.Kill(a.Event.PID)
 	if err != nil {
@@ -603,16 +636,17 @@ func (e *Engine) doKill(a model.Alert) {
 		e.stats.dropped.Add(1)
 		e.log.Warn("response: kill failed",
 			"pid", a.Event.PID, "rule", a.RuleID, "err", err)
-		return
+		return err
 	}
 	e.stats.kill.Add(1)
 	e.log.Info("response: killed", "pid", a.Event.PID, "rule", a.RuleID)
+	return nil
 }
 
-func (e *Engine) doNetBan(a model.Alert) {
+func (e *Engine) doNetBan(a model.Alert) error {
 	if e.netBan == nil {
 		e.stats.dropped.Add(1)
-		return
+		return ErrBackendUnavailable
 	}
 	srcStr := a.Event.Tags["src"]
 	if srcStr == "" {
@@ -620,7 +654,7 @@ func (e *Engine) doNetBan(a model.Alert) {
 	}
 	if srcStr == "" {
 		e.stats.dropped.Add(1)
-		return
+		return ErrInvalidTarget
 	}
 	// Strip :port if present
 	if host, _, err := net.SplitHostPort(srcStr); err == nil {
@@ -629,46 +663,48 @@ func (e *Engine) doNetBan(a model.Alert) {
 	ip := net.ParseIP(srcStr)
 	if ip == nil {
 		e.stats.dropped.Add(1)
-		return
+		return ErrInvalidTarget
 	}
 	// Don't ban localhost — would lock you out of the host
 	if ip.IsLoopback() || ip.IsUnspecified() {
 		e.log.Debug("response: refusing to ban local IP", "ip", ip)
-		return
+		return ErrInvalidTarget
 	}
 	if err := e.netBan.Ban(ip, a.RuleID, time.Hour); err != nil {
 		e.log.Warn("netban failed", "ip", ip, "err", err)
 		e.stats.dropped.Add(1)
-		return
+		return err
 	}
 	e.stats.netban.Add(1)
 	e.log.Info("response: banned", "ip", ip, "rule", a.RuleID)
+	return nil
 }
 
-func (e *Engine) doRemediate(a model.Alert) {
+func (e *Engine) doRemediate(a model.Alert) error {
 	if e.remediator == nil {
 		e.stats.dropped.Add(1)
-		return
+		return ErrBackendUnavailable
 	}
 	path := a.Event.Tags["path"]
 	if path == "" {
 		e.stats.dropped.Add(1)
-		return
+		return ErrInvalidTarget
 	}
 	if err := e.remediator.Restore(path, a.RuleID); err != nil {
 		e.log.Warn("remediate failed", "path", path, "err", err)
 		e.stats.dropped.Add(1)
-		return
+		return err
 	}
 	e.stats.remediate.Add(1)
 	e.log.Info("response: remediated", "path", path, "rule", a.RuleID)
+	return nil
 }
 
 func (e *Engine) doWebhook(a model.Alert) {
 	if e.webhook == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(e.workCtx, 5*time.Second)
 	defer cancel()
 	if err := e.webhook(ctx, a); err != nil {
 		e.log.Warn("webhook failed", "rule", a.RuleID, "err", err)
@@ -677,32 +713,37 @@ func (e *Engine) doWebhook(a model.Alert) {
 	e.stats.webhook.Add(1)
 }
 
-func (e *Engine) doSnapshot(a model.Alert) {
-	if e.snapshotter == nil || a.Event.PID == 0 {
+func (e *Engine) doSnapshot(a model.Alert) error {
+	if e.snapshotter == nil {
 		e.stats.dropped.Add(1)
-		return
+		return ErrBackendUnavailable
+	}
+	if a.Event.PID == 0 {
+		e.stats.dropped.Add(1)
+		return fmt.Errorf("%w: snapshot PID", ErrInvalidTarget)
 	}
 	dir, err := e.snapshotter.Capture(int(a.Event.PID), a.Event.Comm, a.RuleID)
 	if err != nil {
 		e.log.Warn("snapshot failed", "pid", a.Event.PID, "err", err)
 		e.stats.dropped.Add(1)
-		return
+		return err
 	}
 	e.stats.snapshot.Add(1)
 	e.log.Info("response: snapshotted", "pid", a.Event.PID, "rule", a.RuleID, "dir", dir)
+	return nil
 }
 
-func (e *Engine) doMemScan(a model.Alert) {
+func (e *Engine) doMemScan(a model.Alert) error {
 	if len(e.memPatterns) == 0 || a.Event.PID == 0 {
 		e.stats.dropped.Add(1)
-		return
+		return ErrBackendUnavailable
 	}
 	hits, err := memscan.Scan(int(a.Event.PID), e.memPatterns,
 		memscan.Options{MaxRegionBytes: 64 << 20, MaxMatchesPerPattern: 8})
 	if err != nil {
 		e.log.Warn("memscan failed", "pid", a.Event.PID, "err", err)
 		e.stats.dropped.Add(1)
-		return
+		return err
 	}
 	e.stats.memscan.Add(1)
 	if len(hits) > 0 {
@@ -713,12 +754,13 @@ func (e *Engine) doMemScan(a model.Alert) {
 		e.log.Warn("response: memscan hits", "pid", a.Event.PID,
 			"rule", a.RuleID, "patterns", names, "count", len(hits))
 	}
+	return nil
 }
 
-func (e *Engine) doLockUser(a model.Alert) {
+func (e *Engine) doLockUser(a model.Alert) error {
 	if e.lockUser == nil {
 		e.stats.dropped.Add(1)
-		return
+		return ErrBackendUnavailable
 	}
 	user := a.Event.Tags["user"]
 	if user == "" {
@@ -726,36 +768,38 @@ func (e *Engine) doLockUser(a model.Alert) {
 	}
 	if user == "" {
 		e.stats.dropped.Add(1)
-		return
+		return ErrInvalidTarget
 	}
 	if err := e.lockUser(user); err != nil {
 		e.log.Warn("lockuser failed", "user", user, "err", err)
 		e.stats.dropped.Add(1)
-		return
+		return err
 	}
 	e.stats.lockUser.Add(1)
 	e.log.Warn("response: user locked out", "user", user, "rule", a.RuleID)
+	return nil
 }
 
-func (e *Engine) doHostQuarantine(a model.Alert) {
+func (e *Engine) doHostQuarantine(a model.Alert) error {
 	if e.hostBanner == nil || len(e.hostAllowIPs) == 0 {
 		e.stats.dropped.Add(1)
-		return
+		return ErrBackendUnavailable
 	}
 	if e.hostBanner.Quarantined() {
 		// Already isolated; this is a no-op but counts as success.
-		return
+		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(e.workCtx, 10*time.Second)
 	defer cancel()
 	if err := e.hostBanner.EngageQuarantine(ctx, e.hostAllowIPs); err != nil {
 		e.log.Error("host quarantine failed", "err", err)
 		e.stats.dropped.Add(1)
-		return
+		return err
 	}
 	e.stats.hostQuarantine.Add(1)
 	e.log.Warn("response: HOST QUARANTINED — network isolated except mgmt allow-list",
 		"rule", a.RuleID, "allow", e.hostAllowIPs)
+	return nil
 }
 
 // Stats returns counters for the dashboard.
@@ -774,6 +818,7 @@ type Stats struct {
 }
 
 // Stats returns a snapshot of action counters.
+
 func (e *Engine) Stats() Stats {
 	return Stats{
 		Alerts:         e.stats.alerts.Load(),
@@ -790,22 +835,64 @@ func (e *Engine) Stats() Stats {
 	}
 }
 
-// Start is a no-op for now (the engine is event-driven via OnAlert).
-// Kept for symmetry with Sensor lifecycle.
+// Start binds parent cancellation to shutdown. Engines also accept work before
+// Start for compatibility. Shutdown is terminal; Start cannot reopen admission.
 func (e *Engine) Start(ctx context.Context) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.stopping {
+		return errors.New("response: stopped")
+	}
 	if !e.running.CompareAndSwap(false, true) {
 		return errors.New("response: already started")
 	}
+	e.stopParent = context.AfterFunc(ctx, e.stop)
 	return nil
 }
 
-// Stop signals shutdown.
-func (e *Engine) Stop(ctx context.Context) error {
-	if !e.running.CompareAndSwap(true, false) {
-		return nil
+func (e *Engine) beginWork() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.stopping {
+		return false
 	}
+	e.work.Add(1)
+	return true
+}
+
+func (e *Engine) stop() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.stopping {
+		return
+	}
+	e.stopping = true
+	e.running.Store(false)
 	close(e.stopCh)
-	return nil
+	e.cancelWork()
+	if e.stopParent != nil {
+		e.stopParent()
+	}
+	go func() { e.work.Wait(); close(e.done) }()
+}
+
+// Stop seals admission, cancels context-aware backends, and joins accepted
+// OnAlert/Execute calls, including callbacks. A deadline bounds this caller's
+// wait only; retry Stop before closing dependencies if it returns ctx.Err().
+// Callbacks must not synchronously call Stop on their own engine.
+func (e *Engine) Stop(ctx context.Context) error {
+	e.stop()
+	select {
+	case <-e.done:
+		return nil
+	default:
+	}
+	select {
+	case <-e.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // describeMask returns a human-readable comma-separated list of the
@@ -865,4 +952,12 @@ func ruleSet(ids []string) map[string]struct{} {
 		}
 	}
 	return out
+}
+
+func (e *Engine) baselineMayGate(rule string) bool {
+	if _, protected := baselinegate.DefaultAlwaysFire()[rule]; protected {
+		return false
+	}
+	_, eligible := e.baselineEligible[rule]
+	return eligible
 }

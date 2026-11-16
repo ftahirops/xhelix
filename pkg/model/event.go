@@ -24,25 +24,28 @@ type ProcNode struct {
 // Fields are normalised across sensor types so the rule engine can
 // evaluate uniformly. Sensor-specific payloads live in Raw.
 type Event struct {
-	ID        ulid.ULID         `json:"id"`
-	Time      time.Time         `json:"time"`
-	Sensor    string            `json:"sensor"`
-	Severity  Severity          `json:"severity"`
-	Verdict   Verdict           `json:"verdict"`
-	Host      string            `json:"host,omitempty"`
-	PID       uint32            `json:"pid,omitempty"`
-	TID       uint32            `json:"tid,omitempty"`
-	Comm      string            `json:"comm,omitempty"`
-	UID       uint32            `json:"uid"`
-	GID       uint32            `json:"gid"`
-	CGroupID  uint64            `json:"cgroup_id,omitempty"`
-	Container string            `json:"container,omitempty"`
-	Image     string            `json:"image,omitempty"`
-	ParentPID uint32            `json:"parent_pid,omitempty"`
-	ProcTree  []ProcNode        `json:"proc_tree,omitempty"`
-	Rule      string            `json:"rule,omitempty"`
-	Tags      map[string]string `json:"tags,omitempty"`
-	Raw       any               `json:"raw,omitempty"`
+	Execution      *ExecutionContext `json:"execution_context,omitempty"`
+	KernelIdentity *KernelIdentity   `json:"kernel_identity,omitempty"`
+	Workload       *WorkloadContext  `json:"workload_context,omitempty"`
+	ID             ulid.ULID         `json:"id"`
+	Time           time.Time         `json:"time"`
+	Sensor         string            `json:"sensor"`
+	Severity       Severity          `json:"severity"`
+	Verdict        Verdict           `json:"verdict"`
+	Host           string            `json:"host,omitempty"`
+	PID            uint32            `json:"pid,omitempty"`
+	TID            uint32            `json:"tid,omitempty"`
+	Comm           string            `json:"comm,omitempty"`
+	UID            uint32            `json:"uid"`
+	GID            uint32            `json:"gid"`
+	CGroupID       uint64            `json:"cgroup_id,omitempty"`
+	Container      string            `json:"container,omitempty"`
+	Image          string            `json:"image,omitempty"`
+	ParentPID      uint32            `json:"parent_pid,omitempty"`
+	ProcTree       []ProcNode        `json:"proc_tree,omitempty"`
+	Rule           string            `json:"rule,omitempty"`
+	Tags           map[string]string `json:"tags,omitempty"`
+	Raw            any               `json:"raw,omitempty"`
 }
 
 // NewEvent returns an Event with a fresh ULID and the current time.

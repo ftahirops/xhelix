@@ -166,28 +166,16 @@ func (p *PlannerWiring) tickOnce(ctx context.Context, now time.Time) {
 			continue
 		}
 
-		// Active mode — run the ActionPlan through Executor.
-		// Also record the state transition in actionlog so the
-		// audit trail captures what authority changed when.
-		from := p.Log.State(lid)
-		to := tierToState(plan.Tier)
-		if from != to && actionlog.CanTransition(from, to) {
-			if err := p.Log.Record(actionlog.Transition{
-				LineageID: lid, From: from, To: to,
-				Reason: "planner: " + plan.RuleID, PlanID: plan.PlanID,
-			}); err != nil {
-				p.rejected.Add(1)
-				p.cfg.Log.Warn("actionlog record refused",
-					"err", err, "plan_id", plan.PlanID, "from", from, "to", to)
-				continue
-			}
-		}
+		// A requested tier is intent, not an achieved containment state.
+		// Backend success alone is not independently verified enforcement.
+		// Keep the state log unchanged until scoped effect receipts are wired.
 		res := p.Exec.Execute(ctx, plan, alert)
 		p.executed.Add(1)
 		if res != nil {
 			p.cfg.Log.Info("planner executed",
 				"plan_id", plan.PlanID, "lineage", lid,
-				"ran", res.Ran, "deferred", res.Deferred,
+				"requested_tier", plan.Tier, "effect_verified", false,
+				"ran", res.Ran, "deferred", res.Deferred, "failed", res.Failed, "error", res.Error,
 				"warnings", res.Warnings)
 		}
 	}

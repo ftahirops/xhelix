@@ -7,15 +7,21 @@ package intel
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/xhelix/xhelix/pkg/daemon/lifecycle"
 )
 
 // Feed is one threat-intel source.
@@ -28,12 +34,26 @@ type Feed struct {
 
 // Manager orchestrates multiple feeds.
 type Manager struct {
-	feeds  []Feed
-	client *http.Client
-	log    *slog.Logger
-	badIPs map[string]struct{}
-	mu     sync.RWMutex
-	stopCh chan struct{}
+	feeds            []Feed
+	client           *http.Client
+	log              *slog.Logger
+	badIPs           map[string]struct{}
+	badSHA256        map[string]struct{}
+	badPrefixes      map[netip.Prefix]struct{}
+	mu               sync.RWMutex
+	lifecycleMu      sync.Mutex
+	background       *lifecycle.Group
+	ready            chan struct{}
+	stopped          bool
+	closing          atomic.Bool
+	sourceStates     map[string]SourceState
+	sourceRevision   uint64
+	negativeRevision uint64
+	clockFailed      bool
+	lastSourceWall   time.Time
+	lastSourceBoot   uint64
+	wallNow          func() time.Time
+	bootNow          func() (uint64, error)
 }
 
 // DefaultFeeds is the built-in set of free threat-intel sources.
@@ -58,38 +78,68 @@ func NewManager(feeds []Feed, cacheDir string, log *slog.Logger) *Manager {
 		log = slog.New(slog.NewTextHandler(os.Stderr, nil))
 	}
 	return &Manager{
-		feeds:  feeds,
-		client: &http.Client{Timeout: 30 * time.Second},
-		log:    log,
-		badIPs: map[string]struct{}{},
-		stopCh: make(chan struct{}),
+		feeds:        append([]Feed(nil), feeds...),
+		client:       &http.Client{Timeout: 30 * time.Second},
+		log:          log,
+		badIPs:       map[string]struct{}{},
+		badSHA256:    map[string]struct{}{},
+		badPrefixes:  map[netip.Prefix]struct{}{},
+		sourceStates: map[string]SourceState{},
+		wallNow:      time.Now,
+		bootNow:      sourceBootNS,
 	}
 }
 
-// Start begins periodic refresh of all feeds.
+// Start waits for the initial refresh and begins periodic refreshes. Repeated
+// calls share one worker. A stopped manager cannot be restarted.
 func (m *Manager) Start(ctx context.Context) {
-	// Immediate first refresh
-	m.refreshAll(ctx)
-
-	go func() {
-		ticker := time.NewTicker(time.Hour)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-m.stopCh:
-				return
-			case <-ticker.C:
-				m.refreshAll(ctx)
+	m.lifecycleMu.Lock()
+	if m.stopped {
+		m.lifecycleMu.Unlock()
+		return
+	}
+	if m.background == nil {
+		m.background = lifecycle.NewGroup(ctx)
+		m.ready = make(chan struct{})
+		if !m.background.Go("intel-refresh", func(ctx context.Context) {
+			m.refreshAll(ctx)
+			close(m.ready)
+			ticker := time.NewTicker(time.Hour)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+					m.refreshAll(ctx)
+				}
 			}
+		}) {
+			close(m.ready)
 		}
-	}()
+	}
+	ready := m.ready
+	m.lifecycleMu.Unlock()
+	<-ready
 }
 
-// Stop halts refresh.
+// Stop cancels and joins refreshes. Use Shutdown for a bounded wait.
 func (m *Manager) Stop() {
-	close(m.stopCh)
+	_ = m.Shutdown(context.Background())
+}
+
+// Shutdown cancels startup HTTP work and periodic refreshes, then joins them
+// within ctx's deadline. It is safe concurrently and can be retried on timeout.
+func (m *Manager) Shutdown(ctx context.Context) error {
+	m.closing.Store(true)
+	m.lifecycleMu.Lock()
+	m.stopped = true
+	g := m.background
+	m.lifecycleMu.Unlock()
+	if g == nil {
+		return nil
+	}
+	return g.Stop(ctx)
 }
 
 // BadIPs returns a snapshot of currently known-bad IPs.
@@ -108,14 +158,37 @@ func (m *Manager) BadIPs() []net.IP {
 
 // IsBad returns true if ip is in the threat-intel set.
 func (m *Manager) IsBad(ip net.IP) bool {
+	if m == nil || ip == nil {
+		return false
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.isBadLocked(ip)
+}
+
+func (m *Manager) isBadLocked(ip net.IP) bool {
 	_, ok := m.badIPs[ip.String()]
-	return ok
+	if ok {
+		return true
+	}
+	address, valid := netip.AddrFromSlice(ip)
+	if !valid {
+		return false
+	}
+	address = address.Unmap()
+	for bits := address.BitLen(); bits >= 0; bits-- {
+		if _, ok := m.badPrefixes[netip.PrefixFrom(address, bits).Masked()]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Manager) refreshAll(ctx context.Context) {
 	for _, f := range m.feeds {
+		if ctx.Err() != nil {
+			return
+		}
 		if err := m.refreshFeed(ctx, f); err != nil {
 			m.log.Warn("intel refresh failed", "feed", f.Name, "err", err)
 		} else {
@@ -124,7 +197,15 @@ func (m *Manager) refreshAll(ctx context.Context) {
 	}
 }
 
-func (m *Manager) refreshFeed(ctx context.Context, f Feed) error {
+func (m *Manager) refreshFeed(ctx context.Context, f Feed) (result error) {
+	startedWall, startedBoot, clockErr := m.sourceTime()
+	contentHash := ""
+	recorded := false
+	defer func() {
+		if !recorded {
+			m.recordFeedState(f, startedWall, startedBoot, contentHash, clockErr, result)
+		}
+	}()
 	req, err := http.NewRequestWithContext(ctx, "GET", f.URL, nil)
 	if err != nil {
 		return err
@@ -138,10 +219,17 @@ func (m *Manager) refreshFeed(ctx context.Context, f Feed) error {
 		return fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	scanner := bufio.NewScanner(resp.Body)
+	// Parse bounded input before taking the hot-path lookup lock. A stalled or
+	// malformed feed must not stall event processing or partially import data.
+	reader := io.LimitReader(resp.Body, (4<<20)+1)
+	data, err := io.ReadAll(reader)
+	if err != nil || len(data) > 4<<20 {
+		return fmt.Errorf("intel feed unavailable or oversized")
+	}
+	contentHash = sourceHash(struct{ Endpoint, Type, Body string }{f.URL, f.Type, sourceHash(data)})
+	ips := map[string]struct{}{}
+	prefixes := map[netip.Prefix]struct{}{}
+	scanner := bufio.NewScanner(bytes.NewReader(data))
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "#") {
@@ -153,17 +241,66 @@ func (m *Manager) refreshFeed(ctx context.Context, f Feed) error {
 			continue
 		}
 		cidr := fields[0]
-		ip, _, err := net.ParseCIDR(cidr)
+		prefix, err := netip.ParsePrefix(cidr)
 		if err != nil {
 			// Try plain IP
-			ip = net.ParseIP(cidr)
+			ip := net.ParseIP(cidr)
 			if ip == nil {
-				continue
+				return fmt.Errorf("malformed intel feed indicator")
 			}
+			ips[ip.String()] = struct{}{}
+		} else {
+			if prefix.Addr().Is4In6() && prefix.Bits() >= 96 {
+				prefix = netip.PrefixFrom(prefix.Addr().Unmap(), prefix.Bits()-96)
+			}
+			prefix = prefix.Masked()
+			prefixes[prefix] = struct{}{}
+			ips[prefix.Addr().String()] = struct{}{}
 		}
-		m.badIPs[ip.String()] = struct{}{}
+		if len(ips)+len(prefixes) > maxStaticSHA256 {
+			return fmt.Errorf("intel feed indicator capacity exceeded")
+		}
 	}
-	return scanner.Err()
+	if len(ips)+len(prefixes) == 0 {
+		return fmt.Errorf("empty intel feed cannot qualify freshness")
+	}
+	if err := scanner.Err(); err != nil {
+		return fmt.Errorf("malformed intel feed")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	newIPs, newPrefixes := 0, 0
+	for ip := range ips {
+		if _, ok := m.badIPs[ip]; !ok {
+			newIPs++
+		}
+	}
+	for prefix := range prefixes {
+		if _, ok := m.badPrefixes[prefix]; !ok {
+			newPrefixes++
+		}
+	}
+	if len(m.badIPs)+len(m.badPrefixes)+newIPs+newPrefixes > maxStaticSHA256 {
+		return fmt.Errorf("intel source set capacity exceeded")
+	}
+	if m.badPrefixes == nil {
+		m.badPrefixes = map[netip.Prefix]struct{}{}
+	}
+	if newIPs+newPrefixes > 0 && !m.advanceNegativeLocked() {
+		return fmt.Errorf("negative intelligence revision exhausted")
+	}
+	for ip := range ips {
+		m.badIPs[ip] = struct{}{}
+	}
+	for prefix := range prefixes {
+		m.badPrefixes[prefix] = struct{}{}
+	}
+	m.recordFeedStateLocked(f, startedWall, startedBoot, contentHash, clockErr, nil)
+	recorded = true
+	return nil
 }
 
 // AddStatic seeds the bad-IP set from a slice of literal IP strings.
@@ -173,20 +310,29 @@ func (m *Manager) refreshFeed(ctx context.Context, f Feed) error {
 //
 // Invalid entries are silently ignored — these files are operator-
 // editable and a typo shouldn't stop the daemon.
-func (m *Manager) AddStatic(ips []string) int {
+func (m *Manager) AddStatic(values []string) int {
+	if m == nil || len(values) > maxStaticSHA256 {
+		return 0
+	}
+	parsed := map[string]struct{}{}
+	for _, v := range values {
+		if ip := net.ParseIP(strings.TrimSpace(v)); ip != nil {
+			parsed[ip.String()] = struct{}{}
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	added := 0
-	for _, s := range ips {
-		ip := net.ParseIP(strings.TrimSpace(s))
-		if ip == nil {
-			continue
-		}
-		key := ip.String()
-		if _, exists := m.badIPs[key]; !exists {
-			m.badIPs[key] = struct{}{}
+	for ip := range parsed {
+		if _, ok := m.badIPs[ip]; !ok {
 			added++
 		}
+	}
+	if len(m.badIPs)+len(m.badPrefixes)+added > maxStaticSHA256 || added > 0 && !m.advanceNegativeLocked() {
+		return 0
+	}
+	for ip := range parsed {
+		m.badIPs[ip] = struct{}{}
 	}
 	return added
 }

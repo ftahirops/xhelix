@@ -55,7 +55,12 @@ ips:
   - 138.197.184.198
   - 165.232.144.20
 
-  # NOTE: only ~13 IPs here intentionally. This is the "shipping
+  # ─── npm supply-chain RAT C2 ─────────────────────────────────
+  # noon-contracts malware C2 (docs/NPM_SUPPLY_CHAIN_RAT_CONTAINMENT_STRATEGY.md)
+  # Credential exfil endpoint — TLS on 8443, no SNI.
+  - 82.221.101.203
+
+  # NOTE: only ~14 IPs here intentionally. This is the "shipping
   # demo" set — known-active, low-FP-risk, publicly documented.
   # The full intel feed (pkg/intel) fetches Spamhaus DROP/EDROP
   # (~1000 entries) at runtime. This static list closes the

@@ -1,97 +1,37 @@
-# Response dual-path contract (legacy OnAlert ↔ planner Executor)
+# Response dual-path contract
 
-Status: **both paths live; legacy is authoritative; planner runs in shadow.**
-Owner doc for the P-RF.9 migration. Last verified 2026-06-21 by
-`pkg/response/equivalence_test.go`.
+Status: both paths exist; legacy policy remains authoritative by default and the planner defaults to shadow. Updated 2026-11-14.
 
-## Why there are two paths
+`Engine.OnAlert(alert)` selects a rule policy bitmask. `Executor.Execute(plan, alert)` consumes an explicit action plan. Available actions use the same `Engine.do*` backends. The daemon gates planner execution with `takeover.active`; these changes do not enable it or deploy anything.
 
-During the takeover-planner migration (P-RF.9) the response engine has two
-dispatch surfaces that **share the same backends**:
+## Supported mappings and outcomes
 
-| | Legacy | Planner |
-|---|---|---|
-| Entry point | `Engine.OnAlert(alert)` | `Executor.Execute(plan, alert)` |
-| Input | a `model.Alert` + a `RuleID → Action` bitmask `Policy` | a `decision.ActionPlan` emitted by the takeover planner |
-| Decision | per-rule policy lookup → bitmask | planner already decided; the plan IS the decision |
-| Backends | `Engine.do*` (doSnapshot/doNetBan/doQuarantine/doKill/…) | the **same** `Engine.do*` methods, via `Executor` |
-| Posture | **authoritative** — its actions are the ones that happen | **shadow** by default (`takeover.active=false`): the planner computes plans and logs what the Executor *would* do; it does not act |
+| Plan field | Legacy bit | Backend/outcome |
+| --- | --- | --- |
+| Snapshot | ActionSnapshot | doSnapshot |
+| Memscan | ActionMemScan | doMemScan |
+| SuspendProcess | ActionQuarantine | doQuarantine, one PID suspension |
+| IsolateCgroup | None | Deferred: workload isolation backend unavailable |
+| BanRemoteIP | ActionNetBan | doNetBan; reads attributed source IP |
+| IsolateHost | ActionHostQuarantine | doHostQuarantine |
+| RemediateFile | ActionRemediate | doRemediate |
+| LockLocalUser | ActionLockUser | doLockUser |
+| KillProcess | ActionKill | doKill, only after successful snapshot in this dispatch |
+| Delay, RequireStepUp, Tarpit | None | Deferred: unsupported |
+| Webhook, when configured | ActionWebhook | doWebhook |
 
-The planner is wired in `cmd/xhelix/run.go` as `wire.PlannerWiring`, gated on
-`cfg.Takeover.Active`. While `active=false`, `PlannerWiring` never calls
-`Executor.Execute` against live alerts — it only observes and logs. The legacy
-`Engine.OnAlert` remains the single source of enforcement.
+Backend errors reach the planner result. `Ran` means the backend reported success, `Failed` retains action/error, and `Deferred` names unavailable or gated actions. This does not independently verify kernel or application effects. `Result.Tier` remains requested intent. Planner wiring no longer records requested containment as achieved; the action state log remains unchanged until scoped effect receipts are implemented. This also means the current action log cannot yet serve as a durable incident restriction.
 
-This split is **deliberate** and tracked in memory (`c2_engagement_deferred`,
-`full_takeover_direction`): the planner stays in shadow until the takeover
-scorer is calibrated on real traffic. Do **not** delete the legacy path or
-flip `takeover.active` on by default as part of unrelated work.
+The canonical executor order is snapshot, memscan, soft controls, process suspension, cgroup isolation, IP ban, tarpit, host isolation, file remediation, user lock, process kill, webhook. The legacy walk orders some later effects differently. Snapshot failure prevents kill in both paths; suspension can still occur after a failed snapshot as a reversible containment attempt.
 
-## What is actually equivalent (and what is not)
+## Safety gates
 
-The `Executor` docstring says each action bit maps "1:1 … in the same order as
-OnAlert's bitmask walk." The **1:1 backend mapping is true**; the **"same
-order" is an overstatement** and should not be relied on. The two walks order
-the destructive/network actions differently:
+Both paths honor the panic switch, monitor mode (with explicit per-rule promotion), and baseline observation mode. Familiar behavior can gate response only for explicitly eligible rules. Built-in hard rules and every alert declared class 1 bypass familiarity suppression. Observation mode continues to suppress effects while recording activity.
 
-```
-legacy  OnAlert : snapshot → memscan → netban → remediate → quarantine → kill → lockuser → hostquarantine → webhook
-planner Execute : snapshot → memscan → suspend(quarantine) → isolate_cgroup → netban → [tarpit] → isolate_host(hostquarantine) → remediate → lockuser → kill → webhook
-```
+The executor validates plan structure, rejects conflicting rule provenance and expired plans, and checks cancellation before dispatch. It rechecks cancellation, expiry and panic before each backend call. These checks cannot interrupt an already running backend; backend-specific timeouts and cancellation remain relevant. Evidence capture is not yet bound to a verified process generation.
 
-(Empirically reproduced by `TestResponsePaths_EvidenceBeforeDestruction`'s log
-output.)
+Tests in `pkg/response/equivalence_test.go`, `outcome_test.go`, and `executor_test.go` exercise backend mappings, evidence ordering, panic behavior, unavailable/failed backends, canceled/expired plans, provenance mismatch and safe baseline gates. `pkg/daemon/wire/wire_test.go` proves an attempted plan does not fabricate achieved containment. These use mocked effects and do not qualify live kernel enforcement.
 
-The properties that **are** guaranteed in both, and are pinned by tests:
+## Remaining cutover work
 
-1. **Same backend set.** For a maximal action set, both paths reach exactly the
-   same `Engine.do*` backends — no action is reachable by one path but not the
-   other. (`TestResponsePaths_ReachSameBackends`)
-2. **Evidence before destruction.** A forensic snapshot is captured before any
-   process-destroying signal (SIGSTOP/SIGKILL), because the signal destroys the
-   `/proc` state the snapshot reads. (`TestResponsePaths_EvidenceBeforeDestruction`)
-3. **Panic-switch parity.** An armed `enforce.PanicSwitch` suppresses every
-   backend on **both** paths — the daemon-wide kill switch cannot be bypassed by
-   routing through one surface or the other. (`TestResponsePaths_PanicParity`)
-
-### Action → backend map (the 1:1 that IS true)
-
-| `decision.ActionPlan` field | legacy `Action` bit | `Engine.do*` |
-|---|---|---|
-| `Snapshot` | `ActionSnapshot` | `doSnapshot` |
-| `Memscan` | `ActionMemScan` | `doMemScan` |
-| `SuspendProcess` / `IsolateCgroup` | `ActionQuarantine` | `doQuarantine` |
-| `BanRemoteIP` | `ActionNetBan` | `doNetBan` |
-| `IsolateHost` | `ActionHostQuarantine` | `doHostQuarantine` |
-| `RemediateFile` | `ActionRemediate` | `doRemediate` |
-| `LockLocalUser` | `ActionLockUser` | `doLockUser` |
-| `KillProcess` | `ActionKill` | `doKill` |
-| (always, if configured) | `ActionWebhook` | `doWebhook` |
-| `Delay`, `RequireStepUp`, `Tarpit` | — | deferred (no backend yet) |
-
-Differences to be aware of when reasoning about the planner path:
-
-- **MonitorMode / autobaseline gating live only on the legacy path.**
-  `OnAlert` strips destructive actions under `monitor_mode` and under the
-  autobaseline `baseline_observing` / `baseline_known` tags. `Executor.Execute`
-  has no such gate — in active mode the *planner* is responsible for not
-  emitting destructive plans during learning. Until the planner enforces those
-  gates, `takeover.active=true` must not be combined with `monitor_mode`
-  expectations.
-- **Soft-enforce actions** (`Delay`, `RequireStepUp`, `Tarpit`) exist only on
-  the plan; they have no legacy equivalent and are recorded as `Deferred`.
-
-## Cutover criteria (legacy → planner)
-
-Before `takeover.active=true` becomes a default, all of the following must hold:
-
-1. Planner reproduces `monitor_mode` and autobaseline gating (no destructive
-   plan during day-0 learning).
-2. Shadow-mode logs show planner plans matching legacy policy decisions on real
-   host traffic for the soak window (see `maturity_gate_dropper`).
-3. The equivalence tests above stay green, extended to cover memscan and the
-   soft-enforce backends once those land.
-4. A single operator-visible "response posture" knob replaces the current
-   `monitor_mode` + `takeover.active` pair, so there is one authoritative path.
-
-Until then: **legacy `OnAlert` enforces; the planner watches.**
+Keep planner shadow as the default until a single response owner is selected, attribution and generation binding are validated, scoped enforcement effects have independently checked receipts, persistent incident restrictions survive restart, and representative shadow/soak workloads meet measured false-block and recovery criteria. Prevent duplicate effect dispatch when selecting the planner as the authoritative path. Soft controls and workload isolation require real backends and effect tests before advertising readiness.

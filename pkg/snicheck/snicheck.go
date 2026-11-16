@@ -55,6 +55,10 @@ type Detector struct {
 	pending []pendingEntry
 
 	running atomic.Bool
+	lifeMu  sync.Mutex
+	cancel  context.CancelFunc
+	done    chan struct{}
+	stopped bool
 	stats   struct {
 		seen    atomic.Uint64
 		flagged atomic.Uint64
@@ -158,6 +162,10 @@ func (d *Detector) Note(pid uint32, comm, image string, uid uint32, dstIP net.IP
 	}
 	d.stats.seen.Add(1)
 	d.mu.Lock()
+	if !d.running.Load() {
+		d.mu.Unlock()
+		return
+	}
 	d.pending = append(d.pending, pendingEntry{
 		at:    time.Now(),
 		pid:   pid,
@@ -179,12 +187,50 @@ func (d *Detector) cidrAllowed(ip net.IP) bool {
 	return false
 }
 
-// Start kicks off the background ticker.
+// Start kicks off the background ticker once. Start after Stop is a no-op.
 func (d *Detector) Start(ctx context.Context) {
-	if !d.running.CompareAndSwap(false, true) {
+	d.lifeMu.Lock()
+	defer d.lifeMu.Unlock()
+	if d.done != nil || d.stopped {
 		return
 	}
-	go d.loop(ctx)
+	ctx, d.cancel = context.WithCancel(ctx)
+	d.done = make(chan struct{})
+	d.running.Store(true)
+	go func() {
+		defer close(d.done)
+		defer func() {
+			d.running.Store(false)
+			d.mu.Lock()
+			d.pending = nil
+			d.mu.Unlock()
+		}()
+		defer d.cancel()
+		d.loop(ctx)
+	}()
+}
+
+// Stop cancels and joins the worker. It is idempotent, including before Start.
+// No events are emitted after it returns; the output channel remains caller-owned.
+func (d *Detector) Stop() {
+	d.lifeMu.Lock()
+	d.stopped = true
+	d.running.Store(false)
+	if d.cancel != nil {
+		d.cancel()
+	}
+	d.lifeMu.Unlock()
+	d.Wait()
+}
+
+// Wait joins the started worker without cancelling it; before Start it returns.
+func (d *Detector) Wait() {
+	d.lifeMu.Lock()
+	done := d.done
+	d.lifeMu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 func (d *Detector) loop(ctx context.Context) {

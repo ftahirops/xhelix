@@ -83,9 +83,11 @@ type Ring[T any] struct {
 	batches  atomic.Uint64
 	errors   atomic.Uint64
 
-	// blockMu serialises Block-policy submitters so they can
-	// share the queue's channel.
-	blockMu sync.Mutex
+	// submitMu prevents channel closure while any sender is using it. stop
+	// unblocks Block submitters before the closer takes the exclusive lock.
+	submitMu sync.RWMutex
+	stopOnce sync.Once
+	stop     chan struct{}
 }
 
 // NewRing starts the drain goroutine and returns the Ring.
@@ -107,35 +109,52 @@ func NewRing[T any](ctx context.Context, cfg Config[T]) (*Ring[T], error) {
 		cfg:   cfg,
 		queue: make(chan T, cfg.BufferSize),
 		done:  make(chan struct{}),
+		stop:  make(chan struct{}),
 	}
-	go r.drain(ctx)
+	// Cancellation seals admission even while WriteBatch is busy. Accepted
+	// work is written with an uncanceled context, including the final drain.
+	stopCancel := context.AfterFunc(ctx, r.seal)
+	go func() {
+		defer stopCancel()
+		r.drain(context.WithoutCancel(ctx))
+	}()
 	return r, nil
 }
 
 // Submit enqueues item per the configured DropPolicy.
+// Reference data inside generic items must be immutable or snapshotted by the
+// caller before Submit; the ring copies T by value only.
 //
 // Returns (true, nil) on accept. (false, nil) on drop. The
 // per-policy semantics:
 //
-//   DropNewest: full queue → (false, nil), item discarded.
-//   DropOldest: full queue → one head dropped, item enqueued,
-//               returns (true, nil).
-//   Block:      blocks until space or ctx.Done() → (false, ctx.Err()).
+//	DropNewest: full queue → (false, nil), item discarded.
+//	DropOldest: full queue → one head dropped, item enqueued,
+//	            returns (true, nil).
+//	Block:      blocks until space or ctx.Done() → (false, ctx.Err()).
 func (r *Ring[T]) Submit(ctx context.Context, item T) (bool, error) {
+	r.inserted.Add(1)
+	r.submitMu.RLock()
+	defer r.submitMu.RUnlock()
 	if r.stopped.Load() {
+		r.dropped.Add(1)
 		return false, errors.New("writebehind: stopped")
 	}
-	r.inserted.Add(1)
+	if err := ctx.Err(); err != nil {
+		r.dropped.Add(1)
+		return false, err
+	}
 	switch r.cfg.DropPolicy {
 	case Block:
-		r.blockMu.Lock()
-		defer r.blockMu.Unlock()
 		select {
 		case r.queue <- item:
 			return true, nil
 		case <-ctx.Done():
 			r.dropped.Add(1)
 			return false, ctx.Err()
+		case <-r.stop:
+			r.dropped.Add(1)
+			return false, errors.New("writebehind: stopped")
 		}
 	case DropOldest:
 		for {
@@ -166,14 +185,44 @@ func (r *Ring[T]) Submit(ctx context.Context, item T) (bool, error) {
 // Stop closes the queue, drains the remaining buffer through the
 // Writer, and waits for the drain goroutine to exit.
 func (r *Ring[T]) Stop() {
-	if !r.stopped.CompareAndSwap(false, true) {
-		return
-	}
-	close(r.queue)
-	<-r.done
+	_ = r.Shutdown(context.Background())
 }
 
-// Stats reports operational counters.
+// seal closes admission and the queue exactly once, after active sends finish.
+func (r *Ring[T]) seal() {
+	r.stopOnce.Do(func() {
+		r.stopped.Store(true)
+		close(r.stop)
+		go func() {
+			r.submitMu.Lock()
+			close(r.queue)
+			r.submitMu.Unlock()
+		}()
+	})
+}
+
+// Shutdown seals admission and waits for the writer to finish all accepted
+// work. ctx bounds the wait only; a timed-out shutdown continues draining.
+// Writer failures are reported through Stats and OnError, as with Stop.
+// The owner must close the destination only after Shutdown succeeds/Stop returns.
+func (r *Ring[T]) Shutdown(ctx context.Context) error {
+	r.seal()
+	select {
+	case <-r.done:
+		return nil
+	default:
+	}
+	select {
+	case <-r.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Stats reports operational counters. Inserted counts all Submit attempts;
+// Dropped counts evictions, rejections, and failed batch items. Errors counts
+// failed batches. After shutdown and producers finish, Inserted=Written+Dropped.
 type Stats struct {
 	Inserted uint64
 	Dropped  uint64
@@ -211,6 +260,7 @@ func (r *Ring[T]) drain(ctx context.Context) {
 		r.batches.Add(1)
 		if err != nil {
 			r.errors.Add(1)
+			r.dropped.Add(uint64(len(batch)))
 			if r.cfg.OnError != nil {
 				r.cfg.OnError(err, len(batch))
 			}
@@ -222,24 +272,6 @@ func (r *Ring[T]) drain(ctx context.Context) {
 
 	for {
 		select {
-		case <-ctx.Done():
-			// Drain whatever's in the queue best-effort, then exit.
-			for {
-				select {
-				case item, ok := <-r.queue:
-					if !ok {
-						flush()
-						return
-					}
-					batch = append(batch, item)
-					if len(batch) >= r.cfg.MaxBatch {
-						flush()
-					}
-				default:
-					flush()
-					return
-				}
-			}
 		case item, ok := <-r.queue:
 			if !ok {
 				flush()

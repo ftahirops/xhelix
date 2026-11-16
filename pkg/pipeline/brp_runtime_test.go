@@ -3,12 +3,16 @@ package pipeline
 import (
 	"context"
 	"crypto/ed25519"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/autobaseline"
 	"github.com/xhelix/xhelix/pkg/brp"
-	brpphase "github.com/xhelix/xhelix/pkg/brp/phase"
 	parser "github.com/xhelix/xhelix/pkg/brp/parser"
+	brpphase "github.com/xhelix/xhelix/pkg/brp/phase"
+	"github.com/xhelix/xhelix/pkg/imagecache"
 	"github.com/xhelix/xhelix/pkg/model"
 	"github.com/xhelix/xhelix/pkg/verify"
 )
@@ -108,7 +112,7 @@ func TestBRP_PipelineAllowsDeclaredUpstream(t *testing.T) {
 		ProfileID:     "test-nginx-rp-v1",
 		Confidence:    brp.ConfidenceStrict,
 		SigningEpoch:  time.Now().UnixNano(),
-		Key: parser.ProfileKey{App: "nginx", Role: "nginx-reverse-proxy"},
+		Key:           parser.ProfileKey{App: "nginx", Role: "nginx-reverse-proxy"},
 		Behavior: parser.ConfigDerivedBehavior{
 			UpstreamHosts: []string{"127.0.0.1:8080"},
 		},
@@ -195,6 +199,25 @@ func TestBRP_AlwaysSuspicious(t *testing.T) {
 // must subtract score, dropping it below threshold for credential-tier
 // writes that would otherwise promote.
 func TestBRP_BaselineKnownAttenuates(t *testing.T) {
+	cache, err := imagecache.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cache.Close()
+	exe := filepath.Join(t.TempDir(), "fixture-executable")
+	if err := os.WriteFile(exe, []byte("fixture"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	img, err := cache.Compute(context.Background(), exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const pid uint32 = 4100
+	const cgroup uint64 = 991
+	identity := imagecache.ProcessIdentity{BootID: "test-boot", PID: pid, StartBootNS: 100, CGroupID: cgroup}
+	if err := cache.BindProcessExecutable(identity, 110, img); err != nil {
+		t.Fatal(err)
+	}
 	var emitted []model.Alert
 	p := &Pipeline{
 		BRPMatcher: brp.NewMatcher(nil),
@@ -203,24 +226,45 @@ func TestBRP_BaselineKnownAttenuates(t *testing.T) {
 			e := verify.NewEngine()
 			return e
 		}(),
-		Emit: func(a model.Alert) { emitted = append(emitted, a) },
+		ImageCache: cache,
+		Emit:       func(a model.Alert) { emitted = append(emitted, a) },
 	}
 
-	// Event 1: unattributed write to /etc/shadow with NO baseline_known.
+	// Event 1: process-bound write to /etc/shadow with NO baseline_known.
 	//   verifier: path=+5 → promote → brp.hard_deny
 	ev1 := model.NewEvent("fim", model.SeverityWarn)
-	ev1.PID = 0
+	ev1.PID = pid
+	ev1.CGroupID = cgroup
+	ev1.KernelIdentity = &model.KernelIdentity{Observed: true, BootID: "test-boot", StartBootNS: 100, EventBootNS: 120}
 	ev1.Tags["create"] = "true"
 	ev1.Tags["path"] = "/etc/shadow"
 	p.Handle(context.Background(), ev1)
 
-	// Event 2: same path, same actor shape, baseline_known=true via tag.
+	// Event 2: same path and actor shape, backed by an actual sealed legacy fixture.
 	//   verifier: path=+5, behavior_history=-2 → suspicious, NOT promote
 	ev2 := model.NewEvent("fim", model.SeverityWarn)
-	ev2.PID = 0
+	ev2.PID = pid
+	ev2.CGroupID = cgroup
+	ev2.KernelIdentity = &model.KernelIdentity{Observed: true, BootID: "test-boot", StartBootNS: 100, EventBootNS: 130}
 	ev2.Tags["create"] = "true"
 	ev2.Tags["path"] = "/etc/shadow"
-	ev2.Tags["baseline_known"] = "true"
+	// The pipeline derives this same value from the process-bound cache entry;
+	// seed the legacy fixture under the corresponding executable-scoped key.
+	ev2.Tags["exe_sha256"] = img.SHA256
+	legacy, err := autobaseline.New(autobaseline.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacy.Close()
+	behavior, ok := autobaseline.EventToBehavior(ev2)
+	if !ok {
+		t.Fatal("fixture has no baseline projection")
+	}
+	legacy.Observe(autobaseline.ImageKey(ev2), behavior)
+	if err := legacy.ForceSeal(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	p.AutoBaseline = legacy
 	p.Handle(context.Background(), ev2)
 
 	// Count outcomes.

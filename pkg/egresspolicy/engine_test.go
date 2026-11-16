@@ -7,7 +7,10 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"github.com/xhelix/xhelix/pkg/model"
 )
 
 func newTestStoreWithPolicy(t *testing.T, p Policy) (*Store, ed25519.PrivateKey) {
@@ -187,6 +190,117 @@ func TestEngineExceptUIDScope(t *testing.T) {
 	}
 	if d := e.Decide(Request{Binary: p.Binary, UID: 1000}); d.Action != ActionAllow {
 		t.Fatalf("uid=1000 not excepted should allow, got %s", d.Action)
+	}
+}
+
+func TestWorkloadScopedPolicyRequiresExactAuthenticatedDeployment(t *testing.T) {
+	p := Policy{
+		SchemaVersion: SchemaVersion,
+		Binary:        "/usr/sbin/nginx",
+		Mode:          ModeDenyDefault,
+		Signer:        "operator-test",
+		WorkloadScope: &WorkloadScope{Organization: "org-a", Tenant: "tenant-a", Application: "store", DeploymentDigest: "sha256:" + strings.Repeat("a", 64), Generation: 17, Role: "web"},
+		Allow:         []Rule{{DestCIDR: "203.0.113.0/24", Ports: []uint16{443}, Protocols: []string{"tcp"}, SNI: "api.vendor.example"}},
+	}
+	s, _ := newTestStoreWithPolicy(t, p)
+	e := New(s, ModeObserve)
+	base := model.WorkloadContext{Authenticated: true, Organization: "org-a", Tenant: "tenant-a", Application: "store", DeploymentDigest: "sha256:" + strings.Repeat("a", 64), Generation: 17, Role: "web"}
+	request := Request{Binary: p.Binary, DestIP: net.ParseIP("203.0.113.8"), DestPort: 443, Protocol: "tcp", SNI: "api.vendor.example", Workload: &base}
+	if d := e.Decide(request); d.Action != ActionAllow {
+		t.Fatalf("exact authenticated workload should be allowed: %+v", d)
+	}
+
+	for name, mutate := range map[string]func(*model.WorkloadContext){
+		"untrusted":        func(w *model.WorkloadContext) { w.Authenticated = false },
+		"other-tenant":     func(w *model.WorkloadContext) { w.Tenant = "tenant-b" },
+		"other-app":        func(w *model.WorkloadContext) { w.Application = "admin" },
+		"other-version":    func(w *model.WorkloadContext) { w.DeploymentDigest = "sha256:" + strings.Repeat("b", 64) },
+		"stale-generation": func(w *model.WorkloadContext) { w.Generation++ },
+		"other-role":       func(w *model.WorkloadContext) { w.Role = "worker" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := base
+			mutate(&w)
+			req := request
+			req.Workload = &w
+			if d := e.Decide(req); d.Action != ActionDeny || d.PolicyID != p.Binary || d.Reason == "" {
+				t.Fatalf("mismatched workload must fail closed with an explicit decision: %+v", d)
+			}
+		})
+	}
+	request.Workload = nil
+	if d := e.Decide(request); d.Action != ActionDeny {
+		t.Fatalf("unknown workload must not receive app-scoped allow: %+v", d)
+	}
+}
+
+func TestWorkloadScopeDoesNotAllowOtherServiceAtSharedAddress(t *testing.T) {
+	p := Policy{
+		SchemaVersion: SchemaVersion,
+		Binary:        "/usr/sbin/nginx",
+		Mode:          ModeDenyDefault,
+		Signer:        "operator-test",
+		WorkloadScope: &WorkloadScope{Organization: "org", Tenant: "tenant", Application: "store", DeploymentDigest: "release-7", Generation: 7, Role: "web"},
+		Allow:         []Rule{{DestCIDR: "198.51.100.0/24", Ports: []uint16{443}, Protocols: []string{"tcp"}, SNI: "api.shared.example"}},
+	}
+	s, _ := newTestStoreWithPolicy(t, p)
+	e := New(s, ModeObserve)
+	w := &model.WorkloadContext{Authenticated: true, Organization: "org", Tenant: "tenant", Application: "store", DeploymentDigest: "release-7", Generation: 7, Role: "web"}
+	request := Request{Binary: p.Binary, Workload: w, DestIP: net.ParseIP("198.51.100.42"), DestPort: 443, Protocol: "tcp", SNI: "api.shared.example"}
+	if d := e.Decide(request); d.Action != ActionAllow {
+		t.Fatalf("declared service should match: %+v", d)
+	}
+	request.SNI = "c2.attacker.example"
+	if d := e.Decide(request); d.Action != ActionDeny {
+		t.Fatalf("different service on the same shared address must be denied: %+v", d)
+	}
+	request.SNI = ""
+	if d := e.Decide(request); d.Action != ActionDeny {
+		t.Fatalf("missing service identity must not inherit shared-address allow: %+v", d)
+	}
+}
+
+func TestLegacyV1PolicyRemainsValidAndV1CannotCarryWorkloadScope(t *testing.T) {
+	p := samplePolicy()
+	p.SchemaVersion = 1
+	p.OnlyUIDs = nil
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp, err := Sign(p, "operator-test", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Verify(sp, pub); err != nil {
+		t.Fatalf("legacy v1 policy verification failed: %v", err)
+	}
+	p.WorkloadScope = &WorkloadScope{Organization: "org", Tenant: "tenant", Application: "app", DeploymentDigest: "release", Generation: 1, Role: "web"}
+	if err := p.Validate(); err == nil {
+		t.Fatal("schema v1 unexpectedly accepted workload scope")
+	}
+}
+
+func TestWorkloadScopeValidationRequiresExactBoundedIdentity(t *testing.T) {
+	p := Policy{SchemaVersion: 2, Binary: "/usr/bin/app", Mode: ModeDenyDefault, Signer: "operator", WorkloadScope: &WorkloadScope{Organization: "org", Tenant: "tenant", Application: "app", DeploymentDigest: "release", Generation: 1, Role: "web"}}
+	if err := p.Validate(); err != nil {
+		t.Fatalf("valid exact scope rejected: %v", err)
+	}
+	for name, mutate := range map[string]func(*WorkloadScope){
+		"wildcard-app":       func(s *WorkloadScope) { s.Application = "*" },
+		"missing-tenant":     func(s *WorkloadScope) { s.Tenant = "" },
+		"missing-generation": func(s *WorkloadScope) { s.Generation = 0 },
+		"control-character":  func(s *WorkloadScope) { s.Role = "web\nworker" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cp := p
+			scope := *p.WorkloadScope
+			mutate(&scope)
+			cp.WorkloadScope = &scope
+			if err := cp.Validate(); err == nil {
+				t.Fatal("invalid workload scope accepted")
+			}
+		})
 	}
 }
 

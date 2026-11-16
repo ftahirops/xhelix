@@ -20,10 +20,10 @@ import (
 //
 // Layout:
 //
-//   <dir>/2026-05-04.jsonl       ← today, plain
-//   <dir>/2026-05-03.jsonl.gz    ← yesterday, compressed
-//   <dir>/2026-05-02.jsonl.gz
-//   ...
+//	<dir>/2026-05-04.jsonl       ← today, plain
+//	<dir>/2026-05-03.jsonl.gz    ← yesterday, compressed
+//	<dir>/2026-05-02.jsonl.gz
+//	...
 //
 // Format: one JSON object per line, exactly Window.MarshalJSON. We
 // chose JSONL over Parquet to keep the agent dependency-free; an
@@ -40,6 +40,10 @@ type Store struct {
 	in        chan *Window
 	closeCh   chan struct{}
 	closeOnce sync.Once
+	lifeMu    sync.Mutex // serializes Start/Stop and asynchronous admission
+	done      chan struct{}
+	started   bool
+	stopping  bool
 
 	mu          sync.Mutex
 	currentDay  string // "2026-05-04"
@@ -65,8 +69,8 @@ func NewStore(dir string, log *slog.Logger) (*Store, error) {
 	if dir == "" {
 		return nil, fmt.Errorf("baseline: empty store dir")
 	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("mkdir %s: %w", dir, err)
+	if err := ensureEvidenceDirectory(dir); err != nil {
+		return nil, fmt.Errorf("baseline evidence directory: %w", err)
 	}
 	if log == nil {
 		log = slog.Default()
@@ -76,26 +80,64 @@ func NewStore(dir string, log *slog.Logger) (*Store, error) {
 		log:     log,
 		in:      make(chan *Window, 1024),
 		closeCh: make(chan struct{}),
+		done:    make(chan struct{}),
 	}, nil
 }
 
-// Start launches the writer goroutine. Returns immediately.
+// Start launches the writer goroutine once. Start after Stop is a no-op.
 func (s *Store) Start(ctx context.Context) {
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
+	if s.started || s.stopping {
+		return
+	}
+	s.started = true
 	go s.run(ctx)
 }
 
-// Stop closes the input channel and waits for the writer to finish.
-// Safe to call multiple times.
+// Stop seals asynchronous admission, drains accepted windows, and joins the
+// writer before closing its file. Safe concurrently and before Start. WriteSync
+// remains supported after Stop for compatibility; call Stop again after such
+// writes to close the reopened file.
 func (s *Store) Stop() {
-	s.closeOnce.Do(func() {
-		close(s.closeCh)
-	})
+	s.lifeMu.Lock()
+	s.sealLocked()
+	inline := !s.started
+	s.started = true
+	s.lifeMu.Unlock()
+	if inline {
+		s.finish()
+	}
+	<-s.done
+	s.close()
+}
+
+func (s *Store) sealLocked() {
+	s.stopping = true
+	s.closeOnce.Do(func() { close(s.closeCh) })
+}
+
+// Wait joins the started writer without signalling shutdown; before Start it
+// returns. Cancellation also seals admission and drains before Wait returns.
+func (s *Store) Wait() {
+	s.lifeMu.Lock()
+	started := s.started
+	s.lifeMu.Unlock()
+	if started {
+		<-s.done
+	}
 }
 
 // Push enqueues windows for persistence. Non-blocking: drops on full
 // queue rather than back-pressure the aggregator. Drops are counted
 // for the dashboard.
 func (s *Store) Push(windows []*Window) {
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
+	if s.stopping {
+		s.stats.dropped.Add(uint64(len(windows)))
+		return
+	}
 	for _, w := range windows {
 		select {
 		case s.in <- w:
@@ -143,19 +185,26 @@ func (s *Store) Stats() StoreStats {
 }
 
 func (s *Store) run(ctx context.Context) {
-	defer s.close()
+	defer s.finish()
 	for {
 		select {
 		case <-ctx.Done():
-			s.drainPending()
 			return
 		case <-s.closeCh:
-			s.drainPending()
 			return
 		case w := <-s.in:
 			s.writeOne(w)
 		}
 	}
+}
+
+func (s *Store) finish() {
+	s.lifeMu.Lock()
+	s.sealLocked()
+	s.lifeMu.Unlock()
+	s.drainPending()
+	s.close()
+	close(s.done)
 }
 
 func (s *Store) drainPending() {

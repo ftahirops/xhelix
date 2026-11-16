@@ -1,0 +1,22 @@
+# Guest-only reviewed static role fixture. Every allow is explicit; no includes.
+# The test controller signs only this controlled fixture, not arbitrary observed code.
+profile xhelix_vm_role {
+  /usr/local/bin/vm-role-app mrix,
+  /dev/null rw,
+  /run/native/secret.sock rw,
+  network unix seqpacket,
+  /sys/kernel/mm/transparent_hugepage/hpage_pmd_size r,
+  /proc/sys/kernel/random/boot_id r,
+  /proc/[0-9]*/cgroup r,
+  signal (send, receive) set=(urg) peer=xhelix_vm_role,
+  signal (receive) set=(kill) peer=unconfined,
+  deny capability,
+  deny mount,
+  deny ptrace,
+  deny userns,
+  deny /proc/*/mem rw,
+  deny /proc/*/task/*/mem rw,
+  deny /sys/fs/cgroup/** w,
+  deny /etc/xhelix-vm/** rwlkmx,
+  deny /var/lib/** rwlkmx,
+}

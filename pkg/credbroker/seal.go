@@ -50,7 +50,8 @@ func NewAESGCMSealer(key []byte, keyID string) (*AESGCMSealer, error) {
 }
 
 // Seal implements Sealer.
-func (s *AESGCMSealer) Seal(plaintext []byte) ([]byte, error) {
+func (s *AESGCMSealer) Seal(plaintext []byte) ([]byte, error) { return s.SealAAD(plaintext, nil) }
+func (s *AESGCMSealer) SealAAD(plaintext, aad []byte) ([]byte, error) {
 	block, err := aes.NewCipher(s.key)
 	if err != nil {
 		return nil, fmt.Errorf("aes init: %w", err)
@@ -66,7 +67,7 @@ func (s *AESGCMSealer) Seal(plaintext []byte) ([]byte, error) {
 	// gcm.Seal returns nonce || ciphertext || tag when first arg
 	// is nil-with-cap; we explicitly prepend the nonce so the
 	// layout is unambiguous on disk.
-	ct := gcm.Seal(nil, nonce, plaintext, nil)
+	ct := gcm.Seal(nil, nonce, plaintext, aad)
 	out := make([]byte, 0, len(nonce)+len(ct))
 	out = append(out, nonce...)
 	out = append(out, ct...)
@@ -74,7 +75,8 @@ func (s *AESGCMSealer) Seal(plaintext []byte) ([]byte, error) {
 }
 
 // Unseal implements Sealer.
-func (s *AESGCMSealer) Unseal(ciphertext []byte) ([]byte, error) {
+func (s *AESGCMSealer) Unseal(ciphertext []byte) ([]byte, error) { return s.UnsealAAD(ciphertext, nil) }
+func (s *AESGCMSealer) UnsealAAD(ciphertext, aad []byte) ([]byte, error) {
 	block, err := aes.NewCipher(s.key)
 	if err != nil {
 		return nil, fmt.Errorf("aes init: %w", err)
@@ -88,7 +90,7 @@ func (s *AESGCMSealer) Unseal(ciphertext []byte) ([]byte, error) {
 	}
 	nonce := ciphertext[:gcm.NonceSize()]
 	ct := ciphertext[gcm.NonceSize():]
-	pt, err := gcm.Open(nil, nonce, ct, nil)
+	pt, err := gcm.Open(nil, nonce, ct, aad)
 	if err != nil {
 		// GCM Open returns a generic "message authentication failed"
 		// on any tamper. We don't expose details — leaking which

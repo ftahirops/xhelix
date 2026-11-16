@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -15,21 +16,21 @@ import (
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/alert"
-	"github.com/xhelix/xhelix/pkg/config"
-	"github.com/xhelix/xhelix/pkg/doctor"
-	"github.com/xhelix/xhelix/pkg/enforce"
-	"github.com/xhelix/xhelix/pkg/incidentgraph"
 	"github.com/xhelix/xhelix/pkg/appregistry"
 	"github.com/xhelix/xhelix/pkg/causalengine"
+	"github.com/xhelix/xhelix/pkg/config"
 	"github.com/xhelix/xhelix/pkg/contractarm"
 	"github.com/xhelix/xhelix/pkg/contractaudit"
 	"github.com/xhelix/xhelix/pkg/contractcompiler"
-	"github.com/xhelix/xhelix/pkg/egressresolve"
 	"github.com/xhelix/xhelix/pkg/contractdiff"
 	"github.com/xhelix/xhelix/pkg/contracthealth"
 	"github.com/xhelix/xhelix/pkg/contractpropose"
 	"github.com/xhelix/xhelix/pkg/contractsign"
 	"github.com/xhelix/xhelix/pkg/denyledger"
+	"github.com/xhelix/xhelix/pkg/doctor"
+	"github.com/xhelix/xhelix/pkg/egressresolve"
+	"github.com/xhelix/xhelix/pkg/enforce"
+	"github.com/xhelix/xhelix/pkg/incidentgraph"
 	"github.com/xhelix/xhelix/pkg/maintenancechain"
 	"github.com/xhelix/xhelix/pkg/model"
 	"github.com/xhelix/xhelix/pkg/netban"
@@ -70,7 +71,7 @@ func startWebServer(
 	soak *enforce.Soak,
 	st *uiStats,
 	incidentEng incidentgraph.Engine,
-) *http.Server {
+) (_ *http.Server, startErr error) {
 	if !cfg.UI.Enabled {
 		// Legacy path — loopback, no auth, no TLS. Keeps upgrades
 		// from older configs working.
@@ -81,7 +82,7 @@ func startWebServer(
 				log.Warn("web dashboard error", "err", err)
 			}
 		}()
-		return nil
+		return nil, nil
 	}
 
 	// Build the protected enterprise UI.
@@ -117,6 +118,7 @@ func startWebServer(
 	webSrv.RegisterZoneRoutes(mux)
 	webSrv.RegisterMaintenanceRoutes(mux)
 	webSrv.RegisterAppRoutes(mux)
+	webSrv.RegisterHealthRoutes(mux)
 
 	// AuthGuard — bearer token + IP allow-list + rate limit + audit.
 	tokenFile := cfg.UI.TokenFile
@@ -129,9 +131,7 @@ func startWebServer(
 	}
 	trustedProxies, err := parseProxyCIDRs(cfg.UI.TrustedProxies)
 	if err != nil {
-		log.Error("ui trusted_proxies invalid; falling back to loopback", "err", err)
-		go func() { _ = webSrv.Start() }()
-		return nil
+		return nil, fmt.Errorf("ui trusted_proxies: %w", err)
 	}
 	guard, err := web.NewAuthGuard(web.AuthConfig{
 		NoAuth:             cfg.UI.NoAuth,
@@ -146,10 +146,13 @@ func startWebServer(
 		Logger:             log,
 	})
 	if err != nil {
-		log.Error("auth guard init failed; falling back to loopback", "err", err)
-		go func() { _ = webSrv.Start() }()
-		return nil
+		return nil, fmt.Errorf("ui authentication: %w", err)
 	}
+	defer func() {
+		if startErr != nil {
+			guard.Stop()
+		}
+	}()
 	log.Info("ui auth guard ready",
 		"token_file", tokenFile,
 		"audit_log", auditLog,
@@ -157,30 +160,6 @@ func startWebServer(
 		"auto_ssh", cfg.UI.AutoDetectSSH,
 	)
 	protected := guard.Wrap(mux)
-
-	// HTTP→HTTPS redirect
-	if cfg.UI.HTTPRedirect && cfg.UI.HTTPRedirectAddr != "" && cfg.UI.TLSEnabled {
-		go func() {
-			redirSrv := &http.Server{
-				Addr: cfg.UI.HTTPRedirectAddr,
-				Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					host := r.Host
-					if i := strings.IndexByte(host, ':'); i > 0 {
-						host = host[:i]
-					}
-					// Best-effort: rewrite to HTTPS on the configured bind port
-					target := "https://" + host
-					if _, port, ok := splitHostPort(cfg.UI.Bind); ok {
-						target += ":" + port
-					}
-					http.Redirect(w, r, target+r.URL.Path, http.StatusMovedPermanently)
-				}),
-				ReadHeaderTimeout: 5 * time.Second,
-			}
-			log.Info("http→https redirect listening", "addr", cfg.UI.HTTPRedirectAddr)
-			_ = redirSrv.ListenAndServe()
-		}()
-	}
 
 	// HTTPS or HTTP server
 	bindAddr := cfg.UI.Bind
@@ -204,33 +183,80 @@ func startWebServer(
 		}
 		// Generate self-signed cert if missing — first-run convenience.
 		if err := web.EnsureSelfSignedCert(certPath, keyPath, cfg.UI.AllowIPs); err != nil {
-			log.Error("ui tls cert setup failed", "err", err)
-			return nil
+			return nil, fmt.Errorf("ui TLS certificate: %w", err)
+		}
+		cert, err := tls.LoadX509KeyPair(certPath, keyPath)
+		if err != nil {
+			return nil, fmt.Errorf("ui TLS key pair: %w", err)
+		}
+		httpsSrv.TLSConfig = &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{cert},
 		}
 		fp, _ := web.CertFingerprint(certPath)
 		log.Info("ui tls ready", "cert", certPath, "key", keyPath,
 			"fingerprint", fp)
 
-		go func() {
-			log.Info("web dashboard starting (HTTPS, protected)",
-				"addr", bindAddr)
-			err := httpsSrv.ListenAndServeTLS(certPath, keyPath)
-			if err != nil && err != http.ErrServerClosed {
-				log.Warn("https serve error", "err", err)
-			}
-		}()
-	} else {
-		go func() {
-			log.Info("web dashboard starting (HTTP, protected)",
-				"addr", bindAddr,
-				"warning", "TLS disabled — token sniffable on the wire")
-			err := httpsSrv.ListenAndServe()
-			if err != nil && err != http.ErrServerClosed {
-				log.Warn("http serve error", "err", err)
-			}
-		}()
 	}
-	return httpsSrv
+	// Bind synchronously so startup cannot report success for an occupied
+	// address. Authentication and TLS validation precede every listener.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	listener, err := net.Listen("tcp", bindAddr)
+	if err != nil {
+		return nil, fmt.Errorf("ui listen: %w", err)
+	}
+	httpsSrv.Addr = listener.Addr().String()
+	var redirect *http.Server
+	var redirectListener net.Listener
+	if cfg.UI.HTTPRedirect && cfg.UI.HTTPRedirectAddr != "" && cfg.UI.TLSEnabled {
+		redirectListener, err = net.Listen("tcp", cfg.UI.HTTPRedirectAddr)
+		if err != nil {
+			_ = listener.Close()
+			return nil, fmt.Errorf("ui redirect listen: %w", err)
+		}
+		redirect = &http.Server{
+			ReadHeaderTimeout: 5 * time.Second,
+			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				host, _, err := net.SplitHostPort(r.Host)
+				if err != nil {
+					host = r.Host
+				}
+				_, port, _ := net.SplitHostPort(listener.Addr().String())
+				target := "https://" + net.JoinHostPort(host, port)
+				http.Redirect(w, r, target+r.URL.RequestURI(), http.StatusMovedPermanently)
+			}),
+		}
+		go func() { _ = redirect.Serve(redirectListener) }()
+	}
+	context.AfterFunc(ctx, func() {
+		// Also covers failures later in daemon startup.
+		stopCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := httpsSrv.Shutdown(stopCtx); err != nil {
+			_ = httpsSrv.Close()
+		}
+		if redirect != nil {
+			if err := redirect.Shutdown(stopCtx); err != nil {
+				_ = redirect.Close()
+			}
+		}
+		guard.Stop()
+	})
+	go func() {
+		log.Info("web dashboard starting (protected)", "addr", listener.Addr(), "tls", cfg.UI.TLSEnabled)
+		var err error
+		if cfg.UI.TLSEnabled {
+			err = httpsSrv.ServeTLS(listener, "", "")
+		} else {
+			err = httpsSrv.Serve(listener)
+		}
+		if err != nil && err != http.ErrServerClosed {
+			log.Warn("ui serve error", "err", err)
+		}
+	}()
+	return httpsSrv, nil
 }
 
 func splitHostPort(s string) (host, port string, ok bool) {
@@ -383,7 +409,7 @@ func (d *daemonMaintenanceProvider) ListAll() ([]web.MaintenanceGrant, error) {
 			CreatedBy:   g.CreatedBy,
 			CreatedAt:   g.CreatedAt,
 			ExpiresAt:   g.ExpiresAt,
-			SignedBy:     g.SignedBy,
+			SignedBy:    g.SignedBy,
 			Remaining:   formatDuration(rem),
 			Expired:     now.After(g.ExpiresAt),
 		})
@@ -431,7 +457,7 @@ func (d *daemonMaintenanceProvider) Create(req web.MaintenanceCreateReq) (*web.M
 		CreatedAt:   g.CreatedAt,
 		ExpiresAt:   g.ExpiresAt,
 		SignedBy:    g.SignedBy,
-		Remaining:  formatDuration(rem),
+		Remaining:   formatDuration(rem),
 	}
 	return out, nil
 }
@@ -651,10 +677,10 @@ type daemonCompiledPolicyProvider struct {
 	compiler *contractcompiler.Manager
 	reg      *appregistry.Registry
 	armorer  *contractarm.Armorer
-	mc       *maintenancechain.Store    // sealed-mode break-glass
-	breaker  *contracthealth.Breaker    // deny-storm state (alert-only)
-	sign     *contractsign.Store        // sealed-mode signature gate (P7)
-	resolver egressresolve.Resolver     // egress FQDN resolution at arm (SP-1b.2a)
+	mc       *maintenancechain.Store // sealed-mode break-glass
+	breaker  *contracthealth.Breaker // deny-storm state (alert-only)
+	sign     *contractsign.Store     // sealed-mode signature gate (P7)
+	resolver egressresolve.Resolver  // egress FQDN resolution at arm (SP-1b.2a)
 }
 
 func (d *daemonCompiledPolicyProvider) Policy(name string) (*web.CompiledPolicyView, error) {

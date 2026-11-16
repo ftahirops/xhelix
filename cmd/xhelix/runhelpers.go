@@ -275,8 +275,10 @@ func execDenyRuleID(reason string) string {
 //
 // The Verdict + RateVerdict are also logged at INFO so the operator
 // can see scoring activity in journalctl, even before any alert fires.
-func scoreOneWindow(log *slog.Logger, scorer *baseline.Scorer, rate *baseline.RateDetector,
-	w *baseline.Window, emit func(model.Alert)) {
+func scoreOneWindow(log *slog.Logger, scorer *baseline.Scorer, rate *baseline.RateDetector, w *baseline.Window, emit func(model.Alert), databases ...*baseline.DatabaseVolumeDetector) {
+	scoreOneWindowWithDelivery(log, scorer, rate, w, emit, nil, databases...)
+}
+func scoreOneWindowWithDelivery(log *slog.Logger, scorer *baseline.Scorer, rate *baseline.RateDetector, w *baseline.Window, emit func(model.Alert), deliver func(*baseline.DatabaseVolumeDetector, []baseline.DatabaseVolumeVerdict) error, databases ...*baseline.DatabaseVolumeDetector) {
 	if w == nil {
 		return
 	}
@@ -286,47 +288,82 @@ func scoreOneWindow(log *slog.Logger, scorer *baseline.Scorer, rate *baseline.Ra
 	// just skip the alert (a flushed window without an emit is
 	// already on disk via the store).
 	if emit == nil {
+		for _, database := range databases {
+			if database != nil {
+				learn := scorer != nil && scorer.WindowLearningAllowed(w) == nil
+				if _, err := database.Observe(w, learn); err != nil {
+					log.Warn("database volume evidence unavailable", "err", err)
+				}
+			}
+		}
 		return
 	}
 	if scorer != nil {
 		if v := scorer.Score(w, time.Now().UTC()); v != nil {
-			log.Warn("baseline scorer: behavioural deviation",
-				"binary", v.Binary,
-				"new_endpoints", v.NewEndpoints,
-				"new_children", v.NewChildren,
-				"new_file_writes", v.NewFileWrites,
-				"new_syscalls", v.NewSyscalls,
-				"baseline_windows", v.BaselineWindows,
-				"hours_since_first", v.HoursSinceFirst,
-			)
-			ev := model.NewEvent("baseline.scorer", model.SeverityWarn)
-			ev.Comm = w.Binary
-			ev.Image = w.Binary
-			ev.Time = w.Hour
-			ev.Tags["binary"] = v.Binary
-			if len(v.NewEndpoints) > 0 {
-				ev.Tags["new_endpoints"] = strings.Join(v.NewEndpoints, ",")
+			if v.AttributionUnknown || v.ReferenceUnavailable {
+				log.Debug("behavior observation excluded: qualified attribution or reference unavailable", "profile", v.ProfileID)
+			} else {
+				log.Warn("baseline scorer: behavioural deviation",
+					"binary", v.Binary,
+					"new_endpoints", v.NewEndpoints,
+					"new_children", v.NewChildren,
+					"new_file_writes", v.NewFileWrites,
+					"new_syscalls", v.NewSyscalls,
+					"baseline_windows", v.BaselineWindows,
+					"hours_since_first", v.HoursSinceFirst,
+				)
+				ev := model.NewEvent("baseline.scorer", model.SeverityWarn)
+				ev.Comm = w.Binary
+				ev.Image = w.Binary
+				ev.Time = w.Hour
+				ev.Tags["binary"] = v.Binary
+				ev.Tags["behavior_profile_id"] = v.ProfileID
+				if v.LearningFrozen {
+					ev.Tags["learning_frozen"] = "true"
+				}
+				if v.EvidenceIncomplete {
+					ev.Tags["evidence_incomplete"] = "true"
+				}
+				if v.Unprofiled {
+					ev.Tags["unprofiled"] = "true"
+				}
+				if v.Subject != nil {
+					ev.Tags["app_id"] = v.Subject.Application
+					ev.Tags["tenant_id"] = v.Subject.Tenant
+					ev.Tags["deployment_digest"] = v.Subject.Version
+					ev.Tags["phase"] = v.Subject.Phase
+					ev.Tags["workflow"] = v.Subject.Workflow
+				}
+				if len(v.NewEndpoints) > 0 {
+					ev.Tags["new_endpoints"] = strings.Join(v.NewEndpoints, ",")
+				}
+				if len(v.NewChildren) > 0 {
+					ev.Tags["new_children"] = strings.Join(v.NewChildren, ",")
+				}
+				if len(v.NewFileWrites) > 0 {
+					ev.Tags["new_file_writes"] = strings.Join(v.NewFileWrites, ",")
+				}
+				if len(v.NewSyscalls) > 0 {
+					ev.Tags["new_syscalls"] = strings.Join(v.NewSyscalls, ",")
+				}
+				emit(model.Alert{
+					Event:  ev,
+					RuleID: "baseline.behavioural_deviation",
+					Reason: fmt.Sprintf("Binary %s deviated: %s", v.Binary,
+						summariseVerdict(v)),
+					Mode: model.ModeDetect,
+				})
 			}
-			if len(v.NewChildren) > 0 {
-				ev.Tags["new_children"] = strings.Join(v.NewChildren, ",")
-			}
-			if len(v.NewFileWrites) > 0 {
-				ev.Tags["new_file_writes"] = strings.Join(v.NewFileWrites, ",")
-			}
-			if len(v.NewSyscalls) > 0 {
-				ev.Tags["new_syscalls"] = strings.Join(v.NewSyscalls, ",")
-			}
-			emit(model.Alert{
-				Event:  ev,
-				RuleID: "baseline.behavioural_deviation",
-				Reason: fmt.Sprintf("Binary %s deviated: %s", v.Binary,
-					summariseVerdict(v)),
-				Mode: model.ModeDetect,
-			})
 		}
 	}
 	if rate != nil {
-		if r := rate.Observe(w); r != nil {
+		var r *baseline.RateVerdict
+		if scorer != nil && scorer.WindowLearningAllowed(w) != nil {
+			r = rate.ScoreOnly(w)
+		} else {
+			r = rate.Observe(w)
+		}
+		if r != nil {
 			log.Warn("baseline rate: spike",
 				"binary", r.Binary,
 				"current_events", r.CurrentEvents,
@@ -338,6 +375,12 @@ func scoreOneWindow(log *slog.Logger, scorer *baseline.Scorer, rate *baseline.Ra
 			ev.Image = w.Binary
 			ev.Time = w.Hour
 			ev.Tags["binary"] = r.Binary
+			ev.Tags["behavior_profile_id"] = r.ProfileID
+			if r.Subject != nil {
+				ev.Tags["app_id"] = r.Subject.Application
+				ev.Tags["tenant_id"] = r.Subject.Tenant
+				ev.Tags["deployment_digest"] = r.Subject.Version
+			}
 			ev.Tags["current_events"] = fmt.Sprintf("%d", r.CurrentEvents)
 			ev.Tags["baseline_mean"] = fmt.Sprintf("%.1f", r.BaselineMean)
 			ev.Tags["sigma_above"] = fmt.Sprintf("%.2f", r.SigmaAbove)
@@ -350,10 +393,40 @@ func scoreOneWindow(log *slog.Logger, scorer *baseline.Scorer, rate *baseline.Ra
 			})
 		}
 	}
+	for _, database := range databases {
+		if database == nil {
+			continue
+		}
+		learn := scorer != nil && scorer.WindowLearningAllowed(w) == nil
+		verdicts, err := database.Observe(w, learn)
+		if err != nil {
+			log.Warn("database volume evidence unavailable", "err", err)
+		}
+		if deliver != nil {
+			if err := deliver(database, verdicts); err != nil {
+				log.Warn("database alert delivery pending", "err", err)
+			}
+		} else {
+			for _, v := range verdicts {
+				emit(v.Alert())
+			}
+		}
+
+	}
+
 }
 
 func summariseVerdict(v *baseline.Verdict) string {
 	parts := []string{}
+	if v.LearningFrozen {
+		parts = append(parts, "incident or risk context excludes this activity from learning")
+	}
+	if v.EvidenceIncomplete {
+		parts = append(parts, "behavior evidence incomplete; learning blocked")
+	}
+	if v.Unprofiled {
+		parts = append(parts, "unapproved workload identity")
+	}
 	if n := len(v.NewEndpoints); n > 0 {
 		parts = append(parts, fmt.Sprintf("%d new endpoint(s)", n))
 	}
@@ -364,7 +437,7 @@ func summariseVerdict(v *baseline.Verdict) string {
 		parts = append(parts, fmt.Sprintf("%d new file write target(s)", n))
 	}
 	if n := len(v.NewSyscalls); n > 0 {
-		parts = append(parts, fmt.Sprintf("%d new sensor(s)", n))
+		parts = append(parts, fmt.Sprintf("%d new observed operation(s)", n))
 	}
 	return strings.Join(parts, "; ")
 }
@@ -393,7 +466,6 @@ func newLogger(cfg config.LoggingConfig) *slog.Logger {
 	}
 	return slog.New(h)
 }
-
 
 // ── Integration helpers ────────────────────────────────────────
 

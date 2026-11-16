@@ -1,9 +1,25 @@
 package baselinegate
 
-import "testing"
+import (
+	"github.com/xhelix/xhelix/pkg/model"
+	"testing"
+)
+
+func TestHardInvariantClassCannotBeOptedIntoSuppression(t *testing.T) {
+	g := New(Policy{SuppressKnown: true, EligibleRules: map[string]struct{}{"new.invariant": {}}})
+	a := model.Alert{RuleID: "new.invariant", Class: 1, Event: model.NewEvent("test", model.SeverityCritical)}
+	a.Event.Tags["baseline_known"] = "true"
+	if g.DecideAlert(a) != ActionFire {
+		t.Fatal("new invariant suppressed by familiarity")
+	}
+	a.Class = 3
+	if g.DecideAlert(a) != ActionSuppress {
+		t.Fatal("explicit soft-rule eligibility ignored")
+	}
+}
 
 func TestDecide_UnknownAlwaysFires(t *testing.T) {
-	g := New(Policy{SuppressKnown: true})
+	g := New(Policy{SuppressKnown: true, EligibleRules: map[string]struct{}{"synthetic_noise": {}}})
 	if g.Decide("any_rule", false) != ActionFire {
 		t.Errorf("unknown baseline must fire")
 	}
@@ -17,21 +33,21 @@ func TestDecide_NilGateFires(t *testing.T) {
 }
 
 func TestDecide_KnownSuppressed(t *testing.T) {
-	g := New(Policy{SuppressKnown: true})
-	if g.Decide("memfd_run_pattern", true) != ActionSuppress {
+	g := New(Policy{SuppressKnown: true, EligibleRules: map[string]struct{}{"synthetic_noise": {}}})
+	if g.Decide("synthetic_noise", true) != ActionSuppress {
 		t.Errorf("known + SuppressKnown should suppress")
 	}
 }
 
 func TestDecide_KnownDowngraded(t *testing.T) {
-	g := New(Policy{SuppressKnown: false, DowngradeKnown: true})
-	if g.Decide("memfd_run_pattern", true) != ActionDowngrade {
+	g := New(Policy{SuppressKnown: false, DowngradeKnown: true, EligibleRules: map[string]struct{}{"synthetic_noise": {}}})
+	if g.Decide("synthetic_noise", true) != ActionDowngrade {
 		t.Errorf("known + DowngradeKnown should downgrade")
 	}
 }
 
 func TestDecide_AlwaysFire(t *testing.T) {
-	g := New(Policy{SuppressKnown: true})
+	g := New(Policy{SuppressKnown: true, EligibleRules: map[string]struct{}{"synthetic_noise": {}}})
 	// brp.hard_deny is on the default AlwaysFire list — should fire
 	// even when baseline_known is true.
 	if g.Decide("brp.hard_deny", true) != ActionFire {
@@ -53,15 +69,14 @@ func TestDecide_CustomAlwaysFire(t *testing.T) {
 	if g.Decide("my_rule", true) != ActionFire {
 		t.Errorf("custom AlwaysFire entry must fire")
 	}
-	// And other rules still get suppressed (default list is NOT used
-	// when caller provides one).
-	if g.Decide("brp.hard_deny", true) != ActionSuppress {
-		t.Errorf("custom AlwaysFire replaces default; brp.hard_deny should suppress")
+	// Custom configuration cannot remove the built-in safety floor.
+	if g.Decide("brp.hard_deny", true) != ActionFire {
+		t.Errorf("custom AlwaysFire must not remove the safety floor")
 	}
 }
 
 func TestSnapshot_CountsIndependent(t *testing.T) {
-	g := New(Policy{SuppressKnown: true})
+	g := New(Policy{SuppressKnown: true, EligibleRules: map[string]struct{}{"synthetic_noise": {}}})
 	g.RecordSuppress("a")
 	g.RecordSuppress("a")
 	g.RecordSuppress("b")
@@ -78,5 +93,19 @@ func TestSnapshot_CountsIndependent(t *testing.T) {
 	snap2 := g.Snapshot()
 	if snap2.Suppressed["a"] != 2 {
 		t.Errorf("Snapshot was not a copy: %d", snap2.Suppressed["a"])
+	}
+}
+
+func TestFamiliarActionCannotSilenceUnrelatedFinding(t *testing.T) {
+	g := New(Policy{SuppressKnown: true, DowngradeKnown: true})
+	if g.Decide("network.new_destination", true) != ActionFire {
+		t.Fatal("familiar action silenced unrelated finding")
+	}
+}
+
+func TestExplicitEligibilityCannotOverrideSafetyFloor(t *testing.T) {
+	g := New(Policy{SuppressKnown: true, EligibleRules: map[string]struct{}{"brp.hard_deny": {}}, AlwaysFire: map[string]struct{}{"custom": {}}})
+	if g.Decide("brp.hard_deny", true) != ActionFire {
+		t.Fatal("hard invariant suppressed")
 	}
 }

@@ -73,6 +73,15 @@ type ProfileLookup interface {
 	UpstreamHostsForRole(role string) []string
 }
 
+// ScopedPeerLookupCapability distinguishes a configured source that cannot
+// establish scoped peer authorization from an ordinary empty legacy lookup.
+// Returning false requires verification; it must not become an unprofiled allow.
+// Legacy implementations without this optional capability retain their existing
+// behavior. A future scoped lookup must independently bind its request identity.
+type ScopedPeerLookupCapability interface {
+	ScopedPeerAuthorizationAvailable() bool
+}
+
 // NewGuard returns a Guard with the given backend + profile lookup.
 // Mode is locked at construction time; switch backends to change mode
 // (so a downgrade from enforce → shadow forces operator awareness).
@@ -173,6 +182,12 @@ func (g *guard) Decide(r Request) (Decision, string) {
 	case "outbound_restricted", "containment_required":
 		return EgressDeny,
 			fmt.Sprintf("secret-tainted lineage (state=%s) attempting outbound", r.SecretTaint)
+	}
+
+	// Missing scoped evidence is uncertainty, not authorization or proof of
+	// maliciousness. Preserve the preceding independent policy/floor decisions.
+	if capability, ok := g.profiles.(ScopedPeerLookupCapability); ok && !capability.ScopedPeerAuthorizationAvailable() {
+		return EgressVerify, "scoped peer authorization unavailable: verified application, tenant, version and process binding required"
 	}
 
 	// (4) + (5): profile-declared peer check.

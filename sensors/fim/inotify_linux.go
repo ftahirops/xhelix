@@ -100,6 +100,7 @@ func (w *inotifyWatcher) armDirTree(root string) int {
 //   - changes that happened while xhelix was down
 //   - changes via bind-mount / direct block-device write that bypass VFS
 //   - hash drift caused by partial / incomplete previous events
+//
 // Inotify catches:
 //   - the moment a file is touched
 //   - the writer's pid/uid (when correlated against /proc/<pid>/status)
@@ -110,18 +111,19 @@ func (w *inotifyWatcher) armDirTree(root string) int {
 //
 // Linux-only. Build-tagged to keep the dev-build green on macOS.
 type inotifyWatcher struct {
-	fd      int
-	out     chan<- model.Event
-	host    string
-	cancel  context.CancelFunc
+	fd     int
+	out    chan<- model.Event
+	host   string
+	cancel context.CancelFunc
 
-	mu        sync.Mutex
-	watches   map[int]string // wd → path
+	mu      sync.Mutex
+	watches map[int]string // wd → path
 	// dirWatchedFor tracks file paths we asked to watch inside a
 	// dir-watch (because the file didn't exist yet or inotify
 	// rejected the leaf). Keyed by dir, value is set of basenames
 	// we care about; "*" means "everything in dir".
 	dirWatchedFor map[string]map[string]bool
+	moves         map[uint32]string // bounded pending directory rename cookies
 }
 
 // newInotify opens an inotify fd and arms watches for every
@@ -142,7 +144,6 @@ func newInotify(patterns []string, out chan<- model.Event, host string) (*inotif
 		watches:       map[int]string{},
 		dirWatchedFor: map[string]map[string]bool{},
 	}
-	var got []string
 
 	// Mask: we want create, write-close, attrib change, delete,
 	// move. IN_CLOSE_WRITE is the right "file finished being
@@ -159,6 +160,9 @@ func newInotify(patterns []string, out chan<- model.Event, host string) (*inotif
 			return
 		}
 		seen[target] = true
+		if len(w.watches) >= maxFIMWatches {
+			return
+		}
 		m := mask
 		if dir {
 			m = dirMask
@@ -172,7 +176,6 @@ func newInotify(patterns []string, out chan<- model.Event, host string) (*inotif
 		w.mu.Lock()
 		w.watches[wd] = target
 		w.mu.Unlock()
-		got = append(got, target)
 	}
 
 	for _, p := range patterns {
@@ -205,13 +208,22 @@ func newInotify(patterns []string, out chan<- model.Event, host string) (*inotif
 			if st.IsDir() {
 				// Recurse: watch this dir AND every subdir, so creates
 				// anywhere under it (e.g. wp-content/uploads/shell.php) fire.
-				added := w.armDirTree(m)
-				got = append(got, m)
-				_ = added
+				w.armDirTree(m)
 			} else {
-				add(m, false)
+				// Watch the parent so atomic replacements and recreation
+				// after deletion continue to be observed.
+				parent := filepath.Dir(m)
+				add(parent, true)
+				if w.dirWatchedFor[parent] == nil {
+					w.dirWatchedFor[parent] = map[string]bool{}
+				}
+				w.dirWatchedFor[parent][filepath.Base(m)] = true
 			}
 		}
+	}
+	got := make([]string, 0, len(w.watches))
+	for _, path := range w.watches {
+		got = append(got, path)
 	}
 	return w, got, nil
 }
@@ -233,7 +245,11 @@ func (w *inotifyWatcher) Run(ctx context.Context) {
 		if err != nil {
 			if err == syscall.EAGAIN || err == syscall.EINTR {
 				// Non-blocking: sleep briefly and retry.
-				time.Sleep(50 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(10 * time.Millisecond):
+				}
 				continue
 			}
 			return
@@ -248,9 +264,10 @@ const inotifyHeaderLen = 16
 func (w *inotifyWatcher) decode(buf []byte) {
 	// inotify_event { int32 wd; uint32 mask; uint32 cookie; uint32 len; char name[len]; }
 	for off := 0; off+inotifyHeaderLen <= len(buf); {
-		wd := int32(binary.LittleEndian.Uint32(buf[off : off+4]))
-		mask := binary.LittleEndian.Uint32(buf[off+4 : off+8])
-		nameLen := int(binary.LittleEndian.Uint32(buf[off+12 : off+16]))
+		wd := int32(binary.NativeEndian.Uint32(buf[off : off+4]))
+		mask := binary.NativeEndian.Uint32(buf[off+4 : off+8])
+		cookie := binary.NativeEndian.Uint32(buf[off+8 : off+12])
+		nameLen := int(binary.NativeEndian.Uint32(buf[off+12 : off+16]))
 		nameStart := off + inotifyHeaderLen
 		nameEnd := nameStart + nameLen
 		if nameEnd > len(buf) {
@@ -259,6 +276,27 @@ func (w *inotifyWatcher) decode(buf []byte) {
 		name := ""
 		if nameLen > 0 {
 			name = strings.TrimRight(string(buf[nameStart:nameEnd]), "\x00")
+		}
+		if mask&unix.IN_ISDIR != 0 && cookie != 0 {
+			w.mu.Lock()
+			path := filepath.Join(w.watches[int(wd)], name)
+			if mask&unix.IN_MOVED_FROM != 0 {
+				if w.moves == nil || len(w.moves) >= maxFIMWatches {
+					w.moves = make(map[uint32]string)
+				}
+				w.moves[cookie] = path
+			} else if old := w.moves[cookie]; mask&unix.IN_MOVED_TO != 0 && old != "" {
+				for id, watched := range w.watches {
+					if watched == old || strings.HasPrefix(watched, old+string(os.PathSeparator)) {
+						relocated := path + strings.TrimPrefix(watched, old)
+						w.watches[id] = relocated
+						w.dirWatchedFor[relocated] = w.dirWatchedFor[watched]
+						delete(w.dirWatchedFor, watched)
+					}
+				}
+				delete(w.moves, cookie)
+			}
+			w.mu.Unlock()
 		}
 		w.handle(int(wd), mask, name)
 		off = nameEnd
@@ -269,6 +307,11 @@ func (w *inotifyWatcher) handle(wd int, mask uint32, name string) {
 	w.mu.Lock()
 	watched := w.watches[wd]
 	dirSel := w.dirWatchedFor[watched]
+	selected := dirSel == nil || dirSel["*"] || dirSel[name]
+	if mask&unix.IN_IGNORED != 0 {
+		delete(w.watches, wd)
+		delete(w.dirWatchedFor, watched)
+	}
 	w.mu.Unlock()
 	if watched == "" {
 		return
@@ -280,7 +323,7 @@ func (w *inotifyWatcher) handle(wd int, mask uint32, name string) {
 		// If we registered the parent dir only because of a
 		// specific leaf (e.g. /var/spool/cron/crontabs for root),
 		// filter unrelated names.
-		if dirSel != nil && !dirSel["*"] && !dirSel[name] {
+		if !selected {
 			return
 		}
 	} else {
@@ -370,4 +413,3 @@ func decodeMask(m uint32) string {
 	}
 	return strings.Join(bits, "|")
 }
-

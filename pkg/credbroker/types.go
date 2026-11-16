@@ -1,31 +1,6 @@
-// Package credbroker is the universal credential gate described in
-// docs/UNIVERSAL_SECRET_GATE_ARCHITECTURE_2026-05-21.md.
-//
-// The broker replaces plaintext-on-disk credentials with sealed
-// objects + a mediated release API. Reads of a managed credential
-// go through the broker, which decides — based on source identity,
-// time-window capability, and out-of-band attestation — whether to:
-//
-//   * release the real (possibly short-lived) credential
-//   * return a honey credential (deception)
-//   * deny outright
-//
-// This file (types.go) defines the data shapes only. seal.go has
-// the AES-256-GCM primitive. broker.go has decision logic.
-//
-// Honest scope of USG.1a (this commit):
-//   - sealed-file format defined and round-trippable
-//   - seal/unseal primitives work
-//   - broker has a stub allow-all decision (real policy comes in USG.1b)
-//   - no kernel hook yet (USG.2)
-//   - no provider integration yet (USG.1b ships AWS STS)
-//   - no honey-on-deny yet (USG.1c)
-//   - no Slack approval yet (USG.1d)
-//
-// What this commit gives you: a working Sealer that turns
-// ~/.aws/credentials into ~/.aws/credentials.sealed and back, with
-// audit metadata embedded in the sealed envelope. Foundation for
-// every later milestone.
+// Package credbroker provides authenticated sealed-object primitives and legacy
+// lineage-based policy decisions. Native isolated workload release, durable
+// release receipts and external key custody remain separate requirements.
 package credbroker
 
 import "time"
@@ -47,15 +22,15 @@ const (
 // Operator-visible (not encrypted) so xhelixctl can show what a
 // sealed file holds without unsealing it.
 type Meta struct {
-	Version   int       `json:"version"`            // schema version (1 today)
-	Class     Class     `json:"class"`              // catalog class
-	Purpose   string    `json:"purpose,omitempty"`  // human-readable purpose
-	Created   time.Time `json:"created"`            // sealing time
-	Issuer    string    `json:"issuer,omitempty"`   // who sealed it (operator, automation)
-	OrigPath  string    `json:"orig_path,omitempty"` // original on-disk path before sealing
+	Version  int       `json:"version"`             // schema version (2 for new objects)
+	Class    Class     `json:"class"`               // catalog class
+	Purpose  string    `json:"purpose,omitempty"`   // human-readable purpose
+	Created  time.Time `json:"created"`             // sealing time
+	Issuer   string    `json:"issuer,omitempty"`    // who sealed it (operator, automation)
+	OrigPath string    `json:"orig_path,omitempty"` // original on-disk path before sealing
 	// KeyID identifies which master key sealed this object so we
 	// can rotate keys without breaking older sealed files. Zero
-	// value means "current default key."
+	// value is rejected for version-2 objects.
 	KeyID string `json:"key_id,omitempty"`
 }
 
@@ -97,33 +72,34 @@ type LineageNode struct {
 type Outcome string
 
 const (
-	OutcomeAllow Outcome = "allow"  // plaintext returned
-	OutcomeHoney Outcome = "honey"  // honey credential returned (looks real, exfil triggers alert)
-	OutcomeDeny  Outcome = "deny"   // nothing returned; reader gets an error
+	OutcomeAllow Outcome = "allow" // plaintext returned
+	OutcomeHoney Outcome = "honey" // honey credential returned (looks real, exfil triggers alert)
+	OutcomeDeny  Outcome = "deny"  // nothing returned; reader gets an error
 )
 
 // Result is what the broker returns for one Request.
 type Result struct {
 	Outcome   Outcome
-	Plaintext []byte  // populated when Outcome == Allow OR Honey (honey-data here is the honey)
-	Reason    string  // human-readable explanation for audit log
+	Plaintext []byte // populated when Outcome == Allow OR Honey (honey-data here is the honey)
+	Reason    string // human-readable explanation for audit log
 	// Audit is the structured event record that should land in the
 	// xhelix evidence chain regardless of outcome.
 	Audit AuditRecord
 }
 
 // AuditRecord is the immutable record of one broker decision.
-// Every Result has one; the broker is responsible for emitting it
-// to the alert bus + chain.
+// Every Result has one. The bounded in-memory history is diagnostic; callers
+// must arrange durable acceptance separately before any native release.
 type AuditRecord struct {
-	Time       time.Time
-	SealedPath string
-	Class      Class
-	Outcome    Outcome
-	PID        uint32
-	Comm       string
-	Image      string
-	UID        uint32
-	Lineage    []LineageNode
-	Reason     string
+	MetadataVerified bool
+	Time             time.Time
+	SealedPath       string
+	Class            Class
+	Outcome          Outcome
+	PID              uint32
+	Comm             string
+	Image            string
+	UID              uint32
+	Lineage          []LineageNode
+	Reason           string
 }

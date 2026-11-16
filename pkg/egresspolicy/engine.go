@@ -65,6 +65,17 @@ func (e *Engine) Decide(req Request) Decision {
 	// defaultMode (Observe). This matches the principle that an
 	// operator's narrowed policy should never accidentally widen.
 	if !subjectInScope(p, req) {
+		// A signed application-scoped policy must never degrade to the
+		// engine-wide observe default for an unknown or different workload.
+		// Observe-mode policy remains observe-only by explicit operator choice;
+		// every allow/enforce mode fails closed on a scope mismatch.
+		if p.WorkloadScope != nil {
+			action := ActionDeny
+			if p.Mode == ModeObserve {
+				action = ActionObserve
+			}
+			return Decision{Action: action, Mode: p.Mode, PolicyID: p.Binary, Reason: "authenticated workload identity missing or outside signed policy scope"}
+		}
 		return Decision{
 			Action:   ActionObserve,
 			Mode:     e.defaultMode,
@@ -154,6 +165,13 @@ func (e *Engine) Decide(req Request) Decision {
 // subjectInScope applies the Only*/Except* filters in p to req. Empty
 // Only* lists mean "any subject"; populated Except* lists override.
 func subjectInScope(p Policy, req Request) bool {
+	if p.WorkloadScope != nil {
+		w := req.Workload
+		s := p.WorkloadScope
+		if w == nil || !w.Authenticated || w.Organization != s.Organization || w.Tenant != s.Tenant || w.Application != s.Application || w.DeploymentDigest != s.DeploymentDigest || w.Generation != s.Generation || w.Role != s.Role {
+			return false
+		}
+	}
 	if len(p.OnlyUIDs) > 0 && !containsUID(p.OnlyUIDs, req.UID) {
 		return false
 	}

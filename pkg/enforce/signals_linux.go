@@ -18,9 +18,9 @@ var (
 	errPIDRecycled    = errors.New("enforce: refusing to signal recycled pid (start time changed)")
 )
 
-// DefaultSignalFn is a wrapper around syscall.Kill suitable for
-// production use. NewQuarantine(DefaultSignalFn) wires the real
-// signal delivery path.
+// DefaultSignalFn wraps numeric-PID signaling for legacy callers.
+//
+// Deprecated: use NewSystemQuarantine for identity-safe enforcement.
 func DefaultSignalFn(pid int, sig os.Signal) error {
 	s, ok := sig.(syscall.Signal)
 	if !ok {

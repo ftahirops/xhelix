@@ -60,8 +60,8 @@ func TestWebDropFIM_WriterCacheAttribution(t *testing.T) {
 	})
 
 	p := &Pipeline{
-		Emit:            func(a model.Alert) { got = append(got, a) },
-		BRPWriterCache:  cache,
+		Emit:           func(a model.Alert) { got = append(got, a) },
+		BRPWriterCache: cache,
 	}
 
 	ev := model.NewEvent("fim", model.SeverityHigh)

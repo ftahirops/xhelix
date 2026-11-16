@@ -1,7 +1,9 @@
 package recorder
 
 import (
+	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -27,6 +29,7 @@ type Options struct {
 
 // ShapeRow is one result row from Shapes.
 type ShapeRow struct {
+	ScopeJSON string `json:"scope_json,omitempty"`
 	AppID     string
 	ShapeHash string
 	RootType  string
@@ -110,6 +113,39 @@ func NewStore(opts Options) (*Store, error) {
 		return nil, fmt.Errorf("recorder schema: %w", err)
 	}
 
+	// Keep existing recorder files readable; scope is empty for legacy shapes.
+	rows, err := db.Query("PRAGMA table_info(shapes)")
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	hasScope := false
+	for rows.Next() {
+		var cid, notnull, pk int
+		var name, typ string
+		var def any
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &def, &pk); err != nil {
+			rows.Close()
+			db.Close()
+			return nil, err
+		}
+		if name == "scope_json" {
+			hasScope = true
+		}
+	}
+	scanErr := rows.Err()
+	rows.Close()
+	if scanErr != nil {
+		db.Close()
+		return nil, scanErr
+	}
+	if !hasScope {
+		if _, err := db.Exec("ALTER TABLE shapes ADD COLUMN scope_json TEXT NOT NULL DEFAULT ''"); err != nil {
+			db.Close()
+			return nil, err
+		}
+	}
+
 	return &Store{
 		db:                db,
 		exemplarsPerShape: opts.ExemplarsPerShape,
@@ -122,17 +158,31 @@ func NewStore(opts Options) (*Store, error) {
 // Writes synchronously — recorder volume is per-flushed-chain, far below
 // per-event, so no write-behind queue is needed for Cycle 1.
 func (s *Store) RecordChain(c Chain) error {
-	sh := ShapeHash(c.Edges)
+	if c.ScopeJSON != "" && (len(c.ScopeJSON) > 8192 || !json.Valid([]byte(c.ScopeJSON))) {
+		return fmt.Errorf("invalid recorder scope")
+	}
+	sh := chainShapeHash(c)
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	firstNS := c.FirstSeen.UnixNano()
 	lastNS := c.LastSeen.UnixNano()
 
-	_, err := s.db.Exec(`
-		INSERT INTO shapes (app_id, shape_hash, root_type, phase, count, first_seen, last_seen)
-		VALUES (?, ?, ?, ?, 1, ?, ?)
+	_, err = tx.Exec(`
+		INSERT INTO shapes (app_id, shape_hash, root_type, phase, count, first_seen, last_seen, scope_json)
+		VALUES (?, ?, ?, ?, 1, ?, ?, ?)
 		ON CONFLICT(app_id, shape_hash) DO UPDATE SET
 			count     = count + 1,
 			last_seen = max(last_seen, excluded.last_seen)`,
-		c.AppID, sh, c.RootType, c.Phase, firstNS, lastNS)
+		c.AppID, sh, c.RootType, c.Phase, firstNS, lastNS, c.ScopeJSON)
 	if err != nil {
 		return fmt.Errorf("recorder upsert shape: %w", err)
 	}
@@ -145,7 +195,7 @@ func (s *Store) RecordChain(c Chain) error {
 			continue
 		}
 		var n int
-		if err := s.db.QueryRow(
+		if err := tx.QueryRow(
 			`SELECT COUNT(*) FROM exemplars WHERE app_id=? AND shape_hash=? AND edge_kind=? AND edge_key=?`,
 			c.AppID, sh, string(e.Kind), e.Key,
 		).Scan(&n); err != nil {
@@ -155,12 +205,16 @@ func (s *Store) RecordChain(c Chain) error {
 			// Cap reached for this (shape, kind, key) bucket; skip this edge.
 			continue
 		}
-		if _, err := s.db.Exec(
+		if _, err := tx.Exec(
 			`INSERT OR IGNORE INTO exemplars (app_id, shape_hash, edge_kind, edge_key, raw) VALUES (?, ?, ?, ?, ?)`,
 			c.AppID, sh, string(e.Kind), e.Key, e.Raw,
 		); err != nil {
 			return fmt.Errorf("recorder insert exemplar: %w", err)
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		return fmt.Errorf("recorder commit: %w", err)
 	}
 	return nil
 }
@@ -169,7 +223,7 @@ func (s *Store) RecordChain(c Chain) error {
 // descending (most recently observed first).
 func (s *Store) Shapes(appID string) ([]ShapeRow, error) {
 	rows, err := s.db.Query(`
-		SELECT app_id, shape_hash, root_type, phase, count, first_seen, last_seen
+		SELECT app_id, shape_hash, root_type, phase, count, first_seen, last_seen,scope_json
 		FROM shapes WHERE app_id=? ORDER BY last_seen DESC`,
 		appID)
 	if err != nil {
@@ -183,7 +237,7 @@ func (s *Store) Shapes(appID string) ([]ShapeRow, error) {
 		var firstNS, lastNS int64
 		if err := rows.Scan(
 			&r.AppID, &r.ShapeHash, &r.RootType, &r.Phase,
-			&r.Count, &firstNS, &lastNS,
+			&r.Count, &firstNS, &lastNS, &r.ScopeJSON,
 		); err != nil {
 			return nil, fmt.Errorf("recorder shapes scan: %w", err)
 		}
@@ -198,7 +252,7 @@ func (s *Store) Shapes(appID string) ([]ShapeRow, error) {
 // last_seen descending. Used by the coverage CLI to build cross-app reports.
 func (s *Store) AllShapes() ([]ShapeRow, error) {
 	rows, err := s.db.Query(`
-		SELECT app_id, shape_hash, root_type, phase, count, first_seen, last_seen
+		SELECT app_id, shape_hash, root_type, phase, count, first_seen, last_seen,scope_json
 		FROM shapes ORDER BY app_id, last_seen DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("recorder all shapes query: %w", err)
@@ -211,7 +265,7 @@ func (s *Store) AllShapes() ([]ShapeRow, error) {
 		var firstNS, lastNS int64
 		if err := rows.Scan(
 			&r.AppID, &r.ShapeHash, &r.RootType, &r.Phase,
-			&r.Count, &firstNS, &lastNS,
+			&r.Count, &firstNS, &lastNS, &r.ScopeJSON,
 		); err != nil {
 			return nil, fmt.Errorf("recorder all shapes scan: %w", err)
 		}

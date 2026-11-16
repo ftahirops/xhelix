@@ -48,13 +48,14 @@ func newAlertsCmd() *cobra.Command {
   xhelixctl alerts stats --since 24h
   xhelixctl alerts show <event-id>`,
 	}
+	cmd.AddCommand(newAlertsDurableCmd())
 	cmd.AddCommand(newAlertsLsCmd())
 	cmd.AddCommand(newAlertsTailCmd())
 	cmd.AddCommand(newAlertsStatsCmd())
 	cmd.AddCommand(newAlertsShowCmd())
-	cmd.AddCommand(newLabelSubcommand())   // P-PS.29: alerts label
-	cmd.AddCommand(newFPRateSubcommand())  // P-PS.29: alerts fp-rate
-	cmd.AddCommand(newReplaySubcommand())  // P-PS.29: alerts replay
+	cmd.AddCommand(newLabelSubcommand())      // P-PS.29: alerts label
+	cmd.AddCommand(newFPRateSubcommand())     // P-PS.29: alerts fp-rate
+	cmd.AddCommand(newReplaySubcommand())     // P-PS.29: alerts replay
 	cmd.AddCommand(newAlertsTestWebhookCmd()) // P-AB.5: alerts test-webhook
 	return cmd
 }

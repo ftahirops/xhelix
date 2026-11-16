@@ -105,6 +105,21 @@ func TestExecDecision_LockedDeniesUndeclared(t *testing.T) {
 	}
 }
 
+func TestHasEnforcingContracts(t *testing.T) {
+	m := NewManager(nil, "", nil)
+	if m.HasEnforcingContracts() {
+		t.Fatal("empty manager claims enforcing policy")
+	}
+	m.Recompile(sampleApp(appregistry.ModeShadow))
+	if m.HasEnforcingContracts() {
+		t.Fatal("shadow policy must not cause unknown-cgroup hard denial")
+	}
+	m.Recompile(sampleApp(appregistry.ModeLocked))
+	if !m.HasEnforcingContracts() {
+		t.Fatal("locked cgroup policy not detected")
+	}
+}
+
 func TestExecDecision_ObserveAndGuardedPass(t *testing.T) {
 	for _, mode := range []appregistry.EnforcementMode{
 		appregistry.ModeObserve, appregistry.ModeGuarded,

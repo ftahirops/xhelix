@@ -24,14 +24,23 @@ import (
 // Retention: rows older than RetentionDays are pruned by Sweep.
 // Default 30 days.
 type IPTimeSeries struct {
-	db             *sql.DB
-	bucketSize     time.Duration
-	retentionDays  int
+	db            *sql.DB
+	bucketSize    time.Duration
+	retentionDays int
 
-	mu    sync.Mutex
+	mu sync.Mutex
 	// In-memory accumulator. We flush every BucketSize tick so the
 	// hot path takes a single map increment, not a SQL exec.
-	pending map[bucketKey]*pendingBytes
+	pending       map[bucketKey]*pendingBytes
+	closed        bool // under mu; rejects records once Close begins
+	flushMu       sync.Mutex
+	lifeMu        sync.Mutex
+	cancel        context.CancelFunc
+	done          chan struct{}
+	stopped       bool
+	closeOnce     sync.Once
+	closeErr      error
+	finalFlushErr error // published by closing done; read only after joining
 }
 
 type bucketKey struct {
@@ -88,10 +97,20 @@ func NewIPTimeSeries(cfg IPTimeSeriesConfig) (*IPTimeSeries, error) {
 	}, nil
 }
 
-// Close releases resources after a final flush.
+// Close stops and joins the flush worker before flushing and closing the DB.
+// Concurrent/repeated calls return the same result. Records after Close begins
+// are ignored; callers must quiesce independent readers and Sweep calls.
 func (ts *IPTimeSeries) Close() error {
-	_ = ts.Flush()
-	return ts.db.Close()
+	ts.closeOnce.Do(func() {
+		ts.mu.Lock()
+		ts.closed = true
+		ts.mu.Unlock()
+		ts.StopFlushLoop()
+		ts.flushMu.Lock()
+		defer ts.flushMu.Unlock()
+		ts.closeErr = errors.Join(ts.finalFlushErr, ts.flush(), ts.db.Close())
+	})
+	return ts.closeErr
 }
 
 // RecordOut adds bytes-out to the current bucket for ip.
@@ -101,6 +120,10 @@ func (ts *IPTimeSeries) RecordOut(ip net.IP, bytes uint64, at time.Time) {
 	}
 	key := bucketKey{bucketTs: ts.bucketStart(at), ip: ip.String()}
 	ts.mu.Lock()
+	if ts.closed {
+		ts.mu.Unlock()
+		return
+	}
 	p := ts.pending[key]
 	if p == nil {
 		p = &pendingBytes{}
@@ -117,6 +140,10 @@ func (ts *IPTimeSeries) RecordIn(ip net.IP, bytes uint64, at time.Time) {
 	}
 	key := bucketKey{bucketTs: ts.bucketStart(at), ip: ip.String()}
 	ts.mu.Lock()
+	if ts.closed {
+		ts.mu.Unlock()
+		return
+	}
 	p := ts.pending[key]
 	if p == nil {
 		p = &pendingBytes{}
@@ -129,6 +156,12 @@ func (ts *IPTimeSeries) RecordIn(ip net.IP, bytes uint64, at time.Time) {
 // Flush persists the in-memory accumulator to SQLite and resets it.
 // Idempotent — safe to call from a ticker AND on shutdown.
 func (ts *IPTimeSeries) Flush() error {
+	ts.flushMu.Lock()
+	defer ts.flushMu.Unlock()
+	return ts.flush()
+}
+
+func (ts *IPTimeSeries) flush() error {
 	ts.mu.Lock()
 	if len(ts.pending) == 0 {
 		ts.mu.Unlock()
@@ -276,15 +309,28 @@ type IPSummary struct {
 // StartFlushLoop runs Flush + Sweep on a ticker until ctx cancels.
 // Default cadence: Flush every BucketSize/2, Sweep every hour.
 func (ts *IPTimeSeries) StartFlushLoop(ctx context.Context) {
-	flushTick := time.NewTicker(ts.bucketSize / 2)
-	sweepTick := time.NewTicker(time.Hour)
+	ts.lifeMu.Lock()
+	defer ts.lifeMu.Unlock()
+	if ts.done != nil || ts.stopped {
+		return
+	}
+	ctx, ts.cancel = context.WithCancel(ctx)
+	ts.done = make(chan struct{})
 	go func() {
+		defer close(ts.done)
+		defer ts.cancel()
+		cadence := ts.bucketSize / 2
+		if cadence <= 0 {
+			cadence = time.Nanosecond
+		}
+		flushTick := time.NewTicker(cadence)
+		sweepTick := time.NewTicker(time.Hour)
 		defer flushTick.Stop()
 		defer sweepTick.Stop()
 		for {
 			select {
 			case <-ctx.Done():
-				_ = ts.Flush()
+				ts.finalFlushErr = ts.Flush()
 				return
 			case <-flushTick.C:
 				_ = ts.Flush()
@@ -293,6 +339,29 @@ func (ts *IPTimeSeries) StartFlushLoop(ctx context.Context) {
 			}
 		}
 	}()
+}
+
+// StopFlushLoop cancels and joins the worker, including its final flush. It does
+// not close the DB, so reads/records/manual Flush may continue until Close.
+// It is idempotent; a stopped or completed loop cannot be restarted.
+func (ts *IPTimeSeries) StopFlushLoop() {
+	ts.lifeMu.Lock()
+	ts.stopped = true
+	if ts.cancel != nil {
+		ts.cancel()
+	}
+	ts.lifeMu.Unlock()
+	ts.Wait()
+}
+
+// Wait joins the started flush worker without cancelling it; before Start it returns.
+func (ts *IPTimeSeries) Wait() {
+	ts.lifeMu.Lock()
+	done := ts.done
+	ts.lifeMu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 func (ts *IPTimeSeries) bucketStart(t time.Time) int64 {

@@ -51,11 +51,11 @@ const (
 type Rule struct {
 	// Match is the path-matching predicate. Use HasPrefix, HasSuffix
 	// or full equality. Compiled regex is supported via PathRegex.
-	PathEquals     string
-	PathHasPrefix  string
-	PathHasSuffix  string
+	PathEquals    string
+	PathHasPrefix string
+	PathHasSuffix string
 	// PathContains substring match (cheap; used for /tmp/, /dev/shm/, etc.)
-	PathContains   string
+	PathContains string
 	// Decision applied if the rule matches.
 	Decision Decision
 	// Reason logged when this rule fires.
@@ -109,10 +109,12 @@ type PolicyHook func(binaryPath string, pid int32) (deny bool, reason string)
 
 // Guard is the public API.
 type Guard struct {
-	mu      sync.RWMutex
-	rules   []Rule
-	cb      EventCallback
-	override AllowOverride
+	lifeMu     sync.Mutex
+	done       chan struct{}
+	mu         sync.RWMutex
+	rules      []Rule
+	cb         EventCallback
+	override   AllowOverride
 	policyHook PolicyHook
 
 	verifier IntegrityVerifier
@@ -175,6 +177,8 @@ func (g *Guard) SetRules(rules []Rule) {
 // mountPoints is the list of paths to mark; "/" covers the whole
 // filesystem.
 func (g *Guard) Start(parent context.Context, mountPoints []string) error {
+	g.lifeMu.Lock()
+	defer g.lifeMu.Unlock()
 	if !g.running.CompareAndSwap(false, true) {
 		return errors.New("execguard: already running")
 	}
@@ -219,7 +223,13 @@ func (g *Guard) Start(parent context.Context, mountPoints []string) error {
 
 	ctx, cancel := context.WithCancel(parent)
 	g.cancel = cancel
-	go g.loop(ctx)
+	done := make(chan struct{})
+	g.done = done
+	go func() {
+		defer close(done)
+		defer g.running.Store(false)
+		g.loop(ctx)
+	}()
 	return nil
 }
 
@@ -229,11 +239,13 @@ func (g *Guard) Start(parent context.Context, mountPoints []string) error {
 // there's no cross-goroutine fd race: the loop reads/writes g.fd as
 // the sole owner, and Stop just signals it via ctx.
 func (g *Guard) Stop() error {
-	if !g.running.CompareAndSwap(true, false) {
-		return nil
-	}
+	g.lifeMu.Lock()
+	defer g.lifeMu.Unlock()
 	if g.cancel != nil {
 		g.cancel()
+	}
+	if g.done != nil {
+		<-g.done
 	}
 	return nil
 }
@@ -328,54 +340,7 @@ func (g *Guard) handle(buf []byte) {
 			}
 		}
 
-		decision, reason := g.evaluate(path)
-		// B3 (integrity check) runs AFTER the path-based rules. Only
-		// consulted when rules said Allow — explicit denies still
-		// short-circuit. Allows can be overridden by integrity in
-		// IntegrityEnforce mode.
-		if decision == Allow {
-			g.mu.RLock()
-			v := g.verifier
-			mode := g.intMode
-			g.mu.RUnlock()
-			if v != nil && mode != IntegrityOff && path != "" {
-				ok, intReason := v.Verify(path, uint32(pid))
-				if !ok {
-					g.stats.integrityHits.Add(1)
-					reason = intReason
-					if mode == IntegrityEnforce {
-						decision = Deny
-					}
-				}
-			}
-		}
-		// Compiled per-app policy hook (P5a): may TIGHTEN an Allow to
-		// Deny when a locked/sealed app forbids this exec in its cgroup.
-		// Consulted only on Allow — red-zone Denies short-circuit and
-		// the floor is never weakened here.
-		if decision == Allow {
-			g.mu.RLock()
-			ph := g.policyHook
-			g.mu.RUnlock()
-			if ph != nil {
-				if deny, preason := ph(path, pid); deny {
-					decision = Deny
-					reason = preason
-				}
-			}
-		}
-		// Maintenance chain override: a signed grant may temporarily
-		// allow a red-zone binary OR a compiled-policy deny. Checked only
-		// when the decision is Deny, so non-denied execs are never slower.
-		if decision == Deny {
-			g.mu.RLock()
-			ov := g.override
-			g.mu.RUnlock()
-			if ov != nil && ov(path, pid) {
-				decision = Allow
-				reason = "maintenance-chain-grant"
-			}
-		}
+		decision, reason := g.decide(path, pid)
 		if mask&unix.FAN_OPEN_EXEC_PERM != 0 {
 			g.respond(eventFD, decision)
 		}
@@ -390,6 +355,52 @@ func (g *Guard) handle(buf []byte) {
 		}
 		buf = buf[eventLen:]
 	}
+}
+
+// decide composes path rules, integrity, application policy and maintenance
+// authority. Unknown paths and integrity-enforced failures are hard denials:
+// a maintenance grant cannot turn missing evidence or an integrity mismatch
+// into permission. Signed maintenance may override only an explicit path or
+// scoped-policy denial.
+func (g *Guard) decide(path string, pid int32) (Decision, string) {
+	decision, reason := g.evaluate(path)
+	hardDeny := reason == "path-unresolvable"
+	if decision == Allow {
+		g.mu.RLock()
+		v, mode := g.verifier, g.intMode
+		g.mu.RUnlock()
+		if v != nil && mode != IntegrityOff && path != "" {
+			ok, intReason := v.Verify(path, uint32(pid))
+			if !ok {
+				g.stats.integrityHits.Add(1)
+				reason = intReason
+				if mode == IntegrityEnforce {
+					decision = Deny
+					hardDeny = true
+				}
+			}
+		}
+	}
+	if decision == Allow {
+		g.mu.RLock()
+		ph := g.policyHook
+		g.mu.RUnlock()
+		if ph != nil {
+			if deny, policyReason := ph(path, pid); deny {
+				decision = Deny
+				reason = policyReason
+			}
+		}
+	}
+	if decision == Deny && !hardDeny {
+		g.mu.RLock()
+		ov := g.override
+		g.mu.RUnlock()
+		if ov != nil && ov(path, pid) {
+			return Allow, "maintenance-chain-grant"
+		}
+	}
+	return decision, reason
 }
 
 func (g *Guard) evaluate(path string) (Decision, string) {

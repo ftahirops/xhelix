@@ -47,8 +47,8 @@ func (c Class) String() string {
 // Verdict is the result of a Lookup.
 type Verdict struct {
 	Class    Class
-	Reasons  []string  // human-readable signals contributing to the verdict
-	Provider string    // name of the provider that produced this
+	Reasons  []string // human-readable signals contributing to the verdict
+	Provider string   // name of the provider that produced this
 	TTL      time.Duration
 }
 
@@ -191,12 +191,12 @@ func (a *Aggregator) Lookup(ctx context.Context, q Query) (Verdict, []Verdict) {
 // merge applies the policy to per-provider verdicts.
 func merge(entries []Entry, results []Verdict, policy Policy) Verdict {
 	var (
-		totalWeight    int
-		denyWeight     int
-		adviseWeight   int
-		allReasons     []string
-		anyDeny        bool
-		allHaveAnswer  = true
+		totalWeight   int
+		denyWeight    int
+		adviseWeight  int
+		allReasons    []string
+		anyDeny       bool
+		allHaveAnswer = true
 	)
 	for i, r := range results {
 		w := int(entries[i].Weight)

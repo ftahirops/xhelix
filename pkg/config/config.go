@@ -9,6 +9,8 @@ package config
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -18,28 +20,32 @@ import (
 
 // Config is the root document.
 type Config struct {
-	Preset      string            `yaml:"preset"`
-	Logging     LoggingConfig     `yaml:"logging"`
-	Agent       AgentConfig       `yaml:"agent"`
-	Storage     StorageConfig     `yaml:"storage"`
-	Ruleset     RulesetConfig     `yaml:"ruleset"`
-	Sensors     SensorsConfig     `yaml:"sensors"`
-	Alerts      AlertsConfig      `yaml:"alerts"`
-	YARA        YARAConfig        `yaml:"yara"`
-	SBOM        SBOMConfig        `yaml:"sbom"`
-	Intel       IntelConfig       `yaml:"intel"`
-	ML          MLConfig          `yaml:"ml"`
-	Chain       ChainConfig       `yaml:"chain"`
-	Posture     PostureConfig     `yaml:"posture"`
-	SelfProtect SelfProtectConfig `yaml:"selfprotect"`
-	Response    ResponseConfig    `yaml:"response"`
-	Netban      NetbanConfig      `yaml:"netban"`
-	Remediate   RemediateConfig   `yaml:"remediate"`
-	Session     SessionConfig     `yaml:"session"`
-	UI          UIConfig          `yaml:"ui"`
-	Webhook     WebhookConfig     `yaml:"webhook"`
-	Credbroker  CredbrokerConfig  `yaml:"credbroker"`
-	SNICheck    SNICheckConfig    `yaml:"snicheck"`
+	NativeRelease    NativeReleaseConfig    `yaml:"native_release"`
+	RuntimeAdapter   RuntimeAdapterConfig   `yaml:"runtime_adapter"`
+	WorkloadIdentity WorkloadIdentityConfig `yaml:"workload_identity"`
+	Preset           string                 `yaml:"preset"`
+	Logging          LoggingConfig          `yaml:"logging"`
+	Agent            AgentConfig            `yaml:"agent"`
+	Storage          StorageConfig          `yaml:"storage"`
+	Ruleset          RulesetConfig          `yaml:"ruleset"`
+	Sensors          SensorsConfig          `yaml:"sensors"`
+	Alerts           AlertsConfig           `yaml:"alerts"`
+	YARA             YARAConfig             `yaml:"yara"`
+	SBOM             SBOMConfig             `yaml:"sbom"`
+	Intel            IntelConfig            `yaml:"intel"`
+	ML               MLConfig               `yaml:"ml"`
+	Chain            ChainConfig            `yaml:"chain"`
+	Posture          PostureConfig          `yaml:"posture"`
+	SelfProtect      SelfProtectConfig      `yaml:"selfprotect"`
+	Response         ResponseConfig         `yaml:"response"`
+	Netban           NetbanConfig           `yaml:"netban"`
+	Remediate        RemediateConfig        `yaml:"remediate"`
+	Session          SessionConfig          `yaml:"session"`
+	UI               UIConfig               `yaml:"ui"`
+	Webhook          WebhookConfig          `yaml:"webhook"`
+	Credbroker       CredbrokerConfig       `yaml:"credbroker"`
+	SNICheck         SNICheckConfig         `yaml:"snicheck"`
+	TelemetryHealth  TelemetryHealthConfig  `yaml:"telemetry_health"`
 
 	// v0.0.7: detect → snapshot → memscan → block → lockout → contain.
 	Forensic       ForensicConfig       `yaml:"forensic"`
@@ -83,7 +89,7 @@ type Config struct {
 	// baseline_known (the host has done this same action before in
 	// observation window) the gate decides whether the alert still
 	// fires, gets downgraded, or is fully suppressed. Default:
-	// downgrade. AlwaysFire rule list defaults to safe set in
+	// no suppression without eligible_rules. AlwaysFire has a fixed safety floor in
 	// pkg/baselinegate.DefaultAlwaysFire (hard-deny invariants,
 	// revshell, IMDS, cron persistence, etc — these fire regardless
 	// of baseline).
@@ -139,6 +145,15 @@ type Config struct {
 	// When enabled, learnable events are accumulated into workflow chains
 	// and stored as shape exemplars for the Cycle-2 synthesizer.
 	Recorder RecorderConfig `yaml:"recorder"`
+}
+
+// TelemetryHealthConfig controls operational evidence-loss alarms. These only
+// report reduced visibility and never authorize process or network enforcement.
+type TelemetryHealthConfig struct {
+	Enabled  bool          `yaml:"enabled"`
+	Interval time.Duration `yaml:"interval"`
+	MinLost  uint64        `yaml:"min_lost"`
+	Cooldown time.Duration `yaml:"cooldown"`
 }
 
 // RecorderConfig controls the SP-4 exemplar recorder.
@@ -674,16 +689,18 @@ type FirerateRulePolicy struct {
 // BaselineGateConfig controls the Phase L1 baseline-aware alert gate.
 // SuppressKnown wins over DowngradeKnown when both are true.
 type BaselineGateConfig struct {
+	// EligibleRules explicitly permits baseline noise reduction for these rules.
+	// Empty disables suppression/downgrading. Hard invariants always fire.
+	EligibleRules []string `yaml:"eligible_rules"`
 	// SuppressKnown: drop alerts whose event.tags[baseline_known]=true
-	// (unless rule is on AlwaysFire). Aggressive FP reduction.
+	// only for explicitly eligible rules outside the safety floor.
 	SuppressKnown bool `yaml:"suppress_known"`
 	// DowngradeKnown: emit but tag `baseline_suppressed=downgraded`
 	// for visibility. Less aggressive than SuppressKnown.
 	DowngradeKnown bool `yaml:"downgrade_known"`
 	// AlwaysFire is a list of rule_ids that ignore baseline_known and
 	// always alert. Defaults to pkg/baselinegate.DefaultAlwaysFire
-	// when empty. Provide explicit list to OVERRIDE (not extend) the
-	// default — to extend, copy the default plus your additions.
+	// when empty. Explicit entries extend the immutable default safety floor.
 	AlwaysFire []string `yaml:"always_fire"`
 }
 
@@ -952,18 +969,23 @@ type ThreatFeedSource struct {
 // is written as JSONL (gzip-rotated daily) under StoreDir, and is
 // the foundation for any future ML/baseline scoring.
 type BaselineConfig struct {
-	Enabled          bool     `yaml:"enabled"`
-	StoreDir         string   `yaml:"store_dir"`           // default <state_dir>/baseline
-	KeepHours        int      `yaml:"keep_hours"`          // 0 = 2
-	MaxKeysPerWindow int      `yaml:"max_keys_per_window"` // 0 = 64
-	IgnoreBinaries   []string `yaml:"ignore_binaries"`     // skip these comms/images
-	RetentionDays    int      `yaml:"retention_days"`      // 0 = 30; 0 disables prune
+	RequiredIntelligence []RequiredIntelligenceSource `yaml:"required_intelligence"`
+	Enabled              bool                         `yaml:"enabled"`
+	StoreDir             string                       `yaml:"store_dir"`           // default <state_dir>/baseline
+	KeepHours            int                          `yaml:"keep_hours"`          // 0 = 2
+	MaxKeysPerWindow     int                          `yaml:"max_keys_per_window"` // 0 = 64
+	IgnoreBinaries       []string                     `yaml:"ignore_binaries"`     // skip these comms/images
+	RetentionDays        int                          `yaml:"retention_days"`      // 0 = 30; 0 disables prune
 
 	// Phase 2: scoring on top of the baseline.
 	Scoring BaselineScoringConfig `yaml:"scoring"`
 
 	// Phase 3: optional fleet hub upload.
 	Hub BaselineHubConfig `yaml:"hub"`
+}
+type RequiredIntelligenceSource struct {
+	Name   string        `yaml:"name"`
+	MaxAge time.Duration `yaml:"max_age"`
 }
 
 // BaselineScoringConfig tunes the set-diff scorer + rate detector.
@@ -1006,6 +1028,9 @@ type DNSExfilConfig struct {
 func Default() Config {
 	return Config{
 		Preset: "server",
+		TelemetryHealth: TelemetryHealthConfig{
+			Enabled: true, Interval: 10 * time.Second, MinLost: 1, Cooldown: 5 * time.Minute,
+		},
 		EgressLedger: EgressLedgerConfig{
 			Enabled:       true,
 			RetentionDays: 14,
@@ -1100,5 +1125,47 @@ func Load(path string) (Config, error) {
 		return cfg, fmt.Errorf("config: %w", err)
 	}
 	cfg = ApplyPreset(cfg)
+	if err := cfg.validateNativeRelease(); err != nil {
+		return cfg, fmt.Errorf("config: %w", err)
+	}
 	return cfg, nil
+}
+
+// NativeReleaseConfig opts into the independently provisioned native boundary.
+// Authority keys and kernel expectations belong to its protected policy, not
+// to unreviewed application-supplied configuration.
+type NativeReleaseConfig struct {
+	Enabled    bool   `yaml:"enabled"`
+	PolicyPath string `yaml:"policy_path"`
+}
+
+func (c Config) validateNativeRelease() error {
+	if !c.NativeRelease.Enabled {
+		return nil
+	}
+	if !c.WorkloadIdentity.Enabled {
+		return fmt.Errorf("native_release requires workload_identity.enabled")
+	}
+	if !c.Baseline.Enabled {
+		return fmt.Errorf("native_release requires baseline.enabled for durable detector restrictions")
+	}
+	p := c.NativeRelease.PolicyPath
+	if p == "" || len(p) > 4096 || !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" || strings.ContainsAny(p, "\x00\r\n") {
+		return fmt.Errorf("native_release requires an explicit absolute clean policy_path")
+	}
+	return nil
+}
+
+// WorkloadIdentityConfig enables signed intent, separately from approval keys.
+type WorkloadIdentityConfig struct {
+	Enabled         bool   `yaml:"enabled"`
+	TrustPolicyPath string `yaml:"trust_policy_path"`
+	StorePath       string `yaml:"store_path"`
+}
+
+// RuntimeAdapterConfig exposes a narrow, signed telemetry-only Unix packet endpoint.
+type RuntimeAdapterConfig struct {
+	Enabled         bool   `yaml:"enabled"`
+	SocketPath      string `yaml:"socket_path"`
+	TrustPolicyPath string `yaml:"trust_policy_path"`
 }

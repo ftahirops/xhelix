@@ -243,7 +243,7 @@ func (m *Matcher) Match(in MatchInput) MatchResult {
 		if sp.Profile.Key.Role == in.Role {
 			return MatchResult{
 				Profile:    &sp.Profile,
-				Confidence: ConfidenceConstrainedAdaptation,
+				Confidence: minConfidence(sp.Profile.Confidence, ConfidenceConstrainedAdaptation),
 				Reason: fmt.Sprintf("constrained_adaptation: nearest %s role (profile %s)",
 					in.Role, sp.Profile.VersionRange),
 			}

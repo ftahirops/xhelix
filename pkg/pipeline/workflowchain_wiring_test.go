@@ -106,6 +106,26 @@ func TestStampWorkflowChain_AdminShell_NotLearnable(t *testing.T) {
 	}
 }
 
+func TestStampWorkflowChain_UsesAuthenticatedCausalHandoff(t *testing.T) {
+	p := &Pipeline{RecordWindow: openWindow(t)}
+	ev := &model.Event{
+		Tags:      map[string]string{"app_id": "shop"},
+		Workload:  &model.WorkloadContext{Authenticated: true},
+		Execution: &model.ExecutionContext{Authenticated: true, LearningAllowed: true, Key: "execution", Kind: "request", CausalChainID: "inherited-chain", CausalContextState: "inherited"},
+	}
+	p.stampWorkflowChain(ev)
+	if ev.Tags["chain_id"] != "inherited-chain" || ev.Tags["causal_context_state"] != "inherited" {
+		t.Fatalf("authenticated causal context was not carried: tags=%v", ev.Tags)
+	}
+	// Tags are not an authority source. An unauthenticated event cannot set
+	// the inherited chain through the same execution fields.
+	ev = &model.Event{Tags: map[string]string{"app_id": "shop", "causal_context_state": "forged"}, Execution: &model.ExecutionContext{CausalChainID: "forged-chain", CausalContextState: "inherited"}}
+	p.stampWorkflowChain(ev)
+	if ev.Tags["chain_id"] == "forged-chain" || ev.Tags["causal_context_state"] == "inherited" {
+		t.Fatalf("unauthenticated causal context was trusted: tags=%v", ev.Tags)
+	}
+}
+
 func TestPipeline_HasRecorderField(t *testing.T) {
 	var p Pipeline
 	if p.Recorder != nil {

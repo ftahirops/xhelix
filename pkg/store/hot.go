@@ -9,6 +9,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"sync"
@@ -32,15 +33,21 @@ type HotStore struct {
 	// chain are the durable paths, so dropping under sustained write pressure is
 	// acceptable here. On overflow we drop OLDEST (keep the most recent events,
 	// which is what dashboards and RCA query), mirroring the coldstore queue.
-	writeMu   sync.Mutex
-	writeQ    []model.Event
-	writeCap  int
-	writerOn  atomic.Bool
-	wake      chan struct{} // buffered(1): nudge the writer to drain early
-	writeDone chan struct{}
-	submitted atomic.Uint64
-	written   atomic.Uint64
-	dropped   atomic.Uint64
+	writeMu    sync.Mutex
+	writeQ     []model.Event
+	writeCap   int
+	writerOn   atomic.Bool
+	wake       chan struct{} // buffered(1): nudge the writer to drain early
+	writeDone  chan struct{}
+	submitted  atomic.Uint64
+	written    atomic.Uint64
+	dropped    atomic.Uint64
+	stopping   bool // guarded by writeMu; never reopened after cancellation/shutdown
+	syncWrites sync.WaitGroup
+	closeOnce  sync.Once
+	closeDone  chan struct{}
+	closeErr   error
+	writerErr  error // writer-owned; read only after writeDone
 }
 
 // OpenHot opens (or creates) the SQLite-backed hot store at path.
@@ -86,7 +93,7 @@ func OpenHot(path string) (*HotStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
-	return &HotStore{db: db, path: path}, nil
+	return &HotStore{db: db, path: path, closeDone: make(chan struct{})}, nil
 }
 
 // convertToIncrementalVacuum upgrades a legacy auto_vacuum=NONE database to
@@ -112,17 +119,43 @@ func convertToIncrementalVacuum(db *sql.DB) {
 	}
 }
 
-// Close stops the async writer (draining the queue once) and releases the
-// underlying database handle.
+// Close seals admission, drains the async writer, and releases the database.
+// Concurrent callers all wait for completion and receive the same result.
 func (h *HotStore) Close() error {
-	if h.writerOn.Load() {
-		h.writerOn.Store(false)
+	return h.Shutdown(context.Background())
+}
+
+// Shutdown seals Submit admission, drains accepted work, then closes the DB.
+// ctx bounds this caller's wait, not the drain: a timed-out shutdown continues
+// in the background. Later Shutdown/Close calls wait for the same completion.
+// The owner must stop other direct DB users (Insert, queries, pruning) first.
+func (h *HotStore) Shutdown(ctx context.Context) error {
+	h.closeOnce.Do(func() {
+		h.writeMu.Lock()
+		h.stopping = true
+		done := h.writeDone
 		h.nudge()
-		if h.writeDone != nil {
-			<-h.writeDone // wait for the writer goroutine to drain and exit
-		}
+		h.writeMu.Unlock()
+		go func() {
+			if done != nil {
+				<-done
+			}
+			h.syncWrites.Wait()
+			h.closeErr = errors.Join(h.writerErr, h.db.Close())
+			close(h.closeDone)
+		}()
+	})
+	select {
+	case <-h.closeDone:
+		return h.closeErr
+	default:
 	}
-	return h.db.Close()
+	select {
+	case <-h.closeDone:
+		return h.closeErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Insert appends an event to the store. Older events are pruned by

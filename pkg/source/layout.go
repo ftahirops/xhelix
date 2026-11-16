@@ -11,9 +11,9 @@ const (
 	// effective per-node vertical pitch is LayoutLevelBase + petals *
 	// LayoutPetalSpacingY (so a process with many petals reserves more
 	// room before its children fall below).
-	LayoutLevelBase    = 100
-	LayoutPetalSpacingY = 36   // y-spacing between petals attached to the same process
-	LayoutPetalOffsetX  = 130  // x-distance from spine node to petal column
+	LayoutLevelBase     = 100
+	LayoutPetalSpacingY = 36  // y-spacing between petals attached to the same process
+	LayoutPetalOffsetX  = 130 // x-distance from spine node to petal column
 
 	// Horizontal layout.
 	LayoutSiblingGap = 60  // x-gap between sibling subtrees
@@ -45,12 +45,12 @@ type LayoutResult struct {
 //
 // Algorithm: classic two-pass Reingold-Tilford-lite.
 //
-//   Pass 1 (post-order): compute each subtree's horizontal width as
-//   max(LayoutNodeWidth, sum of children widths + gaps).
+//	Pass 1 (post-order): compute each subtree's horizontal width as
+//	max(LayoutNodeWidth, sum of children widths + gaps).
 //
-//   Pass 2 (pre-order): assign x as the centre of the parent's allocated
-//   slot, y as parent.y + level pitch (which grows with the parent's
-//   petal count).
+//	Pass 2 (pre-order): assign x as the centre of the parent's allocated
+//	slot, y as parent.y + level pitch (which grows with the parent's
+//	petal count).
 //
 // After spine placement, petals are laid out as a vertical column to the
 // right of each process node, indexed by GroupNode order in the input.

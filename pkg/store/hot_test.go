@@ -107,6 +107,15 @@ func TestHotStoreSubmitSnapshotsTags(t *testing.T) {
 	if err := h.Close(); err != nil {
 		t.Fatal(err)
 	}
+	reopened, err := OpenHot(h.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	rows, err := reopened.RecentBySensor(context.Background(), "test", 1)
+	if err != nil || len(rows) != 1 || rows[0].Tags["k"] != "original" || len(rows[0].Tags) != 1 {
+		t.Fatalf("persisted snapshot changed: rows=%+v err=%v", rows, err)
+	}
 }
 
 // TestHotStoreAsyncWriterDropsOldestWhenFull verifies the drop-oldest overflow

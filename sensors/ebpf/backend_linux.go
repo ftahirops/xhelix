@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -19,6 +20,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/libssldiscover"
 
 	"github.com/xhelix/xhelix/pkg/model"
+	"github.com/xhelix/xhelix/sensors"
 )
 
 // linuxBackend is the production backend.
@@ -26,20 +28,28 @@ import (
 // It loads eBPF programs from an ELF object file at runtime. The C
 // source lives in sensors/ebpf/progs/ and must be compiled separately
 // (clang + llvm-objcopy into a .o). If the ELF is missing the backend
-// degrades to preflight-only.
+// refuses to report ready.
 type linuxBackend struct {
-	cfg Config
+	bootID string
+	cfg    Config
 
-	mu      sync.Mutex
-	started atomic.Bool
-	healthy atomic.Bool
+	mu             sync.Mutex
+	started        atomic.Bool
+	healthy        atomic.Bool
+	last           atomic.Int64
+	status         sensors.Health // protected by mu
+	readers        sync.WaitGroup
+	received       atomic.Uint64
+	kernelAttempts atomic.Uint64
+	dropKernel     atomic.Uint64
+	readerFailed   atomic.Bool
 
 	dropRingbuf      atomic.Uint64 // ringbuf read error (incl. overflow/lost samples)
 	dropConsumerFull atomic.Uint64 // downstream channel full — consumer too slow
 	dropDecode       atomic.Uint64 // event decode failure
 
 	cancel context.CancelFunc
-	out     chan<- model.Event
+	out    chan<- model.Event
 
 	// eBPF objects (nil when ELF not loaded)
 	coll   *ebpf.Collection
@@ -51,11 +61,29 @@ func newPlatformBackend(cfg Config) Backend {
 	return &linuxBackend{cfg: cfg}
 }
 
-func (b *linuxBackend) Start(ctx context.Context, out chan<- model.Event) error {
+func (b *linuxBackend) Start(ctx context.Context, out chan<- model.Event) (err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	if !b.started.CompareAndSwap(false, true) {
 		return errors.New("ebpf: backend already started")
 	}
 	b.out = out
+	if raw, readErr := os.ReadFile("/proc/sys/kernel/random/boot_id"); readErr == nil {
+		b.bootID = strings.TrimSpace(string(raw))
+	}
+	b.status = sensors.Health{}
+	b.last.Store(0)
+	b.received.Store(0)
+	b.kernelAttempts.Store(0)
+	b.dropKernel.Store(0)
+	b.readerFailed.Store(false)
+	defer func() {
+		if err != nil {
+			b.closeResources()
+			b.started.Store(false)
+			b.status.Reason = err.Error()
+		}
+	}()
 	if err := preflight(); err != nil {
 		b.started.Store(false)
 		return err
@@ -66,47 +94,130 @@ func (b *linuxBackend) Start(ctx context.Context, out chan<- model.Event) error 
 		return fmt.Errorf("ebpf rlimit: %w", err)
 	}
 
-	// Attempt to load from ELF object. Paths are searched in order.
+	// Resolve before reporting readiness: preflight alone observes nothing.
 	elfPaths := []string{
 		"/usr/lib/xhelix/xhelix-progs.o",
 		"/var/lib/xhelix/xhelix-progs.o",
 		"sensors/ebpf/progs/xhelix-progs.o",
 	}
-	for _, p := range elfPaths {
-		if _, err := os.Stat(p); err != nil {
-			continue
-		}
-		if err := b.loadELF(ctx, p); err != nil {
-			return fmt.Errorf("ebpf load %s: %w", p, err)
-		}
-		break
+	if b.cfg.ObjectPath != "" {
+		elfPaths = []string{b.cfg.ObjectPath}
 	}
-	b.healthy.Store(true)
+	path, err := resolveObject(elfPaths)
+	if err != nil {
+		return err
+	}
+	b.status.ObjectPath = path
+	if err := b.loadELF(ctx, path); err != nil {
+		return fmt.Errorf("ebpf load %s: %w", path, err)
+	}
 	return nil
 }
 
 func (b *linuxBackend) Stop(ctx context.Context) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.closeResources()
+	b.started.Store(false)
+	b.status.Reason = "stopped"
+	return nil
+}
+
+func (b *linuxBackend) closeResources() {
 	b.healthy.Store(false)
 	if b.cancel != nil {
 		b.cancel()
 	}
 	if b.events != nil {
 		_ = b.events.Close()
+		b.events = nil
 	}
+	b.readers.Wait()
 	for _, l := range b.links {
 		_ = l.Close()
 	}
 	b.links = nil
 	if b.coll != nil {
 		b.coll.Close()
+		b.coll = nil
 	}
-	return nil
 }
 
 func (b *linuxBackend) Healthy() bool { return b.healthy.Load() }
 
+func (b *linuxBackend) Health() sensors.Health {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	h := b.status
+	h.KernelLossKnown = b.readKernelCounters()
+	h.Healthy = b.healthy.Load()
+	h.DropRingbuf, h.DropConsumerFull, h.DropDecode = b.DropRingbuf(), b.DropConsumerFull(), b.DropDecode()
+	h.DropCount = b.Drops()
+	h.EventsReceived = b.received.Load()
+	h.KernelAttempts = b.kernelAttempts.Load()
+	h.DropKernel = b.dropKernel.Load()
+	if last := b.last.Load(); last != 0 {
+		h.LastEvent = time.Unix(0, last).UTC()
+	}
+	if !h.Healthy && h.Reason == "" {
+		h.Reason = "telemetry reader is not running"
+	}
+	if b.readerFailed.Load() {
+		h.Reason = "ring buffer reader failed"
+	} else if h.Healthy && !h.KernelLossKnown {
+		h.Reason = "kernel loss accounting unavailable; rebuild the eBPF object"
+	}
+	return h
+}
+
+// Caller holds mu so collection teardown cannot race map lookup.
+func (b *linuxBackend) readKernelCounters() bool {
+	if b.coll == nil {
+		return false
+	}
+	m := b.coll.Maps["xh_reserve_stats"]
+	if m == nil {
+		return false
+	}
+	var attempted, dropped []uint64
+	if err := m.Lookup(uint32(0), &attempted); err != nil {
+		return false
+	}
+	if err := m.Lookup(uint32(1), &dropped); err != nil {
+		return false
+	}
+	b.kernelAttempts.Store(sumPerCPU(attempted))
+	b.dropKernel.Store(sumPerCPU(dropped))
+	return true
+}
+
+func sumPerCPU(values []uint64) uint64 {
+	var total uint64
+	for _, value := range values {
+		total += value
+	}
+	return total
+}
+
+func resolveObject(paths []string) (string, error) {
+	for _, path := range paths {
+		info, err := os.Stat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("ebpf object %s: %w", path, err)
+		}
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("ebpf object %s is not a regular file", path)
+		}
+		return path, nil
+	}
+	return "", fmt.Errorf("ebpf object missing (searched %v); build and install xhelix-progs.o", paths)
+}
+
 func (b *linuxBackend) Drops() uint64 {
-	return b.dropRingbuf.Load() + b.dropConsumerFull.Load() + b.dropDecode.Load()
+	return b.dropRingbuf.Load() + b.dropConsumerFull.Load() + b.dropDecode.Load() + b.dropKernel.Load()
 }
 func (b *linuxBackend) DropRingbuf() uint64      { return b.dropRingbuf.Load() }
 func (b *linuxBackend) DropConsumerFull() uint64 { return b.dropConsumerFull.Load() }
@@ -175,6 +286,7 @@ func (b *linuxBackend) loadELF(parent context.Context, path string) error {
 	for name, prog := range coll.Programs {
 		ps := spec.Programs[name]
 		if ps == nil {
+			b.status.SkippedPrograms++
 			fmt.Fprintf(os.Stderr, "ebpf: program %q has no spec; skipping\n", name)
 			continue
 		}
@@ -236,9 +348,11 @@ func (b *linuxBackend) loadELF(parent context.Context, path string) error {
 		case sec == "uretprobe/SSL_read":
 			continue
 		default:
+			b.status.SkippedPrograms++
 			continue
 		}
 		if err != nil {
+			b.status.SkippedPrograms++
 			// Per-kernel symbols can be absent (e.g.,
 			// security_kernel_module_from_file was renamed).
 			// Skip the program and keep going — the rest of the
@@ -248,6 +362,7 @@ func (b *linuxBackend) loadELF(parent context.Context, path string) error {
 		}
 		if lnk != nil {
 			b.links = append(b.links, lnk)
+			b.status.AttachedPrograms++
 		}
 	}
 
@@ -256,41 +371,56 @@ func (b *linuxBackend) loadELF(parent context.Context, path string) error {
 	// and skipped; xhelix never refuses to start because one
 	// libssl is missing or unreadable.
 	b.attachLibsslUprobes(coll, spec)
+	if b.status.AttachedPrograms == 0 {
+		return errors.New("ebpf: no telemetry programs attached")
+	}
+	if b.status.SkippedPrograms > 0 {
+		b.status.Reason = fmt.Sprintf("partial coverage: %d programs skipped", b.status.SkippedPrograms)
+	}
 
 	// Start ringbuf reader
 	eventsMap := coll.Maps["xh_events"]
 	if eventsMap == nil {
-		coll.Close()
 		return errors.New("ebpf: xh_events map not found")
 	}
 	reader, err := ringbuf.NewReader(eventsMap)
 	if err != nil {
-		coll.Close()
 		return fmt.Errorf("ringbuf reader: %w", err)
 	}
 	b.events = reader
 
 	ctx, cancel := context.WithCancel(parent)
 	b.cancel = cancel
-	go b.readLoop(ctx)
+	b.healthy.Store(true)
+	b.readers.Add(1)
+	go b.readLoop(ctx, reader)
 	return nil
 }
 
-func (b *linuxBackend) readLoop(ctx context.Context) {
+func (b *linuxBackend) readLoop(ctx context.Context, reader *ringbuf.Reader) {
+	defer b.readers.Done()
+	defer b.healthy.Store(false)
 	for ctx.Err() == nil {
-		rec, err := b.events.Read()
+		rec, err := reader.Read()
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
 			b.dropRingbuf.Add(1)
-			continue
+			b.readerFailed.Store(true)
+			return
 		}
+		b.received.Add(1)
 		ev, err := Decode(rec.RawSample)
 		if err != nil {
 			b.dropDecode.Add(1)
 			continue
 		}
+		if ev.KernelIdentity != nil {
+			ev.KernelIdentity.BootID = b.bootID
+			ev.KernelIdentity.Observed = b.bootID != ""
+		}
+		b.last.Store(time.Now().UnixNano())
 		select {
 		case b.out <- ev:
 		case <-ctx.Done():
@@ -361,6 +491,7 @@ func (b *linuxBackend) attachLibsslUprobes(coll *ebpf.Collection, spec *ebpf.Col
 			continue
 		}
 		b.links = append(b.links, l1)
+		b.status.AttachedPrograms++
 		// Return uprobe — reads bytes back when SSL_read returns.
 		l2, err := exe.Uretprobe(tgt.Symbol, ret, &link.UprobeOptions{Address: tgt.Offset})
 		if err != nil {
@@ -368,6 +499,7 @@ func (b *linuxBackend) attachLibsslUprobes(coll *ebpf.Collection, spec *ebpf.Col
 			continue
 		}
 		b.links = append(b.links, l2)
+		b.status.AttachedPrograms++
 		fmt.Fprintf(os.Stderr, "ebpf: attached %s @ %s +0x%x (%s)\n",
 			tgt.Symbol, tgt.LibPath, tgt.Offset, tgt.Family)
 	}

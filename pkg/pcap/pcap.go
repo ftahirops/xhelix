@@ -54,10 +54,15 @@ type captureRun struct {
 // Manager owns the on-disk capture directory and the set of in-flight
 // captures.
 type Manager struct {
-	dir      string
-	tcpdump  string
-	mu       sync.RWMutex
-	captures map[string]*captureRun
+	dir            string
+	tcpdump        string
+	mu             sync.RWMutex
+	captures       map[string]*captureRun
+	owned          map[*captureRun]struct{} // independent of public record deletion
+	stopping       bool
+	done           chan struct{}
+	workers        sync.WaitGroup
+	commandContext func(context.Context, string, ...string) *exec.Cmd // nil uses exec.CommandContext
 }
 
 // NewManager creates a manager rooted at dir. Returns an error (with
@@ -81,6 +86,7 @@ func NewManager(dir string) (*Manager, error) {
 		dir:      dir,
 		tcpdump:  bin,
 		captures: map[string]*captureRun{},
+		owned:    map[*captureRun]struct{}{},
 	}, nil
 }
 
@@ -145,6 +151,14 @@ func (m *Manager) Start(ctx context.Context, filter, description string, dur tim
 	}
 
 	m.mu.Lock()
+	if m.stopping {
+		m.mu.Unlock()
+		return Capture{}, errors.New("pcap: manager stopped")
+	}
+	if err := ctx.Err(); err != nil {
+		m.mu.Unlock()
+		return Capture{}, err
+	}
 	// Concurrency cap — count only running captures.
 	running := 0
 	for _, c := range m.captures {
@@ -163,7 +177,9 @@ func (m *Manager) Start(ctx context.Context, filter, description string, dur tim
 	}
 	path := filepath.Join(m.dir, id+".pcap")
 
-	cctx, cancel := context.WithCancel(context.Background())
+	// Captures outlive the requesting HTTP context. The manager owns both
+	// cancellation and the hard deadline if tcpdump's rotation fails to stop it.
+	cctx, cancel := context.WithTimeout(context.Background(), dur+10*time.Second)
 	// tcpdump arg list — -G dur_sec rotates every dur seconds, -W 1
 	// stops after one file, -C size_mb sets per-file size cap (tcpdump
 	// rotates when the dump file approaches this), -w writes raw pcap,
@@ -184,7 +200,11 @@ func (m *Manager) Start(ctx context.Context, filter, description string, dur tim
 			args = append(args, tok)
 		}
 	}
-	cmd := exec.CommandContext(cctx, m.tcpdump, args...)
+	command := m.commandContext
+	if command == nil {
+		command = exec.CommandContext
+	}
+	cmd := command(cctx, m.tcpdump, args...)
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 
@@ -206,26 +226,23 @@ func (m *Manager) Start(ctx context.Context, filter, description string, dur tim
 	}
 	run := &captureRun{rec: rec, cmd: cmd, cancel: cancel, doneCh: make(chan struct{})}
 	m.captures[id] = run
+	if m.owned == nil {
+		m.owned = make(map[*captureRun]struct{})
+	}
+	m.owned[run] = struct{}{}
+	m.workers.Add(1)
 	m.mu.Unlock()
-
-	// Hard deadline guard in case tcpdump's -G doesn't fire as expected
-	// (older builds disagree about -G + -w behaviour). Adds a slop of
-	// 10s so the operator-visible duration is honoured.
-	go func() {
-		select {
-		case <-time.After(dur + 10*time.Second):
-			cancel()
-		case <-run.doneCh:
-		}
-	}()
 
 	// Waiter — updates status when tcpdump exits.
 	go func() {
+		defer m.workers.Done()
+		defer cancel()
 		werr := cmd.Wait()
 		// Try to chmod 0600 (best-effort).
 		_ = os.Chmod(path, 0o600)
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		delete(m.owned, run)
 		c := m.captures[id]
 		if c == nil {
 			close(run.doneCh)
@@ -269,19 +286,64 @@ func splitFilter(s string) []string {
 
 // Stop cancels an in-progress capture. No-op if already stopped.
 func (m *Manager) Stop(id string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return m.StopContext(ctx, id)
+}
+
+// StopContext cancels and joins one capture. A timeout does not imply process
+// exit; callers may retry. Stop retains its existing two-second wait limit.
+func (m *Manager) StopContext(ctx context.Context, id string) error {
 	m.mu.Lock()
 	c := m.captures[id]
 	m.mu.Unlock()
 	if c == nil {
 		return errors.New("capture not found")
 	}
-	c.cancel()
-	// Wait briefly so the waiter goroutine can update status.
+	if c.cancel != nil {
+		c.cancel()
+	}
 	select {
 	case <-c.doneCh:
-	case <-time.After(2 * time.Second):
+		return nil
+	default:
 	}
-	return nil
+	select {
+	case <-c.doneCh:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// Shutdown rejects new Start calls, cancels only captures started by this
+// manager, and joins their processes and status updates. It never discovers or
+// signals other tcpdump processes. Timeout bounds only this caller's wait;
+// cancellation/join continue and concurrent callers share completion. Records
+// and capture files remain available after shutdown.
+func (m *Manager) Shutdown(ctx context.Context) error {
+	m.mu.Lock()
+	if !m.stopping {
+		m.stopping = true
+		m.done = make(chan struct{})
+		for run := range m.owned {
+			run.cancel()
+		}
+		go func() { m.workers.Wait(); close(m.done) }()
+	}
+	done := m.done
+	m.mu.Unlock()
+	select {
+	case <-done:
+		return nil
+	default:
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // Get returns the current capture record by ID.
@@ -348,8 +410,10 @@ func (m *Manager) Delete(id string) error {
 	if c == nil {
 		return errors.New("capture not found")
 	}
-	if c.rec.Status == "running" {
-		_ = m.Stop(id)
+	// Always join before deleting the record/file. The status can change while
+	// the waiter runs, so it must not be inspected outside m.mu.
+	if err := m.StopContext(context.Background(), id); err != nil {
+		return err
 	}
 	m.mu.Lock()
 	delete(m.captures, id)

@@ -128,12 +128,12 @@ func TestEventToBehaviorRealSensors(t *testing.T) {
 			"kind": "net_bind", "dst_port": "443",
 		}}, Behavior{Action: "net_bind", Detail: "443"}, true},
 		{"net_connect", ev{"ebpf.net", map[string]string{
-			"kind": "net_connect", "dst_port": "80",
-		}}, Behavior{Action: "net_connect", Detail: "80"}, true},
+			"kind": "net_connect", "dst_port": "80", "dst_ip": "203.0.113.1", "protocol": "tcp",
+		}}, Behavior{Action: "net_connect", Detail: "v2:tcp:203.0.113.1:80"}, true},
 		// SSL presence.
 		{"ssl_io", ev{"ebpf.ssl", map[string]string{
 			"kind": "ssl_read", "ssl_read": "true",
-		}}, Behavior{Action: "ssl_io"}, true},
+		}}, Behavior{}, false},
 		// FIM with real-ish tag.
 		{"fim_path", ev{"fim", map[string]string{
 			"path": "/etc/cron.d/evil",

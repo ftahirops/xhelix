@@ -124,7 +124,7 @@ func TestScorerFiresAfterWarmup(t *testing.T) {
 		Hour:   t0.Add(48 * time.Hour),
 		Events: 100,
 		Endpoints: map[string]uint64{
-			"10.0.0.0/16:443":   30,
+			"10.0.0.0/16:443":    30,
 			"203.0.113.0/16:443": 5, // NEW
 		},
 	}
@@ -200,9 +200,9 @@ func TestScorerMarkBenign(t *testing.T) {
 	s.MarkBenign("x", "endpoint", "203.0.113.0/16:443")
 
 	cur := &Window{
-		Binary: "x",
-		Hour:   t0.Add(48 * time.Hour),
-		Events: 10,
+		Binary:    "x",
+		Hour:      t0.Add(48 * time.Hour),
+		Events:    10,
 		Endpoints: map[string]uint64{"203.0.113.0/16:443": 1},
 	}
 	if v := s.Score(cur, cur.Hour); v != nil {

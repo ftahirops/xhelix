@@ -2,12 +2,10 @@ package netids
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -38,12 +36,9 @@ type SuricataSupervisor struct {
 	// Logger is the slog or stdlib logger; nil disables logging.
 	Logger Logger
 
-	mu      sync.Mutex
-	cmd     *exec.Cmd
-	running atomic.Bool
-	healthy atomic.Bool
-	cancel  context.CancelFunc
-	exited  chan error
+	life        lifecycle
+	runOnceFunc func(context.Context) error // optional test backend, set before Start
+	healthy     atomic.Bool
 }
 
 // Logger is the minimal logging interface Phase 4 needs.
@@ -57,57 +52,27 @@ type Logger interface {
 // Start returns nil (no-op) so a v0.2 build that targets a host
 // without Suricata installed still boots; Healthy() reports false.
 func (s *SuricataSupervisor) Start(parent context.Context) error {
-	if !s.running.CompareAndSwap(false, true) {
-		return errors.New("suricata: already running")
-	}
-	if s.BinaryPath == "" {
-		s.BinaryPath = "suricata"
-	}
-	if _, err := exec.LookPath(s.BinaryPath); err != nil {
-		s.running.Store(false)
-		s.logf(s.Logger, "info", "suricata binary not found; netids disabled",
-			"err", err.Error())
-		return nil
-	}
-	if s.MinRestartDelay <= 0 {
-		s.MinRestartDelay = 2 * time.Second
-	}
+	return s.life.start(parent, "suricata", func(ctx context.Context) (func(), error) {
+		if s.BinaryPath == "" {
+			s.BinaryPath = "suricata"
+		}
+		if _, err := exec.LookPath(s.BinaryPath); err != nil && s.runOnceFunc == nil {
+			s.logf(s.Logger, "info", "suricata binary not found; netids disabled",
+				"err", err.Error())
+			return nil, nil
+		}
+		if s.MinRestartDelay <= 0 {
+			s.MinRestartDelay = 2 * time.Second
+		}
 
-	ctx, cancel := context.WithCancel(parent)
-	s.mu.Lock()
-	s.cancel = cancel
-	s.mu.Unlock()
-
-	go s.supervise(ctx)
-	return nil
+		return func() { defer s.healthy.Store(false); s.supervise(ctx) }, nil
+	})
 }
 
-// Stop terminates Suricata and waits for the supervisor to return.
+// Stop cancels the child process and joins the supervisor (including cmd.Wait).
+// A context error means reaping or other owned work is still pending.
 func (s *SuricataSupervisor) Stop(ctx context.Context) error {
-	if !s.running.CompareAndSwap(true, false) {
-		return nil
-	}
-	s.mu.Lock()
-	cancel := s.cancel
-	cmd := s.cmd
-	s.mu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	if cmd != nil && cmd.Process != nil {
-		_ = cmd.Process.Signal(os.Interrupt)
-	}
-	deadline := time.NewTimer(5 * time.Second)
-	defer deadline.Stop()
-	select {
-	case <-deadline.C:
-		if cmd != nil && cmd.Process != nil {
-			_ = cmd.Process.Kill()
-		}
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	return nil
+	return s.life.stop(ctx)
 }
 
 // Healthy reports whether the Suricata subprocess is alive.
@@ -115,8 +80,12 @@ func (s *SuricataSupervisor) Healthy() bool { return s.healthy.Load() }
 
 func (s *SuricataSupervisor) supervise(ctx context.Context) {
 	delay := s.MinRestartDelay
+	run := s.runOnceFunc
+	if run == nil {
+		run = s.runOnce
+	}
 	for ctx.Err() == nil {
-		if err := s.runOnce(ctx); err != nil {
+		if err := run(ctx); err != nil {
 			s.logf(s.Logger, "warn", "suricata exited", "err", err.Error())
 		}
 		s.healthy.Store(false)
@@ -146,21 +115,13 @@ func (s *SuricataSupervisor) runOnce(ctx context.Context) error {
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 
-	s.mu.Lock()
-	s.cmd = cmd
-	s.mu.Unlock()
-
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start: %w", err)
 	}
 	s.healthy.Store(true)
 	s.logf(s.Logger, "info", "suricata started", "pid", cmd.Process.Pid)
 
-	err := cmd.Wait()
-	s.mu.Lock()
-	s.cmd = nil
-	s.mu.Unlock()
-	return err
+	return cmd.Wait()
 }
 
 func (s *SuricataSupervisor) logf(l Logger, level, msg string, args ...any) {

@@ -53,20 +53,8 @@ func TestValidateFilter(t *testing.T) {
 }
 
 func TestStartStopDelete(t *testing.T) {
-	if !haveTcpdump() {
-		t.Skip("tcpdump not installed")
-	}
-	if os.Geteuid() != 0 {
-		// tcpdump needs CAP_NET_RAW; on non-root CI, capture will exit
-		// with an error but the lifecycle still progresses to "error"
-		// status which is fine for the lifecycle assertions below.
-		t.Log("not root — capture will fail to bind but lifecycle still tested")
-	}
-	dir := t.TempDir()
-	m, err := NewManager(dir)
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
-	}
+	m := fakeManager(t, "exit")
+	dir := m.Dir()
 	rec, err := m.Start(context.Background(), "host 127.0.0.1", "loopback test", 2*time.Second, 1)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
@@ -122,14 +110,7 @@ func TestRejectMaliciousFilter(t *testing.T) {
 }
 
 func TestMaxConcurrent(t *testing.T) {
-	if !haveTcpdump() {
-		t.Skip("tcpdump not installed")
-	}
-	dir := t.TempDir()
-	m, err := NewManager(dir)
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
-	}
+	m := fakeManager(t, "wait")
 	oldMax := MaxConcurrent
 	MaxConcurrent = 2
 	defer func() { MaxConcurrent = oldMax }()

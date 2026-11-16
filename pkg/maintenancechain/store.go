@@ -25,8 +25,9 @@ type Store struct {
 	db    *sql.DB
 	trust map[string]ed25519.PublicKey
 
-	mu     sync.RWMutex
-	active []*Grant // in-memory hot cache, non-expired grants only
+	writeMu sync.Mutex // serialize durable grant mutations with cache publication
+	mu      sync.RWMutex
+	active  []*Grant // in-memory hot cache, non-expired grants only
 }
 
 // Open opens or creates the grant store at the given SQLite path.
@@ -40,7 +41,11 @@ func Open(path string, trust map[string]ed25519.PublicKey) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("maintenancechain store schema: %w", err)
 	}
-	s := &Store{db: db, trust: trust}
+	trustCopy := make(map[string]ed25519.PublicKey, len(trust))
+	for name, key := range trust {
+		trustCopy[name] = append(ed25519.PublicKey(nil), key...)
+	}
+	s := &Store{db: db, trust: trustCopy}
 	if err := s.hydrate(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -62,6 +67,8 @@ func (s *Store) Add(p MintParams) (*Grant, error) {
 	if err != nil {
 		return nil, fmt.Errorf("maintenancechain: marshal grant: %w", err)
 	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	_, err = s.db.Exec(
 		`INSERT INTO grants (id, app_name, cgroup_match, scope, reason,
 		  created_by, created_at, expires_at, signed_by, raw)
@@ -74,9 +81,9 @@ func (s *Store) Add(p MintParams) (*Grant, error) {
 		return nil, fmt.Errorf("maintenancechain: insert grant: %w", err)
 	}
 	s.mu.Lock()
-	s.active = append(s.active, g)
+	s.active = append(s.active, cloneGrant(g))
 	s.mu.Unlock()
-	return g, nil
+	return cloneGrant(g), nil
 }
 
 // AddSigned adds an already-signed grant (e.g., received from CI).
@@ -107,8 +114,10 @@ func (s *Store) AddSigned(g *Grant) error {
 	if err != nil {
 		return fmt.Errorf("maintenancechain: marshal grant: %w", err)
 	}
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	_, err = s.db.Exec(
-		`INSERT OR IGNORE INTO grants (id, app_name, cgroup_match, scope, reason,
+		`INSERT INTO grants (id, app_name, cgroup_match, scope, reason,
 		  created_by, created_at, expires_at, signed_by, raw)
 		 VALUES (?,?,?,?,?,?,?,?,?,?)`,
 		g.ID, g.AppName, g.CgroupMatch, string(g.Scope), g.Reason,
@@ -119,7 +128,7 @@ func (s *Store) AddSigned(g *Grant) error {
 		return fmt.Errorf("maintenancechain: insert signed grant: %w", err)
 	}
 	s.mu.Lock()
-	s.active = append(s.active, g)
+	s.active = append(s.active, cloneGrant(g))
 	s.mu.Unlock()
 	return nil
 }
@@ -127,6 +136,8 @@ func (s *Store) AddSigned(g *Grant) error {
 // Revoke marks a grant as revoked by ID. It is removed from the hot
 // cache immediately so no further bypass is possible.
 func (s *Store) Revoke(id string) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 	res, err := s.db.Exec(
 		`UPDATE grants SET revoked=1, revoked_at=? WHERE id=? AND revoked=0`,
 		time.Now().Unix(), id,
@@ -151,9 +162,10 @@ func (s *Store) ActiveFor(cgroupPath string) []*Grant {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	var out []*Grant
+	now := time.Now().UTC()
 	for _, g := range s.active {
-		if !g.IsExpired() && g.matchesCgroup(cgroupPath) {
-			out = append(out, g)
+		if now.Before(g.ExpiresAt) && g.matchesCgroup(cgroupPath) {
+			out = append(out, cloneGrant(g))
 		}
 	}
 	return out
@@ -163,8 +175,11 @@ func (s *Store) ActiveFor(cgroupPath string) []*Grant {
 // to be executed within the given cgroup. Hot path — no allocations
 // beyond the slice scan from ActiveFor.
 func (s *Store) CoversExec(cgroupPath, binaryPath string) bool {
-	for _, g := range s.ActiveFor(cgroupPath) {
-		if g.CoversExec(cgroupPath, binaryPath) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	now := time.Now().UTC()
+	for _, g := range s.active {
+		if now.Before(g.ExpiresAt) && g.CoversExec(cgroupPath, binaryPath) {
 			return true
 		}
 	}
@@ -174,8 +189,11 @@ func (s *Store) CoversExec(cgroupPath, binaryPath string) bool {
 // CoversWrite returns true if any active grant allows writing to the
 // given path within the given cgroup.
 func (s *Store) CoversWrite(cgroupPath, filePath string) bool {
-	for _, g := range s.ActiveFor(cgroupPath) {
-		if g.CoversWrite(cgroupPath, filePath) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	now := time.Now().UTC()
+	for _, g := range s.active {
+		if now.Before(g.ExpiresAt) && g.CoversWrite(cgroupPath, filePath) {
 			return true
 		}
 	}
@@ -240,6 +258,20 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+// cloneGrant prevents callers from mutating the signed object retained in the
+// hot authorization cache. Slices are part of the signed authority and must
+// not remain aliased across the trust boundary.
+func cloneGrant(g *Grant) *Grant {
+	if g == nil {
+		return nil
+	}
+	cp := *g
+	cp.AllowExec = append([]string(nil), g.AllowExec...)
+	cp.AllowWrite = append([]string(nil), g.AllowWrite...)
+	cp.Signature = append([]byte(nil), g.Signature...)
+	return &cp
+}
+
 // hydrate loads all non-expired, non-revoked grants from SQLite into
 // the in-memory cache on startup.
 func (s *Store) hydrate() error {
@@ -250,8 +282,29 @@ func (s *Store) hydrate() error {
 		return fmt.Errorf("maintenancechain: hydrate: %w", err)
 	}
 	defer rows.Close()
-	grants, err := scanGrants(rows)
-	if err != nil {
+	var grants []*Grant
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			rows.Close()
+			return fmt.Errorf("maintenancechain: hydrate row: %w", err)
+		}
+		var g Grant
+		if err := json.Unmarshal([]byte(raw), &g); err != nil {
+			rows.Close()
+			return fmt.Errorf("maintenancechain: malformed persisted grant: %w", err)
+		}
+		if err := g.Validate(s.trust); err != nil {
+			rows.Close()
+			return fmt.Errorf("maintenancechain: persisted grant %q is not authorized: %w", g.ID, err)
+		}
+		grants = append(grants, cloneGrant(&g))
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
 		return err
 	}
 	s.mu.Lock()

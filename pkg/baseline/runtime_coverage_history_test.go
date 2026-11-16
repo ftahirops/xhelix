@@ -1,0 +1,71 @@
+//go:build linux
+
+package baseline
+
+import (
+	"context"
+	"testing"
+	"time"
+)
+
+func TestRuntimeHistoryAndProposalRequireCompletedLifecycleEvidence(t *testing.T) {
+	for _, mode := range []string{"complete", "pending", "legacy", "rejected"} {
+		t.Run(mode, func(t *testing.T) {
+			s, cfg, _, req := proposalFixture(t)
+			var windows []Window
+			for i := 4; i >= 2; i-- {
+				hour := time.Now().UTC().Truncate(time.Hour).Add(-time.Duration(i) * time.Hour)
+				a := NewAggregator(Config{})
+				begin := coverageEvent("begin", "one", hour)
+				begin.Tags["app_identity_source"] = "signed_intent"
+				op := coverageEvent("operation", "one", hour)
+				op.Tags["app_identity_source"] = "signed_intent"
+				end := coverageEvent("end", "one", hour)
+				end.Tags["app_identity_source"] = "signed_intent"
+				a.Observe(begin)
+				a.Observe(op)
+				a.Observe(end)
+				w := a.FlushAll()[0]
+				// Retain one clean hour so a rejected candidate can still expose blockers.
+				if i != 4 {
+					switch mode {
+					case "pending":
+						w.RuntimeCoverage = &RuntimeCoverage{Version: 1, Pending: 1}
+					case "legacy":
+						w.RuntimeCoverage = nil
+					case "rejected":
+						w.RuntimeCoverage = &RuntimeCoverage{Version: 1, Completed: 1, Rejected: true}
+					}
+				}
+				windows = append(windows, *w)
+			}
+			writeProposalHistory(t, cfg.BaselineDir, windows, false)
+			fresh := NewScorer(cfg)
+			if _, err := fresh.LoadBaseline(time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			b := fresh.baselines[ProfileKey(&windows[0])]
+			if b == nil {
+				t.Fatal("clean hour lost")
+			}
+			want := 1
+			if mode == "complete" {
+				want = 3
+			}
+			if b.totalWindows != want {
+				t.Fatalf("%s history trained %d windows, want %d", mode, b.totalWindows, want)
+			}
+			req.ProfileID = ProfileKey(&windows[0])
+			p, err := s.BuildProposal(context.Background(), req, "root")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if p.Profile.TotalWindows != want {
+				t.Fatal("proposal inflated clean support", p.Profile.TotalWindows)
+			}
+			if (len(p.Blockers) == 0) != (mode == "complete") {
+				t.Fatalf("%s proposal admission incorrect: %v", mode, p.Blockers)
+			}
+		})
+	}
+}

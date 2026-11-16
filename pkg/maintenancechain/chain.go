@@ -29,10 +29,10 @@ import (
 type Scope string
 
 const (
-	ScopeDeploy  Scope = "deploy"   // shell + write in service cgroup
-	ScopeUpdate  Scope = "update"   // package manager + network
-	ScopeBackup  Scope = "backup"   // read of sensitive paths
-	ScopeCustom  Scope = "custom"   // operator-defined
+	ScopeDeploy Scope = "deploy" // shell + write in service cgroup
+	ScopeUpdate Scope = "update" // package manager + network
+	ScopeBackup Scope = "backup" // read of sensitive paths
+	ScopeCustom Scope = "custom" // operator-defined
 )
 
 // Grant is a signed, time-boxed capability grant for one app/cgroup.
@@ -85,12 +85,24 @@ func Mint(p MintParams) (*Grant, error) {
 	if p.SignerKey == nil {
 		return nil, errors.New("maintenancechain: signer key required")
 	}
+	if p.SignerName == "" {
+		return nil, errors.New("maintenancechain: signer name required")
+	}
+	scope := p.Scope
+	if scope == "" {
+		// Older callers omitted the explicit purpose. Preserve their
+		// least-authority behavior as custom, with no implicit exec/write set.
+		scope = ScopeCustom
+	}
+	if scope != ScopeDeploy && scope != ScopeUpdate && scope != ScopeBackup && scope != ScopeCustom {
+		return nil, fmt.Errorf("maintenancechain: unknown scope %q", scope)
+	}
 	now := time.Now().UTC()
 	g := &Grant{
 		ID:          newID(),
 		AppName:     p.AppName,
 		CgroupMatch: p.CgroupMatch,
-		Scope:       p.Scope,
+		Scope:       scope,
 		AllowExec:   p.AllowExec,
 		AllowWrite:  p.AllowWrite,
 		Reason:      p.Reason,
@@ -120,7 +132,21 @@ func (g *Grant) Validate(trust map[string]ed25519.PublicKey) error {
 	if g == nil {
 		return errors.New("maintenancechain: nil grant")
 	}
-	if time.Now().UTC().After(g.ExpiresAt) {
+	if g.ID == "" || g.AppName == "" || g.CgroupMatch == "" || g.Reason == "" || g.SignedBy == "" {
+		return errors.New("maintenancechain: required signed grant fields missing")
+	}
+	if g.Scope != ScopeDeploy && g.Scope != ScopeUpdate && g.Scope != ScopeBackup && g.Scope != ScopeCustom {
+		return fmt.Errorf("maintenancechain: unknown scope %q", g.Scope)
+	}
+	ttl := g.ExpiresAt.Sub(g.CreatedAt)
+	if ttl < time.Minute || ttl > 24*time.Hour {
+		return fmt.Errorf("maintenancechain: TTL %v out of range [1m, 24h]", ttl)
+	}
+	now := time.Now().UTC()
+	if now.Before(g.CreatedAt) {
+		return fmt.Errorf("maintenancechain: grant %s is not yet valid", g.ID)
+	}
+	if !now.Before(g.ExpiresAt) {
 		return fmt.Errorf("maintenancechain: grant %s expired at %s", g.ID, g.ExpiresAt)
 	}
 	pub, ok := trust[g.SignedBy]

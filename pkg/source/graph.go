@@ -15,23 +15,23 @@ import (
 type EventKind string
 
 const (
-	KindSpawn         EventKind = "spawn"          // process spawn
-	KindExec          EventKind = "exec"           // execve into new image
-	KindExit          EventKind = "exit"           // process exit
-	KindFileRead      EventKind = "file_read"      // open for read
-	KindFileWrite     EventKind = "file_write"     // write/create/truncate
-	KindFileExec      EventKind = "file_exec"      // open with O_EXEC
-	KindNetConnect    EventKind = "net_connect"    // outbound TCP
-	KindNetListen     EventKind = "net_listen"     // bind+listen
-	KindNetAccept     EventKind = "net_accept"     // inbound TCP accept
-	KindDNSQuery      EventKind = "dns_query"      // outbound DNS
-	KindSecretAccess  EventKind = "secret_access"  // credbroker / fangate
-	KindCapChange     EventKind = "cap_change"     // capset
-	KindNSChange      EventKind = "ns_change"      // unshare/setns
-	KindPtrace        EventKind = "ptrace"         // ptrace attach
-	KindMemfdExec     EventKind = "memfd_exec"     // execveat on memfd
-	KindPersistence   EventKind = "persistence"    // write to cron/systemd/authorized_keys
-	KindIdentity      EventKind = "identity"       // PAM / sudo / setuid event
+	KindSpawn        EventKind = "spawn"         // process spawn
+	KindExec         EventKind = "exec"          // execve into new image
+	KindExit         EventKind = "exit"          // process exit
+	KindFileRead     EventKind = "file_read"     // open for read
+	KindFileWrite    EventKind = "file_write"    // write/create/truncate
+	KindFileExec     EventKind = "file_exec"     // open with O_EXEC
+	KindNetConnect   EventKind = "net_connect"   // outbound TCP
+	KindNetListen    EventKind = "net_listen"    // bind+listen
+	KindNetAccept    EventKind = "net_accept"    // inbound TCP accept
+	KindDNSQuery     EventKind = "dns_query"     // outbound DNS
+	KindSecretAccess EventKind = "secret_access" // credbroker / fangate
+	KindCapChange    EventKind = "cap_change"    // capset
+	KindNSChange     EventKind = "ns_change"     // unshare/setns
+	KindPtrace       EventKind = "ptrace"        // ptrace attach
+	KindMemfdExec    EventKind = "memfd_exec"    // execveat on memfd
+	KindPersistence  EventKind = "persistence"   // write to cron/systemd/authorized_keys
+	KindIdentity     EventKind = "identity"      // PAM / sudo / setuid event
 )
 
 // Severity classifies how operationally interesting an event is. The
@@ -53,22 +53,22 @@ const (
 // TargetHost+TargetPort or TargetSocket; an exec event has TargetImage.
 // Empty fields are omitted from query results to keep payloads small.
 type GraphEvent struct {
-	ID               int64             // auto-increment row id
-	SourceAnchorID   lineage.LineageID // the originating session anchor
-	CausalSetHash    uint64            // for Ambiguous detection (0 if not set)
-	Time             time.Time         // event wall-clock
-	PID              uint32
-	ParentPID        uint32
-	Kind             EventKind
-	TargetPath       string            // for file ops + exec
-	TargetHost       string            // for net_connect / accept
-	TargetPort       uint16
-	TargetSocket     string            // for unix-socket connects
-	TargetImage      string            // for exec / spawn
-	Comm             string            // short process name
-	UID              uint32
-	Severity         Severity          // info / warn / high / critical
-	Detail           string            // small JSON blob, optional
+	ID             int64             // auto-increment row id
+	SourceAnchorID lineage.LineageID // the originating session anchor
+	CausalSetHash  uint64            // for Ambiguous detection (0 if not set)
+	Time           time.Time         // event wall-clock
+	PID            uint32
+	ParentPID      uint32
+	Kind           EventKind
+	TargetPath     string // for file ops + exec
+	TargetHost     string // for net_connect / accept
+	TargetPort     uint16
+	TargetSocket   string // for unix-socket connects
+	TargetImage    string // for exec / spawn
+	Comm           string // short process name
+	UID            uint32
+	Severity       Severity // info / warn / high / critical
+	Detail         string   // small JSON blob, optional
 }
 
 // initGraphSchema adds the source_events table and its indexes. Called
@@ -159,17 +159,17 @@ func (w TimeWindow) String() string {
 // the UI. Spine nodes are NEVER evicted by the memory budget — they're
 // the skeleton.
 type SpineNode struct {
-	NodeKey      string            // "src-42" or "p-200"
-	Kind         string            // "source" / "process"
-	Label        string            // human-readable
-	AnchorID     lineage.LineageID // for source nodes
-	PID          uint32            // for process nodes
-	ParentPID    uint32
-	ParentNodeKey string           // for tree edges
-	Comm         string
-	UID          uint32
-	FirstSeen    time.Time
-	LastSeen     time.Time
+	NodeKey       string            // "src-42" or "p-200"
+	Kind          string            // "source" / "process"
+	Label         string            // human-readable
+	AnchorID      lineage.LineageID // for source nodes
+	PID           uint32            // for process nodes
+	ParentPID     uint32
+	ParentNodeKey string // for tree edges
+	Comm          string
+	UID           uint32
+	FirstSeen     time.Time
+	LastSeen      time.Time
 }
 
 // GroupNode is a collapsed aggregation of events of one kind attached
@@ -178,12 +178,12 @@ type SpineNode struct {
 // Default UI behavior: render the petal with `(Count)` label; on click,
 // fetch + render the underlying GraphEvents as leaf nodes.
 type GroupNode struct {
-	NodeKey       string            // "g-200-files" / "g-200-net" etc.
-	Kind          EventKind         // file_read / net_connect / secret_access ...
-	ParentNodeKey string            // the process this petal hangs off
+	NodeKey       string    // "g-200-files" / "g-200-net" etc.
+	Kind          EventKind // file_read / net_connect / secret_access ...
+	ParentNodeKey string    // the process this petal hangs off
 	Count         int
-	HighSeverity  bool              // any event in the group is high/critical → red glow
-	Summary       string            // short human text e.g. "23 reads, 1 write"
+	HighSeverity  bool   // any event in the group is high/critical → red glow
+	Summary       string // short human text e.g. "23 reads, 1 write"
 	FirstSeen     time.Time
 	LastSeen      time.Time
 }

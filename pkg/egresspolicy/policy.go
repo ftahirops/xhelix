@@ -22,14 +22,16 @@ import (
 	"fmt"
 	"net"
 	"sort"
+	"strings"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/model"
 	"gopkg.in/yaml.v3"
 )
 
 // SchemaVersion is the current Policy file format. Bump when wire format
 // changes incompatibly.
-const SchemaVersion = 1
+const SchemaVersion = 2
 
 // AlgorithmEd25519 is the only signature algorithm supported in v1.
 const AlgorithmEd25519 = "ed25519"
@@ -82,6 +84,22 @@ type Policy struct {
 	OnlyCgroups   []string `yaml:"only_cgroups,omitempty"   json:"only_cgroups,omitempty"`
 	ExceptUIDs    []uint32 `yaml:"except_uids,omitempty"    json:"except_uids,omitempty"`
 	ExceptCgroups []string `yaml:"except_cgroups,omitempty" json:"except_cgroups,omitempty"`
+
+	// WorkloadScope binds a policy to the authenticated deployment identity
+	// rather than only to a host binary path/name. It is available in schema 2.
+	WorkloadScope *WorkloadScope `yaml:"workload_scope,omitempty" json:"workload_scope,omitempty"`
+}
+
+// WorkloadScope is an exact signed identity selector. Empty fields and
+// wildcards are deliberately unsupported so missing identity cannot broaden
+// an application policy.
+type WorkloadScope struct {
+	Organization     string `yaml:"organization" json:"organization"`
+	Tenant           string `yaml:"tenant" json:"tenant"`
+	Application      string `yaml:"application" json:"application"`
+	DeploymentDigest string `yaml:"deployment_digest" json:"deployment_digest"`
+	Generation       uint64 `yaml:"generation" json:"generation"`
+	Role             string `yaml:"role" json:"role"`
 }
 
 // Rule is one matching condition. All non-empty fields must match
@@ -147,6 +165,7 @@ type Request struct {
 	DestClass string
 	Country   string
 	ASN       string
+	Workload  *model.WorkloadContext
 }
 
 // SignedPolicy wraps a Policy with detached signature.
@@ -165,6 +184,17 @@ func (p Policy) Validate() error {
 	}
 	if p.SchemaVersion > SchemaVersion {
 		return fmt.Errorf("schema_version %d newer than this binary supports (max %d)", p.SchemaVersion, SchemaVersion)
+	}
+	if p.SchemaVersion < 1 {
+		return errors.New("schema_version must be positive")
+	}
+	if p.SchemaVersion == 1 && p.WorkloadScope != nil {
+		return errors.New("workload_scope requires schema_version 2")
+	}
+	if p.WorkloadScope != nil {
+		if p.SchemaVersion < 2 || !validScopeValue(p.WorkloadScope.Organization) || !validScopeValue(p.WorkloadScope.Tenant) || !validScopeValue(p.WorkloadScope.Application) || !validScopeValue(p.WorkloadScope.DeploymentDigest) || !validScopeValue(p.WorkloadScope.Role) || p.WorkloadScope.Generation == 0 {
+			return errors.New("workload_scope requires exact bounded organization, tenant, application, deployment digest, generation and role")
+		}
 	}
 	if p.Binary == "" {
 		return errors.New("binary is required")
@@ -188,6 +218,18 @@ func (p Policy) Validate() error {
 		}
 	}
 	return nil
+}
+
+func validScopeValue(v string) bool {
+	if v == "" || len(v) > 256 || strings.TrimSpace(v) != v || strings.ContainsAny(v, "*?") {
+		return false
+	}
+	for _, r := range v {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func (r Rule) validate() error {

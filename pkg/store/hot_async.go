@@ -20,11 +20,14 @@ const (
 // StartWriter enables the async write-behind path and launches the writer
 // goroutine. Callers then use Submit instead of Insert. Safe to call once;
 // subsequent calls are no-ops. The writer runs until ctx is cancelled or Close
-// is called, whichever comes first.
+// is called, whichever comes first. Cancellation seals Submit and drains all
+// accepted events; the owner must still call Close/Shutdown to release the DB.
 //
 // bufCap is the in-memory queue capacity; <= 0 selects the default.
 func (h *HotStore) StartWriter(ctx context.Context, bufCap int) {
-	if !h.writerOn.CompareAndSwap(false, true) {
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
+	if h.writerOn.Load() || h.stopping {
 		return
 	}
 	if bufCap <= 0 {
@@ -34,16 +37,43 @@ func (h *HotStore) StartWriter(ctx context.Context, bufCap int) {
 	h.wake = make(chan struct{}, 1)
 	h.writeDone = make(chan struct{})
 	h.writeQ = make([]model.Event, 0, bufCap)
-	go h.runWriter(ctx)
+	h.writerOn.Store(true) // publish only after all writer state is initialized
+	stopCancel := context.AfterFunc(ctx, func() {
+		h.writeMu.Lock()
+		h.stopping = true
+		h.nudge()
+		h.writeMu.Unlock()
+	})
+	go func() {
+		defer stopCancel()
+		h.runWriter(ctx)
+	}()
 }
 
 // Submit enqueues an event for asynchronous persistence. It never blocks: if
 // the queue is full it drops the OLDEST queued event and bumps the drop
 // counter. When the writer is not running, Submit falls back to a synchronous
 // Insert so behaviour is correct even if StartWriter was never called.
+// After cancellation/shutdown, submissions are rejected and counted as dropped.
+// The caller must not mutate the event's Tags during the call; mutations after
+// return cannot affect the persisted snapshot.
 func (h *HotStore) Submit(e model.Event) {
+	h.submitted.Add(1)
+	h.writeMu.Lock()
+	if h.stopping {
+		h.dropped.Add(1)
+		h.writeMu.Unlock()
+		return
+	}
 	if !h.writerOn.Load() {
-		_ = h.Insert(context.Background(), e)
+		h.syncWrites.Add(1)
+		h.writeMu.Unlock()
+		defer h.syncWrites.Done()
+		if err := h.Insert(context.Background(), e); err != nil {
+			h.dropped.Add(1)
+		} else {
+			h.written.Add(1)
+		}
 		return
 	}
 	// Snapshot the Tags map. Submit takes the Event by value, but Event.Tags
@@ -59,18 +89,20 @@ func (h *HotStore) Submit(e model.Event) {
 		}
 		e.Tags = tags
 	}
-	h.submitted.Add(1)
-	h.writeMu.Lock()
+	// These fields are not persisted by this store. Do not retain caller-owned
+	// mutable payloads in the asynchronous snapshot.
+	e.Raw, e.ProcTree = nil, nil
 	if len(h.writeQ) >= h.writeCap {
+		h.writeQ[0] = model.Event{}
 		h.writeQ = h.writeQ[1:] // drop oldest
 		h.dropped.Add(1)
 	}
 	h.writeQ = append(h.writeQ, e)
 	full := len(h.writeQ) >= hotWriteBatchDefault
-	h.writeMu.Unlock()
 	if full {
 		h.nudge()
 	}
+	h.writeMu.Unlock()
 }
 
 // nudge wakes the writer without blocking (buffered-1 channel, coalesced).
@@ -84,9 +116,20 @@ func (h *HotStore) nudge() {
 	}
 }
 
-// WriteStats reports async-writer counters for health/observability.
+// WriteStats counts Submit attempts, committed rows, and lost rows (overflow,
+// rejected submissions, and persistence failures), including synchronous Submit.
+// Direct Insert calls are excluded. Counters are monotonic, independently read;
+// after shutdown and producers finish, submitted == written + dropped.
 func (h *HotStore) WriteStats() (submitted, written, dropped uint64) {
 	return h.submitted.Load(), h.written.Load(), h.dropped.Load()
+}
+
+// QueueStats returns pending queue depth (excluding the active batch) and
+// capacity. Both are zero before StartWriter.
+func (h *HotStore) QueueStats() (depth, capacity int) {
+	h.writeMu.Lock()
+	defer h.writeMu.Unlock()
+	return len(h.writeQ), h.writeCap
 }
 
 func (h *HotStore) runWriter(ctx context.Context) {
@@ -96,19 +139,24 @@ func (h *HotStore) runWriter(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			h.writeMu.Lock()
+			h.stopping = true
+			h.writeMu.Unlock()
 			h.drainAll()
 			return
 		case <-h.wake:
-			h.drainAll()
-			if !h.writerOn.Load() {
-				return // Close() drained us
-			}
 		case <-t.C:
+		}
+		h.flushOnce()
+		h.writeMu.Lock()
+		stopping := h.stopping
+		if len(h.writeQ) > 0 {
+			h.nudge()
+		}
+		h.writeMu.Unlock()
+		if stopping {
 			h.drainAll()
-			if !h.writerOn.Load() {
-				h.drainAll()
-				return
-			}
+			return
 		}
 	}
 }
@@ -120,7 +168,7 @@ func (h *HotStore) drainAll() {
 }
 
 // flushOnce pulls up to one batch off the queue and writes it in a single
-// transaction. Returns the number of rows written.
+// transaction. Returns the number of rows removed, including failed rows.
 func (h *HotStore) flushOnce() int {
 	h.writeMu.Lock()
 	if len(h.writeQ) == 0 {
@@ -133,10 +181,14 @@ func (h *HotStore) flushOnce() int {
 	}
 	batch := make([]model.Event, n)
 	copy(batch, h.writeQ[:n])
+	clear(h.writeQ[:n])
 	h.writeQ = h.writeQ[n:]
 	h.writeMu.Unlock()
 
 	if err := h.writeBatch(batch); err != nil {
+		if h.writerErr == nil {
+			h.writerErr = err
+		}
 		// Persistence is best-effort here: the cold store and forensic chain
 		// hold the durable copy. Count the loss rather than blocking or
 		// crashing the writer goroutine.

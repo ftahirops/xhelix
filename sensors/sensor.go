@@ -31,6 +31,15 @@ type Health struct {
 	DropCount uint64
 	LastEvent time.Time
 
+	// Telemetry attachment details. Empty for sensors without kernel programs.
+	ObjectPath       string
+	AttachedPrograms int
+	SkippedPrograms  int
+	EventsReceived   uint64
+	KernelAttempts   uint64
+	DropKernel       uint64
+	KernelLossKnown  bool
+
 	// Drop breakdown by cause (eBPF sensor; other sensors leave these 0).
 	// DropCount remains the combined total for backward compatibility.
 	DropRingbuf      uint64

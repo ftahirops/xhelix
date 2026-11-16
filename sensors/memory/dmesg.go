@@ -20,7 +20,7 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/model"
@@ -35,11 +35,11 @@ import (
 type DmesgWatcher struct {
 	Path string // default /dev/kmsg
 	Host string
+	open func(string) (*os.File, error) // optional source injection, set before Start
 
-	mu      sync.Mutex
-	out     chan<- model.Event
-	cancel  context.CancelFunc
-	running atomic.Bool
+	mu   sync.Mutex
+	out  chan<- model.Event
+	life lifecycle
 }
 
 // NewDmesgWatcher constructs a watcher.
@@ -55,40 +55,32 @@ func (d *DmesgWatcher) Name() string { return "memory.dmesg" }
 
 // Start opens the source and begins a goroutine tailer.
 func (d *DmesgWatcher) Start(parent context.Context, out chan<- model.Event) error {
-	if !d.running.CompareAndSwap(false, true) {
-		return errors.New("dmesg: already started")
-	}
-	d.mu.Lock()
-	d.out = out
-	ctx, cancel := context.WithCancel(parent)
-	d.cancel = cancel
-	d.mu.Unlock()
-
-	go d.run(ctx)
-	return nil
+	return d.life.start(parent, "dmesg", func(ctx context.Context) (func(), error) {
+		d.mu.Lock()
+		d.out = out
+		d.mu.Unlock()
+		return func() { d.run(ctx) }, nil
+	})
 }
 
-// Stop terminates the tailer.
+// Stop cancels and joins the tailer and its reader cleanup. On a context
+// error the generation is still stopping; Stop can be retried.
 func (d *DmesgWatcher) Stop(ctx context.Context) error {
-	if !d.running.CompareAndSwap(true, false) {
-		return nil
-	}
-	d.mu.Lock()
-	if d.cancel != nil {
-		d.cancel()
-	}
-	d.mu.Unlock()
-	return nil
+	return d.life.stop(ctx)
 }
 
 // Health implements sensors.Sensor.
 func (d *DmesgWatcher) Health() sensors.Health {
-	return sensors.Health{Healthy: d.running.Load()}
+	return sensors.Health{Healthy: d.life.running.Load()}
 }
 
 func (d *DmesgWatcher) run(ctx context.Context) {
+	open := d.open
+	if open == nil {
+		open = func(path string) (*os.File, error) { return os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) }
+	}
 	for ctx.Err() == nil {
-		f, err := os.Open(d.Path)
+		f, err := open(d.Path)
 		if err != nil {
 			select {
 			case <-ctx.Done():
@@ -98,8 +90,7 @@ func (d *DmesgWatcher) run(ctx context.Context) {
 			continue
 		}
 		_, _ = f.Seek(0, io.SeekEnd)
-		d.tail(ctx, f)
-		_ = f.Close()
+		tailOwnedFile(ctx, f, func() { d.tail(ctx, f) })
 	}
 }
 

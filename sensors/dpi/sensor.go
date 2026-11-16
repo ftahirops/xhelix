@@ -15,6 +15,7 @@ package dpi
 import (
 	"context"
 	"log/slog"
+	"time"
 
 	"github.com/xhelix/xhelix/pkg/connstate"
 )
@@ -61,8 +62,17 @@ func (s *Sensor) Start(ctx context.Context) error {
 	return s.impl.start(ctx, s.cfg, s.connTab)
 }
 
-// Stop halts the sniffer goroutines.
-func (s *Sensor) Stop() error { return s.impl.stop() }
+// Stop cancels and joins the sniffer with a five-second budget.
+func (s *Sensor) Stop() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return s.Shutdown(ctx)
+}
+
+// Shutdown cancels and joins all sniffer work before its descriptor is closed.
+// On a context error, processing may still use connTab; retain dependencies
+// and retry Shutdown. Restart is allowed only after the old generation exits.
+func (s *Sensor) Shutdown(ctx context.Context) error { return s.impl.stop(ctx) }
 
 // Health returns nil when the sniffer is running.
 func (s *Sensor) Health() error { return s.impl.health() }

@@ -8,8 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"sync"
-	"sync/atomic"
 
 	"golang.org/x/sys/unix"
 
@@ -21,63 +19,75 @@ import (
 func htons(h uint16) uint16 { return (h<<8)&0xff00 | h>>8 }
 
 type impl struct {
-	fd      int
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
-	running atomic.Bool
+	life    lifecycle
+	open    func() (int, error)                 // optional backend injection, set before Start
+	process func([]byte, int, *connstate.Table) // optional processor injection
 }
 
-func newImpl() impl { return impl{fd: -1} }
+func newImpl() impl { return impl{} }
 
 func (i *impl) start(parent context.Context, cfg Config, tab *connstate.Table) error {
-	if tab == nil {
-		return errors.New("dpi: nil conn-table")
-	}
-	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_DGRAM, int(htons(unix.ETH_P_ALL)))
-	if err != nil {
-		return fmt.Errorf("dpi: AF_PACKET socket: %w (need CAP_NET_RAW?)", err)
-	}
-	_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, 1<<20)
-	tv := unix.Timeval{Sec: 0, Usec: 250 * 1000}
-	_ = unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv)
-
-	i.fd = fd
-	ctx, cancel := context.WithCancel(parent)
-	i.cancel = cancel
-	i.running.Store(true)
-	i.wg.Add(1)
-	go i.readLoop(ctx, cfg, tab)
-	return nil
+	return i.life.start(parent, "dpi", func(ctx context.Context) (func(), error) {
+		if tab == nil {
+			return nil, errors.New("dpi: nil conn-table")
+		}
+		open := i.open
+		if open == nil {
+			open = openPacket
+		}
+		fd, err := open()
+		if err != nil {
+			return nil, err
+		}
+		if err := unix.SetNonblock(fd, true); err != nil {
+			_ = unix.Close(fd)
+			return nil, err
+		}
+		process := i.process
+		if process == nil {
+			process = processL3
+		}
+		return func() { defer unix.Close(fd); i.readLoop(ctx, fd, cfg, tab, process) }, nil
+	})
 }
 
-func (i *impl) stop() error {
-	if !i.running.Load() {
-		return nil
+func openPacket() (int, error) {
+	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, int(htons(unix.ETH_P_ALL)))
+	if err != nil {
+		return -1, fmt.Errorf("dpi: AF_PACKET socket: %w (need CAP_NET_RAW?)", err)
 	}
-	i.running.Store(false)
-	if i.cancel != nil {
-		i.cancel()
-	}
-	if i.fd >= 0 {
-		_ = unix.Close(i.fd)
-		i.fd = -1
-	}
-	i.wg.Wait()
-	return nil
+	_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, 1<<20)
+	return fd, nil
+}
+
+func (i *impl) stop(ctx context.Context) error {
+	return i.life.stop(ctx)
 }
 
 func (i *impl) health() error {
-	if !i.running.Load() {
+	if !i.life.running.Load() {
 		return errors.New("dpi: not running")
 	}
 	return nil
 }
 
-func (i *impl) readLoop(ctx context.Context, cfg Config, tab *connstate.Table) {
-	defer i.wg.Done()
+func (i *impl) readLoop(ctx context.Context, fd int, cfg Config, tab *connstate.Table, process func([]byte, int, *connstate.Table)) {
 	buf := make([]byte, 2048)
-	for ctx.Err() == nil && i.running.Load() {
-		n, _, err := unix.Recvfrom(i.fd, buf, 0)
+	for ctx.Err() == nil {
+		pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
+		if _, err := unix.Poll(pfd, 250); err != nil {
+			if errors.Is(err, unix.EINTR) {
+				continue
+			}
+			return
+		}
+		if pfd[0].Revents&(unix.POLLERR|unix.POLLHUP|unix.POLLNVAL) != 0 {
+			return
+		}
+		if pfd[0].Revents&unix.POLLIN == 0 || ctx.Err() != nil {
+			continue
+		}
+		n, _, err := unix.Recvfrom(fd, buf, unix.MSG_DONTWAIT)
 		if err != nil {
 			if errors.Is(err, unix.EAGAIN) || errors.Is(err, unix.EINTR) {
 				continue
@@ -87,7 +97,7 @@ func (i *impl) readLoop(ctx context.Context, cfg Config, tab *connstate.Table) {
 		if n <= 0 {
 			continue
 		}
-		processL3(buf[:n], cfg.MaxBytes, tab)
+		process(buf[:n], cfg.MaxBytes, tab)
 	}
 }
 

@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -56,6 +57,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/correlator"
 	"github.com/xhelix/xhelix/pkg/credbroker"
 	"github.com/xhelix/xhelix/pkg/daemon/forensicingest"
+	"github.com/xhelix/xhelix/pkg/daemon/lifecycle"
 	"github.com/xhelix/xhelix/pkg/daemon/wire"
 	"github.com/xhelix/xhelix/pkg/destclass"
 	"github.com/xhelix/xhelix/pkg/diskwarden"
@@ -93,6 +95,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/memscan"
 	"github.com/xhelix/xhelix/pkg/ml"
 	"github.com/xhelix/xhelix/pkg/model"
+	"github.com/xhelix/xhelix/pkg/nativecontrol"
 	"github.com/xhelix/xhelix/pkg/netban"
 	"github.com/xhelix/xhelix/pkg/pcap"
 	"github.com/xhelix/xhelix/pkg/pipeline"
@@ -111,6 +114,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/rulecat"
 	"github.com/xhelix/xhelix/pkg/rules"
 	"github.com/xhelix/xhelix/pkg/runtimeallow"
+	"github.com/xhelix/xhelix/pkg/runtimecontext"
 	"github.com/xhelix/xhelix/pkg/safetynet"
 	"github.com/xhelix/xhelix/pkg/sbom"
 	"github.com/xhelix/xhelix/pkg/secrettaint"
@@ -127,6 +131,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/suppression"
 	"github.com/xhelix/xhelix/pkg/systemdroot"
 	"github.com/xhelix/xhelix/pkg/tamperguard"
+	"github.com/xhelix/xhelix/pkg/telemetryhealth"
 	"github.com/xhelix/xhelix/pkg/threatintel"
 	"github.com/xhelix/xhelix/pkg/tlsledger"
 	"github.com/xhelix/xhelix/pkg/trustzone"
@@ -137,6 +142,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/vhostcorr"
 	"github.com/xhelix/xhelix/pkg/vhostdiscovery"
 	"github.com/xhelix/xhelix/pkg/webroot"
+	"github.com/xhelix/xhelix/pkg/workloadidentity"
 	"github.com/xhelix/xhelix/pkg/yara"
 	"github.com/xhelix/xhelix/sensors"
 	"github.com/xhelix/xhelix/sensors/decoy"
@@ -152,6 +158,7 @@ import (
 	netidssensor "github.com/xhelix/xhelix/sensors/netids"
 	procmemsensor "github.com/xhelix/xhelix/sensors/procmem"
 	procscrapesensor "github.com/xhelix/xhelix/sensors/procscrape"
+	"github.com/xhelix/xhelix/sensors/runtimeadapter"
 	"github.com/xhelix/xhelix/ui/web"
 )
 
@@ -210,20 +217,73 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
+	nativePolicy, err := loadConfiguredNativeRelease(cfg)
+	if err != nil {
+		return err
+	}
 
 	log := newLogger(cfg.Logging)
+	var apiSrv *localapi.Server
+	var webServer *web.Server
+	var enterpriseSrv *http.Server
+	ctx, cancel := signal.NotifyContext(parent,
+		syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer cancel()
+	background := lifecycle.NewGroup(ctx)
+	type serviceStop struct {
+		name string
+		stop func(context.Context) error
+	}
+	var serviceStops []serviceStop
+	stopBackground := func() {
+		cancel()
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stopCancel()
+		if enterpriseSrv != nil {
+			if err := enterpriseSrv.Shutdown(stopCtx); err != nil {
+				_ = enterpriseSrv.Shutdown(context.Background())
+			}
+		}
+		if webServer != nil {
+			if err := webServer.Stop(stopCtx); err != nil {
+				_ = webServer.Stop(context.Background())
+			}
+		}
+		if apiSrv != nil {
+			if err := apiSrv.Shutdown(stopCtx); err != nil {
+				log.Warn("LocalAPI shutdown incomplete", "err", err)
+				_ = apiSrv.Shutdown(context.Background())
+			}
+		}
+		for i := len(serviceStops) - 1; i >= 0; i-- {
+			if err := serviceStops[i].stop(stopCtx); err != nil {
+				log.Warn("service shutdown incomplete", "service", serviceStops[i].name, "err", err)
+				_ = serviceStops[i].stop(context.Background())
+			}
+		}
+		if err := background.Stop(stopCtx); err != nil {
+			log.Warn("background cleanup incomplete", "err", err)
+			// Do not close stores underneath a worker that exceeded the
+			// diagnostic deadline. Dependencies stay live until it exits.
+			_ = background.Stop(context.Background())
+		}
+	}
+	defer stopBackground()
 
 	// Optional pprof debug endpoint for live memory/CPU profiling. Off unless
 	// XHELIX_PPROF is set (e.g. "127.0.0.1:6060"); bind localhost only. Lets an
 	// operator diagnose RSS growth / leaks with `go tool pprof` without a
 	// rebuild. net/http/pprof registers its handlers on http.DefaultServeMux.
 	if addr := os.Getenv("XHELIX_PPROF"); addr != "" {
-		go func() {
+		background.Go("pprof", func(ctx context.Context) {
+			srv := &http.Server{Addr: addr, ReadHeaderTimeout: 5 * time.Second}
+			stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
+			defer stop()
 			log.Warn("pprof debug endpoint enabled (localhost only)", "addr", addr)
-			if err := http.ListenAndServe(addr, nil); err != nil {
+			if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				log.Warn("pprof endpoint stopped", "err", err)
 			}
-		}()
+		})
 	}
 
 	// Config-audit witness — every consumer of a config field calls
@@ -237,6 +297,9 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// the historically-dangerous knobs stay covered.
 	for _, k := range predeclaredAuditKeys {
 		cfgAudit.Declare(k)
+	}
+	for _, key := range []string{"native_release.enabled", "native_release.policy_path"} {
+		cfgAudit.Witness(key, "native-release-bootstrap")
 	}
 	// Singleton check — refuse to start if another xhelix is already
 	// running, identified by the PID file. Added P-PS.25 after the
@@ -412,7 +475,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// bpftool on vps-4, 2026-07-02). The defer both pins it and closes it
 	// cleanly on shutdown.
 	if bpflsmLoader != nil {
-		defer bpflsmLoader.Close()
+		defer func() { stopBackground(); _ = bpflsmLoader.Close() }()
 	}
 
 	// Self-protection
@@ -443,14 +506,23 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			return fmt.Errorf("open in-memory store: %w", err)
 		}
 	}
-	defer hot.Close()
+	defer func() { stopBackground(); _ = hot.Close() }()
 	// Enable the async write-behind path so per-event persistence never blocks
 	// the pipeline dispatch goroutine on a SQLite stall (which would back-
 	// pressure sensors into event drops). Close (deferred above) drains the
 	// queue on shutdown.
-	hot.StartWriter(parent, 0)
+	hot.StartWriter(context.WithoutCancel(ctx), 0)
 	cfgAudit.Witness("storage.hot.path", "OpenHot")
 
+	// Durable acceptance is separate from best-effort fanout sinks.
+	var durableAlerts *alert.DurableJournal
+	if nativePolicy != nil || cfg.RuntimeAdapter.Enabled && cfg.Baseline.Enabled && cfg.Baseline.Scoring.Enabled {
+		durableAlerts, err = alert.OpenDurableJournal(alert.DurableConfig{Path: filepath.Join(cfg.Agent.StateDir, "alerts-durable.sqlite")})
+		if err != nil {
+			return fmt.Errorf("durable alert journal: %w", err)
+		}
+		serviceStops = append(serviceStops, serviceStop{"durable-alerts", func(context.Context) error { return durableAlerts.Close() }})
+	}
 	// Alert sinks
 	sinks := buildSinks(cfg.Alerts.Sinks, log)
 	// Always-on ring buffer for the TUI Alerts view. Independent of
@@ -473,11 +545,9 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	ss := newSoakSink(soak, soakPath)
 	sinks = append(sinks, ss)
 	bus := alert.NewBus(sinks, 4096, log)
+	defer bus.Close()
 
-	ctx, cancel := signal.NotifyContext(parent,
-		syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
-	defer cancel()
-	go ss.runFlusher(ctx, time.Minute)
+	background.Go("soak-flusher", func(ctx context.Context) { ss.runFlusher(ctx, time.Minute) })
 
 	// Root all daemon-owned state under the configured state dir so a
 	// sandbox/validation instance is fully isolated from production.
@@ -494,7 +564,12 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	if err != nil {
 		return fmt.Errorf("foundation: %w", err)
 	}
-	defer foundation.Stop()
+	defer func() {
+		stopBackground()
+		bus.Close()
+		bus.Wait() // routing callbacks still own foundation stores after a timeout
+		foundation.Stop()
+	}()
 	log.Info("foundation primitives started",
 		"self_pid", foundation.SelfProcKey.PID,
 		"self_start_ticks", foundation.SelfProcKey.StartTicks)
@@ -516,7 +591,9 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	}
 
 	// Bus pump
-	go bus.Run(ctx)
+	// Delivery outlives producer cancellation so accepted alerts can drain.
+	// Explicit Shutdown below owns its final lifetime.
+	bus.Start(context.WithoutCancel(ctx))
 
 	// Phase H.2.1 — long-window threshold poller wired to the bus.
 	// Foundation owns the SQLite store + sweeper; here we start the
@@ -524,7 +601,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// model.Alert into the bus so the full alert pipeline (chain
 	// log, response engine, sinks) sees threshold breaches.
 	if foundation != nil && foundation.LongWindow != nil {
-		go func() {
+		background.Go("long-window-poller", func(ctx context.Context) {
 			p := &longwindow.Poller{
 				Store: foundation.LongWindow,
 				Rules: LongWindowRules(),
@@ -551,13 +628,14 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				},
 			}
 			stop := make(chan struct{})
-			go func() { <-ctx.Done(); close(stop) }()
+			stopWatch := context.AfterFunc(ctx, func() { close(stop) })
+			defer stopWatch()
 			p.Run(stop)
-		}()
+		})
 	}
 
 	// Enforcement plane
-	quarantine := enforce.NewQuarantine(enforce.DefaultSignalFn)
+	quarantine := enforce.NewSystemQuarantine()
 	// soak constructed earlier alongside the bus sinks.
 	_ = soak
 	panicSwitch := enforce.NewPanicSwitch("")
@@ -704,13 +782,14 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	var respEngine *response.Engine
 	if cfg.Response.Enabled {
 		respEngine = response.New(response.Config{
-			NetBanner:    bannerOrNil(banner),
-			HostBanner:   hostBannerOrNil(banner),
-			HostAllowIPs: cfg.HostQuarantine.AllowIPs,
-			Remediator:   remediatorOrNil(remediator),
-			Snapshotter:  snapshotterOrNil(snapshotter),
-			MemPatterns:  memPatterns,
-			LockUser:     lockUserFn,
+			BaselineEligibleRules: cfg.BaselineGate.EligibleRules,
+			NetBanner:             bannerOrNil(banner),
+			HostBanner:            hostBannerOrNil(banner),
+			HostAllowIPs:          cfg.HostQuarantine.AllowIPs,
+			Remediator:            remediatorOrNil(remediator),
+			Snapshotter:           snapshotterOrNil(snapshotter),
+			MemPatterns:           memPatterns,
+			LockUser:              lockUserFn,
 			// Inline in-kernel prevention: when BPF-LSM is loaded, verdicts
 			// carrying ActionBlockExec add the offending binary path to the
 			// deny map. nil when BPF-LSM is off → ActionBlockExec no-ops.
@@ -741,6 +820,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			EnforceRules: cfg.Response.EnforceRules,
 		})
 		_ = respEngine.Start(ctx)
+		serviceStops = append(serviceStops, serviceStop{"response", respEngine.Stop})
 		log.Info("response engine enabled",
 			"monitor_mode", cfg.Response.MonitorMode)
 	}
@@ -762,7 +842,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			BastionAvailable:       cfg.Takeover.BastionAvailable,
 			OffHostMirrorAvailable: cfg.Takeover.OffHostMirror,
 		}, respEngine)
-		go plannerWiring.Tick(ctx)
+		background.Go("takeover-planner", plannerWiring.Tick)
 		cfgAudit.Witness("takeover.active", "PlannerWiring")
 		cfgAudit.Witness("takeover.tick_interval", "PlannerWiring")
 		cfgAudit.Witness("takeover.min_score", "PlannerWiring")
@@ -842,6 +922,9 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		execGuard.SetPolicyHook(func(binaryPath string, pid int32) (bool, string) {
 			cgroup := readProcCgroup(pid)
 			if cgroup == "" {
+				if cm != nil && cm.HasEnforcingContracts() {
+					return true, "compiled-policy: process cgroup identity unavailable"
+				}
 				return false, ""
 			}
 			if cm != nil {
@@ -860,6 +943,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			execGuard = nil
 		} else {
 			log.Info("execguard enabled", "rules", len(rules), "mounts", mounts)
+			serviceStops = append(serviceStops, serviceStop{"exec-guard", func(context.Context) error { return execGuard.Stop() }})
 		}
 	}
 
@@ -877,6 +961,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			log.Warn("integrity baseline open failed (B3 disabled)", "err", err)
 		} else {
 			integrityBaseline = b
+			defer func() { stopBackground(); _ = b.Close() }()
 			tester := integrity.NewTester()
 			v := integrity.NewVerifier(b, tester, log)
 			if !cfg.Integrity.AcceptTOFU {
@@ -902,7 +987,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				"accept_tofu", v.AcceptTOFU,
 				"execguard_hook", execGuard != nil)
 			// Background: if baseline is empty, kick a build.
-			go func() {
+			background.Go("integrity-baseline", func(ctx context.Context) {
 				n, _ := b.Count()
 				if n > 0 {
 					log.Info("integrity baseline non-empty, skipping initial walk", "rows", n)
@@ -918,7 +1003,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				log.Info("integrity baseline build done",
 					"files_hashed", pr.FilesHashed, "skipped", pr.FilesSkipped,
 					"bytes_mb", pr.BytesHashed/(1024*1024))
-			}()
+			})
 		}
 	}
 	_ = integrityVerifier
@@ -965,10 +1050,49 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// Per-binary baseline aggregator + JSONL store. Phase 1: just
 	// record. Phase 2 will add scoring; phase 3 will ship aggregates
 	// to a fleet hub for cross-host learning.
+	for _, key := range []string{"workload_identity.enabled", "workload_identity.trust_policy_path", "workload_identity.store_path"} {
+		cfgAudit.Witness(key, "workload-identity")
+	}
+	workloadRegistry, identityErr := initWorkloadRegistry(cfg)
+	if identityErr != nil {
+		return fmt.Errorf("workload identity initialization: %w", identityErr)
+	}
+	if workloadRegistry != nil {
+		defer func() { stopBackground(); _ = workloadRegistry.Close() }()
+	}
+
 	var baselineAgg *baseline.Aggregator
 	var baselineStore *baseline.Store
 	var baselineScorer *baseline.Scorer
+	var learningControl *baseline.Scorer
+	var nativeRelease *nativeReleaseRuntime
+	var nativeAuthority atomic.Pointer[nativecontrol.Store]
+	freezeLearning := func(ev model.Event) (string, error) {
+		return restrictRuntimeAndNative(learningControl, nativeAuthority.Load(), ev)
+	}
+	cfgAudit.Witness("baseline.required_intelligence", "baseline-intelligence")
+	intelligenceGate, err := newBaselineIntelligenceGate(cfg.Baseline.RequiredIntelligence)
+	if err != nil {
+		return fmt.Errorf("baseline intelligence policy: %w", err)
+	}
+	learningGate := func(ev model.Event) error {
+		if err := model.AssessAttribution(ev).CheckLearning(); err != nil {
+			return err
+		}
+		if _, err := intelligenceGate.ForEvent(ev); err != nil {
+			return err
+		}
+		if learningControl == nil {
+			if ev.Execution != nil && ev.Execution.Authenticated {
+				return fmt.Errorf("runtime learning requires persistent incident admission")
+			}
+			return nil
+		}
+		return learningControl.EventLearningAllowed(ev)
+	}
+	log.Info("behavior learning requires authenticated workload attribution", "identity_enabled", cfg.WorkloadIdentity.Enabled)
 	var baselineRate *baseline.RateDetector
+	var databaseVolume *baseline.DatabaseVolumeDetector
 	var baselineUploader *baseline.Uploader
 	// emit is the unified alert publisher. Declared as a var here so
 	// goroutines created before its definition (e.g. the baseline
@@ -1009,6 +1133,10 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		SuppressKnown:  cfg.BaselineGate.SuppressKnown,
 		DowngradeKnown: cfg.BaselineGate.DowngradeKnown,
 	}
+	bgatePolicy.EligibleRules = map[string]struct{}{}
+	for _, rule := range cfg.BaselineGate.EligibleRules {
+		bgatePolicy.EligibleRules[rule] = struct{}{}
+	}
 	if len(cfg.BaselineGate.AlwaysFire) > 0 {
 		bgatePolicy.AlwaysFire = map[string]struct{}{}
 		for _, r := range cfg.BaselineGate.AlwaysFire {
@@ -1029,7 +1157,6 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// them; their actual instances are created further down.
 	var dedupe *alertdedupe.Engine
 	var liveHub *liveHubT
-	var webServer *web.Server
 	// Tally verdict-engine outcomes by tier; the verdict router (installed
 	// below) records each, and the hub uploader drains it per upload into
 	// Upload.VerdictSummary so the hub trust ranker can gate critical hosts.
@@ -1050,6 +1177,15 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		// "agent uptime as a feature".
 		ignore["heartbeat"] = true
 		baselineAgg = baseline.NewAggregator(baseline.Config{
+			RequireAuthenticatedAttribution: true,
+			RequiredEvidencePolicy:          intelligenceGate.PolicyHash(),
+			Evidence:                        intelligenceGate.ForEvent,
+			LearningGate: func(ev model.Event) error {
+				if learningControl == nil {
+					return fmt.Errorf("incident admission unavailable without persistent behavior control")
+				}
+				return learningGate(ev)
+			},
 			KeepHours:        cfg.Baseline.KeepHours,
 			MaxKeysPerWindow: cfg.Baseline.MaxKeysPerWindow,
 			IgnoreBinaries:   ignore,
@@ -1064,22 +1200,39 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		} else {
 			baselineStore = s
 			baselineStore.Start(ctx)
+			serviceStops = append(serviceStops, serviceStop{"baseline-store", func(context.Context) error { baselineStore.Stop(); return nil }})
 			log.Info("baseline aggregator enabled", "store_dir", storeDir,
 				"keep_hours", cfg.Baseline.KeepHours)
 
 			// Phase 2: scoring on top of the baseline. Optional —
 			// without it the aggregator still records windows for
 			// future training, but no real-time alerts fire.
+			var negativeAdmission func(baseline.AdmissionIndicators) error
+			var negativeRevision func() (uint64, error)
+			if cfg.Intel.Enabled {
+				negativeAdmission, negativeRevision = intelligenceGate.NegativeAdmission, intelligenceGate.NegativeRevision
+			}
+			learningControl = baseline.NewScorer(baseline.ScorerConfig{
+				NegativeAdmission:            negativeAdmission,
+				NegativeRevision:             negativeRevision,
+				EvidenceStamp:                intelligenceGate.Stamp,
+				RequiredEvidencePolicy:       intelligenceGate.PolicyHash(),
+				RequireAuthenticatedIdentity: true,
+				BaselineDir:                  storeDir,
+				RequireSignedApprovals:       true,
+				ApprovalTarget:               behaviorApprovalTarget(),
+				ApprovalKeys:                 loadBRPTrustRoot("/etc/xhelix/behavior/trusted-keys.d"),
+				LookbackDays:                 cfg.Baseline.Scoring.LookbackDays,
+				WarmupHours:                  cfg.Baseline.Scoring.WarmupHours,
+				HysteresisN:                  cfg.Baseline.Scoring.HysteresisN,
+				MinFeatureClasses:            cfg.Baseline.Scoring.MinFeatureClasses,
+				IgnoreBinaries:               ignore,
+			})
 			if cfg.Baseline.Scoring.Enabled {
-				baselineScorer = baseline.NewScorer(baseline.ScorerConfig{
-					BaselineDir:       storeDir,
-					LookbackDays:      cfg.Baseline.Scoring.LookbackDays,
-					WarmupHours:       cfg.Baseline.Scoring.WarmupHours,
-					HysteresisN:       cfg.Baseline.Scoring.HysteresisN,
-					MinFeatureClasses: cfg.Baseline.Scoring.MinFeatureClasses,
-					IgnoreBinaries:    ignore,
-				})
-				if n, err := baselineScorer.LoadBaseline(time.Now().UTC()); err != nil {
+				baselineScorer = learningControl
+				if cfg.Intel.Enabled {
+					log.Info("baseline history load deferred until negative intelligence is initialized")
+				} else if n, err := baselineScorer.LoadBaseline(time.Now().UTC()); err != nil {
 					log.Warn("baseline scorer initial load failed", "err", err)
 				} else {
 					log.Info("baseline scorer enabled", "binaries_learned", n)
@@ -1094,6 +1247,14 @@ func runDaemon(parent context.Context, cfgPath string) error {
 					MinHistory:        cfg.Baseline.Scoring.RateMinHistory,
 					MinAbsoluteEvents: uint64(cfg.Baseline.Scoring.RateMinEvents),
 				})
+				if cfg.RuntimeAdapter.Enabled {
+					databaseVolume, err = baseline.OpenDatabaseVolumeDetector(baseline.DatabaseVolumeConfig{Path: filepath.Join(storeDir, "database-volume.json")})
+					if err != nil {
+						return fmt.Errorf("database volume initialization: %w", err)
+					}
+					serviceStops = append(serviceStops, serviceStop{"database-volume", func(context.Context) error { return databaseVolume.Close() }})
+				}
+
 			}
 
 			// Phase 3: optional fleet hub uploader.
@@ -1145,6 +1306,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				} else {
 					baselineUploader = up
 					baselineUploader.Start(ctx)
+					serviceStops = append(serviceStops, serviceStop{"baseline-uploader", baselineUploader.Shutdown})
 					log.Info("baseline hub uploader enabled",
 						"url", cfg.Baseline.Hub.URL, "host_tag", hostTag,
 						"interval", upInterval)
@@ -1156,7 +1318,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			if rebuildEvery == 0 {
 				rebuildEvery = 6 * time.Hour
 			}
-			go func() {
+			background.Go("baseline-maintenance", func(ctx context.Context) {
 				// Poll for ready-to-score windows every 2 min (was 10).
 				// FlushReady only returns completed hour-windows aged past
 				// keep_hours, so tighter polling just trims post-completion
@@ -1178,7 +1340,12 @@ func runDaemon(parent context.Context, cfgPath string) error {
 						// alerts back through the standard pipeline.
 						if baselineScorer != nil || baselineRate != nil {
 							for _, w := range ready {
-								scoreOneWindow(log, baselineScorer, baselineRate, w, emit)
+								scoreOneWindowWithDelivery(log, baselineScorer, baselineRate, w, emit, func(d *baseline.DatabaseVolumeDetector, fresh []baseline.DatabaseVolumeVerdict) error {
+									if durableAlerts == nil {
+										return fmt.Errorf("durable alert inbox unavailable")
+									}
+									return deliverDatabaseAlerts(ctx, d, durableAlerts, emit, fresh, learningControl)
+								}, databaseVolume)
 							}
 						}
 						if len(ready) > 0 {
@@ -1209,7 +1376,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 						}
 					}
 				}
-			}()
+			})
 		}
 	}
 
@@ -1227,6 +1394,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				threatintel.Source{Name: s.Name, URL: s.URL})
 		}
 		fetcher := threatintel.New(tcfg)
+		serviceStops = append(serviceStops, serviceStop{"threat-intel", fetcher.Shutdown})
 		if err := fetcher.Start(ctx); err != nil {
 			log.Warn("threatintel start failed (running without intel)", "err", err)
 		} else {
@@ -1237,6 +1405,9 @@ func runDaemon(parent context.Context, cfgPath string) error {
 
 	// Hook the response engine + session tracker into the alert path.
 	emit = func(a model.Alert) {
+		if err := syncNativeLearningRestrictions(learningControl, nativeAuthority.Load()); err != nil {
+			log.Error("native release detector restriction synchronization failed", "err", err)
+		}
 		// Phase H.3 fire-rate cap. Dropped alerts still surface in the
 		// per-rule suppressed counter so operators see the noisy rule.
 		if !fireLimiter.Allow(a.RuleID, time.Now()) {
@@ -1244,11 +1415,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		}
 		// Phase L1 baseline-aware gate. Decides per-alert based on
 		// the `baseline_known` tag the pipeline already stamps.
-		knownTag := ""
-		if a.Event.Tags != nil {
-			knownTag = a.Event.Tags["baseline_known"]
-		}
-		switch bgate.Decide(a.RuleID, knownTag == "true") {
+		switch bgate.DecideAlert(a) {
 		case baselinegate.ActionSuppress:
 			bgate.RecordSuppress(a.RuleID)
 			return
@@ -1377,6 +1544,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			tcfg.Interval = time.Duration(cfg.TamperGuard.IntervalSeconds) * time.Second
 		}
 		tamperG = tamperguard.New(tcfg)
+		serviceStops = append(serviceStops, serviceStop{"tamper-guard", tamperG.Shutdown})
 		if err := tamperG.Start(ctx); err != nil {
 			log.Warn("tamperguard start failed", "err", err)
 			tamperG = nil
@@ -1402,6 +1570,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			kcfg.Interval = time.Duration(cfg.KIntegrity.IntervalSeconds) * time.Second
 		}
 		kintCheck = kintegrity.New(kcfg)
+		serviceStops = append(serviceStops, serviceStop{"kernel-integrity", kintCheck.Shutdown})
 		if err := kintCheck.Start(ctx); err != nil {
 			log.Warn("kintegrity start failed", "err", err)
 			kintCheck = nil
@@ -1594,6 +1763,9 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	}
 	mode := cfg.Detection.AlertMode
 	bus.SetRouter(func(a model.Alert) (bool, *model.Alert) {
+		if isTelemetryHealthAlert(a) {
+			return true, nil
+		}
 		if mode == "detection" {
 			return true, nil
 		}
@@ -1634,7 +1806,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	cgroupClassifier := cgroupclass.New(0)
 	connTable := connstate.New(0)
 
-	go func() {
+	background.Go("verdict-sweep", func(ctx context.Context) {
 		t := time.NewTicker(30 * time.Second)
 		defer t.Stop()
 		for {
@@ -1645,7 +1817,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				connTable.Sweep(now, 2*time.Minute, 30*time.Minute)
 			}
 		}
-	}()
+	})
 
 	// DNS observation collector — NETVISIBILITY F5/F6. Today's
 	// upstream source is the existing netids (Suricata) DNS event
@@ -1660,7 +1832,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			}
 		},
 	)
-	go func() {
+	background.Go("connection-sweep", func(ctx context.Context) {
 		t := time.NewTicker(30 * time.Second)
 		defer t.Stop()
 		for {
@@ -1671,7 +1843,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				dnsCollector.Sweep(now)
 			}
 		}
-	}()
+	})
 
 	// History store — narrative journal persistence target.
 	histPath := filepath.Join(cfg.Agent.StateDir, "history.db")
@@ -1686,8 +1858,9 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// activities. Periodic flush goroutine persists to history.
 	activityClusterer := activity.New(30 * time.Second)
 	if histStore != nil {
-		go runActivityPersister(ctx, log, activityClusterer, connTable, histStore)
-		go runHistoryPruner(ctx, log, histStore)
+		defer func() { stopBackground(); _ = histStore.Close() }()
+		background.Go("activity-persister", func(ctx context.Context) { runActivityPersister(ctx, log, activityClusterer, connTable, histStore) })
+		background.Go("history-pruner", func(ctx context.Context) { runHistoryPruner(ctx, log, histStore) })
 	}
 
 	// Hot store pruner (fix for the 14GB hot.db bug — see ERRORS.md).
@@ -1699,7 +1872,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			retention = 24 * time.Hour
 		}
 		maxBytes := int64(cfg.Storage.Hot.MaxSizeMB) * 1024 * 1024
-		go runHotStorePruner(ctx, log, hot, retention, maxBytes)
+		background.Go("hot-store-pruner", func(ctx context.Context) { runHotStorePruner(ctx, log, hot, retention, maxBytes) })
 		cfgAudit.Witness("storage.hot.retention_hours", "runHotStorePruner")
 		cfgAudit.Witness("storage.hot.max_size_mb", "runHotStorePruner")
 	}
@@ -1710,7 +1883,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// /run itself, which the unit's ProtectSystem=strict makes read-only. The
 	// old hardcoded "/run" produced "/run/xhelix.heartbeat: read-only file
 	// system" on every deploy with a hardened unit (vps-4, 2026-07-02).
-	go runHeartbeatWriter(ctx, log, daemonRunDir)
+	background.Go("heartbeat-writer", func(ctx context.Context) { runHeartbeatWriter(ctx, log, daemonRunDir) })
 
 	// Operator suppression registry — analyst-feedback loop.
 	suppressor := suppression.NewStore()
@@ -1745,7 +1918,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 
 	// Per-process bytes history sampler (5s tick, 10min retention).
 	procHist := newProcHistory()
-	go procHist.Run(ctx, connTable)
+	background.Go("process-history", func(ctx context.Context) { procHist.Run(ctx, connTable) })
 
 	if err := vctx.loadPolicyFile(policyPath, func() {
 		log.Info("policy reloaded", "path", policyPath,
@@ -1760,20 +1933,20 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// User-activity hint — feeds the "user idle + active egress"
 	// composite alert.
 	idleDet := idlehint.New(nil, 60*time.Second)
-	go runIdlePoller(ctx, log, idleDet)
+	background.Go("idle-poller", func(ctx context.Context) { runIdlePoller(ctx, log, idleDet) })
 
 	// Brand-local phishing detector (typosquat/IDN/combosquat/bitsquat)
 	brandDet := brandcheck.NewDetector(brandcheck.Config{}, nil)
 
 	// tmpfs exec watcher — bootstrap with current mount snapshot.
 	shmDet := shmguard.NewDetector(loadTmpfsMounts(log))
-	go runShmRefresher(ctx, log, shmDet)
+	background.Go("shm-refresher", func(ctx context.Context) { runShmRefresher(ctx, log, shmDet) })
 
 	// LocalAPI — Unix socket for my-net-gate.
 	// Socket lives inside /run/xhelix/ — the systemd unit grants
 	// ReadWritePaths for that directory but not for /run itself.
 	apiSock := filepath.Join(daemonRunDir, "xhelix.sock")
-	apiSrv := localapi.NewServer(apiSock,
+	apiSrv = localapi.NewServer(apiSock,
 		localapi.OptionAllowUIDs(0), // root only by default
 	)
 	registerLocalAPIHandlers(apiSrv, histStore, suppressor, dedupe, connTable, liveHub, vctx, procHist, log)
@@ -1843,7 +2016,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				"rule", h.RuleID, "source", h.Source,
 				"severity", h.Severity, "contributors", h.Contributors)
 		})
-		go ingestor.Run(ctx)
+		background.Go("forensic-ingest", ingestor.Run)
 		cfgAudit.Witness("forensic_ingest.enabled", "forensicIngestor")
 		cfgAudit.Witness("forensic_ingest.dir", "forensicIngestor")
 		cfgAudit.Witness("forensic_ingest.scan_interval", "forensicIngestor")
@@ -1944,8 +2117,10 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			"sample_ttl", sampleTTL, "min_fleet_seen", minFleet)
 		if cfg.Egress.CIDRFeedSync {
 			cfgAudit.Witness("egress.cidr_feed_sync", "DestclassFeedSync")
-			go destclass.SyncLoop(ctx, classifier, destclass.DefaultFeeds(), nil, 24*time.Hour, func(err error) {
-				log.Warn("destclass feed sync error", "err", err)
+			background.Go("destination-feed-sync", func(ctx context.Context) {
+				destclass.SyncLoop(ctx, classifier, destclass.DefaultFeeds(), nil, 24*time.Hour, func(err error) {
+					log.Warn("destclass feed sync error", "err", err)
+				})
 			})
 			log.Info("destclass CIDR feed sync enabled (24h cadence, AWS + Cloudflare)")
 		}
@@ -1957,6 +2132,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			DBPath: tsDB, BucketSize: 5 * time.Minute, RetentionDays: 30,
 		}); err == nil {
 			ipTS = ts
+			defer func() { stopBackground(); _ = ts.Close() }()
 			ts.StartFlushLoop(ctx)
 			log.Info("egress ip-timeseries enabled",
 				"db", tsDB, "bucket", "5m", "retention_days", 30)
@@ -1969,6 +2145,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		rollupHost, _ := os.Hostname()
 		rollupDir := filepath.Join(cfg.Agent.StateDir, "egress-analytics")
 		rollup := egressmon.NewRollup(egressObs, rollupDir, 60*time.Second, rollupHost)
+		serviceStops = append(serviceStops, serviceStop{"egress-rollup", func(context.Context) error { rollup.Stop(); return nil }})
 		if err := rollup.Start(ctx); err != nil {
 			log.Warn("egress rollup start failed (continuing without daily file)", "err", err)
 		} else {
@@ -2003,7 +2180,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// with inbound_vhost.
 	vhostCorrelator := vhostcorr.New(2 * time.Second)
 	// Periodic sweep (cheap; lookups also lazy-prune).
-	go func() {
+	background.Go("vhost-sweep", func(ctx context.Context) {
 		t := time.NewTicker(30 * time.Second)
 		defer t.Stop()
 		for {
@@ -2014,7 +2191,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				vhostCorrelator.Sweep()
 			}
 		}
-	}()
+	})
 
 	// Disk warden — bounded retention. Default 4 GiB cap, 30d retention.
 	// Always-on; cheap. Addresses the JSONL rollup unbounded-growth
@@ -2023,6 +2200,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		StateDir: cfg.Agent.StateDir, LogDir: cfg.Agent.LogDir, Log: log,
 	})
 	dw.Start(ctx)
+	serviceStops = append(serviceStops, serviceStop{"disk-warden", func(context.Context) error { dw.Stop(); return nil }})
 	log.Info("diskwarden enabled", "cap_bytes", 4<<30, "retention_days", 30)
 
 	// GeoIP — best-effort country lookup. Loads operator CSV at
@@ -2716,24 +2894,66 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	var intelMgr *intel.Manager
 	if cfg.Intel.Enabled {
 		intelMgr = intel.NewManager(intel.DefaultFeeds, filepath.Join(cfg.Agent.StateDir, "intel"), log)
+		intelligenceGate.manager.Store(intelMgr)
 		// Seed with baked-in static IOCs (Megalodon C2, TeamTNT
 		// cryptominer infra, Outlaw, etc.) so outbound_to_known_bad
 		// fires on day-1 without waiting for the Spamhaus feed to
 		// refresh. Operator-overridable via /etc/xhelix/iocs.yaml.
-		for _, p := range []string{
-			"/etc/xhelix/iocs.yaml",
-			"/usr/share/xhelix/ruleset/iocs/static.yaml",
-			"ruleset/iocs/static.yaml",
+		for _, source := range []struct{ name, path string }{
+			{"static:operator", "/etc/xhelix/iocs.yaml"},
+			{"static:packaged", "/usr/share/xhelix/ruleset/iocs/static.yaml"},
 		} {
-			if ips, err := intel.LoadStaticFile(p); err != nil {
-				log.Warn("ioc load failed", "path", p, "err", err)
-			} else if len(ips) > 0 {
-				added := intelMgr.AddStatic(ips)
-				log.Info("static iocs seeded", "path", p, "added", added)
+			indicators, err := intel.LoadStaticIndicators(source.path)
+			if err != nil {
+				intelMgr.RecordSourceFailure(source.name)
+				log.Warn("ioc load failed", "path", source.path, "err", err)
+				continue
+			}
+			added, hashes, err := intelMgr.ImportStaticIndicators(source.name, indicators)
+			if err != nil {
+				intelMgr.RecordSourceFailure(source.name)
+				log.Warn("IOC policy unavailable", "path", source.path, "err", err)
+				continue
+			}
+			if indicators.Present {
+				log.Info("static iocs seeded", "path", source.path, "added", added, "hashes", hashes)
 			}
 		}
 		intelMgr.Start(ctx)
+		if baselineScorer != nil {
+			if n, err := baselineScorer.LoadBaseline(time.Now().UTC()); err != nil {
+				log.Warn("baseline scorer intelligence-qualified load failed", "err", err)
+			} else {
+				log.Info("baseline scorer intelligence-qualified history loaded", "binaries_learned", n)
+			}
+		}
+		serviceStops = append(serviceStops, serviceStop{"intel-manager", intelMgr.Shutdown})
 		log.Info("threat intel started")
+	}
+
+	// Required intelligence is initialized before the native health fence.
+	if nativePolicy != nil {
+		if learningControl == nil {
+			return fmt.Errorf("native release requires initialized persistent behavior incident control")
+		}
+		nativeRelease, err = openNativeReleaseRuntime(ctx, nativePolicy, nativeReleaseDeps{
+			Emit:    emit,
+			Journal: durableAlerts, Workloads: workloadRegistry,
+			Sources: nativeBehaviorHealthSources(learningControl, intelligenceGate.Check),
+			BeforeListen: func(authority *nativecontrol.Store) error {
+				nativeAuthority.Store(authority)
+				return syncNativeLearningRestrictions(learningControl, authority)
+			},
+			WithBehaviorAdmission:        nativeBehaviorAdmission(learningControl, nativeAuthority.Load),
+			WithReplicaBehaviorAdmission: nativeReplicaBehaviorAdmission(learningControl, nativeAuthority.Load),
+		})
+		if nativeRelease != nil {
+			serviceStops = append(serviceStops, serviceStop{"native-release", nativeRelease.Close})
+		}
+		if err != nil {
+			return fmt.Errorf("native release initialization: %w", err)
+		}
+		log.Info("native release initialized with protected authority and confinement; permission requires a current signed ownership lease")
 	}
 
 	// YARA scanner
@@ -2775,7 +2995,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	if cfg.Sensors.EBPF.Enabled {
 		imgCache, _ = imagecache.Open(filepath.Join(cfg.Agent.StateDir, "images.db"))
 		if imgCache != nil {
-			defer imgCache.Close()
+			defer func() { stopBackground(); _ = imgCache.Close() }()
 		}
 	}
 
@@ -2808,6 +3028,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 					maxBatches = 2000
 				}
 				forensicsChain.MaxBatches = maxBatches
+				defer func() { stopBackground(); _ = forensicsChain.Close() }()
 				log.Info("forensics chain ready",
 					"dir", chainDir, "max_batches", maxBatches)
 			}
@@ -2862,6 +3083,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			AllowReaderComms: cfg.SNICheck.AllowReaderComms,
 		})
 		sniCheck.Start(ctx)
+		serviceStops = append(serviceStops, serviceStop{"sni-check", func(context.Context) error { sniCheck.Stop(); return nil }})
 		log.Info("snicheck detector configured", "eval_delay", "800ms")
 	}
 
@@ -2880,6 +3102,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// connstate. Doesn't go through the event bus; lifecycle is
 	// managed separately.
 	dpiSensor := dpisensor.New(dpisensor.Config{Logger: log}, connTable)
+	serviceStops = append(serviceStops, serviceStop{"dpi", dpiSensor.Shutdown})
 	if err := dpiSensor.Start(ctx); err != nil {
 		log.Warn("dpi sensor disabled", "err", err)
 	} else {
@@ -3062,22 +3285,128 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		log.Info("lsm audit sensor configured")
 	}
 
-	// Start all sensors
-	var startedSensors []string
-	for _, s := range activeSensors {
-		if err := s.Start(ctx, events); err != nil {
-			log.Warn("sensor start failed", "sensor", s.Name(), "err", err)
-		} else {
-			log.Info("sensor started", "sensor", s.Name())
-			startedSensors = append(startedSensors, s.Name())
+	// The group owns sensor startup and reverse-order teardown, including
+	// cleanup on any later startup failure.
+	if cfg.RuntimeAdapter.Enabled {
+		if workloadRegistry == nil {
+			return fmt.Errorf("runtime adapters require workload_identity.enabled")
 		}
+		policyPath := cfg.RuntimeAdapter.TrustPolicyPath
+		if policyPath == "" {
+			policyPath = "/etc/xhelix/runtime/trust-policy.json"
+		}
+		policy, err := runtimecontext.LoadPolicy(policyPath)
+		if err != nil {
+			return fmt.Errorf("runtime adapter trust: %w", err)
+		}
+		socketPath := cfg.RuntimeAdapter.SocketPath
+		if socketPath == "" {
+			socketPath = "/run/xhelix-runtime/events.sock"
+		}
+		adapter, err := runtimeadapter.New(runtimeadapter.Config{Path: socketPath, Policy: policy}, workloadRegistry)
+		if err != nil {
+			return err
+		}
+		activeSensors = append(activeSensors, adapter)
+	}
+	for _, key := range []string{"runtime_adapter.enabled", "runtime_adapter.socket_path", "runtime_adapter.trust_policy_path"} {
+		cfgAudit.Witness(key, "runtime-adapter")
+	}
+
+	sensorGroup := lifecycle.NewSensorGroup(activeSensors)
+	defer func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cleanupCancel()
+		if err := sensorGroup.Stop(cleanupCtx); err != nil {
+			log.Warn("sensor cleanup failed", "err", err)
+			if err := sensorGroup.Stop(context.Background()); err != nil {
+				log.Warn("sensor cleanup failed after retry", "err", err)
+			}
+		}
+	}()
+	if err := sensorGroup.Start(ctx, events); err != nil {
+		log.Warn("sensor coverage degraded", "err", err)
+	}
+	activeSensors = sensorGroup.Sensors()
+	lossMonitor := telemetryhealth.New(telemetryhealth.Config{
+		Interval: cfg.TelemetryHealth.Interval, MinLost: cfg.TelemetryHealth.MinLost, Cooldown: cfg.TelemetryHealth.Cooldown,
+	})
+	for _, key := range []string{"telemetry_health.enabled", "telemetry_health.interval", "telemetry_health.min_lost", "telemetry_health.cooldown"} {
+		cfgAudit.Witness(key, "telemetry-health")
+	}
+	apiSrv.RegisterHandler("telemetry.health", func(context.Context, json.RawMessage) (any, error) {
+		return map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "sources": lossMonitor.Snapshot(), "alerts": bus.Stats()}, nil
+	})
+	registerDurableAlertsAPI(apiSrv, durableAlerts)
+	registerNativeReleaseAPI(apiSrv, nativeRelease)
+	apiSrv.RegisterHandler("behavior.database-volume", func(context.Context, json.RawMessage) (any, error) {
+		if databaseVolume == nil {
+			return map[string]any{"enabled": false}, nil
+		}
+		return map[string]any{"enabled": true, "stats": databaseVolume.Stats()}, nil
+	})
+	registerWorkloadIdentityAPI(apiSrv, workloadRegistry, emit)
+	apiSrv.RegisterHandler("behavior.intelligence", func(_ context.Context, _ json.RawMessage) (any, error) {
+		return intelligenceGate.Evidence(), nil
+	})
+	registerBehaviorBaselineAPI(apiSrv, baselineScorer, func() error {
+		if err := intelligenceGate.Check(); err != nil {
+			return err
+		}
+		if durableAlerts != nil {
+			if err := durableAlerts.Check(context.Background()); err != nil {
+				return err
+			}
+		}
+		if len(activeSensors) == 0 || len(sensorGroup.Started()) != len(activeSensors) {
+			return fmt.Errorf("sensor startup coverage incomplete")
+		}
+		if databaseVolume != nil {
+			s := databaseVolume.Stats()
+			if s.Blocked || s.Dropped > 0 || s.Pending > 0 {
+				return fmt.Errorf("database-volume evidence unavailable")
+			}
+		}
+		if baselineAgg != nil {
+			stats := baselineAgg.Stats()
+			if stats.DroppedEvents > 0 || stats.DroppedFeatures > 0 || stats.RuntimeDropped > 0 {
+				return fmt.Errorf("behavior aggregation lost evidence")
+			}
+		}
+		kernelSource := false
+		for _, sensor := range activeSensors {
+			h := sensor.Health()
+			if !h.Healthy {
+				return fmt.Errorf("sensor %s unhealthy: %s", sensor.Name(), h.Reason)
+			}
+			if h.AttachedPrograms > 0 {
+				kernelSource = true
+				if h.SkippedPrograms > 0 || !h.KernelLossKnown {
+					return fmt.Errorf("kernel coverage or loss accounting incomplete: %s", sensor.Name())
+				}
+			}
+		}
+		if !kernelSource {
+			return fmt.Errorf("no attached kernel behavior source")
+		}
+		for _, counter := range runtimeLossCounters(activeSensors, bus, hot, foundation, baselineAgg) {
+			if counter.Lost > 0 {
+				return fmt.Errorf("recorded telemetry loss: %s", counter.Name)
+			}
+		}
+		return nil
+	}, emit, learningControl)
+	startedSensors := sensorGroup.Started()
+	for _, name := range startedSensors {
+		log.Info("sensor started", "sensor", name)
 	}
 	// Publish the started-sensor list to a runtime state file so `xhelixctl
 	// status` can report it. Under systemd the daemon logs to journald, not to
 	// /var/log/xhelix/xhelix.out, so the old log-parse left the list blank.
-	if len(startedSensors) > 0 {
-		_ = os.WriteFile(filepath.Join(daemonRunDir, "sensors"),
-			[]byte(strings.Join(startedSensors, "\n")+"\n"), 0o644)
+	// Write even when empty so a previous run cannot leave stale coverage.
+	if err := os.WriteFile(filepath.Join(daemonRunDir, "sensors"),
+		[]byte(strings.Join(startedSensors, "\n")), 0o644); err != nil {
+		log.Warn("could not publish started sensors", "err", err)
 	}
 
 	// Trust zones — Week 5. Operator-assigned per-subject labels at
@@ -3097,23 +3426,25 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			log.Info("trust zones enabled", "path", tzPath, "assignments", n)
 		}
 		trustMgr.StartWatcher(ctx)
+		serviceStops = append(serviceStops, serviceStop{"trust-zone", trustMgr.Shutdown})
 	}
 
 	// Web dashboard — protected enterprise UI when cfg.UI.Enabled.
 	// Falls back to legacy unprotected mode if not enabled, to keep
 	// upgrades from older configs working.
 	webServer = web.NewServer(web.Config{
-		Addr:          webBindAddr(cfg),
-		Log:           log,
-		Store:         hot,
-		Bus:           bus,
-		Sensors:       activeSensors,
-		Rules:         ruleEngine,
-		Quarantine:    quarantine,
-		Soak:          soak,
-		PanicSwitch:   panicSwitch,
-		IncidentStore: foundation.IncidentStore,
-		SourceStore:   foundation.SourceStore,
+		Addr:            webBindAddr(cfg),
+		Log:             log,
+		Store:           hot,
+		Bus:             bus,
+		Sensors:         activeSensors,
+		Rules:           ruleEngine,
+		Quarantine:      quarantine,
+		Soak:            soak,
+		PanicSwitch:     panicSwitch,
+		IncidentStore:   foundation.IncidentStore,
+		SourceStore:     foundation.SourceStore,
+		TelemetryHealth: lossMonitor.Snapshot,
 	})
 	// T11 + T12 — 9-step containment ladder. Default observe-only;
 	// raises to enforce-tier only when the operator sets a higher
@@ -3185,14 +3516,17 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			"enabled", true,
 			"max_step", policy.MaxStep.String(),
 			"eval_interval", evalInterval.String())
-		go runContainmentEvaluator(ctx, ladder, foundation, evalInterval, log)
+		background.Go("containment-evaluator", func(ctx context.Context) { runContainmentEvaluator(ctx, ladder, foundation, evalInterval, log) })
 	} else {
 		log.Info("containment ladder disabled (default); set containment.enabled=true to activate observe mode")
 	}
 
-	enterpriseSrv := startWebServer(ctx, log, cfg, webServer, sessionTracker, banner, ruleEngine, soak, &uiStats{
+	enterpriseSrv, err = startWebServer(ctx, log, cfg, webServer, sessionTracker, banner, ruleEngine, soak, &uiStats{
 		hot: hot, bus: bus, sessionTracker: sessionTracker, banner: banner,
 	}, foundation.IncidentGraph)
+	if err != nil {
+		return fmt.Errorf("start web dashboard: %w", err)
+	}
 	// Wire maintenance chain UI. The UI signing key is auto-generated at
 	// /var/lib/xhelix/ui-signing.key; its public key is injected into the
 	// store's trust root here so web-originated grants validate cleanly.
@@ -3276,7 +3610,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			egressApplier,
 			10*time.Minute, // grace window
 		)
-		go refresher.Start(ctx, 5*time.Minute) // refresh interval
+		background.Go("egress-refresher", func(ctx context.Context) { refresher.Start(ctx, 5*time.Minute) })
 	}
 
 	// Safety layer (contracthealth). The deny-storm breaker alerts but
@@ -3338,42 +3672,41 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			},
 			log,
 		)
-		go reconciler.Run(ctx, time.Minute)
+		background.Go("contract-reconciler", func(ctx context.Context) { reconciler.Run(ctx, time.Minute) })
 		log.Info("contracthealth reconciler started", "interval", "1m")
 	}
 
 	// SBOM periodic diff
 	if cfg.SBOM.Enabled && sbomBaseline != nil {
-		go runSBOMDiff(ctx, sbomBaseline, hostname, events, 1*time.Hour, log)
+		background.Go("sbom-diff", func(ctx context.Context) { runSBOMDiff(ctx, sbomBaseline, hostname, events, time.Hour, log) })
 	}
 
 	// Posture scans
 	if cfg.Posture.Enabled {
 		postureRunner := posture.NewRunner(cfg.Posture.Interval, hostname, cfg.Agent.StateDir, log)
-		go postureRunner.Start(ctx, events)
+		background.Go("posture-scanner", func(ctx context.Context) { postureRunner.Start(ctx, events) })
 		log.Info("posture runner started")
 	}
 
 	// Chain periodic tick
 	if forensicsChain != nil {
-		go func() {
+		background.Go("forensic-chain-tick", func(ctx context.Context) {
 			ticker := time.NewTicker(forensicsChain.Interval)
 			defer ticker.Stop()
 			for {
 				select {
 				case <-ctx.Done():
-					_ = forensicsChain.Close()
 					return
 				case <-ticker.C:
 					_ = forensicsChain.Tick()
 				}
 			}
-		}()
+		})
 	}
 
 	// Self-protect integrity periodic verify
 	if cfg.SelfProtect.Enabled && cfg.SelfProtect.Integrity && protector != nil {
-		go func() {
+		background.Go("self-integrity-check", func(ctx context.Context) {
 			ticker := time.NewTicker(5 * time.Minute)
 			defer ticker.Stop()
 			for {
@@ -3397,7 +3730,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 					}
 				}
 			}
-		}()
+		})
 	}
 
 	// Egress Option A — Week 1: 3-tier portmaster-style telemetry ledger.
@@ -3494,13 +3827,12 @@ func runDaemon(parent context.Context, cfgPath string) error {
 					webServer.SetThreatIntel(threatIntelAdapter{s: threatSet})
 				}
 			}
-			go func() {
+			background.Go("egress-ledger-tick", func(ctx context.Context) {
 				t := time.NewTicker(time.Minute)
 				defer t.Stop()
 				for {
 					select {
 					case <-ctx.Done():
-						_ = el.Close()
 						return
 					case <-t.C:
 						if err := el.Tick(ctx); err != nil {
@@ -3508,7 +3840,8 @@ func runDaemon(parent context.Context, cfgPath string) error {
 						}
 					}
 				}
-			}()
+			})
+			defer func() { stopBackground(); _ = el.Close() }()
 		}
 	}
 
@@ -3523,7 +3856,8 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		} else {
 			log.Info("pcap manager enabled", "dir", captureDir)
 			webServer.SetPCAP(pcapMgr)
-			go func() {
+			serviceStops = append(serviceStops, serviceStop{"packet-capture", pcapMgr.Shutdown})
+			background.Go("pcap-expiry", func(ctx context.Context) {
 				t := time.NewTicker(15 * time.Minute)
 				defer t.Stop()
 				for {
@@ -3534,7 +3868,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 						pcapMgr.Tick()
 					}
 				}
-			}()
+			})
 		}
 	}
 
@@ -3568,7 +3902,8 @@ func runDaemon(parent context.Context, cfgPath string) error {
 						"err", rerr, "loaded", n)
 				}
 				egressPolicyEng = egresspolicy.New(pstore, egresspolicy.ModeObserve)
-				pstore.StartWatcher(ctx)
+				stopWatcher := pstore.StartWatcher(ctx)
+				serviceStops = append(serviceStops, serviceStop{"egress-policy", func(context.Context) error { stopWatcher(); return nil }})
 				log.Info("egress policy engine enabled",
 					"dir", policyDir, "loaded", n, "default_mode", "observe")
 				if webServer != nil {
@@ -3594,6 +3929,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			auditor = tlsledger.DiscardAuditLogger{}
 		} else {
 			auditor = tlsledger.NewFileAuditLogger(af)
+			defer func() { stopBackground(); _ = af.Close() }()
 		}
 		tlsLedger = tlsledger.New(tlsledger.Options{
 			AllowedBinaries: cfg.TLSPlaintext.AllowedBinaries,
@@ -3635,68 +3971,84 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			}
 			acc := recorder.NewAccumulator(time.Duration(idleSec) * time.Second)
 			rec = recorder.New(acc, st)
+			defer func() {
+				stopBackground()
+				if err := rec.Close(); err != nil {
+					log.Warn("recorder close", "err", err)
+				}
+			}()
 		}
 	}
 
-	// Dispatch loop
-	go dispatch(ctx, log, events, bus, apiSrv, hot, ruleEngine, corrEngine,
-		yaraScanner, intelMgr, mlDetector,
-		procTree, forensicsChain, imgCache, sessionTracker,
-		beaconDet, dnsexfilDet, baselineAgg,
-		cgroupClassifier, connTable, dnsCollector,
-		shmDet, brandDet,
-		emit,
-		foundation.ColdStore,
-		foundation.Catalog,
-		egressObs,
-		egressLedger,
-		egressPolicyEng,
-		trustMgr,
-		sn,
-		appIdentifier,
-		vhostCorrelator,
-		ipTS,
-		procScrapeSensor,
-		sniCheck,
-		foundation.SourceMinter,
-		foundation.FileTaint,
-		foundation.SourceStore,
-		foundation.BRPMatcher,
-		foundation.BRPRuntime,
-		foundation.BRPPhases,
-		foundation.BRPWriterCache,
-		foundation.IntegrityTester,
-		foundation.VerifyEngine,
-		foundation.BRPEdges,
-		foundation.AssetResolver,
-		foundation.SecretTaint,
-		foundation.EgressGuard,
-		foundation.IncidentGraph,
-		foundation.SSHBrute,
-		foundation.PkgMgr,
-		foundation.PkgLifecycle,
-		foundation.LongWindow,
-		foundation.CDNDNS,
-		foundation.FlowStats,
-		tlsLedger,
-		func() func(pid uint32) string {
-			if foundation.AppRegistry == nil {
-				return nil
-			}
-			ar := foundation.AppRegistry
-			return func(pid uint32) string {
-				cg := readProcCgroup(int32(pid))
-				if cg == "" {
-					return ""
+	// Join dispatch before closing the stores and evidence it writes to.
+	dispatchTask := lifecycle.StartTask(ctx, func(dispatchCtx context.Context) {
+		dispatch(dispatchCtx, log, events, bus, apiSrv, hot, ruleEngine, corrEngine,
+			yaraScanner, intelMgr, mlDetector,
+			procTree, forensicsChain, imgCache, sessionTracker,
+			beaconDet, dnsexfilDet, baselineAgg,
+			cgroupClassifier, connTable, dnsCollector,
+			shmDet, brandDet,
+			emit,
+			foundation.ColdStore,
+			foundation.Catalog,
+			egressObs,
+			egressLedger,
+			egressPolicyEng,
+			trustMgr,
+			sn,
+			appIdentifier,
+			vhostCorrelator,
+			ipTS,
+			procScrapeSensor,
+			sniCheck,
+			foundation.SourceMinter,
+			foundation.FileTaint,
+			foundation.SourceStore,
+			foundation.BRPMatcher,
+			foundation.BRPRuntime,
+			foundation.BRPPhases,
+			foundation.BRPWriterCache,
+			foundation.IntegrityTester,
+			foundation.VerifyEngine,
+			foundation.BRPEdges,
+			foundation.AssetResolver,
+			foundation.SecretTaint,
+			foundation.EgressGuard,
+			foundation.IncidentGraph,
+			foundation.SSHBrute,
+			foundation.PkgMgr,
+			foundation.PkgLifecycle,
+			foundation.LongWindow,
+			foundation.CDNDNS,
+			foundation.FlowStats,
+			tlsLedger,
+			func() func(pid uint32) string {
+				if foundation.AppRegistry == nil {
+					return nil
 				}
-				return ar.AppForCgroup(cg)
-			}
-		}(),
-		foundation.HotGraph,
-		foundation.ProcCache,
-		foundation.Origins,
-		cfg.WorkflowChain.RecordWindow,
-		rec)
+				ar := foundation.AppRegistry
+				return func(pid uint32) string {
+					cg := readProcCgroup(int32(pid))
+					if cg == "" {
+						return ""
+					}
+					return ar.AppForCgroup(cg)
+				}
+			}(),
+			foundation.HotGraph,
+			foundation.ProcCache,
+			foundation.Origins,
+			cfg.WorkflowChain.RecordWindow,
+			rec, workloadRegistry, learningGate, freezeLearning)
+	})
+	defer func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cleanupCancel()
+		if err := dispatchTask.Stop(cleanupCtx); err != nil {
+			log.Warn("dispatch cleanup incomplete", "err", err)
+			_ = dispatchTask.Stop(context.Background())
+		}
+	}()
 
 	// Run the config audit at startup completion. Logs warnings for
 	// any non-default config knob that nothing has registered to
@@ -3718,6 +4070,49 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			"stats", cfgAudit.Stats())
 	}
 
+	if databaseVolume != nil && durableAlerts != nil {
+		background.Go("database-alert-outbox", func(ctx context.Context) {
+			ticker := time.NewTicker(5 * time.Second)
+			defer ticker.Stop()
+			lastError := ""
+			for {
+				if err := deliverDatabaseAlerts(ctx, databaseVolume, durableAlerts, emit, nil, learningControl); err != nil {
+					if err.Error() != lastError {
+						log.Warn("database alert replay pending", "err", err)
+						lastError = err.Error()
+					}
+				} else {
+					lastError = ""
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-ticker.C:
+				}
+			}
+		})
+	}
+	if cfg.TelemetryHealth.Enabled {
+		background.Go("telemetry-health", func(ctx context.Context) {
+			pollTelemetryHealth(ctx, cfg.TelemetryHealth.Interval, lossMonitor, func() []telemetryhealth.Counter {
+				counters := runtimeLossCounters(activeSensors, bus, hot, foundation, baselineAgg)
+				if databaseVolume != nil {
+					s := databaseVolume.Stats()
+					lost := s.Dropped
+					if s.Blocked && lost < ^uint64(0) {
+						lost++
+					}
+					counters = append(counters, telemetryhealth.Counter{Name: "baseline:database-volume", Total: s.Revision, Lost: lost})
+				}
+				return counters
+			}, bus, func(ev model.Event) error {
+				if forensicsChain == nil {
+					return nil
+				}
+				return forensicsChain.Add(ev)
+			}, log)
+		})
+	}
 	notifyReady()
 
 	<-ctx.Done()
@@ -3725,11 +4120,17 @@ func runDaemon(parent context.Context, cfgPath string) error {
 
 	stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer stopCancel()
+	stopBackground()
 
-	for _, s := range activeSensors {
-		if err := s.Stop(stopCtx); err != nil {
-			log.Warn("sensor stop error", "sensor", s.Name(), "err", err)
+	if err := sensorGroup.Stop(stopCtx); err != nil {
+		log.Warn("sensor stop error", "err", err)
+		if err := sensorGroup.Stop(context.Background()); err != nil {
+			log.Warn("sensor cleanup failed", "err", err)
 		}
+	}
+	if err := dispatchTask.Stop(stopCtx); err != nil {
+		log.Warn("dispatch stop incomplete", "err", err)
+		_ = dispatchTask.Stop(context.Background())
 	}
 
 	if execGuard != nil {
@@ -3772,7 +4173,10 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	if forensicsChain != nil {
 		_ = forensicsChain.Close()
 	}
-	bus.Close()
+	if err := bus.Shutdown(stopCtx); err != nil {
+		log.Warn("alert delivery shutdown incomplete", "err", err)
+		bus.Wait()
+	}
 	log.Info("xhelix stopped")
 	return nil
 }
@@ -3845,7 +4249,12 @@ func dispatch(
 	origins *lineage.Store,
 	recordWindow bool,
 	rec *recorder.Recorder,
+	workloads *workloadidentity.Registry,
+	learningGate func(model.Event) error,
+	freezeLearning func(model.Event) (string, error),
 ) {
+	dispatchWorkers := lifecycle.NewGroup(ctx)
+	defer func() { _ = dispatchWorkers.Stop(context.Background()) }()
 	// Runtime allowlist — overlays /etc/xhelix/runtime-allowlist.yaml
 	// on a baked-in default set covering Node/V8, JVM, .NET, Python,
 	// dpkg/apt/snap, runc/docker, sudo/systemd. Missing file is not
@@ -3879,26 +4288,21 @@ func dispatch(
 			"binaries_added", len(vendorBinaries))
 	}
 
-	// Autobaseline (P-AB.1): per-host silent observation → sealed
-	// detection. Database lives under the agent state dir; on a
-	// fresh install the manager starts in OBSERVE mode and seals
-	// after 24h. Pipeline.Handle queries IsKnown for suppression.
+	// Legacy host-wide records are retained only for diagnostics. Application
+	// familiarity and permission approval require authenticated scoped evidence.
 	abPath := filepath.Join(daemonStateDir, "autobaseline.db")
 	abMgr, abErr := autobaseline.New(autobaseline.Options{
-		DBPath:      abPath,
-		Observation: 24 * time.Hour,
-		// IOCCheck: threatintel.Set has no SHA lookup yet — return false
-		// until a binary-SHA intel feed is wired (Phase L1.2). The hook
-		// is kept here so the wiring point doesn't drift.
-		IOCCheck: func(sha256, dstIP string) bool {
-			return false
-		},
+		ObservationOnly: true,
+		DBPath:          abPath,
+		Observation:     24 * time.Hour,
+		IOCCheck:        baselineIOCCheck(intelMgr),
 		// PoisonAlert emits a synthetic high-severity alert when the
 		// autobaseline rejects a behavior because of an IOC match or
 		// because it saw the same image path under multiple SHAs during
 		// the observe window (binary-swap poisoning attempt).
 		PoisonAlert: func(image, sha256, reason string) {
 			bus.Send(model.Alert{
+				Class:  1,
 				RuleID: "baseline.poison_attempt",
 				Reason: reason,
 				Mode:   model.ModeDetect,
@@ -3923,8 +4327,19 @@ func dispatch(
 		log.Info("autobaseline ready",
 			"mode", string(abMgr.Mode()),
 			"db", abPath)
+		defer func() {
+			_ = dispatchWorkers.Stop(context.Background())
+			// Baseline review handlers also read this database. Join them
+			// before closing it when daemon cancellation ends dispatch.
+			if ctx.Err() != nil && apiSrv != nil {
+				_ = apiSrv.Shutdown(context.Background())
+			}
+			if err := abMgr.Close(); err != nil {
+				log.Warn("autobaseline close", "err", err)
+			}
+		}()
 		// Periodic flush + auto-seal probe.
-		go func() {
+		dispatchWorkers.Go("autobaseline", func(ctx context.Context) {
 			t := time.NewTicker(30 * time.Second)
 			defer t.Stop()
 			for {
@@ -3937,12 +4352,13 @@ func dispatch(
 					}
 				}
 			}
-		}()
+		})
 	}
 
 	// Baseline review LocalAPI handler (Phase L1.1). Registered here
 	// because abMgr is not yet declared at the earlier apiSrv
 	// registration block.
+	registerLearningAttributionAPI(apiSrv, baselineAgg, abMgr, workloads != nil)
 	apiSrv.RegisterHandler("baseline.review", func(ctx context.Context, _ json.RawMessage) (any, error) {
 		if abMgr == nil {
 			return nil, fmt.Errorf("autobaseline: not initialised")
@@ -4146,7 +4562,7 @@ func dispatch(
 	spawnBurst := burstdet.NewCounter(spawnBurstT)
 	// Sweep dead PIDs every 5 min so dropped exit events don't
 	// leak memory.
-	go func() {
+	dispatchWorkers.Go("burst-sweep", func(ctx context.Context) {
 		t := time.NewTicker(5 * time.Minute)
 		defer t.Stop()
 		for {
@@ -4158,7 +4574,7 @@ func dispatch(
 				spawnBurst.Sweep(time.Now(), 10*time.Minute)
 			}
 		}
-	}()
+	})
 	log.Info("burst detectors configured",
 		"file_window", fileBurstT.Window, "file_count", fileBurstT.Count,
 		"spawn_window", spawnBurstT.Window, "spawn_count", spawnBurstT.Count)
@@ -4188,7 +4604,11 @@ func dispatch(
 			}
 			log.Info("learning window toggled via LocalAPI", "open", *req.Open)
 		}
-		return map[string]any{"open": recWindow.Open(), "control": recWindow.Path()}, nil
+		result := map[string]any{"open": recWindow.Open(), "control": recWindow.Path()}
+		if rec != nil {
+			result["recorder"] = rec.Stats()
+		}
+		return result, nil
 	})
 
 	// Observed inter-app topology (Pillar 2). edge.observed returns the learned
@@ -4213,66 +4633,68 @@ func dispatch(
 	}
 
 	p := &pipeline.Pipeline{
-		Log:              log,
-		HotStore:         hot,
-		Rules:            eng,
-		Correlator:       corr,
-		YaraScanner:      yaraScanner,
-		IntelMgr:         intelMgr,
-		MLDetector:       mlDetector,
-		ProcTree:         procTree,
-		ForensicsChain:   forensicsChain,
-		ImageCache:       imgCache,
-		SessionTracker:   sessionTracker,
-		BeaconDet:        beaconDet,
-		DNSExfilDet:      dnsexfilDet,
-		BaselineAgg:      baselineAgg,
-		CGroupClassifier: cgroupClassifier,
-		ConnTable:        connTable,
-		DNSCollector:     dnsCollector,
-		ShmDet:           shmDet,
-		BrandDet:         brandDet,
-		Catalog:          cat,
-		ColdStore:        coldStore,
-		RuntimeAllow:     ra,
-		AutoBaseline:     abMgr,
-		FileReadBurst:    fileBurst,
-		SpawnBurst:       spawnBurst,
-		Emit:             emit,
-		EgressObserver:   egressObs,
-		AppIdent:         appIdentifier,
-		VhostCorr:        vhostCorrelator,
-		IPTimeSeries:     ipTS,
-		ProcScrape:       procScrapeSensor,
-		SNICheck:         sniCheck,
-		SourceMinter:     srcMinter,
-		SystemdRoots:     systemdroot.New(),
-		WebRoots:         webroot.New(),
-		ContainerRoots:   containerroot.New(),
-		FileTaint:        fileTaint,
-		SourceStore:      srcStore,
-		BRPMatcher:       brpMatcher,
-		BRPRuntime:       brpRuntime,
-		BRPPhases:        brpPhases,
-		BRPWriterCache:   brpWriterCache,
-		IntegrityTester:  integrityTester,
-		VerifyEngine:     verifyEngine,
-		BRPEdges:         brpEdges,
-		EdgeObserver:     edgeObserver,
-		AssetResolver:    assetResolver,
-		SecretTaint:      secretTaint,
-		EgressGuard:      egressGuard,
-		IncidentGraph:    incidentGraph,
-		SSHBrute:         sshBrute,
-		PkgMgr:           pkgMgrStore,
-		PkgLifecycle:     pkgLifecycleTagger,
-		LongWindow:       longWindow,
-		CDNDNS:           cdnDNS,
-		FlowStats:        flowStats,
-		EgressLedger:     egressLedger,
-		AppLookup:        appLookup,
-		HotGraph:         hotGraph,
-		ProcKeys:         procKeys,
+		RequireAuthenticatedAttribution: true,
+		Workloads:                       workloads,
+		Log:                             log,
+		HotStore:                        hot,
+		Rules:                           eng,
+		Correlator:                      corr,
+		YaraScanner:                     yaraScanner,
+		IntelMgr:                        intelMgr,
+		MLDetector:                      mlDetector,
+		ProcTree:                        procTree,
+		ForensicsChain:                  forensicsChain,
+		ImageCache:                      imgCache,
+		SessionTracker:                  sessionTracker,
+		BeaconDet:                       beaconDet,
+		DNSExfilDet:                     dnsexfilDet,
+		BaselineAgg:                     baselineAgg,
+		CGroupClassifier:                cgroupClassifier,
+		ConnTable:                       connTable,
+		DNSCollector:                    dnsCollector,
+		ShmDet:                          shmDet,
+		BrandDet:                        brandDet,
+		Catalog:                         cat,
+		ColdStore:                       coldStore,
+		RuntimeAllow:                    ra,
+		AutoBaseline:                    abMgr,
+		FileReadBurst:                   fileBurst,
+		SpawnBurst:                      spawnBurst,
+		Emit:                            emit,
+		EgressObserver:                  egressObs,
+		AppIdent:                        appIdentifier,
+		VhostCorr:                       vhostCorrelator,
+		IPTimeSeries:                    ipTS,
+		ProcScrape:                      procScrapeSensor,
+		SNICheck:                        sniCheck,
+		SourceMinter:                    srcMinter,
+		SystemdRoots:                    systemdroot.New(),
+		WebRoots:                        webroot.New(),
+		ContainerRoots:                  containerroot.New(),
+		FileTaint:                       fileTaint,
+		SourceStore:                     srcStore,
+		BRPMatcher:                      brpMatcher,
+		BRPRuntime:                      brpRuntime,
+		BRPPhases:                       brpPhases,
+		BRPWriterCache:                  brpWriterCache,
+		IntegrityTester:                 integrityTester,
+		VerifyEngine:                    verifyEngine,
+		BRPEdges:                        brpEdges,
+		EdgeObserver:                    edgeObserver,
+		AssetResolver:                   assetResolver,
+		SecretTaint:                     secretTaint,
+		EgressGuard:                     egressGuard,
+		IncidentGraph:                   incidentGraph,
+		SSHBrute:                        sshBrute,
+		PkgMgr:                          pkgMgrStore,
+		PkgLifecycle:                    pkgLifecycleTagger,
+		LongWindow:                      longWindow,
+		CDNDNS:                          cdnDNS,
+		FlowStats:                       flowStats,
+		EgressLedger:                    egressLedger,
+		AppLookup:                       appLookup,
+		HotGraph:                        hotGraph,
+		ProcKeys:                        procKeys,
 		// DestClassifier drives smart per-class CIDR bucketing in the
 		// ledger (exact IP for raw/unknown/intel_bad; /16 for cdn/cloud).
 		// Wired with intelMgr so threat-intel-matched IPs classify as
@@ -4296,15 +4718,17 @@ func dispatch(
 			dc.SetOrgProvider(geoOrgAdapter{db: orgGeo})
 			return dc
 		}(),
-		EgressPolicy: egressPolicyEng,
-		TrustZone:    trustMgr,
-		TLSPlaintext: tlsPlaintext,
-		Origins:      origins,
-		RecordWindow: recWindow,
-		Recorder:     rec,
+		EgressPolicy:   egressPolicyEng,
+		TrustZone:      trustMgr,
+		TLSPlaintext:   tlsPlaintext,
+		Origins:        origins,
+		RecordWindow:   recWindow,
+		Recorder:       rec,
+		LearningGate:   learningGate,
+		FreezeLearning: freezeLearning,
 	}
 	if rec != nil {
-		go func() {
+		dispatchWorkers.Go("recorder-flush", func(ctx context.Context) {
 			tk := time.NewTicker(30 * time.Second)
 			defer tk.Stop()
 			for {
@@ -4320,7 +4744,7 @@ func dispatch(
 					}
 				}
 			}
-		}()
+		})
 	}
 	p.Run(ctx, events)
 }

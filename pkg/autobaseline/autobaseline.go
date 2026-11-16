@@ -56,7 +56,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -70,6 +72,7 @@ import (
 type Mode string
 
 const (
+	ModeRecord  Mode = "record"  // diagnostics only: no familiarity, monitoring downgrade, or seal
 	ModeObserve Mode = "observe" // recording, suppressing rules
 	ModeDetect  Mode = "detect"  // sealed, querying
 	ModeOff     Mode = "off"     // feature disabled
@@ -78,6 +81,9 @@ const (
 // Options configures Manager. Zero values pick reasonable
 // defaults (24h observation, /var/lib/xhelix/autobaseline.db).
 type Options struct {
+	Limits          Limits       // zero values use bounded defaults
+	ObservationOnly bool         // legacy host-wide records cannot authorize application behavior
+	SealGate        func() error // independent learning/incident admission before sealing
 	// DBPath is the SQLite file. Empty disables persistence
 	// (in-memory only — useful for tests).
 	DBPath string
@@ -109,7 +115,7 @@ type Behavior struct {
 	//   syscall      → syscall name ("execve", "ptrace")
 	//   cap_gained   → capability name ("CAP_SYS_ADMIN")
 	//   file_write   → directory of target ("/etc/cron.d")
-	//   outbound     → "cidr16:port" ("203.0.113.0/16:443")
+	//   outbound     → versioned exact protocol/IP/port or Unix socket identity
 	//   memfd_run    → "" (presence alone is the signal)
 	//   child_spawn  → child comm
 	Detail string
@@ -117,29 +123,44 @@ type Behavior struct {
 
 // Manager owns the autobaseline state.
 type Manager struct {
-	mu          sync.RWMutex
-	mode        Mode
-	startAt     time.Time
-	sealAt      time.Time
-	obsWin      time.Duration
-	db          *sql.DB
-	memCache    map[string]map[Behavior]uint64 // image → behavior → count
-	shaHistory  map[string]map[string]struct{} // bare_image → set of SHA256s seen
-	dirty       bool
-	iocCheck    func(sha256, dstIP string) bool
-	poisonAlert func(image, sha256, reason string)
+	limits        Limits
+	memoryBytes   uint64
+	behaviors     int
+	dropped       uint64
+	incomplete    bool
+	lossDirty     bool
+	loadTruncated bool
+	lastDrop      string
+	sealGate      func() error
+	mu            sync.RWMutex
+	mode          Mode
+	startAt       time.Time
+	sealAt        time.Time
+	obsWin        time.Duration
+	db            *sql.DB
+	memCache      map[string]map[Behavior]*behaviorEntry // image → behavior → count
+	shaHistory    map[string]map[string]struct{}         // bare_image → set of SHA256s seen
+	dirty         bool
+	iocCheck      func(sha256, dstIP string) bool
+	poisonAlert   func(image, sha256, reason string)
 }
 
 // New constructs a Manager. If opts.DBPath exists and contains a
 // sealed profile, the manager starts in DETECT mode; otherwise
 // it starts in OBSERVE.
 func New(opts Options) (*Manager, error) {
+	limits, err := defaultLimits(opts.Limits)
+	if err != nil {
+		return nil, err
+	}
 	if opts.Observation == 0 {
 		opts.Observation = 24 * time.Hour
 	}
 	m := &Manager{
+		limits:      limits,
+		sealGate:    opts.SealGate,
 		obsWin:      opts.Observation,
-		memCache:    map[string]map[Behavior]uint64{},
+		memCache:    map[string]map[Behavior]*behaviorEntry{},
 		shaHistory:  map[string]map[string]struct{}{},
 		startAt:     time.Now(),
 		iocCheck:    opts.IOCCheck,
@@ -147,6 +168,9 @@ func New(opts Options) (*Manager, error) {
 	}
 	if opts.DBPath == "" {
 		m.mode = ModeObserve
+		if opts.ObservationOnly {
+			m.mode = ModeRecord
+		}
 		return m, nil
 	}
 	db, err := sql.Open("sqlite", opts.DBPath)
@@ -158,6 +182,12 @@ func New(opts Options) (*Manager, error) {
 		return nil, err
 	}
 	m.db = db
+	initialized := false
+	defer func() {
+		if !initialized {
+			_ = db.Close()
+		}
+	}()
 
 	// Reload prior state.
 	sealedAt, started, err := loadState(db)
@@ -174,12 +204,27 @@ func New(opts Options) (*Manager, error) {
 	if !sealedAt.IsZero() {
 		m.sealAt = sealedAt
 		m.mode = ModeDetect
-		if err := m.loadProfileIntoCache(); err != nil {
-			return nil, err
-		}
 	} else {
 		m.mode = ModeObserve
 	}
+	var loss string
+	if err := db.QueryRow("SELECT value FROM state WHERE key='observation_loss'").Scan(&loss); err != nil && err != sql.ErrNoRows {
+		return nil, err
+	}
+	if loss != "" {
+		if loss != "1" {
+			return nil, fmt.Errorf("autobaseline: invalid observation-loss metadata")
+		}
+		m.incomplete = true
+		m.lastDrop = "persisted_loss"
+	}
+	if err := m.loadProfileIntoCache(); err != nil {
+		return nil, err
+	}
+	if opts.ObservationOnly {
+		m.mode = ModeRecord
+	}
+	initialized = true
 	return m, nil
 }
 
@@ -195,12 +240,19 @@ func (m *Manager) Mode() Mode {
 
 // Status returns a human-readable summary for xhelixctl.
 type Status struct {
-	Mode             Mode
-	StartedAt        time.Time
-	SealAt           time.Time
-	ObservationLeft  time.Duration
-	BinariesObserved int
-	BehaviorsTotal   int
+	Incomplete             bool
+	DroppedObservations    uint64 // encountered drops since this process opened the manager
+	MemoryBytes            uint64 // admission accounting, not measured total heap
+	Limits                 Limits
+	LoadTruncated          bool
+	LossPendingPersistence bool
+	LastDropReason         string
+	Mode                   Mode
+	StartedAt              time.Time
+	SealAt                 time.Time
+	ObservationLeft        time.Duration
+	BinariesObserved       int
+	BehaviorsTotal         int
 }
 
 // Status returns the current snapshot.
@@ -211,14 +263,13 @@ func (m *Manager) Status() Status {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	s := Status{
+		Incomplete: m.incomplete, DroppedObservations: m.dropped, MemoryBytes: m.memoryBytes, Limits: m.limits, LoadTruncated: m.loadTruncated, LossPendingPersistence: m.db != nil && m.lossDirty, LastDropReason: m.lastDrop,
 		Mode:             m.mode,
 		StartedAt:        m.startAt,
 		SealAt:           m.sealAt,
 		BinariesObserved: len(m.memCache),
 	}
-	for _, bs := range m.memCache {
-		s.BehaviorsTotal += len(bs)
-	}
+	s.BehaviorsTotal = m.behaviors
 	if m.mode == ModeObserve {
 		elapsed := time.Since(m.startAt)
 		if elapsed < m.obsWin {
@@ -248,16 +299,43 @@ func (m *Manager) Observe(image string, b Behavior) {
 	if m == nil {
 		return
 	}
+	if mode := m.Mode(); mode != ModeObserve && mode != ModeRecord {
+		return
+	}
+	if image == "" {
+		return
+	}
+	if !m.validKey(image, b) {
+		m.mu.Lock()
+		if m.mode == ModeObserve || m.mode == ModeRecord {
+			m.markDropLocked("key_size")
+		}
+		m.mu.Unlock()
+		return
+	}
+	if m.RejectIOC(image, b) {
+		return
+	}
+	var poisonImage, poisonSHA, poisonReason string
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if m.mode != ModeObserve {
+	defer func() {
+		m.mu.Unlock()
+		if poisonReason != "" && m.poisonAlert != nil {
+			m.poisonAlert(poisonImage, poisonSHA, poisonReason)
+		}
+	}()
+	if m.mode != ModeObserve && m.mode != ModeRecord {
 		return
 	}
 	if image == "" {
 		return
 	}
 	// Strip argv that sometimes sneaks in via Image.
-	image = strings.Fields(image)[0]
+	fields := strings.Fields(image)
+	if len(fields) == 0 {
+		return
+	}
+	image = fields[0]
 
 	// Never baseline dangerous behaviors that an attacker could exploit
 	// to hide inside the observation window.
@@ -265,27 +343,15 @@ func (m *Manager) Observe(image string, b Behavior) {
 		return
 	}
 
-	// IOC check: refuse to baseline if the binary's SHA is known-bad.
-	if m.iocCheck != nil {
-		sha := ""
-		if idx := strings.Index(image, "|sha:"); idx >= 0 {
-			sha = image[idx+5:]
-		}
-		if sha != "" && m.iocCheck(sha, "") {
-			if m.poisonAlert != nil {
-				bare := image[:strings.Index(image, "|sha:")]
-				m.poisonAlert(bare, sha, "baseline_poisoning_attempt: IOC SHA match during observe")
-			}
-			return
-		}
-	}
-
-	bs, ok := m.memCache[image]
+	entry, ok := m.admitKeyLocked(image, b)
 	if !ok {
-		bs = map[Behavior]uint64{}
-		m.memCache[image] = bs
+		return
 	}
-	bs[b]++
+	if entry.pending >= uint64(1<<63-1) {
+		m.markDropLocked("counter_limit")
+		return
+	}
+	entry.pending++
 	m.dirty = true
 
 	// Detect binary swap: same bare image, different SHA256.
@@ -293,12 +359,8 @@ func (m *Manager) Observe(image string, b Behavior) {
 		bare := image[:idx]
 		sha := image[idx+5:]
 		if sha != "" {
-			if m.shaHistory[bare] == nil {
-				m.shaHistory[bare] = map[string]struct{}{}
-			}
-			m.shaHistory[bare][sha] = struct{}{}
 			if len(m.shaHistory[bare]) > 1 && m.poisonAlert != nil {
-				m.poisonAlert(bare, sha, "sha_changed_for_image: multiple SHAs seen during observe window")
+				poisonImage, poisonSHA, poisonReason = strings.Clone(bare), strings.Clone(sha), "sha_changed_for_image: multiple SHAs seen during observe window"
 			}
 		}
 	}
@@ -311,9 +373,15 @@ func (m *Manager) IsKnown(image string, b Behavior) bool {
 	if m == nil {
 		return false
 	}
+	if !m.validKey(image, b) {
+		return false
+	}
+	if bad, _, _ := m.matchIOC(image, b); bad {
+		return false
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if m.mode != ModeDetect {
+	if m.mode != ModeDetect || m.incomplete {
 		return false
 	}
 	bs, ok := m.memCache[image]
@@ -344,13 +412,7 @@ func (m *Manager) Tick(ctx context.Context) error {
 
 	// Auto-seal if the window has elapsed.
 	if m.mode == ModeObserve && time.Since(m.startAt) >= m.obsWin {
-		m.sealAt = time.Now()
-		m.mode = ModeDetect
-		if m.db != nil {
-			if err := saveState(m.db, "sealed_at", m.sealAt); err != nil {
-				return err
-			}
-		}
+		return m.sealLocked()
 	}
 	return nil
 }
@@ -373,11 +435,29 @@ func (m *Manager) ForceSeal(ctx context.Context) error {
 		}
 		m.dirty = false
 	}
-	m.sealAt = time.Now()
-	m.mode = ModeDetect
-	if m.db != nil {
-		return saveState(m.db, "sealed_at", m.sealAt)
+	return m.sealLocked()
+}
+
+// Publish the transition only after the durable seal succeeds.
+func (m *Manager) sealLocked() error {
+	if m.incomplete {
+		return fmt.Errorf("autobaseline: incomplete observations cannot be sealed")
 	}
+	if m.mode == ModeRecord {
+		return fmt.Errorf("diagnostic host-wide records cannot authorize application behavior; use reviewed scoped envelopes")
+	}
+	if m.sealGate != nil {
+		if err := m.sealGate(); err != nil {
+			return err
+		}
+	}
+	sealedAt := time.Now()
+	if m.db != nil {
+		if err := saveState(m.db, "sealed_at", sealedAt); err != nil {
+			return err
+		}
+	}
+	m.sealAt, m.mode = sealedAt, ModeDetect
 	return nil
 }
 
@@ -397,21 +477,34 @@ func (m *Manager) Review(ctx context.Context) ([]ReviewEntry, error) {
 	if m == nil || m.db == nil {
 		return nil, errors.New("autobaseline: no persistent store")
 	}
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	rows, err := m.db.QueryContext(ctx,
-		`SELECT image, action, detail, hits, first_seen, last_seen FROM profile ORDER BY image, action, detail`)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rows, err := m.boundedProfileRows(ctx, true)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []ReviewEntry
+	var reviewBytes uint64
 	for rows.Next() {
+		if len(out) >= m.limits.MaxBehaviors {
+			return nil, fmt.Errorf("autobaseline: review row limit exceeded")
+		}
 		var e ReviewEntry
+		var image, action, detail sql.NullString
 		var fs, ls int64
-		if err := rows.Scan(&e.Image, &e.Action, &e.Detail, &e.Hits, &fs, &ls); err != nil {
+		if err := rows.Scan(&image, &action, &detail, &e.Hits, &fs, &ls); err != nil {
 			return nil, err
 		}
+		if !image.Valid || !action.Valid || !detail.Valid {
+			return nil, fmt.Errorf("autobaseline: review key size exceeded")
+		}
+		e.Image, e.Action, e.Detail = image.String, action.String, detail.String
+		cost := uint64(256 + len(e.Image) + len(e.Action) + len(e.Detail))
+		if cost > m.limits.MaxBytes-reviewBytes {
+			return nil, fmt.Errorf("autobaseline: review byte limit exceeded")
+		}
+		reviewBytes += cost
 		if fs != 0 {
 			e.FirstSeen = time.Unix(fs, 0)
 		}
@@ -481,9 +574,9 @@ func imageBase(e model.Event) string {
 //	ebpf.proc       uid0_transition    → uid0          (no detail)
 //	ebpf.proc       stdin/stdout_socket→ shell_socket  (no detail)
 //	ebpf.net        kind=net_bind      → net_bind      port
-//	ebpf.net        kind=net_connect   → net_connect   "dst_port"
-//	ebpf.net        outbound=true      → outbound      "dst_port"
-//	ebpf.ssl        kind=ssl_*         → ssl_io        (no detail)
+//	ebpf.net        kind=net_connect   → net_connect   exact endpoint (v2)
+//	ebpf.net        outbound=true      → outbound      exact endpoint (v2)
+//	ebpf.ssl        kind=ssl_*         → (skip; presence is not authorization)
 //	ebpf            mod_load=true      → mod_load      (no detail)
 //	ebpf            bpf_syscall=true   → bpf_syscall   (no detail)
 //	fim             tags["path"] set   → file_write    dir(path)
@@ -549,15 +642,14 @@ func EventToBehavior(e model.Event) (Behavior, bool) {
 		case "net_bind":
 			return Behavior{Action: "net_bind", Detail: tags["dst_port"]}, true
 		case "net_connect":
-			return Behavior{Action: "net_connect", Detail: tags["dst_port"]}, true
+			return networkBehavior("net_connect", tags)
 		}
 		if tags["outbound"] == "true" {
-			return Behavior{Action: "outbound", Detail: tags["dst_port"]}, true
+			return networkBehavior("outbound", tags)
 		}
 	case "ebpf.ssl":
-		// We don't profile every read/write — that would explode
-		// cardinality. Presence alone is the signal.
-		return Behavior{Action: "ssl_io"}, true
+		// TLS presence does not identify a destination or operation.
+		return Behavior{}, false
 	case "fim":
 		if p := tags["path"]; p != "" {
 			return Behavior{Action: "file_write", Detail: filepath.Dir(p)}, true
@@ -572,6 +664,24 @@ func EventToBehavior(e model.Event) (Behavior, bool) {
 		}
 	}
 	return Behavior{}, false
+}
+
+// Missing destination identity must never produce a suppressible match.
+// Versioned exact IP keys deliberately do not match legacy port-only rows.
+func networkBehavior(action string, tags map[string]string) (Behavior, bool) {
+	if socket := tags["dst_socket"]; socket != "" {
+		return Behavior{Action: action, Detail: "v2:unix:" + socket}, true
+	}
+	ip := net.ParseIP(tags["dst_ip"])
+	port, err := strconv.Atoi(tags["dst_port"])
+	if ip == nil || err != nil || port < 1 || port > 65535 {
+		return Behavior{}, false
+	}
+	protocol := tags["protocol"]
+	if protocol == "" {
+		protocol = "unknown"
+	}
+	return Behavior{Action: action, Detail: "v2:" + protocol + ":" + net.JoinHostPort(ip.String(), strconv.Itoa(port))}, true
 }
 
 // shortPath returns the basename of p, or fallback if p is empty.
@@ -650,9 +760,23 @@ func loadState(db *sql.DB) (sealedAt, startedAt time.Time, err error) {
 }
 
 func (m *Manager) flushLocked(ctx context.Context) error {
-	tx, err := m.db.BeginTx(ctx, nil)
+	// Keep ownership of the connection through failed COMMIT cleanup. SQLite
+	// can leave a deferred-constraint transaction open after Commit returns an
+	// error, while database/sql has already marked the Tx done.
+	conn, err := m.db.Conn(ctx)
 	if err != nil {
 		return err
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if m.lossDirty {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO state(key,value) VALUES('observation_loss','1') ON CONFLICT(key) DO UPDATE SET value=excluded.value"); err != nil {
+			return err
+		}
 	}
 	stmt, err := tx.PrepareContext(ctx, `
 		INSERT INTO profile(image, action, detail, hits, first_seen, last_seen)
@@ -668,7 +792,8 @@ func (m *Manager) flushLocked(ctx context.Context) error {
 	defer stmt.Close()
 	nowUnix := time.Now().Unix()
 	for img, bs := range m.memCache {
-		for b, n := range bs {
+		for b, entry := range bs {
+			n := entry.pending
 			if n == 0 {
 				continue
 			}
@@ -676,31 +801,55 @@ func (m *Manager) flushLocked(ctx context.Context) error {
 				_ = tx.Rollback()
 				return err
 			}
-			// Reset the in-mem delta — sealed profile lives in DB +
-			// is reloaded into cache for fast IsKnown lookups.
-			bs[b] = 0
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		_, cleanupErr := conn.ExecContext(context.Background(), "ROLLBACK")
+		if cleanupErr != nil {
+			return errors.Join(err, fmt.Errorf("rollback failed commit: %w", cleanupErr))
+		}
+		return err
+	}
+	m.lossDirty = false
+	// Counters are pending deltas: preserve them on every transaction failure.
+	for _, bs := range m.memCache {
+		for _, entry := range bs {
+			entry.pending = 0
+		}
+	}
+	return nil
+}
+
+// boundedProfileRows avoids transferring oversized strings into the Go cache.
+// SQLite's own page/query memory is outside the admission accounting budget.
+func (m *Manager) boundedProfileRows(ctx context.Context, withTimeline bool) (*sql.Rows, error) {
+	columns := "CASE WHEN length(CAST(image AS BLOB)) BETWEEN 1 AND ? THEN image END, CASE WHEN length(CAST(action AS BLOB)) BETWEEN 1 AND ? THEN action END, CASE WHEN length(CAST(detail AS BLOB))<=? THEN detail END"
+	if withTimeline {
+		columns += ",hits,first_seen,last_seen"
+	}
+	return m.db.QueryContext(ctx, "SELECT "+columns+" FROM profile ORDER BY image,action,detail LIMIT ?", m.limits.MaxImageBytes, m.limits.MaxActionBytes, m.limits.MaxDetailBytes, m.limits.MaxBehaviors+1)
 }
 
 func (m *Manager) loadProfileIntoCache() error {
-	rows, err := m.db.Query(`SELECT image, action, detail FROM profile`)
+	rows, err := m.boundedProfileRows(context.Background(), false)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var img, action, detail string
+		var img, action, detail sql.NullString
 		if err := rows.Scan(&img, &action, &detail); err != nil {
 			return err
 		}
-		bs, ok := m.memCache[img]
-		if !ok {
-			bs = map[Behavior]uint64{}
-			m.memCache[img] = bs
+		if !img.Valid || !action.Valid || !detail.Valid {
+			m.markDropLocked("load_key_size")
+			m.loadTruncated = true
+			break
 		}
-		bs[Behavior{Action: action, Detail: detail}] = 1
+		if _, ok := m.admitKeyLocked(img.String, Behavior{Action: action.String, Detail: detail.String}); !ok {
+			m.loadTruncated = true
+			break
+		}
 	}
 	return rows.Err()
 }

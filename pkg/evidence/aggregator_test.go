@@ -25,7 +25,7 @@ func makeAlert(rule, sensor string, t time.Time, sev model.Severity, tags map[st
 
 func TestObserve_NewAndExistingBucket(t *testing.T) {
 	a := New(Options{})
-	now := time.Now()
+	now := time.Now().Truncate(time.Minute).Add(10 * time.Second)
 
 	// Three alerts in the same minute, same rule/kind → one bucket.
 	for i := 0; i < 3; i++ {
@@ -56,7 +56,7 @@ func TestObserve_DifferentMinutes_SeparateBuckets(t *testing.T) {
 
 func TestObserve_SampleCap(t *testing.T) {
 	a := New(Options{MaxSamples: 3})
-	now := time.Now()
+	now := time.Now().Truncate(time.Minute).Add(10 * time.Second)
 	for i := 0; i < 10; i++ {
 		a.Observe(makeAlert("rule_x", "fim", now.Add(time.Duration(i)*time.Millisecond), model.SeverityNotice, nil))
 	}

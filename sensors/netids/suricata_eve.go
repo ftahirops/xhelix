@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/model"
@@ -42,10 +43,10 @@ type EveRecord struct {
 	} `json:"dns,omitempty"`
 
 	TLS *struct {
-		Version  string `json:"version"`
-		SNI      string `json:"sni"`
-		JA3      struct{ Hash string } `json:"ja3"`
-		JA4      string `json:"ja4"`
+		Version string                `json:"version"`
+		SNI     string                `json:"sni"`
+		JA3     struct{ Hash string } `json:"ja3"`
+		JA4     string                `json:"ja4"`
 	} `json:"tls,omitempty"`
 }
 
@@ -53,9 +54,10 @@ type EveRecord struct {
 type EveTailer struct {
 	Path string
 
-	closed  atomic.Bool
-	lines   atomic.Uint64
-	dropped atomic.Uint64
+	closed    atomic.Bool
+	lines     atomic.Uint64
+	delivered atomic.Uint64
+	dropped   atomic.Uint64
 }
 
 // NewEveTailer constructs a tailer for the given EVE path.
@@ -67,7 +69,7 @@ func NewEveTailer(path string) *EveTailer { return &EveTailer{Path: path} }
 // not have written it yet on first start).
 func (t *EveTailer) Run(ctx context.Context, out chan<- model.Event) error {
 	for ctx.Err() == nil {
-		f, err := os.Open(t.Path)
+		f, err := os.OpenFile(t.Path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 		if err != nil {
 			if !os.IsNotExist(err) {
 				return err
@@ -83,8 +85,10 @@ func (t *EveTailer) Run(ctx context.Context, out chan<- model.Event) error {
 			_ = f.Close()
 			return err
 		}
-		err = t.tail(ctx, f, out)
-		_ = f.Close()
+		tailOwnedFile(ctx, f, func() { err = t.tail(ctx, f, out) })
+		if ctx.Err() != nil {
+			return nil
+		}
 		if err != nil && !errors.Is(err, context.Canceled) {
 			return err
 		}
@@ -97,6 +101,21 @@ func (t *EveTailer) LinesRead() uint64 { return t.lines.Load() }
 
 // Dropped returns the count of records that failed to deliver to out.
 func (t *EveTailer) Dropped() uint64 { return t.dropped.Load() }
+
+// DeliveryAttempts returns successful sends plus consumer-full drops. Malformed
+// and filtered records, and delivery abandoned on cancellation, are excluded.
+func (t *EveTailer) DeliveryAttempts() uint64 {
+	attempted, _ := t.deliveryCounts()
+	return attempted
+}
+
+func (t *EveTailer) deliveryCounts() (attempted, dropped uint64) {
+	delivered := t.delivered.Load()
+	dropped = t.dropped.Load()
+	// Derive both health fields from these same observations so subtracting
+	// consumer-full drops recovers the observed successful-send count.
+	return delivered + dropped, dropped
+}
 
 func (t *EveTailer) tail(ctx context.Context, f *os.File, out chan<- model.Event) error {
 	r := bufio.NewReader(f)
@@ -124,6 +143,7 @@ func (t *EveTailer) tail(ctx context.Context, f *os.File, out chan<- model.Event
 		}
 		select {
 		case out <- ev:
+			t.delivered.Add(1)
 		case <-ctx.Done():
 			return nil
 		default:

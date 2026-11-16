@@ -175,13 +175,13 @@ func TestAggregatorIgnoreSensorByName(t *testing.T) {
 
 func TestCidr16(t *testing.T) {
 	cases := map[string]string{
-		"203.0.113.5":    "203.0.0.0/16",
-		"10.1.2.3":       "10.1.0.0/16",
-		"127.0.0.1":      "",
-		"169.254.1.1":    "",
-		"::1":            "",
-		"not an ip":      "",
-		"2001:db8::1":    "2001:db8::/48",
+		"203.0.113.5": "203.0.0.0/16",
+		"10.1.2.3":    "10.1.0.0/16",
+		"127.0.0.1":   "",
+		"169.254.1.1": "",
+		"::1":         "",
+		"not an ip":   "",
+		"2001:db8::1": "2001:db8::/48",
 	}
 	for in, want := range cases {
 		if got := CIDR16(in); got != want {

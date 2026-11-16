@@ -11,41 +11,34 @@ import (
 // loadCredBroker constructs the daemon's credbroker.Broker.
 // Reads the master key from /var/lib/xhelix/credbroker.key (creates
 // it if missing) and the policy contract from
-// /etc/xhelix/credbroker.yaml (falls back to DefaultContract).
+// /etc/xhelix/credbroker.yaml. Missing rules deny; invalid policy disables release.
 func loadCredBroker(log *slog.Logger) *credbroker.Broker {
-	key, err := credbroker.LoadOrCreateMasterKey("/var/lib/xhelix/credbroker.key")
+	return loadCredBrokerPaths(log, "/var/lib/xhelix/credbroker.key", "/etc/xhelix/credbroker.yaml", "/etc/xhelix/contracts.d")
+}
+
+// Separate paths keep failure validation isolated from host credentials.
+func loadCredBrokerPaths(log *slog.Logger, keyPath, contractPath, appDir string) *credbroker.Broker {
+	key, err := credbroker.LoadOrCreateMasterKey(keyPath)
 	if err != nil {
-		log.Warn("credbroker master key load failed (using empty key — broker will refuse all)",
-			"err", err)
-		// Return an unusable broker so the daemon doesn't crash but
-		// every Decide() denies. Better than silent allow.
-		// 32-byte zero is technically a valid key but operator will
-		// see immediate failures.
-		zero := make([]byte, 32)
-		s, _ := credbroker.NewAESGCMSealer(zero, "FAILED-default")
-		return credbroker.NewBroker(s, 0)
+		log.Warn("credbroker master key unavailable; credential decisions disabled", "err", err)
+		return credbroker.NewBroker(nil, 0)
 	}
+	defer clear(key)
 	sealer, err := credbroker.NewAESGCMSealer(key, "default")
 	if err != nil {
-		log.Warn("credbroker sealer init failed", "err", err)
-		zero := make([]byte, 32)
-		s, _ := credbroker.NewAESGCMSealer(zero, "FAILED-default")
-		return credbroker.NewBroker(s, 0)
+		log.Warn("credbroker sealer init failed; credential decisions disabled", "err", err)
+		return credbroker.NewBroker(nil, 0)
 	}
 
 	b := credbroker.NewBroker(sealer, 0)
 
-	contract, err := credbroker.LoadContract("/etc/xhelix/credbroker.yaml")
+	contract, err := credbroker.LoadContract(contractPath)
 	if err != nil {
-		log.Warn("credbroker contract load failed (using default contract)",
-			"err", err)
-		contract = credbroker.DefaultContract()
-	} else if contract == nil || len(contract.Rules) == 0 {
-		contract = credbroker.DefaultContract()
-		log.Info("credbroker using built-in default contract")
+		log.Warn("credbroker contract load failed; credential decisions disabled", "err", err)
+		return credbroker.NewBroker(nil, 0)
 	} else {
 		log.Info("credbroker contract loaded",
-			"path", "/etc/xhelix/credbroker.yaml",
+			"path", contractPath,
 			"rules", len(contract.Rules),
 			"default_deny", contract.DefaultDeny)
 	}
@@ -54,11 +47,14 @@ func loadCredBroker(log *slog.Logger) *credbroker.Broker {
 	// Layer-2 contracts: /etc/xhelix/contracts.d/*.yaml. Each file is
 	// a per-app declared access policy (binary + allowed sealed
 	// paths + optional SHA pin + parent shape + rate cap). Missing
-	// dir is silently OK. Per-file parse errors are logged loudly
-	// but don't block boot.
-	appSet, errs := credbroker.LoadAppContractsDir("/etc/xhelix/contracts.d")
+	// dir is silently OK. Any parse error disables release rather than allowing
+	// a partially loaded set to fall back to broader Layer-1 grants.
+	appSet, errs := credbroker.LoadAppContractsDir(appDir)
 	for _, e := range errs {
 		log.Warn("credbroker app-contract load error", "err", e)
+	}
+	if len(errs) > 0 {
+		return credbroker.NewBroker(nil, 0)
 	}
 	if n := len(appSet.Contracts()); n > 0 {
 		log.Info("credbroker Layer-2 app contracts loaded", "count", n)
@@ -144,4 +140,3 @@ func startFanGate(ctx context.Context, log *slog.Logger, broker *credbroker.Brok
 		"plaintext_enforce", gate.PlaintextEnforce(),
 		"seal_roots", sealRoots)
 }
-

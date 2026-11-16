@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/actionlog"
 	"github.com/xhelix/xhelix/pkg/model"
 	"github.com/xhelix/xhelix/pkg/response"
 	"github.com/xhelix/xhelix/pkg/takeover"
@@ -192,6 +193,21 @@ func TestWiring_ActiveModeExecutes(t *testing.T) {
 	s := w.Stats()
 	if s.Executed == 0 {
 		t.Fatalf("active mode should have executed at least one plan; stats=%+v", s)
+	}
+}
+
+func TestWiringDoesNotRecordRequestedContainmentAsAchieved(t *testing.T) {
+	w, _ := newWiring(t, true, time.Second)
+	ev := model.NewEvent("test", model.SeverityCritical)
+	ev.PID, ev.CGroupID = 300, 99
+	ev.Tags["src_ip"] = "9.9.9.9"
+	w.OnAlert(model.Alert{Event: ev, RuleID: "shm.exec"})
+	w.tickOnce(context.Background(), time.Now())
+	if w.Stats().Executed == 0 {
+		t.Fatal("regression scenario did not reach executor")
+	}
+	if w.Log.State(99) != actionlog.StateObserved || len(w.Log.History(99)) != 0 {
+		t.Fatal("requested tier or unverified IP ban presented as achieved containment")
 	}
 }
 

@@ -7,14 +7,14 @@ import (
 
 func TestParseMode(t *testing.T) {
 	cases := map[string]Mode{
-		"":         ModeOff,
-		"off":      ModeOff,
-		"junk":     ModeOff,
-		"load":     ModeLoad,
+		"":          ModeOff,
+		"off":       ModeOff,
+		"junk":      ModeOff,
+		"load":      ModeLoad,
 		"load-only": ModeLoad,
-		"audit":    ModeLoad,
-		"preview":  ModeLoad,
-		"enforce":  ModeEnforce,
+		"audit":     ModeLoad,
+		"preview":   ModeLoad,
+		"enforce":   ModeEnforce,
 	}
 	for in, want := range cases {
 		if got := ParseMode(in); got != want {

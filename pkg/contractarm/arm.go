@@ -42,9 +42,9 @@ type ArmResult struct {
 // compiled contract. All systemd interaction goes through Runner so the
 // flow is unit-testable and the destructive op is isolated.
 type Armorer struct {
-	SystemdDir  string                   // default /etc/systemd/system
-	ApparmorDir string                   // default apparmor.DefaultProfileDir
-	Apparmor    bool                     // attempt AppArmor arming
+	SystemdDir  string // default /etc/systemd/system
+	ApparmorDir string // default apparmor.DefaultProfileDir
+	Apparmor    bool   // attempt AppArmor arming
 	Runner      func(args ...string) error
 	Now         func() time.Time
 	// SettleDelay is how long to wait between is-active polls after a
@@ -54,6 +54,12 @@ type Armorer struct {
 	SettleTries int
 	// sleep is injectable so tests don't actually wait. Defaults to time.Sleep.
 	sleep func(time.Duration)
+}
+
+type dropInSnapshot struct {
+	exists bool
+	data   []byte
+	mode   os.FileMode
 }
 
 // New returns an Armorer with production defaults. AppArmor arming is
@@ -80,19 +86,37 @@ func New() *Armorer {
 // system in a split state (files present, systemd unaware).
 func (a *Armorer) Arm(app, mode string, svcs []ServiceSpec) (ArmResult, error) {
 	res := ArmResult{App: app}
-	var written []string          // drop-in paths written this call
-	var loadedAA []string         // apparmor profile names loaded this call
+	var written []string // drop-in paths written this call
+	previous := make(map[string]dropInSnapshot)
+	var loadedAA []string // apparmor profile names loaded this call
 
-	rollback := func() {
-		for _, p := range written {
-			_ = os.Remove(p)
+	rollback := func() error {
+		var failures []string
+		for i := len(written) - 1; i >= 0; i-- {
+			p := written[i]
+			snapshot := previous[p]
+			if snapshot.exists {
+				if err := atomicWrite(p, snapshot.data, snapshot.mode); err != nil {
+					failures = append(failures, fmt.Sprintf("restore %s: %v", p, err))
+				}
+			} else if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
+				failures = append(failures, fmt.Sprintf("remove %s: %v", p, err))
+			}
 		}
 		for _, name := range loadedAA {
-			_ = apparmor.Unload(a.ApparmorDir, name)
+			if err := apparmor.Unload(a.ApparmorDir, name); err != nil {
+				failures = append(failures, fmt.Sprintf("unload AppArmor %s: %v", name, err))
+			}
 		}
 		if len(written) > 0 {
-			_ = a.Runner("daemon-reload") // best-effort resync after cleanup
+			if err := a.Runner("daemon-reload"); err != nil { // resync restored files
+				failures = append(failures, "daemon-reload restored policy: "+err.Error())
+			}
 		}
+		if len(failures) > 0 {
+			return fmt.Errorf("rollback incomplete: %s", strings.Join(failures, "; "))
+		}
+		return nil
 	}
 
 	for _, svc := range svcs {
@@ -123,11 +147,19 @@ func (a *Armorer) Arm(app, mode string, svcs []ServiceSpec) (ArmResult, error) {
 			return ArmResult{App: app}, fmt.Errorf("contractarm: mkdir %s: %w (rolled back)", dir, err)
 		}
 		path := filepath.Join(dir, DropInName(app))
-		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
-			rollback()
-			return ArmResult{App: app}, fmt.Errorf("contractarm: write %s: %w (rolled back)", path, err)
+		snapshot, err := snapshotDropIn(path)
+		if err != nil {
+			rollbackErr := rollback()
+			return ArmResult{App: app}, withRollback(fmt.Errorf("contractarm: inspect %s: %w", path, err), rollbackErr)
 		}
+		previous[path] = snapshot
+		// Record before replacement: atomicWrite can report a directory-sync
+		// error after rename, in which case rollback must still restore it.
 		written = append(written, path)
+		if err := atomicWrite(path, []byte(text), 0o644); err != nil {
+			rollbackErr := rollback()
+			return ArmResult{App: app}, withRollback(fmt.Errorf("contractarm: write %s: %w", path, err), rollbackErr)
+		}
 		st.Armed = true
 		st.DropInPath = path
 		res.Services = append(res.Services, st)
@@ -135,12 +167,73 @@ func (a *Armorer) Arm(app, mode string, svcs []ServiceSpec) (ArmResult, error) {
 
 	if len(written) > 0 {
 		if err := a.Runner("daemon-reload"); err != nil {
-			rollback()
-			return ArmResult{App: app}, fmt.Errorf("contractarm: daemon-reload: %w (rolled back)", err)
+			rollbackErr := rollback()
+			return ArmResult{App: app}, withRollback(fmt.Errorf("contractarm: daemon-reload: %w", err), rollbackErr)
 		}
 		res.PendingRestart = true
 	}
 	return res, nil
+}
+
+func snapshotDropIn(path string) (dropInSnapshot, error) {
+	info, err := os.Lstat(path)
+	if os.IsNotExist(err) {
+		return dropInSnapshot{}, nil
+	}
+	if err != nil {
+		return dropInSnapshot{}, err
+	}
+	if !info.Mode().IsRegular() {
+		return dropInSnapshot{}, fmt.Errorf("managed drop-in is not a regular file")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return dropInSnapshot{}, err
+	}
+	return dropInSnapshot{exists: true, data: data, mode: info.Mode().Perm()}, nil
+}
+
+// atomicWrite makes an individual drop-in replacement all-or-nothing. The
+// rollback path uses the same helper to restore a previous reviewed policy.
+func atomicWrite(path string, data []byte, mode os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".xhelix-dropin-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return err
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+func withRollback(cause, rollbackErr error) error {
+	if rollbackErr != nil {
+		return fmt.Errorf("%w (%v)", cause, rollbackErr)
+	}
+	return fmt.Errorf("%w (rolled back)", cause)
 }
 
 // Disarm removes the drop-in for each unit, unloads AppArmor profiles,

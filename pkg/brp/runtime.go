@@ -9,34 +9,34 @@ import (
 //
 // The four-tier model from the BRP architecture doc:
 //
-//   Tier 1 — DecisionHardDeny: immediate block + freeze + alert.
-//             Hard invariant breach (always-suspicious action, role-invariant
-//             violation, attributed protected-path exec). Class=1 alert.
+//	Tier 1 — DecisionHardDeny: immediate block + freeze + alert.
+//	          Hard invariant breach (always-suspicious action, role-invariant
+//	          violation, attributed protected-path exec). Class=1 alert.
 //
-//   Tier 2 — DecisionVerify: known-sensitive deviation that MUST enter
-//             the verification engine (pkg/verify / T07). The runtime
-//             tags the event but does NOT decide finality — the verifier
-//             scores the event against 8 domains (path, lineage, integrity,
-//             cross-app, behavior history, network novelty, hash baseline,
-//             phase) and produces a final BENIGN / SUSPICIOUS / PROMOTE
-//             outcome. Class=3 alert when surfaced.
+//	Tier 2 — DecisionVerify: known-sensitive deviation that MUST enter
+//	          the verification engine (pkg/verify / T07). The runtime
+//	          tags the event but does NOT decide finality — the verifier
+//	          scores the event against 8 domains (path, lineage, integrity,
+//	          cross-app, behavior history, network novelty, hash baseline,
+//	          phase) and produces a final BENIGN / SUSPICIOUS / PROMOTE
+//	          outcome. Class=3 alert when surfaced.
 //
-//   Tier 3 — DecisionAllow: silently pass (cheapest path). Profile matched
-//             and action is inside the envelope.
+//	Tier 3 — DecisionAllow: silently pass (cheapest path). Profile matched
+//	          and action is inside the envelope.
 //
-//   N/A   — DecisionUnknown: no profile matched, so there IS no envelope.
-//             This is distinct from Verify: Unknown means "we have no
-//             baseline to compare against", Verify means "we have a
-//             baseline and this deviated from it." Operators triage these
-//             differently — Unknown is for AppIdent + profile coverage
-//             work, Verify is for verifier triage.
+//	N/A   — DecisionUnknown: no profile matched, so there IS no envelope.
+//	          This is distinct from Verify: Unknown means "we have no
+//	          baseline to compare against", Verify means "we have a
+//	          baseline and this deviated from it." Operators triage these
+//	          differently — Unknown is for AppIdent + profile coverage
+//	          work, Verify is for verifier triage.
 type Decision uint8
 
 const (
 	DecisionUnknown  Decision = iota // no profile match → no envelope; informational only
-	DecisionAllow                     // Tier 3 — profile matched + inside envelope
-	DecisionVerify                    // Tier 2 — profile matched + deviation; routes to verifier
-	DecisionHardDeny                  // Tier 1 — hard invariant breach; immediate alert
+	DecisionAllow                    // Tier 3 — profile matched + inside envelope
+	DecisionVerify                   // Tier 2 — profile matched + deviation; routes to verifier
+	DecisionHardDeny                 // Tier 1 — hard invariant breach; immediate alert
 )
 
 // String returns the canonical short token used in event tags and logs.
@@ -74,34 +74,34 @@ func (d Decision) String() string {
 //	depmod                        — kernel-module index regen
 //	ldconfig                      — dynamic-linker cache regen
 var TrustedSystemWriters = map[string]bool{
-	"snapd":                true,
-	"snap-update-ns":       true,
-	"snap":                 true,
-	"snap-confine":         true,
-	"dpkg":                 true,
-	"dpkg-divert":          true,
-	"dpkg-deb":             true,
-	"apt":                  true,
-	"apt-get":              true,
-	"apt-config":           true,
-	"unattended-upgrade":   true,
-	"unattended-upgr":      true, // truncated comm (TASK_COMM_LEN=16)
-	"rpm":                  true,
-	"dnf":                  true,
-	"yum":                  true,
-	"microdnf":             true,
-	"systemctl":            true,
-	"systemd-tmpfiles":     true,
-	"systemd-sysctl":       true,
-	"update-rc.d":          true,
-	"update-alternatives":  true,
-	"depmod":               true,
-	"ldconfig":             true,
-	"ldconfig.real":        true,
-	"updatedb":             true,
-	"update-grub":          true,
-	"update-initramfs":     true,
-	"mkinitramfs":          true,
+	"snapd":               true,
+	"snap-update-ns":      true,
+	"snap":                true,
+	"snap-confine":        true,
+	"dpkg":                true,
+	"dpkg-divert":         true,
+	"dpkg-deb":            true,
+	"apt":                 true,
+	"apt-get":             true,
+	"apt-config":          true,
+	"unattended-upgrade":  true,
+	"unattended-upgr":     true, // truncated comm (TASK_COMM_LEN=16)
+	"rpm":                 true,
+	"dnf":                 true,
+	"yum":                 true,
+	"microdnf":            true,
+	"systemctl":           true,
+	"systemd-tmpfiles":    true,
+	"systemd-sysctl":      true,
+	"update-rc.d":         true,
+	"update-alternatives": true,
+	"depmod":              true,
+	"ldconfig":            true,
+	"ldconfig.real":       true,
+	"updatedb":            true,
+	"update-grub":         true,
+	"update-initramfs":    true,
+	"mkinitramfs":         true,
 }
 
 // EventFacts is the subset of an event's identity that the BRP runtime
@@ -154,14 +154,14 @@ var trustedExePrefixes = []string{
 	"/usr/sbin/",
 	"/bin/",
 	"/sbin/",
-	"/usr/lib/",          // dpkg-divert lives here
-	"/usr/libexec/",      // helper scripts
-	"/snap/snapd/",       // canonical snap mgr
-	"/snap/core/",        // snap core helpers
-	"/lib/systemd/",      // systemd binaries
-	"/usr/lib/systemd/",  // systemd binaries
-	"/lib/apt/",          // apt helpers
-	"/usr/lib/apt/",      // apt helpers
+	"/usr/lib/",         // dpkg-divert lives here
+	"/usr/libexec/",     // helper scripts
+	"/snap/snapd/",      // canonical snap mgr
+	"/snap/core/",       // snap core helpers
+	"/lib/systemd/",     // systemd binaries
+	"/usr/lib/systemd/", // systemd binaries
+	"/lib/apt/",         // apt helpers
+	"/usr/lib/apt/",     // apt helpers
 }
 
 // trustScore counts corroborating signals that the actor is a real
@@ -292,17 +292,17 @@ func DefaultInvariants() Invariants {
 		},
 		DeniedExecsByRole: map[string][]string{
 			// Web-serving roles must never exec a shell or interpreter.
-			"nginx-static":        webDenied,
-			"nginx-reverse-proxy": webDenied,
-			"nginx-fastcgi":       webDenied,
-			"nginx-lua":           webDenied,
-			"nginx-njs":           webDenied,
-			"nginx-grpc-proxy":    webDenied,
-			"apache-static":       webDenied,
+			"nginx-static":         webDenied,
+			"nginx-reverse-proxy":  webDenied,
+			"nginx-fastcgi":        webDenied,
+			"nginx-lua":            webDenied,
+			"nginx-njs":            webDenied,
+			"nginx-grpc-proxy":     webDenied,
+			"apache-static":        webDenied,
 			"apache-reverse-proxy": webDenied,
-			"apache-cgi":          webDenied,
-			"apache-fastcgi":      webDenied,
-			"apache-wsgi":         webDenied,
+			"apache-cgi":           webDenied,
+			"apache-fastcgi":       webDenied,
+			"apache-wsgi":          webDenied,
 			// DB roles must never exec a shell or interpreter.
 			"mysql-default": webDenied,
 			"mysql-primary": webDenied,
@@ -396,7 +396,7 @@ func (r *Runtime) Evaluate(m MatchResult, f EventFacts) (Decision, string) {
 	// (3) Role-invariant: web/DB role + shell-or-interpreter exec.
 	if (f.Action == "exec" || f.Action == "process_spawn") && f.TargetImage != "" {
 		role := f.Role
-		if role == "" && m.Profile != nil {
+		if role == "" && m.Profile != nil && envelopeConfidence(m.Confidence) && envelopeConfidence(m.Profile.Confidence) {
 			role = m.Profile.Key.Role
 		}
 		if denied, ok := r.inv.DeniedExecsByRole[role]; ok {
@@ -411,7 +411,7 @@ func (r *Runtime) Evaluate(m MatchResult, f EventFacts) (Decision, string) {
 
 	// (4) No profile to compare against. Conservative default: log-only
 	// (verification engine handles via its own scoring).
-	if m.Profile == nil || m.Confidence == ConfidenceUnprofiled {
+	if m.Profile == nil || !envelopeConfidence(m.Confidence) || !envelopeConfidence(m.Profile.Confidence) {
 		return DecisionUnknown, "no matching profile (unprofiled)"
 	}
 
@@ -421,6 +421,16 @@ func (r *Runtime) Evaluate(m MatchResult, f EventFacts) (Decision, string) {
 	} else {
 		return DecisionVerify, reason
 	}
+}
+
+// envelopeConfidence accepts only classes that can supply a comparison
+// envelope. A MatchResult cannot upgrade a candidate's declared confidence.
+func envelopeConfidence(c ConfidenceClass) bool {
+	switch c {
+	case ConfidenceStrict, ConfidenceStableFallback, ConfidenceConstrainedAdaptation:
+		return true
+	}
+	return false
 }
 
 // isCloudAwareRole returns true for roles whose profiles legitimately
@@ -481,10 +491,10 @@ func isWriteAction(action string) bool {
 //
 // Action-specific checks:
 //
-//   file_open / file_write: path must be under a ReadRoot or WriteRoot
-//   exec / process_spawn:   target must be in ExecAllowed (if set; empty list means no restriction)
-//   net_connect:            destination must match UpstreamHosts or UpstreamSockets
-//   net_listen:             port must be in ListenPorts
+//	file_open / file_write: path must be under a ReadRoot or WriteRoot
+//	exec / process_spawn:   target must be in ExecAllowed (if set; empty list means no restriction)
+//	net_connect:            destination must match UpstreamHosts or UpstreamSockets
+//	net_listen:             port must be in ListenPorts
 //
 // Unknown actions return inside=true (we don't have a specific check;
 // the verification engine handles via its other domains).

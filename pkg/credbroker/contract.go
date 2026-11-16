@@ -1,7 +1,9 @@
 package credbroker
 
 import (
+	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 
@@ -26,17 +28,16 @@ import (
 // real policy today. The richer policy plugs into the same Match
 // API later without changing the broker's call sites.
 type Contract struct {
-	Version  int            `yaml:"version"`
-	Rules    []ContractRule `yaml:"rules"`
-	// DefaultDeny when true means "any image not matched by a
-	// Rule is denied." False means "fall through to allow with
-	// audit" (USG.1b default for backward compat with the stub).
+	Version int            `yaml:"version"`
+	Rules   []ContractRule `yaml:"rules"`
+	// DefaultDeny is retained for configuration compatibility. Broker.Decide
+	// always denies unmatched requests, including when this field is false.
 	DefaultDeny bool `yaml:"default_deny"`
 }
 
 // ContractRule is one allow rule for one binary class.
 type ContractRule struct {
-	Name           string   `yaml:"name"`
+	Name string `yaml:"name"`
 	// ImageRegex matches event.Image OR any ancestor Image in
 	// the lineage. First-match-wins.
 	ImageRegex string `yaml:"image_regex"`
@@ -50,7 +51,7 @@ type ContractRule struct {
 	AttestRequired bool `yaml:"attest_required"`
 	// MaxFreshness — how recent the (future) Passport / Request
 	// Contract must be. Zero means no freshness requirement.
-	// USG.1b stub: we record but don't enforce; USG.3 wires.
+	// Broker denies nonzero requirements until a verifier exists.
 	MaxFreshnessSeconds int `yaml:"max_freshness_seconds"`
 
 	// Compiled regex (cached after Load).
@@ -58,8 +59,7 @@ type ContractRule struct {
 }
 
 // LoadContract reads a YAML contract from path. Missing file is
-// not an error — returns the safe default (DefaultDeny=false,
-// no rules — which matches the stubAllowAll behaviour).
+// not an error: no rules means every broker request is denied.
 func LoadContract(path string) (*Contract, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -69,11 +69,23 @@ func LoadContract(path string) (*Contract, error) {
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
 	var c Contract
-	if err := yaml.Unmarshal(data, &c); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&c); err != nil {
 		return nil, fmt.Errorf("parse %s: %w", path, err)
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, fmt.Errorf("contract must contain exactly one YAML document")
+	}
+	if c.Version != 1 {
+		return nil, fmt.Errorf("unsupported credential contract version")
 	}
 	// Compile regexes.
 	for i := range c.Rules {
+		if c.Rules[i].ImageRegex == "" || c.Rules[i].MaxFreshnessSeconds < 0 {
+			return nil, fmt.Errorf("invalid credential rule %q", c.Rules[i].Name)
+		}
 		r, err := regexp.Compile(c.Rules[i].ImageRegex)
 		if err != nil {
 			return nil, fmt.Errorf("rule %q image_regex: %w",
@@ -195,8 +207,8 @@ func DefaultContract() *Contract {
 				AllowedClasses: []string{string(ClassAPIKey)},
 			},
 			{
-				Name:           "operator_xhelixctl",
-				ImageRegex:     `xhelixctl$`,
+				Name:       "operator_xhelixctl",
+				ImageRegex: `xhelixctl$`,
 				AllowedClasses: []string{
 					string(ClassCredentials), string(ClassAPIKey),
 					string(ClassBackup), string(ClassSourceCode),

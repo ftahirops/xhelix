@@ -19,9 +19,10 @@ import (
 	"github.com/xhelix/xhelix/pkg/enforce"
 	"github.com/xhelix/xhelix/pkg/incidentgraph"
 	"github.com/xhelix/xhelix/pkg/model"
-	"github.com/xhelix/xhelix/pkg/source"
 	"github.com/xhelix/xhelix/pkg/rules"
+	"github.com/xhelix/xhelix/pkg/source"
 	"github.com/xhelix/xhelix/pkg/store"
+	"github.com/xhelix/xhelix/pkg/telemetryhealth"
 	"github.com/xhelix/xhelix/sensors"
 )
 
@@ -46,7 +47,8 @@ type Config struct {
 	// SourceStore is the per-anchor event journal (T04). When
 	// non-nil, the web UI mounts the existing graphRouter under
 	// /api/v1/source/ and serves the T04.5 /sources HTML page.
-	SourceStore *source.Store
+	SourceStore     *source.Store
+	TelemetryHealth func() []telemetryhealth.Health
 }
 
 // Server is the HTTP dashboard.
@@ -132,10 +134,9 @@ func NewServer(cfg Config) *Server {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleIndex)
-	mux.HandleFunc("/api/health", s.handleHealth)
+	s.RegisterHealthRoutes(mux)
 	mux.HandleFunc("/api/alerts", s.handleAlerts)
 	mux.HandleFunc("/api/alerts/stream", s.handleAlertStream)
-	mux.HandleFunc("/api/sensors", s.handleSensors)
 	mux.HandleFunc("/api/rules", s.handleRules)
 	mux.HandleFunc("/api/quarantine", s.handleQuarantine)
 	mux.HandleFunc("/api/soak", s.handleSoak)
@@ -255,12 +256,47 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	state := "healthy"
+	failures := map[string]string{}
+	for _, sensor := range s.Sensors {
+		h := sensor.Health()
+		if !h.Healthy || h.SkippedPrograms > 0 || (sensor.Name() == "ebpf" && !h.KernelLossKnown) {
+			state = "degraded"
+			reason := h.Reason
+			if reason == "" {
+				reason = "sensor unavailable"
+			}
+			failures[sensor.Name()] = reason
+		}
+	}
+	if len(s.Sensors) == 0 {
+		state = "unavailable"
+	}
+	var telemetry []telemetryhealth.Health
+	if s.TelemetryHealth != nil {
+		telemetry = s.TelemetryHealth()
+		for _, h := range telemetry {
+			if h.Degraded {
+				state = "degraded"
+				failures[h.Name] = fmt.Sprintf("%d events lost in %s", h.DeltaLost, h.Window)
+			}
+		}
+	}
 	status := map[string]interface{}{
-		"status":    "healthy",
-		"timestamp": time.Now().Unix(),
-		"sensors":   len(s.Sensors),
+		"status":          state,
+		"timestamp":       time.Now().Unix(),
+		"sensors":         len(s.Sensors),
+		"sensor_failures": failures,
+		"telemetry":       telemetry,
 	}
 	writeJSON(w, status)
+}
+
+// RegisterHealthRoutes uses the same health surface on legacy and protected UI.
+// Authentication belongs to the enclosing listener's middleware.
+func (s *Server) RegisterHealthRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("/api/health", s.handleHealth)
+	mux.HandleFunc("/api/sensors", s.handleSensors)
 }
 
 func (s *Server) handleAlerts(w http.ResponseWriter, r *http.Request) {
@@ -320,6 +356,13 @@ func (s *Server) handleSensors(w http.ResponseWriter, r *http.Request) {
 			"drop_consumer_full": h.DropConsumerFull,
 			"drop_decode":        h.DropDecode,
 			"last_event":         h.LastEvent,
+			"object_path":        h.ObjectPath,
+			"attached_programs":  h.AttachedPrograms,
+			"skipped_programs":   h.SkippedPrograms,
+			"events_received":    h.EventsReceived,
+			"kernel_attempts":    h.KernelAttempts,
+			"drop_kernel":        h.DropKernel,
+			"kernel_loss_known":  h.KernelLossKnown,
 		})
 	}
 	writeJSON(w, out)

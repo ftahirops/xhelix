@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""Bounded, network/disk/share-free disposable kernel feature preflight.
+
+Builds a private initramfs from explicit installed files. QEMU runs as numeric
+UID/GID 65534 with only the existing kvm supplemental group, zero capabilities,
+NNP and its seccomp sandbox. No accounts, host mounts or policies are changed.
+"""
+import argparse
+import fcntl
+import grp
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import resource
+import selectors
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+BASE = Path('/tmp/xhelix-native-vm')
+SERIAL_LIMIT = 16 << 20
+PAYLOAD_LIMIT = 256 << 20
+ARTIFACT_LIMIT = 1 << 30
+WALL_SECONDS = 15 * 60
+
+
+def private_scratch():
+    try:
+        BASE.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    info = BASE.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise RuntimeError('scratch must be a private owned directory, never a symlink')
+    return Path(tempfile.mkdtemp(prefix='preflight-', dir=BASE))
+
+
+def digest_fd(fd):
+    h = hashlib.sha256()
+    offset = 0
+    while True:
+        data = os.pread(fd, 1 << 20, offset)
+        if not data:
+            return h.hexdigest()
+        h.update(data)
+        offset += len(data)
+
+
+def sealed_input(path, maximum):
+    source = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    descriptor = os.memfd_create('xhelix-private-vm-input', os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        info = os.fstat(source)
+        if not stat.S_ISREG(info.st_mode) or info.st_size <= 0 or info.st_size > maximum:
+            raise RuntimeError('bounded regular VM input required')
+        offset = 0
+        while offset < info.st_size:
+            data = os.pread(source, min(1 << 20, info.st_size - offset), offset)
+            if not data:
+                raise RuntimeError('VM input changed while copying')
+            view = memoryview(data)
+            while view:
+                written = os.write(descriptor, view)
+                view = view[written:]
+            offset += len(data)
+        os.fchown(descriptor, 65534, 65534)
+        os.fchmod(descriptor, 0o400)
+        fcntl.fcntl(descriptor, fcntl.F_ADD_SEALS,
+                    fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+    finally:
+        os.close(source)
+
+
+def build_initramfs(work, source, functional=False):
+    root = work / 'rootfs'
+    for name in ('bin', 'sbin', 'usr/sbin', 'lib/x86_64-linux-gnu', 'lib64',
+                 'proc', 'sys', 'dev', 'run', 'tmp', 'etc/xhelix-vm'):
+        (root / name).mkdir(parents=True, exist_ok=True)
+    copies = {
+        '/usr/bin/busybox': 'bin/busybox',
+        '/usr/sbin/apparmor_parser': 'usr/sbin/apparmor_parser',
+        '/lib/x86_64-linux-gnu/libc.so.6': 'lib/x86_64-linux-gnu/libc.so.6',
+        '/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2': 'lib64/ld-linux-x86-64.so.2',
+    }
+    for src, target in copies.items():
+        shutil.copyfile(src, root / target, follow_symlinks=True)
+        (root / target).chmod(0o755)
+    for applet in ('sh', 'mount', 'mkdir', 'chmod', 'cat', 'grep', 'tr', 'ls',
+                   'uname', 'sync', 'poweroff', 'sleep'):
+        (root / 'bin' / applet).symlink_to('busybox')
+    shutil.copyfile(source / ('functional-init.sh' if functional else 'preflight-init.sh'), root / 'init')
+    (root / 'init').chmod(0o755)
+    shutil.copyfile(source / 'preflight.apparmor', root / 'etc/xhelix-vm/preflight.apparmor')
+    if functional:
+        shutil.copyfile(source / 'functional.apparmor', root / 'etc/xhelix-vm/functional.apparmor')
+        build = BASE / 'build'
+        (root / 'usr/local/bin').mkdir(parents=True, exist_ok=True)
+        (root / 'usr/lib/xhelix').mkdir(parents=True, exist_ok=True)
+        for name in ('xhelix', 'xhelix-launch-helper', 'vm-fixture', 'vm-role-app'):
+            shutil.copyfile(build / name, root / 'usr/local/bin' / name)
+            (root / 'usr/local/bin' / name).chmod(0o755)
+        shutil.copyfile(build / 'xhelix-taskprobe.o', root / 'usr/lib/xhelix/xhelix-taskprobe.o')
+
+    files = sorted(root.rglob('*'))
+    payload_bytes = sum(p.lstat().st_size for p in files if p.is_file() and not p.is_symlink())
+    if payload_bytes > PAYLOAD_LIMIT:
+        raise RuntimeError('uncompressed initramfs payload exceeds 256 MiB')
+    listing = b'\x00'.join(str(p.relative_to(root)).encode() for p in files) + b'\x00'
+    image = work / 'initramfs.cpio.gz'
+    with image.open('xb') as out, gzip.GzipFile(fileobj=out, mode='wb', mtime=0) as zipped:
+        process = subprocess.Popen(['cpio', '--create', '--format=newc', '--quiet', '--null'],
+                                   cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE)
+        # The explicit payload is small; the cpio subprocess is bounded separately.
+        try:
+            archive, stderr = process.communicate(listing, timeout=30)
+        except BaseException:
+            process.kill()
+            process.communicate(timeout=5)
+            raise
+        if process.returncode:
+            raise RuntimeError('cpio failed: ' + stderr.decode(errors='replace')[:1024])
+        if len(archive) > PAYLOAD_LIMIT:
+            raise RuntimeError('cpio exceeds payload limit')
+        zipped.write(archive)
+    return image, payload_bytes
+
+
+def qemu_limits():
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_FSIZE, (ARTIFACT_LIMIT, ARTIFACT_LIMIT))
+    resource.setrlimit(resource.RLIMIT_CPU, (WALL_SECONDS, WALL_SECONDS))
+    resource.setrlimit(resource.RLIMIT_NOFILE, (128, 128))
+    resource.setrlimit(resource.RLIMIT_AS, (6 << 30, 6 << 30))
+
+
+def stop_owned(process):
+    if process.poll() is not None:
+        return
+    if os.getpgid(process.pid) != process.pid:
+        raise RuntimeError('refusing to signal an unowned process group')
+    os.killpg(process.pid, signal.SIGTERM)
+    try:
+        process.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait(timeout=5)
+
+
+def qemu_identity(process):
+    for _ in range(100):
+        if process.poll() is not None:
+            return None
+        try:
+            comm = Path(f'/proc/{process.pid}/comm').read_text().strip()
+            fields = {}
+            for line in Path(f'/proc/{process.pid}/status').read_text().splitlines():
+                key, _, value = line.partition(':')
+                if key in ('Uid', 'Gid', 'Groups', 'CapEff', 'CapPrm', 'CapBnd', 'NoNewPrivs'):
+                    fields[key] = value.strip()
+            if comm.startswith('qemu'):
+                if fields.get('Uid', '').split() != ['65534'] * 4 or fields.get('NoNewPrivs') != '1':
+                    raise RuntimeError('QEMU did not enter the required unprivileged identity')
+                if any(int(fields.get(key, '1'), 16) != 0 for key in ('CapEff', 'CapPrm', 'CapBnd')):
+                    raise RuntimeError('QEMU retained capabilities')
+                return fields
+        except FileNotFoundError:
+            pass
+        time.sleep(0.01)
+    raise RuntimeError('could not verify QEMU unprivileged identity')
+
+
+def run(kernel, functional=False):
+    if os.geteuid() != 0:
+        raise RuntimeError('root build/controller needed to read installed kernel; QEMU itself drops privilege')
+    source = Path(__file__).resolve().parent
+    work = private_scratch()
+    print(f'ARTIFACT_DIRECTORY={work}', flush=True)
+    image, payload = build_initramfs(work, source, functional)
+    kernel_fd = sealed_input(kernel, 64 << 20)
+    image_fd = sealed_input(image, PAYLOAD_LIMIT)
+    process = None
+    metadata = {'kernel': str(kernel), 'kernel_sha256': digest_fd(kernel_fd),
+                'initramfs_sha256': digest_fd(image_fd), 'payload_bytes': payload,
+                'guest_cpus': 2, 'guest_memory_mib': 2048, 'wall_seconds_limit': WALL_SECONDS,
+                'serial_bytes_limit': SERIAL_LIMIT, 'network': False,
+                'host_disks_or_shares': False, 'functional_fixture': functional}
+    if functional:
+        metadata['payload_sha256'] = {}
+        for name in ('xhelix', 'xhelix-launch-helper', 'vm-fixture', 'vm-role-app'):
+            metadata['payload_sha256'][name] = hashlib.sha256((work/'rootfs/usr/local/bin'/name).read_bytes()).hexdigest()
+        metadata['payload_sha256']['taskprobe_object'] = hashlib.sha256((work/'rootfs/usr/lib/xhelix/xhelix-taskprobe.o').read_bytes()).hexdigest()
+        metadata['payload_sha256']['role_profile_source'] = hashlib.sha256((work/'rootfs/etc/xhelix-vm/functional.apparmor').read_bytes()).hexdigest()
+    start = time.monotonic()
+    try:
+        kvm = os.open('/dev/kvm', os.O_RDWR | os.O_CLOEXEC)
+        try:
+            if fcntl.ioctl(kvm, 0xAE00, 0) != 12:
+                raise RuntimeError('unsupported KVM API version')
+        finally:
+            os.close(kvm)
+        kvm_gid = grp.getgrnam('kvm').gr_gid
+        command = ['setpriv', '--reuid=65534', '--regid=65534', f'--groups={kvm_gid}',
+                   '--bounding-set=-all', '--inh-caps=-all', '--ambient-caps=-all', '--no-new-privs',
+                   'qemu-system-x86_64', '-no-user-config', '-nodefaults',
+                   '-machine', 'q35,accel=kvm', '-cpu', 'host', '-smp', '2', '-m', '2048',
+                   '-display', 'none', '-serial', 'stdio', '-monitor', 'none', '-parallel', 'none',
+                   '-nic', 'none', '-no-reboot',
+                   '-sandbox', 'on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny',
+                   '-kernel', f'/proc/self/fd/{kernel_fd}', '-initrd', f'/proc/self/fd/{image_fd}',
+                   '-append', 'console=ttyS0 rdinit=/init apparmor=1 apparmor.mode=enforce '
+                   'lsm=landlock,lockdown,yama,integrity,apparmor,bpf cgroup_no_v1=all '
+                   'xhelix_vm_preflight=1 oops=panic panic=-1']
+        metadata['command'] = command
+        process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.STDOUT, cwd='/', env={'PATH': '/usr/bin:/bin'},
+                                   pass_fds=(kernel_fd, image_fd), start_new_session=True,
+                                   preexec_fn=qemu_limits)
+        (work / 'qemu.pid').write_text(str(process.pid) + '\n')
+        print(f'OWNED_QEMU_PID={process.pid}', flush=True)
+        metadata['qemu_pid'] = process.pid
+        metadata['qemu_identity'] = qemu_identity(process)
+        selector = selectors.DefaultSelector()
+        selector.register(process.stdout, selectors.EVENT_READ)
+        count = 0
+        reason = None
+        with (work / 'serial.log').open('xb') as serial:
+            while True:
+                remaining = WALL_SECONDS - (time.monotonic() - start)
+                if remaining <= 0:
+                    reason = 'wall_limit'
+                    stop_owned(process)
+                    break
+                ready = selector.select(timeout=min(1, remaining))
+                if ready:
+                    chunk = os.read(process.stdout.fileno(), 65536)
+                    if not chunk:
+                        break
+                    allowed = min(len(chunk), SERIAL_LIMIT - count)
+                    serial.write(chunk[:allowed]); serial.flush()
+                    count += allowed
+                    if allowed < len(chunk) or count >= SERIAL_LIMIT:
+                        reason = 'serial_limit'
+                        stop_owned(process)
+                        break
+                elif process.poll() is not None:
+                    # Drain the pipe through the next readable/EOF iteration.
+                    continue
+        process.wait(timeout=10)
+        metadata['qemu_exit'] = process.returncode
+        metadata['stop_reason'] = reason
+        metadata['serial_bytes'] = count
+        serial = (work / 'serial.log').read_bytes()
+        marker = b'XHELIX_VM_FUNCTIONAL_RESULT=' if functional else b'XHELIX_VM_PREFLIGHT_RESULT='
+        verdict = 'PASS' if marker+b'PASS' in serial else ('FAIL' if marker+b'FAIL' in serial else 'NO_GUEST_VERDICT')
+        metadata['guest_verdict'] = verdict
+        artifact_bytes = sum(p.lstat().st_size for p in work.rglob('*') if p.is_file() and not p.is_symlink())
+        metadata['artifact_bytes'] = artifact_bytes
+        if artifact_bytes > ARTIFACT_LIMIT:
+            raise RuntimeError('artifact limit exceeded')
+        print(f'QEMU_EXIT={process.returncode} GUEST_VERDICT={verdict} SERIAL_BYTES={count}', flush=True)
+        return 0 if process.returncode == 0 and verdict == 'PASS' and reason is None else 1
+    except BaseException as exc:
+        metadata['runner_error'] = str(exc)
+        raise
+    finally:
+        if process is not None:
+            stop_owned(process)
+            metadata['qemu_exit'] = process.returncode
+        os.close(kernel_fd); os.close(image_fd)
+        metadata['elapsed_seconds'] = round(time.monotonic() - start, 3)
+        (work / 'result.json').write_text(json.dumps(metadata, indent=2) + '\n')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--functional', action='store_true', help='run explicitly built guest-only functional fixture')
+    parser.add_argument('--kernel', default='/boot/vmlinuz-6.8.0-147-generic')
+    args = parser.parse_args()
+    signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
+    try:
+        return run(Path(args.kernel), args.functional)
+    except (Exception, KeyboardInterrupt) as exc:
+        print(f'PREFLIGHT_RUNNER_FAILED: {exc}', file=sys.stderr, flush=True)
+        return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

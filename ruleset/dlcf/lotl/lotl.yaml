@@ -10,6 +10,7 @@
 # when these stack with other Tier 2/3 signals.
 ---
 id: dlcf_lotl_critical
+category: weak_signal
 desc: Living-off-the-land binary spawned with critical lineage (score >= 90)
 severity: critical
 mitre: [T1059, T1105, T1041]
@@ -27,6 +28,7 @@ remediation: |
 test_id: DLCF-LOTL-01
 ---
 id: dlcf_lotl_high
+category: weak_signal
 desc: Living-off-the-land binary spawned with elevated lineage (score 70-89)
 severity: high
 mitre: [T1059, T1105]
@@ -42,6 +44,7 @@ remediation: |
 test_id: DLCF-LOTL-02
 ---
 id: dlcf_lotl_medium
+category: weak_signal
 desc: Living-off-the-land binary spawned with notable lineage (score 40-69)
 severity: notice
 mitre: [T1059]

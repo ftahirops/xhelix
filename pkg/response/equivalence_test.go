@@ -128,6 +128,7 @@ func maximalPolicy() Policy {
 func maximalPlan() *decision.ActionPlan {
 	return &decision.ActionPlan{
 		PlanID:         "equiv",
+		Preconditions:  []string{"test bastion and evidence mirror"},
 		Snapshot:       true,
 		SuspendProcess: true,
 		BanRemoteIP:    true,

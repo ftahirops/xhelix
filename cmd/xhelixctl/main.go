@@ -50,6 +50,10 @@ func main() {
 	root.AddCommand(newZoneCmd())
 	root.AddCommand(newSafetyCmd())
 	root.AddCommand(newTLSCmd())
+	root.AddCommand(newTelemetryCmd())
+	root.AddCommand(newBehaviorCmd())
+	root.AddCommand(newNativeAuthorityCmd())
+	root.AddCommand(newNativeReleaseCmd())
 	root.AddCommand(newRecorderCmd())
 	root.AddCommand(newSynthCmd())
 	if err := root.Execute(); err != nil {

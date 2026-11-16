@@ -34,8 +34,8 @@ func TestSealUnsealRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seal: %v", err)
 	}
-	if sf.Meta.Version != 1 {
-		t.Errorf("Meta.Version = %d, want 1", sf.Meta.Version)
+	if sf.Meta.Version != 2 {
+		t.Errorf("Meta.Version = %d, want 2", sf.Meta.Version)
 	}
 	if sf.Meta.Created.IsZero() {
 		t.Error("Created not stamped")
@@ -116,7 +116,7 @@ func TestKeyIDMismatchRefuses(t *testing.T) {
 	}
 }
 
-func TestDecideStubAllowAll(t *testing.T) {
+func TestDecideWithoutPolicyDenies(t *testing.T) {
 	b := newTestBroker(t)
 	pt := []byte("hello")
 	sf, _ := b.Seal(pt, Meta{Class: ClassAPIKey})
@@ -130,11 +130,11 @@ func TestDecideStubAllowAll(t *testing.T) {
 		Reason: "test",
 	}
 	res := b.Decide(sf, req)
-	if res.Outcome != OutcomeAllow {
-		t.Errorf("Outcome = %s, want allow (stub policy)", res.Outcome)
+	if res.Outcome != OutcomeDeny {
+		t.Errorf("unconfigured broker allowed credential release")
 	}
-	if !bytes.Equal(res.Plaintext, pt) {
-		t.Error("plaintext mismatch")
+	if len(res.Plaintext) != 0 {
+		t.Error("denied decision returned plaintext")
 	}
 	if res.Audit.PID != 1234 {
 		t.Errorf("Audit.PID = %d, want 1234", res.Audit.PID)

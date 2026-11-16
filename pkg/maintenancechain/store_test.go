@@ -3,6 +3,7 @@ package maintenancechain
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -280,9 +281,95 @@ func TestStore_AddSigned(t *testing.T) {
 		t.Fatalf("AddSigned: %v", err)
 	}
 
-	// Duplicate should be silently ignored (INSERT OR IGNORE)
+	// A replay must not be treated as an idempotent activation.
+	if err := s.AddSigned(g); err == nil {
+		t.Errorf("replayed AddSigned unexpectedly accepted")
+	}
+}
+
+func TestStoreRevokedSignedGrantCannotBeReplayed(t *testing.T) {
+	s, _, priv := openTestStore(t)
+	g, err := Mint(MintParams{AppName: "app", CgroupMatch: "/system.slice/app.service", Scope: ScopeDeploy, Reason: "approved deployment", TTL: time.Hour, SignerName: "ops", SignerKey: priv})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := s.AddSigned(g); err != nil {
-		t.Errorf("second AddSigned should be idempotent: %v", err)
+		t.Fatal(err)
+	}
+	if !s.CoversExec(g.CgroupMatch, "/bin/bash") {
+		t.Fatal("valid grant not active")
+	}
+	if err := s.Revoke(g.ID); err != nil {
+		t.Fatal(err)
+	}
+	if s.CoversExec(g.CgroupMatch, "/bin/bash") {
+		t.Fatal("revoked grant still active")
+	}
+	if err := s.AddSigned(g); err == nil {
+		t.Fatal("revoked grant replay accepted")
+	}
+	if s.CoversExec(g.CgroupMatch, "/bin/bash") {
+		t.Fatal("replayed grant revived revoked authority")
+	}
+}
+
+func TestStoreHydrationRejectsTamperedPersistedGrant(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "grants.db")
+	s, err := Open(path, map[string]ed25519.PublicKey{"ops": pub})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := s.Add(MintParams{AppName: "app", CgroupMatch: "/system.slice/app.service", Scope: ScopeDeploy, Reason: "deployment", TTL: time.Hour, SignerName: "ops", SignerKey: priv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw string
+	if err := s.db.QueryRow(`SELECT raw FROM grants WHERE id=?`, g.ID).Scan(&raw); err != nil {
+		t.Fatal(err)
+	}
+	g.AllowExec[0] = "/tmp/malicious"
+	tampered, err := json.Marshal(g)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE grants SET raw=? WHERE id=?`, string(tampered), g.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if reopened, err := Open(path, map[string]ed25519.PublicKey{"ops": pub}); err == nil {
+		_ = reopened.Close()
+		t.Fatal("tampered persisted grant passed signature validation on hydration")
+	}
+}
+
+func TestStoreReturnedGrantMutationCannotChangeAuthority(t *testing.T) {
+	s, _, priv := openTestStore(t)
+	g, err := s.Add(MintParams{AppName: "app", CgroupMatch: "/system.slice/app.service", Scope: ScopeCustom, AllowExec: []string{"/usr/bin/worker"}, Reason: "narrow operation", TTL: time.Hour, SignerName: "ops", SignerKey: priv})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.CgroupMatch = "/"
+	g.AllowExec[0] = "/bin/sh"
+	if s.CoversExec("/system.slice/app.service", "/usr/bin/worker") != true {
+		t.Fatal("caller mutation removed stored signed authority")
+	}
+	if s.CoversExec("/system.slice/app.service", "/bin/sh") {
+		t.Fatal("caller mutation widened stored signed authority")
+	}
+	active := s.ActiveFor("/system.slice/app.service")
+	if len(active) != 1 {
+		t.Fatalf("active grants=%d", len(active))
+	}
+	active[0].AllowExec[0] = "/bin/sh"
+	active[0].CgroupMatch = "/"
+	if s.CoversExec("/system.slice/app.service", "/bin/sh") {
+		t.Fatal("ActiveFor caller mutation widened stored authority")
 	}
 }
 

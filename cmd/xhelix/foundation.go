@@ -11,51 +11,53 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"net"
 
 	"github.com/xhelix/xhelix/pkg/adminguard"
-	"github.com/xhelix/xhelix/pkg/budget"
-	"github.com/xhelix/xhelix/pkg/canonical"
-	"github.com/xhelix/xhelix/pkg/catalog"
-	"github.com/xhelix/xhelix/pkg/coldstore"
-	"github.com/xhelix/xhelix/pkg/eac"
-	"github.com/xhelix/xhelix/pkg/egress"
-	"github.com/xhelix/xhelix/pkg/evidence"
-	"github.com/xhelix/xhelix/pkg/hotgraph"
-	"github.com/xhelix/xhelix/pkg/lineage"
-	"github.com/xhelix/xhelix/pkg/localapi"
-	"github.com/xhelix/xhelix/pkg/nonce"
-	"github.com/xhelix/xhelix/pkg/passport"
-	"github.com/xhelix/xhelix/pkg/policy"
+	"github.com/xhelix/xhelix/pkg/appregistry"
 	"github.com/xhelix/xhelix/pkg/assetclass"
 	"github.com/xhelix/xhelix/pkg/brp"
 	brpphase "github.com/xhelix/xhelix/pkg/brp/phase"
 	"github.com/xhelix/xhelix/pkg/brp/writerattr"
-	"github.com/xhelix/xhelix/pkg/egressguard"
-	"github.com/xhelix/xhelix/pkg/incidentgraph"
+	"github.com/xhelix/xhelix/pkg/budget"
+	"github.com/xhelix/xhelix/pkg/canonical"
+	"github.com/xhelix/xhelix/pkg/catalog"
 	"github.com/xhelix/xhelix/pkg/cdndetect"
-	"github.com/xhelix/xhelix/pkg/flowstats"
-	"github.com/xhelix/xhelix/pkg/longwindow"
-	"github.com/xhelix/xhelix/pkg/appregistry"
+	"github.com/xhelix/xhelix/pkg/coldstore"
 	"github.com/xhelix/xhelix/pkg/contractarm"
 	"github.com/xhelix/xhelix/pkg/contractaudit"
 	"github.com/xhelix/xhelix/pkg/contractcompiler"
 	"github.com/xhelix/xhelix/pkg/contracthealth"
 	"github.com/xhelix/xhelix/pkg/contractpropose"
 	"github.com/xhelix/xhelix/pkg/contractsign"
+	"github.com/xhelix/xhelix/pkg/daemon/lifecycle"
 	"github.com/xhelix/xhelix/pkg/denyledger"
+	"github.com/xhelix/xhelix/pkg/eac"
+	"github.com/xhelix/xhelix/pkg/egress"
+	"github.com/xhelix/xhelix/pkg/egressguard"
+	"github.com/xhelix/xhelix/pkg/evidence"
+	"github.com/xhelix/xhelix/pkg/flowstats"
+	"github.com/xhelix/xhelix/pkg/hotgraph"
+	"github.com/xhelix/xhelix/pkg/incidentgraph"
+	"github.com/xhelix/xhelix/pkg/integrity"
+	"github.com/xhelix/xhelix/pkg/lineage"
+	"github.com/xhelix/xhelix/pkg/localapi"
+	"github.com/xhelix/xhelix/pkg/longwindow"
 	"github.com/xhelix/xhelix/pkg/maintenancechain"
-	"github.com/xhelix/xhelix/pkg/redzones"
+	"github.com/xhelix/xhelix/pkg/nonce"
+	"github.com/xhelix/xhelix/pkg/passport"
 	"github.com/xhelix/xhelix/pkg/pkglifecycle"
 	"github.com/xhelix/xhelix/pkg/pkgmgr"
-	"github.com/xhelix/xhelix/pkg/secrettaint"
-	"github.com/xhelix/xhelix/pkg/sshbrute"
-	"github.com/xhelix/xhelix/pkg/integrity"
-	"github.com/xhelix/xhelix/pkg/verify"
+	"github.com/xhelix/xhelix/pkg/policy"
+	"github.com/xhelix/xhelix/pkg/redzones"
 	"github.com/xhelix/xhelix/pkg/reqcontract"
+	"github.com/xhelix/xhelix/pkg/secrettaint"
 	"github.com/xhelix/xhelix/pkg/source"
+	"github.com/xhelix/xhelix/pkg/sshbrute"
+	"github.com/xhelix/xhelix/pkg/verify"
 )
 
 // defaultCatalogPaths lists candidate paths for the DLCF catalog,
@@ -87,6 +89,10 @@ var defaultAdminGuardPaths = []string{
 // It is constructed once at daemon startup and shared by handlers
 // that need a stable view of what's wired.
 type foundationContext struct {
+	background *lifecycle.Group
+	cancel     context.CancelFunc
+	stopOnce   sync.Once
+
 	StartedAt   time.Time
 	SelfProcKey canonical.ProcKey
 
@@ -185,11 +191,11 @@ type foundationContext struct {
 	FlowStats *flowstats.Counters
 
 	// DLCF subsystem (P7). May be nil if no catalog is configured.
-	Catalog   *catalog.Catalog
-	Budgets   *budget.Tracker
-	Egress     *egress.Policy
-	Passports  *passport.Store
-	AdminGuard *adminguard.Guard
+	Catalog     *catalog.Catalog
+	Budgets     *budget.Tracker
+	Egress      *egress.Policy
+	Passports   *passport.Store
+	AdminGuard  *adminguard.Guard
 	HotGraph    *hotgraph.Graph
 	ColdStore   *coldstore.Store
 	Evidence    *evidence.Aggregator
@@ -202,6 +208,7 @@ type foundationContext struct {
 // is consumed by the dispatch wiring elsewhere — this constructor
 // is responsible only for liveness, not routing.
 func newFoundationContext(parent context.Context, stateDir string) (*foundationContext, error) {
+	ctx, cancel := context.WithCancel(parent)
 	// stateDir roots every persistent store. Defaulting keeps existing
 	// single-instance behavior; an override (cfg.Agent.StateDir) lets a
 	// sandbox/validation instance run fully isolated from production.
@@ -217,6 +224,8 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 	}
 
 	fc := &foundationContext{
+		background:  lifecycle.NewGroup(ctx),
+		cancel:      cancel,
 		StartedAt:   time.Now(),
 		SelfProcKey: self,
 		EAC: eac.New(eac.Config{
@@ -231,6 +240,14 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 		Classes:   lineage.NewClassRegistry(),
 		ProcCache: canonical.NewProcKeyCache(canonical.CacheOptions{}),
 	}
+	// Clean up initialized resources on any early return (or panic), including
+	// workers started before a later subsystem fails to initialize.
+	constructed := false
+	defer func() {
+		if !constructed {
+			fc.Stop()
+		}
+	}()
 	// Prime the cache with the daemon's own ProcKey — every
 	// self-exclusion check pays the cold cost otherwise.
 	fc.ProcCache.Put(self)
@@ -293,7 +310,7 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 	}
 
 	// Passport sweeper — drop expired/old-revoked records every minute.
-	go fc.sweepPassports(parent)
+	fc.background.Go("sweep-passports", fc.sweepPassports)
 
 	// Hot causal graph (P2.1/P2.2). Bounded LRU + retention sweep
 	// driven by a goroutine below. Not yet wired into the dispatch
@@ -302,13 +319,13 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 		MaxNodes:        65536,
 		ExitedRetention: 30 * time.Minute,
 	})
-	go fc.sweepHotGraph(parent)
+	fc.background.Go("sweep-hot-graph", fc.sweepHotGraph)
 
 	// Evidence aggregator (P2.4). Buckets repeated alerts by
 	// (rule_id, kind, exe_sha, target_class, cgroup, origin_type,
 	// 1-min window) — turning noisy rules into one rolled-up row.
 	fc.Evidence = evidence.New(evidence.Options{})
-	go fc.sweepEvidence(parent)
+	fc.background.Go("sweep-evidence", fc.sweepEvidence)
 
 	// Nonce store (P-B.2). Single-use HMAC nonces for sensitive
 	// endpoints — replay-resistance. Distinct key from reqcontract
@@ -318,7 +335,7 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 	if nk, err := loadOrGenerateRCKey(nonceKeyPath); err == nil {
 		if ns, err := nonce.NewStore(nk, 0); err == nil {
 			fc.Nonces = ns
-			go fc.sweepNonces(parent)
+			fc.background.Go("sweep-nonces", fc.sweepNonces)
 		}
 	}
 
@@ -329,7 +346,7 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 	if rcKey, err := loadOrGenerateRCKey(rcKeyPath); err == nil {
 		if rcStore, err := reqcontract.NewStore(rcKey, 0); err == nil {
 			fc.ReqContract = rcStore
-			go fc.sweepReqContract(parent)
+			fc.background.Go("sweep-request-contracts", fc.sweepReqContract)
 		}
 	}
 
@@ -347,10 +364,12 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 		// (P-CJ.10) is expected to hold longer history.
 	}); err == nil {
 		fc.ColdStore = cs
-		fc.ColdStore.Start(parent)
+		// The store owns its internal flusher. It receives our cancellation,
+		// but joining it requires a completion API in pkg/coldstore.
+		fc.ColdStore.Start(ctx)
 		// Daily 03:00 UTC tick to drop old day-partitions. Pruning
 		// is cheap (DROP TABLE) so doing it once a day is fine.
-		go fc.pruneColdStore(parent)
+		fc.background.Go("prune-cold-store", fc.pruneColdStore)
 	}
 
 	// Admin route IP/ASN allow-list (P-B.0b). Tier-1 deterministic
@@ -366,12 +385,12 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 		}
 	}
 
-	fc.EAC.Start(parent)
+	fc.EAC.Start(ctx)
 
 	// Sweep ancient origin metadata every minute. Keeps the store
 	// bounded; sessions older than 24 h are forensic-only and live
 	// in the audit chain.
-	go fc.sweepOrigins(parent)
+	fc.background.Go("sweep-origins", fc.sweepOrigins)
 
 	// Open the persistent SourceAnchor store. Missing parent dir or
 	// write failure is non-fatal — Minter is nil-safe and the daemon
@@ -380,20 +399,20 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 		fc.SourceStore = st
 		hostname, _ := os.Hostname()
 		fc.SourceMinter = source.NewMinter(st, fc.Minter, fc.Origins, hostname)
-		go fc.sweepSourceAnchors(parent)
+		fc.background.Go("sweep-source-anchors", fc.sweepSourceAnchors)
 	}
 
 	// File-mediated taint tracker (in-memory only). Always constructed.
 	// T02 commit 3.
 	fc.FileTaint = source.NewFileTaint(0, 0) // 0 → defaults (4096 paths, 24h TTL)
-	go fc.sweepFileTaint(parent)
+	fc.background.Go("sweep-file-taint", fc.sweepFileTaint)
 
 	// BRP runtime substrate (T05/T06). Trust root loaded from
 	// /etc/xhelix/brp/trusted-keys.d/*.pub. Profile library loaded
 	// from /usr/share/xhelix/brp/ (vendor) and /etc/xhelix/brp/
 	// (operator overlays). Missing dirs are not errors — daemon keeps
 	// running with an empty library (every event = Unprofiled).
-	fc.BRPMatcher, fc.BRPRuntime = buildBRP(parent)
+	fc.BRPMatcher, fc.BRPRuntime = buildBRP(ctx)
 	fc.BRPPhases = brpphase.NewTracker(0, 0, 0) // default windows
 	fc.BRPWriterCache = writerattr.NewCache(0, 0)
 	fc.IntegrityTester = integrity.NewTester()
@@ -433,7 +452,7 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 	// lineages don't accumulate. Operator can override later if needed.
 	fc.SecretTaint = secrettaint.NewStore(24 * time.Hour)
 	slog.Info("secrettaint store ready", "ttl", "24h")
-	go fc.sweepSecretTaint(parent)
+	fc.background.Go("sweep-secret-taint", fc.sweepSecretTaint)
 
 	// Egressguard (Phase C.2). Default mode = OBSERVE at foundation
 	// construction. Mode is RE-SET in run.go after config load via
@@ -448,8 +467,8 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 			"mode", "observe",
 			"note", "mode may be overridden in run.go from cfg.Hardening.Egressguard.Mode")
 	}
-	go fc.sweepBRPPhases(parent)
-	go fc.sweepBRPWriterCache(parent)
+	fc.background.Go("sweep-brp-phases", fc.sweepBRPPhases)
+	fc.background.Go("sweep-brp-writer-cache", fc.sweepBRPWriterCache)
 
 	// Incident graph (Phase D.1). 30-minute activity window for the
 	// in-memory engine; Phase H.2 will introduce a parallel
@@ -475,7 +494,7 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 					"hydrated_open", persisting.Size())
 			}
 		}
-		go fc.sweepIncidents(parent)
+		fc.background.Go("sweep-incidents", fc.sweepIncidents)
 	}
 
 	// Package-manager log monitor (Phase K.2). Tails apt/dpkg/dnf/snap
@@ -487,27 +506,27 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 		fc.PkgMgr = pkgmgr.New(slog.Default())
 		fc.PkgLifecycle = pkglifecycle.New(slog.Default())
 		slog.Info("pkgmgr ready", "tailers", "apt+dpkg+dnf+snap")
-		go fc.sweepPkgMgr(parent)
-		go func() {
-			if err := pkgmgr.TailApt(parent, fc.PkgMgr, "/var/log/apt/history.log"); err != nil {
+		fc.background.Go("sweep-package-manager", fc.sweepPkgMgr)
+		fc.background.Go("tail-apt", func(ctx context.Context) {
+			if err := pkgmgr.TailApt(ctx, fc.PkgMgr, "/var/log/apt/history.log"); err != nil {
 				slog.Warn("pkgmgr: apt tailer exited", "err", err)
 			}
-		}()
-		go func() {
-			if err := pkgmgr.TailDpkg(parent, fc.PkgMgr, "/var/log/dpkg.log"); err != nil {
+		})
+		fc.background.Go("tail-dpkg", func(ctx context.Context) {
+			if err := pkgmgr.TailDpkg(ctx, fc.PkgMgr, "/var/log/dpkg.log"); err != nil {
 				slog.Warn("pkgmgr: dpkg tailer exited", "err", err)
 			}
-		}()
-		go func() {
-			if err := pkgmgr.TailDnf(parent, fc.PkgMgr, "/var/log/dnf.rpm.log"); err != nil {
+		})
+		fc.background.Go("tail-dnf", func(ctx context.Context) {
+			if err := pkgmgr.TailDnf(ctx, fc.PkgMgr, "/var/log/dnf.rpm.log"); err != nil {
 				slog.Warn("pkgmgr: dnf tailer exited", "err", err)
 			}
-		}()
-		go func() {
-			if err := pkgmgr.TailSnap(parent, fc.PkgMgr, "/var/log/snapd.log"); err != nil {
+		})
+		fc.background.Go("tail-snap", func(ctx context.Context) {
+			if err := pkgmgr.TailSnap(ctx, fc.PkgMgr, "/var/log/snapd.log"); err != nil {
 				slog.Warn("pkgmgr: snap tailer exited", "err", err)
 			}
-		}()
+		})
 	}
 
 	// CDN cloaking DNS cache (Phase H.4). 2-minute retention,
@@ -524,7 +543,7 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 	{
 		fc.FlowStats = flowstats.New(time.Minute, 5*time.Second)
 		slog.Info("flowstats ready", "window", "1m", "bucket", "5s")
-		go fc.sweepFlowStats(parent)
+		fc.background.Go("sweep-flow-stats", fc.sweepFlowStats)
 	}
 
 	// Long-window event journal + threshold poller (Phase H.2).
@@ -540,7 +559,7 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 		} else {
 			fc.LongWindow = st
 			slog.Info("longwindow ready", "path", path)
-			go fc.sweepLongWindow(parent)
+			fc.background.Go("sweep-long-window", fc.sweepLongWindow)
 			// Poller is started by run.go after the alert bus is up so
 			// threshold breaches can be published as model.Alert.
 		}
@@ -555,7 +574,7 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 		slog.Info("sshbrute ready",
 			"threshold", threshold, "window", window.String(),
 			"cooldown", cooldown.String())
-		go fc.sweepSSHBrute(parent)
+		fc.background.Go("sweep-ssh-brute", fc.sweepSSHBrute)
 	}
 
 	// Maintenance chains (Phase 2 — behavioral compiler). Trust root is
@@ -573,7 +592,7 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 			fc.MaintenanceChains = mc
 			slog.Info("maintenancechain ready",
 				"path", dbPath, "trust_signers", len(trust))
-			go fc.sweepMaintenanceChains(parent)
+			fc.background.Go("sweep-maintenance-chains", fc.sweepMaintenanceChains)
 		}
 	}
 
@@ -616,7 +635,7 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 	// Deny-storm circuit breaker (safety layer). Alert-only — onTrip is
 	// attached to the alert bus in run.go. 60s window, 25 denies.
 	fc.Breaker = contracthealth.NewBreaker(time.Minute, 25, nil)
-	go fc.sweepBreaker(parent)
+	fc.background.Go("sweep-breaker", fc.sweepBreaker)
 	slog.Info("contracthealth breaker ready",
 		"window", fc.Breaker.Window().String(), "threshold", fc.Breaker.Threshold())
 
@@ -659,6 +678,7 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 		}
 	}
 
+	constructed = true
 	return fc, nil
 }
 
@@ -973,6 +993,17 @@ func (fc *foundationContext) Stop() {
 	if fc == nil {
 		return
 	}
+	fc.stopOnce.Do(fc.stop)
+}
+
+func (fc *foundationContext) stop() {
+	if fc.cancel != nil {
+		fc.cancel()
+	}
+	if fc.background != nil {
+		// Stores must remain open until every foundation-owned worker exits.
+		_ = fc.background.Stop(context.Background())
+	}
 	if fc.EAC != nil {
 		fc.EAC.Stop()
 	}
@@ -981,6 +1012,12 @@ func (fc *foundationContext) Stop() {
 	}
 	if fc.SourceStore != nil {
 		_ = fc.SourceStore.Close()
+	}
+	if fc.IncidentStore != nil {
+		_ = fc.IncidentStore.Close()
+	}
+	if fc.LongWindow != nil {
+		_ = fc.LongWindow.Close()
 	}
 	if fc.MaintenanceChains != nil {
 		_ = fc.MaintenanceChains.Close()
@@ -1188,40 +1225,40 @@ func (fc *foundationContext) sweepSourceAnchors(ctx context.Context) {
 // healthSnapshot is the shape returned by health.snapshot. Stable
 // JSON contract — fields added with omitempty, removed never.
 type healthSnapshot struct {
-	Version    string              `json:"version"`
-	StartedAt  string              `json:"started_at"`
-	UptimeSecs int64               `json:"uptime_secs"`
-	Self       healthSelfBlock     `json:"self"`
-	EAC        healthEACBlock      `json:"eac"`
-	ProcCache  healthProcCacheBlock `json:"proc_cache"`
-	HotGraph   healthHotGraphBlock  `json:"hot_graph"`
-	ColdStore  healthColdStoreBlock `json:"cold_store"`
-	Evidence   healthEvidenceBlock  `json:"evidence"`
+	Version     string                 `json:"version"`
+	StartedAt   string                 `json:"started_at"`
+	UptimeSecs  int64                  `json:"uptime_secs"`
+	Self        healthSelfBlock        `json:"self"`
+	EAC         healthEACBlock         `json:"eac"`
+	ProcCache   healthProcCacheBlock   `json:"proc_cache"`
+	HotGraph    healthHotGraphBlock    `json:"hot_graph"`
+	ColdStore   healthColdStoreBlock   `json:"cold_store"`
+	Evidence    healthEvidenceBlock    `json:"evidence"`
 	ReqContract healthReqContractBlock `json:"req_contract"`
 	Nonces      healthNonceBlock       `json:"nonces"`
-	Lineage    healthLineageBlock  `json:"lineage"`
-	DLCF       healthDLCFBlock     `json:"dlcf"`
-	Runtime    healthRuntimeBlock  `json:"runtime"`
+	Lineage     healthLineageBlock     `json:"lineage"`
+	DLCF        healthDLCFBlock        `json:"dlcf"`
+	Runtime     healthRuntimeBlock     `json:"runtime"`
 }
 
 type healthDLCFBlock struct {
-	CatalogLoaded  bool   `json:"catalog_loaded"`
-	CatalogSource  string `json:"catalog_source,omitempty"`
-	CatalogClasses int    `json:"catalog_classes,omitempty"`
-	CatalogTables  int    `json:"catalog_tables,omitempty"`
-	CatalogRoutes  int    `json:"catalog_routes,omitempty"`
-	TrackedBudgets int    `json:"tracked_budgets"`
-	EgressLoaded   bool   `json:"egress_loaded"`
-	EgressSource   string `json:"egress_source,omitempty"`
-	EgressRules    int    `json:"egress_rules,omitempty"`
-	EgressChecks   uint64 `json:"egress_checks"`
-	EgressDenied   uint64 `json:"egress_denied"`
-	PassportActive int    `json:"passport_active"`
-	PassportKeyID  string `json:"passport_key_id,omitempty"`
-	AdminGuardRules   int    `json:"admin_guard_rules"`
-	AdminGuardChecks  uint64 `json:"admin_guard_checks"`
-	AdminGuardDenied  uint64 `json:"admin_guard_denied"`
-	AdminGuardSource  string `json:"admin_guard_source,omitempty"`
+	CatalogLoaded    bool   `json:"catalog_loaded"`
+	CatalogSource    string `json:"catalog_source,omitempty"`
+	CatalogClasses   int    `json:"catalog_classes,omitempty"`
+	CatalogTables    int    `json:"catalog_tables,omitempty"`
+	CatalogRoutes    int    `json:"catalog_routes,omitempty"`
+	TrackedBudgets   int    `json:"tracked_budgets"`
+	EgressLoaded     bool   `json:"egress_loaded"`
+	EgressSource     string `json:"egress_source,omitempty"`
+	EgressRules      int    `json:"egress_rules,omitempty"`
+	EgressChecks     uint64 `json:"egress_checks"`
+	EgressDenied     uint64 `json:"egress_denied"`
+	PassportActive   int    `json:"passport_active"`
+	PassportKeyID    string `json:"passport_key_id,omitempty"`
+	AdminGuardRules  int    `json:"admin_guard_rules"`
+	AdminGuardChecks uint64 `json:"admin_guard_checks"`
+	AdminGuardDenied uint64 `json:"admin_guard_denied"`
+	AdminGuardSource string `json:"admin_guard_source,omitempty"`
 }
 
 type healthSelfBlock struct {
@@ -1304,8 +1341,8 @@ type healthProcCacheBlock struct {
 }
 
 type healthLineageBlock struct {
-	StoredOrigins   int      `json:"stored_origins"`
-	TaintedLineages int      `json:"tainted_lineages"`
+	StoredOrigins     int      `json:"stored_origins"`
+	TaintedLineages   int      `json:"tainted_lineages"`
 	RegisteredClasses []string `json:"registered_classes,omitempty"`
 }
 
@@ -2059,10 +2096,10 @@ func (fc *foundationContext) snapshot() healthSnapshot {
 			BufferSize:    stats.BufferSize,
 			ReorderWindow: "100ms",
 		},
-		ProcCache: fc.procCacheBlock(),
-		HotGraph:  fc.hotGraphBlock(),
-		ColdStore: fc.coldStoreBlock(),
-		Evidence:  fc.evidenceBlock(),
+		ProcCache:   fc.procCacheBlock(),
+		HotGraph:    fc.hotGraphBlock(),
+		ColdStore:   fc.coldStoreBlock(),
+		Evidence:    fc.evidenceBlock(),
 		ReqContract: fc.reqContractBlock(),
 		Nonces:      fc.nonceBlock(),
 		Lineage: healthLineageBlock{

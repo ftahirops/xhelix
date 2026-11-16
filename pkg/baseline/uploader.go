@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -12,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,8 +31,17 @@ type Uploader struct {
 	log    *slog.Logger
 	client *http.Client
 
-	mu       sync.Mutex
-	queueDir string
+	mu         sync.Mutex // admission and worker accounting
+	queueDir   string
+	queueMu    sync.Mutex // publish complete files before the retry loop reads them
+	ctx        context.Context
+	cancel     context.CancelFunc
+	stopParent func() bool
+	started    bool
+	stopping   bool
+	active     int
+	done       chan struct{}
+	lastCohort CohortTags // last completed contextual metadata snapshot, under mu
 
 	stats struct {
 		queued   atomic.Uint64
@@ -39,6 +50,10 @@ type Uploader struct {
 		bytes    atomic.Uint64
 	}
 }
+
+// ErrUploaderClosed indicates network admission was closed by cancellation or
+// Shutdown. Durable Push calls remain permitted for the next daemon's retry loop.
+var ErrUploaderClosed = errors.New("baseline: uploader closed")
 
 // UploaderConfig is the public knobs.
 type UploaderConfig struct {
@@ -57,6 +72,13 @@ type UploaderConfig struct {
 	// rather than a static value so operators can hot-reload
 	// fleet_cohort config without restarting the agent.
 	CohortFn func() CohortTags
+	// CohortContextFn optionally fetches cohort metadata with the uploader's
+	// lifetime context. It takes precedence over CohortFn. Fetches are admitted,
+	// cancelled, and joined by Shutdown, including fetches in durable Push calls.
+	// After cancellation, durable Push uses the last completed snapshot (or zero
+	// tags), without starting another fetch. Legacy CohortFn should only resolve
+	// local metadata; its signature cannot support cancellation of network I/O.
+	CohortContextFn func(context.Context) CohortTags
 	// VerdictFn, if set, is drained per upload to populate
 	// Upload.VerdictSummary (counts since the last upload). Closure form
 	// mirrors CohortFn for hot-reload-free wiring. Returning nil omits
@@ -115,7 +137,7 @@ func NewUploader(cfg UploaderConfig) (*Uploader, error) {
 	if cfg.HostTag == "" {
 		return nil, fmt.Errorf("uploader: empty HostTag")
 	}
-	if cfg.UploadInterval == 0 {
+	if cfg.UploadInterval <= 0 {
 		cfg.UploadInterval = 5 * time.Minute
 	}
 	if cfg.Logger == nil {
@@ -127,10 +149,14 @@ func NewUploader(cfg UploaderConfig) (*Uploader, error) {
 		}
 	}
 	tlsCfg := &tls.Config{InsecureSkipVerify: cfg.TLSInsecureSkipVerify}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Uploader{
 		cfg:      cfg,
 		log:      cfg.Logger,
 		queueDir: cfg.QueueDir,
+		ctx:      ctx,
+		cancel:   cancel,
+		done:     make(chan struct{}),
 		client: &http.Client{
 			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
@@ -141,16 +167,26 @@ func NewUploader(cfg UploaderConfig) (*Uploader, error) {
 	}, nil
 }
 
-// Push enqueues windows for upload. Non-blocking: writes them to the
-// on-disk retry queue and returns. The retry loop handles actual
-// HTTP delivery.
+// Push synchronously writes windows to the on-disk retry queue, without waiting
+// for HTTP delivery. This remains available after Shutdown for final durable
+// batches. Without QueueDir it starts an admitted, cancellable best-effort upload
+// and returns ErrUploaderClosed if network admission has closed. Push before
+// Start is supported in both modes. Callers must not mutate windows until their
+// asynchronous no-queue upload has finished.
 func (u *Uploader) Push(windows []*Window) error {
 	if len(windows) == 0 {
 		return nil
 	}
 	if u.queueDir == "" {
 		// No queue dir = best-effort in-memory only.
-		go u.uploadOnce(windows)
+		ctx, err := u.admit()
+		if err != nil {
+			return err
+		}
+		go func() {
+			defer u.finished()
+			u.uploadOnce(ctx, windows)
+		}()
 		return nil
 	}
 	env := uploadEnvelope{
@@ -159,7 +195,7 @@ func (u *Uploader) Push(windows []*Window) error {
 		XhelixVer:  u.cfg.XhelixVer,
 		UploadedAt: time.Now().UTC(),
 		Cohort:     u.cohort(),
-		Windows:    windows,
+		Windows:    cohortWindows(windows),
 	}
 	// Drain the verdict tally into this envelope exactly once. The counts
 	// now travel with this batch into the retry queue, so a failed POST
@@ -180,6 +216,8 @@ func (u *Uploader) Push(windows []*Window) error {
 		time.Now().UTC().Format("20060102T150405.000000000"),
 		u.stats.queued.Add(1))
 	path := filepath.Join(u.queueDir, name)
+	u.queueMu.Lock()
+	defer u.queueMu.Unlock()
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
@@ -189,12 +227,96 @@ func (u *Uploader) Push(windows []*Window) error {
 		_ = os.Remove(path)
 		return err
 	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return err
+	}
 	return f.Close()
 }
 
-// Start launches the retry goroutine.
+// Start launches the retry goroutine once and binds all network work (including
+// no-queue Push calls admitted before Start) to ctx cancellation. Start after
+// Shutdown or lifetime cancellation is a no-op.
 func (u *Uploader) Start(ctx context.Context) {
-	go u.loop(ctx)
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.started || u.stopping || u.ctx.Err() != nil {
+		return
+	}
+	u.started = true
+	// AfterFunc only cancels the lifetime context; no I/O runs in its callback.
+	// Detach it when the retry worker exits to release the parent's references.
+	stopParent := context.AfterFunc(ctx, u.cancel)
+	u.stopParent = stopParent
+	if ctx.Err() != nil {
+		u.cancel()
+	}
+	u.active++
+	go func() {
+		defer u.finished()
+		defer stopParent()
+		u.loop(u.ctx)
+	}()
+}
+
+func (u *Uploader) admit() (context.Context, error) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.stopping || u.ctx.Err() != nil {
+		return nil, ErrUploaderClosed
+	}
+	u.active++
+	return u.ctx, nil
+}
+
+func (u *Uploader) finished() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	u.active--
+	u.finishShutdownLocked()
+}
+
+func (u *Uploader) finishShutdownLocked() {
+	if u.stopping && u.active == 0 {
+		select {
+		case <-u.done:
+			return
+		default:
+		}
+		u.client.CloseIdleConnections()
+		close(u.done)
+	}
+}
+
+// Shutdown permanently closes network admission, cancels all admitted HTTP work,
+// and joins the retry loop, no-queue uploads, and PullRare calls. Concurrent and
+// repeated calls are safe, including before Start. ctx bounds only the wait;
+// cancellation remains in effect after a deadline, and a later Shutdown may join.
+// No waiter goroutines are created. Durable Push calls remain synchronous and
+// caller-owned, and may persist final batches after Shutdown returns.
+func (u *Uploader) Shutdown(ctx context.Context) error {
+	u.mu.Lock()
+	if !u.stopping {
+		u.stopping = true
+		u.cancel()
+		if u.stopParent != nil {
+			u.stopParent()
+		}
+	}
+	u.finishShutdownLocked()
+	u.mu.Unlock()
+	select {
+	case <-u.done:
+		return nil
+	default:
+	}
+	select {
+	case <-u.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (u *Uploader) loop(ctx context.Context) {
@@ -237,7 +359,9 @@ func (u *Uploader) flushQueue(ctx context.Context) {
 		default:
 		}
 		path := filepath.Join(u.queueDir, name)
+		u.queueMu.Lock()
 		body, err := os.ReadFile(path)
+		u.queueMu.Unlock()
 		if err != nil {
 			continue
 		}
@@ -252,16 +376,15 @@ func (u *Uploader) flushQueue(ctx context.Context) {
 	}
 }
 
-// uploadOnce is the no-queue path — fire-and-forget upload of a
-// single batch with no retry. Used when QueueDir is empty.
-func (u *Uploader) uploadOnce(windows []*Window) {
+// uploadOnce is the admitted no-queue path, with no retry.
+func (u *Uploader) uploadOnce(ctx context.Context, windows []*Window) {
 	env := uploadEnvelope{
 		HostTag:    u.cfg.HostTag,
 		RoleTag:    u.cfg.RoleTag,
 		XhelixVer:  u.cfg.XhelixVer,
 		UploadedAt: time.Now().UTC(),
 		Cohort:     u.cohort(),
-		Windows:    windows,
+		Windows:    cohortWindows(windows),
 	}
 	// Same drain-once semantics as Push (no-queue path).
 	if u.cfg.VerdictFn != nil {
@@ -272,7 +395,7 @@ func (u *Uploader) uploadOnce(windows []*Window) {
 		u.stats.failed.Add(1)
 		return
 	}
-	if err := u.send(context.Background(), body); err != nil {
+	if err := u.send(ctx, body); err != nil {
 		u.stats.failed.Add(1)
 		u.log.Debug("uploader: oneshot send failed", "err", err)
 		return
@@ -285,6 +408,22 @@ func (u *Uploader) uploadOnce(windows []*Window) {
 // the zero value if no CohortFn is configured — the hub treats that
 // as "uncategorized fleet."
 func (u *Uploader) cohort() CohortTags {
+	if u.cfg.CohortContextFn != nil {
+		ctx, err := u.admit()
+		if err != nil {
+			u.mu.Lock()
+			defer u.mu.Unlock()
+			return u.lastCohort
+		}
+		defer u.finished()
+		tags := u.cfg.CohortContextFn(ctx)
+		u.mu.Lock()
+		defer u.mu.Unlock()
+		if ctx.Err() == nil {
+			u.lastCohort = tags
+		}
+		return u.lastCohort
+	}
 	if u.cfg.CohortFn == nil {
 		return CohortTags{}
 	}
@@ -306,7 +445,9 @@ func (u *Uploader) send(ctx context.Context, body []byte) error {
 		return err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		return err
+	}
 	if resp.StatusCode/100 != 2 {
 		return fmt.Errorf("hub returned %d", resp.StatusCode)
 	}
@@ -335,8 +476,22 @@ type rareListResp struct {
 // PullRare fetches the cross-fleet rare-endpoint list for one binary.
 // Returns (nil, nil) on a benign error so the caller can degrade
 // silently when the hub is down — Phase 3 fleet correlation is
-// enrichment, not a hard dependency.
+// enrichment, not a hard dependency. Returns ErrUploaderClosed when network
+// admission has closed; admitted calls honor both ctx and uploader cancellation.
 func (u *Uploader) PullRare(ctx context.Context, binary string) ([]RareEndpoint, error) {
+	lifetime, err := u.admit()
+	if err != nil {
+		return nil, err
+	}
+	defer u.finished()
+	// Honor both the caller's deadline and the uploader's shutdown cancellation.
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(lifetime, cancel)
+	defer stop()
+	defer cancel()
+	if lifetime.Err() != nil {
+		cancel()
+	}
 	if u.cfg.URL == "" {
 		return nil, nil
 	}
@@ -404,6 +559,31 @@ func (u *Uploader) Stats() UploaderStats {
 				out.QueuedOnDisk++
 			}
 		}
+	}
+	return out
+}
+
+// Keep precise local peers and application/tenant context out of fleet
+// uploads. Fleet endpoint cohorts retain their existing CIDR representation.
+func cohortWindows(windows []*Window) []*Window {
+	out := make([]*Window, 0, len(windows))
+	for _, w := range windows {
+		if w == nil {
+			continue
+		}
+		copy := *w
+		copy.Peers = nil
+		copy.Subject = nil
+		copy.DatabaseUsage = nil
+		copy.LearningEvidence = nil
+		copy.RelatedSHAs = nil
+		copy.Syscalls = make(map[string]uint64, len(w.Syscalls))
+		for key, count := range w.Syscalls {
+			if !strings.HasPrefix(key, "runtime-database-v1:") && !strings.HasPrefix(key, "runtime-secret-v1:") {
+				copy.Syscalls[key] = count
+			}
+		}
+		out = append(out, &copy)
 	}
 	return out
 }

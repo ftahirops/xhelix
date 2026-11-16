@@ -19,13 +19,105 @@ jobs:
       - name: test
         run: go test -race -count=1 ./...
       - name: build
-        run: |
-          CGO_ENABLED=0 go build -ldflags="-s -w" -o xhelix ./cmd/xhelix
-          CGO_ENABLED=0 go build -ldflags="-s -w" -o xhelixctl ./cmd/xhelixctl
+        run: make build
       - name: static-binary check
+        run: python3 scripts/release.py static --output .
+      - name: packaging contract tests
+        run: make packaging-test
+      - name: recursively compile all shipped CEL
+        run: python3 scripts/release.py lint --output .
+
+  runtime-sdks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: runtime SDK prerequisites
         run: |
-          file ./xhelix | grep -q "statically linked"
-          file ./xhelixctl | grep -q "statically linked"
+          sudo apt-get update
+          sudo apt-get install -y g++ libnode-dev
+          python -m pip install ./sdk/python
+      - name: installed Python SDK import
+        working-directory: /tmp
+        run: python -c 'from xhelix_runtime import Reporter, Operation, Secret'
+      - name: Python SDK regression tests
+        working-directory: sdk/python
+        run: python -m unittest -v test_runtime
+      - name: Node SDK build and regression tests
+        working-directory: sdk/node
+        run: |
+          npm run build
+          npm test
+      - name: required cross-language signed socket interoperability
+        env:
+          XHELIX_REQUIRE_FOREIGN_SDK: '1'
+          XHELIX_DISPOSABLE_KERNEL: '0'
+        run: go test -race -count=1 ./tests/runtimeinterop
+
+  packaging:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: packaging prerequisites
+        run: sudo apt-get update && sudo apt-get install -y clang-18 libbpf-dev rpm cpio
+      - name: full Debian and RPM payloads
+        run: |
+          make deb CLANG=clang-18 DIST=dist/deb
+          make rpm CLANG=clang-18 DIST=dist/rpm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-packages-${{ github.sha }}
+          path: |
+            dist/deb/*.deb
+            dist/rpm/*.rpm
+          if-no-files-found: error
+
+  kernel:
+    needs: packaging
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: BPF compiler prerequisites
+        run: sudo apt-get update && sudo apt-get install -y clang-18 libbpf-dev nftables iproute2
+      - name: compile objects in this checkout
+        run: make ebpf CLANG=clang-18 DIST=dist/kernel
+      - name: compile kernel tests without root
+        run: |
+          go test -c -o dist/kernel/ebpf.test ./sensors/ebpf
+          go test -c -o dist/kernel/bpflsm.test ./pkg/bpflsm
+          go test -c -o dist/kernel/nftables.test ./tests/integration
+      - name: temporary kernel load and telemetry tests (capability skips reported)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo env XHELIX_KERNEL_TESTS=1 XHELIX_EBPF_TEST_OBJECT="$PWD/dist/kernel/bpf/xhelix-progs.o" dist/kernel/ebpf.test -test.v -test.run '^TestKernelIntegration' 2>&1 | tee dist/kernel/ebpf-results.txt
+          sudo env XHELIX_KERNEL_TESTS=1 XHELIX_BPFLSM_TEST_OBJECT="$PWD/dist/kernel/bpf/xhelix-lsm.o" dist/kernel/bpflsm.test -test.v -test.run '^TestKernelIntegration' 2>&1 | tee dist/kernel/bpflsm-results.txt
+      - name: isolated nftables network namespace test
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo env XHELIX_KERNEL_TESTS=1 dist/kernel/nftables.test -test.v -test.run '^TestNFTablesNetworkNamespace$' 2>&1 | tee dist/kernel/nftables-results.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kernel-results-${{ github.sha }}
+          path: dist/kernel/*results.txt
+          if-no-files-found: warn
 
   secret-scan:
     runs-on: ubuntu-latest

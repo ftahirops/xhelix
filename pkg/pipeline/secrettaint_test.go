@@ -11,10 +11,10 @@ import (
 
 // TestSecretTaint_TouchStampsClassAndState exercises the Phase B.2
 // pipeline integration end-to-end. A metadata-access event should:
-//   1. Cause SecretTaint.ObserveTouch to fire
-//   2. Stamp secret_class=metadata on the event tags
-//   3. Stamp secret_taint=secret_touched on the event tags
-//   4. Leave subsequent events from the same lineage tainted
+//  1. Cause SecretTaint.ObserveTouch to fire
+//  2. Stamp secret_class=metadata on the event tags
+//  3. Stamp secret_taint=secret_touched on the event tags
+//  4. Leave subsequent events from the same lineage tainted
 func TestSecretTaint_TouchStampsTags(t *testing.T) {
 	st := secrettaint.NewStore(0)
 	p := &Pipeline{SecretTaint: st}

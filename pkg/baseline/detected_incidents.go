@@ -1,0 +1,175 @@
+package baseline
+
+import (
+	"encoding/hex"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/oklog/ulid/v2"
+	"github.com/xhelix/xhelix/pkg/model"
+)
+
+const maxDetectedEvidence = 64
+
+func detectedRule(rule string) bool {
+	return rule == "runtime.module_sensitive_access" || rule == "baseline.database_volume"
+}
+func validDetectedEvidence(rule, id string) bool {
+	prefix := "runtime-report:"
+	if rule == "baseline.database_volume" {
+		prefix = "database-volume:"
+	}
+	if !strings.HasPrefix(id, prefix) {
+		return false
+	}
+	hash := strings.TrimPrefix(id, prefix)
+	if len(hash) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(hash)
+	return err == nil
+}
+func validateDetectedIncident(r LearningIncident) error {
+	if r.DetectedRule == "" {
+		if len(r.EvidenceIDs) != 0 || r.EvidenceOverflow {
+			return fmt.Errorf("detected evidence without detector")
+		}
+		return nil
+	}
+	if !detectedRule(r.DetectedRule) || r.Scope.Kind != "application" || r.Scope.Organization == "" || r.Scope.Tenant == "" || r.Actor != "detector:"+r.DetectedRule || len(r.EvidenceIDs) == 0 || len(r.EvidenceIDs) > maxDetectedEvidence || r.EvidenceIDs[0] != r.EvidenceID {
+		return fmt.Errorf("invalid detected incident")
+	}
+	seen := map[string]bool{}
+	for _, id := range r.EvidenceIDs {
+		if seen[id] || !validDetectedEvidence(r.DetectedRule, id) {
+			return fmt.Errorf("invalid detector evidence")
+		}
+		seen[id] = true
+	}
+	if r.EvidenceOverflow && (len(r.EvidenceIDs) != maxDetectedEvidence || !r.ReleasedAt.IsZero()) {
+		return fmt.Errorf("invalid evidence saturation")
+	}
+	return nil
+}
+func cloneLearningIncident(r LearningIncident) LearningIncident {
+	r.EvidenceIDs = append([]string(nil), r.EvidenceIDs...)
+	if r.Release != nil {
+		release := *r.Release
+		r.Release = &release
+	}
+	return r
+}
+
+// RestrictDetectedBehavior coalesces active restrictions per exact org/tenant/app
+// and detector. A new evidence ID invalidates stale signed recovery grants.
+// Replay of retained evidence, including released history, does not reopen it.
+// This only tightens learning; it never performs host/process/network actions.
+func (s *Scorer) RestrictDetectedBehavior(subject *Subject, rule, evidenceID string, observedFrom time.Time) (LearningIncident, error) {
+	if !qualifiedDatabaseSubject(subject) || !detectedRule(rule) || !validDetectedEvidence(rule, evidenceID) || observedFrom.IsZero() {
+		return LearningIncident{}, fmt.Errorf("authenticated bounded detector scope/evidence required")
+	}
+	scope := IncidentScope{Kind: "application", Organization: subject.Organization, Tenant: subject.Tenant, Application: subject.Application}
+	if err := scope.validate(); err != nil {
+		return LearningIncident{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.incidentErr != nil {
+		return LearningIncident{}, s.incidentErr
+	}
+	// Known evidence cannot reopen a restriction. Saturated cases cannot be
+	// released through the ordinary API, so repeated floods need no disk I/O.
+	for _, r := range s.incidents.Records {
+		if r.DetectedRule != rule || r.Scope != scope {
+			continue
+		}
+		if r.EvidenceOverflow && r.ReleasedAt.IsZero() {
+			return cloneLearningIncident(r), nil
+		}
+		for _, id := range r.EvidenceIDs {
+			if id == evidenceID {
+				return cloneLearningIncident(r), nil
+			}
+		}
+	}
+	unlock, err := lockIncidentStore(s.cfg.BaselineDir)
+	if err != nil {
+		s.incidentErr = fmt.Errorf("detector incident writer unavailable: %w", err)
+		return LearningIncident{}, s.incidentErr
+	}
+	defer unlock()
+	if err := s.loadIncidentsLocked(); err != nil {
+		return LearningIncident{}, err
+	}
+	active := -1
+	for i, r := range s.incidents.Records {
+		if r.DetectedRule != rule || r.Scope != scope {
+			continue
+		}
+		for _, id := range r.EvidenceIDs {
+			if id == evidenceID {
+				return cloneLearningIncident(r), nil
+			}
+		}
+		if r.ReleasedAt.IsZero() {
+			active = i
+		}
+	}
+	next := s.incidents
+	next.Records = append([]LearningIncident(nil), s.incidents.Records...)
+	now := time.Now().UTC()
+	if observedFrom.After(now) {
+		observedFrom = now
+	}
+	var incident LearningIncident
+	if active >= 0 {
+		incident = cloneLearningIncident(next.Records[active])
+		if incident.EvidenceOverflow {
+			return incident, nil
+		} // saturated scopes cannot be released
+		if observedFrom.Before(incident.OpenedAt) {
+			incident.OpenedAt = observedFrom
+		}
+		if len(incident.EvidenceIDs) >= maxDetectedEvidence {
+			incident.EvidenceOverflow = true
+		} else {
+			incident.EvidenceIDs = append(incident.EvidenceIDs, evidenceID)
+		}
+		next.Records[active] = incident
+	} else {
+		if len(next.Records) >= maxLearningIncidents {
+			s.incidentErr = fmt.Errorf("detected incident capacity reached; learning frozen pending audited migration")
+			return LearningIncident{}, s.incidentErr
+		}
+		incident = LearningIncident{ID: ulid.Make().String(), Scope: scope, OpenedAt: observedFrom, Actor: "detector:" + rule, Reason: "detector evidence requires reviewed learning recovery; no physical containment is implied", EvidenceID: evidenceID, DetectedRule: rule, EvidenceIDs: []string{evidenceID}}
+		next.Records = append(next.Records, incident)
+	}
+	if err := s.saveIncidentsLocked(next); err != nil {
+		s.incidentErr = fmt.Errorf("detector incident persistence failed: %w", err)
+		return LearningIncident{}, s.incidentErr
+	}
+	if s.approvedRevision == 0 {
+		for key, b := range s.baselines {
+			if scope.matches(b.subject) {
+				delete(s.baselines, key)
+				delete(s.repeats, key)
+			}
+		}
+	}
+	return cloneLearningIncident(incident), nil
+}
+func (s *Scorer) RestrictRuntimeViolation(e model.Event) (string, error) {
+	if e.Execution == nil || !e.Execution.Authenticated || e.Workload == nil || !e.Workload.Authenticated || e.Tags["runtime_contract_violation"] != "true" {
+		return "", fmt.Errorf("authenticated runtime deviation required")
+	}
+	r, err := s.RestrictDetectedBehavior(SubjectFromEvent(e), "runtime.module_sensitive_access", "runtime-report:"+e.Execution.ReportHash, e.Time)
+	return r.ID, err
+}
+func (s *Scorer) RestrictDatabaseVolume(v DatabaseVolumeVerdict) (string, error) {
+	if !validDatabaseVerdict(v) {
+		return "", fmt.Errorf("valid database volume verdict required")
+	}
+	r, err := s.RestrictDetectedBehavior(v.Subject, "baseline.database_volume", "database-volume:"+v.DeliveryID(), v.Hour)
+	return r.ID, err
+}

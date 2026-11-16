@@ -1,0 +1,285 @@
+package baseline
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+// ApprovedProfile is an explicitly reviewed envelope, stored independently of
+// rolling observation files. Hashes detect accidental corruption, not a
+// malicious writer with access to this file. Signed authorization belongs at
+// the control API boundary.
+type ApprovedProfile struct {
+	EvidenceHash      string                    `json:"evidence_hash,omitempty"`
+	ProposalRevision  uint64                    `json:"proposal_revision,omitempty"`
+	AdmittedProposals []string                  `json:"admitted_proposals,omitempty"`
+	IncidentRevision  uint64                    `json:"incident_revision,omitempty"`
+	Authorization     *Authorization            `json:"authorization,omitempty"`
+	Version           int                       `json:"version"`
+	Revision          uint64                    `json:"revision"`
+	PreviousHash      string                    `json:"previous_hash,omitempty"`
+	Actor             string                    `json:"actor"`
+	Reason            string                    `json:"reason"`
+	ApprovedAt        time.Time                 `json:"approved_at"`
+	Binaries          map[string]ApprovedBinary `json:"binaries"`
+	Hash              string                    `json:"hash"`
+	Workflows         []string                  `json:"reviewed_workflows,omitempty"`
+}
+
+type ApprovedBinary struct {
+	ObservedSHAs map[string]struct{} `json:"observed_shas,omitempty"`
+	Binary       string              `json:"binary,omitempty"`
+	Subject      *Subject            `json:"subject,omitempty"`
+	FirstSeen    time.Time           `json:"first_seen"`
+	LastSeen     time.Time           `json:"last_seen"`
+	Endpoints    map[string]struct{} `json:"endpoints"`
+	Children     map[string]struct{} `json:"children"`
+	FileWrites   map[string]struct{} `json:"file_writes"`
+	Syscalls     map[string]struct{} `json:"syscalls"`
+	TotalEvents  uint64              `json:"total_events"`
+	TotalWindows int                 `json:"total_windows"`
+}
+
+func profileHash(p ApprovedProfile) (string, error) {
+	p.Hash = ""
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func (s *Scorer) approvedPath() string {
+	if s.cfg.BaselineDir == "" {
+		return ""
+	}
+	return filepath.Join(s.cfg.BaselineDir, "approved-profile.json")
+}
+
+// SealApproved requires explicit caller review, actor and reason. It does not
+// auto-promote a profile based on elapsed time or a quiet period.
+func (s *Scorer) SealApproved(actor, reason string) error {
+	if actor == "" || reason == "" {
+		return fmt.Errorf("approval requires actor and reason")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cfg.RequireSignedApprovals {
+		return fmt.Errorf("signed approval required")
+	}
+	if s.evidenceBlocked {
+		return fmt.Errorf("incomplete evidence cannot be approved")
+	}
+	for _, b := range s.baselines {
+		if b.incomplete {
+			return fmt.Errorf("incomplete history cannot be approved")
+		}
+	}
+	if len(s.baselines) == 0 {
+		return fmt.Errorf("cannot approve an empty baseline")
+	}
+	return s.saveApprovedLocked(actor, reason)
+}
+
+func (s *Scorer) saveApprovedLocked(actor, reason string) error {
+	if s.cfg.RequireAuthenticatedIdentity {
+		for _, b := range s.baselines {
+			if !AuthenticatedSubject(b.subject) {
+				return fmt.Errorf("authenticated workload intent required")
+			}
+		}
+	}
+	if s.proposalErr != nil {
+		return s.proposalErr
+	}
+	if s.incidentErr != nil {
+		return s.incidentErr
+	}
+	for _, r := range s.incidents.Records {
+		if r.ReleasedAt.IsZero() {
+			return fmt.Errorf("active incident prevents approval")
+		}
+	}
+	path := s.approvedPath()
+	if path == "" {
+		return fmt.Errorf("approved profile requires a persistent baseline directory")
+	}
+	p := ApprovedProfile{ProposalRevision: s.proposals.Revision, AdmittedProposals: append([]string(nil), s.approvedProposals...), IncidentRevision: s.incidents.Revision, Version: 1, Revision: s.approvedRevision + 1, PreviousHash: s.approvedHash, Actor: actor, Reason: reason, ApprovedAt: time.Now().UTC(), Binaries: map[string]ApprovedBinary{}}
+	stamp, err := s.currentEvidenceHash()
+	if err != nil {
+		return fmt.Errorf("required evidence unavailable")
+	}
+	if s.reviewEvidenceSet && stamp != s.reviewEvidenceHash {
+		return fmt.Errorf("required evidence changed before approval persistence")
+	}
+	p.EvidenceHash = stamp
+	p.Workflows = append([]string(nil), s.approvedWorkflows...)
+	p.Authorization = s.authorization
+	for key, b := range s.baselines {
+		if b.incomplete {
+			return fmt.Errorf("incomplete artifact evidence prevents approval")
+		}
+		p.Binaries[key] = ApprovedBinary{ObservedSHAs: copySet(b.artifactSHAs), Binary: b.binary, Subject: cloneSubject(b.subject), FirstSeen: b.firstSeen, LastSeen: b.lastSeen, Endpoints: b.endpoints, Children: b.children, FileWrites: b.fileWrites, Syscalls: b.syscalls, TotalEvents: b.totalEvents, TotalWindows: b.totalWindows}
+	}
+	for _, b := range p.Binaries {
+		if err := s.binaryNegativeAllowed(b); err != nil {
+			return fmt.Errorf("negative intelligence rejected approval")
+		}
+	}
+	hash, err := profileHash(p)
+	if err != nil {
+		return err
+	}
+	p.Hash = hash
+	raw, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := s.replaceCheckpoint(path, raw); err != nil {
+		if errors.Is(err, ErrCheckpointAmbiguous) {
+			s.approvalBlocked = true
+		}
+		return err
+	}
+	s.approvedRevision, s.approvedHash = p.Revision, p.Hash
+	return nil
+}
+
+// loadApprovedLocked returns false only when no explicit approval exists.
+// Invalid state fails closed and must not fall back to learning from history.
+func (s *Scorer) loadApprovedLocked() (bool, error) {
+	path := s.approvedPath()
+	const maxProfileBytes = 32 << 20
+	if path == "" {
+		if s.approvedRevision != 0 {
+			return false, fmt.Errorf("approved profile disappeared")
+		}
+		return false, nil
+	}
+	f, err := openEvidenceFile(s.cfg.BaselineDir, filepath.Base(path), maxProfileBytes)
+	if os.IsNotExist(err) {
+		if s.approvedRevision != 0 {
+			return false, fmt.Errorf("approved profile disappeared")
+		}
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return false, err
+	}
+	if info.Size() > maxProfileBytes {
+		return false, fmt.Errorf("approved profile exceeds size limit")
+	}
+	var p ApprovedProfile
+	dec := json.NewDecoder(io.LimitReader(f, maxProfileBytes+1))
+	dec.DisallowUnknownFields()
+	if err = dec.Decode(&p); err != nil {
+		return false, err
+	}
+	var extra any
+	if err = dec.Decode(&extra); err != io.EOF {
+		return false, fmt.Errorf("invalid trailing approved-profile data")
+	}
+	hash, err := profileHash(p)
+	if err != nil {
+		return false, err
+	}
+	if p.Version != 1 || p.Revision == 0 || p.Actor == "" || p.Reason == "" || p.ApprovedAt.IsZero() || len(p.Binaries) == 0 || hash != p.Hash {
+		return false, fmt.Errorf("invalid approved-profile metadata or hash")
+	}
+	if s.cfg.RequireSignedApprovals && p.Authorization == nil {
+		return false, fmt.Errorf("unsigned approved profile")
+	}
+	if p.Authorization != nil {
+		if err := VerifyAuthorization(*p.Authorization, s.cfg.ApprovalKeys, s.cfg.ApprovalTarget, p.ApprovedAt); err != nil {
+			return false, err
+		}
+		expected, err := profileHash(ApprovedProfile{EvidenceHash: p.EvidenceHash, ProposalRevision: p.ProposalRevision, AdmittedProposals: p.AdmittedProposals, IncidentRevision: p.IncidentRevision, Version: 1, Revision: p.Revision, PreviousHash: p.PreviousHash, Binaries: p.Binaries})
+		if err != nil || expected != p.Authorization.Hash || p.Actor != "signer:"+p.Authorization.Signer || p.Reason != p.Authorization.Reason {
+			return false, fmt.Errorf("approved content differs from authorization")
+		}
+		left, _ := json.Marshal(p.Workflows)
+		right, _ := json.Marshal(p.Authorization.Workflows)
+		if string(left) != string(right) {
+			return false, fmt.Errorf("coverage differs from authorization")
+		}
+	}
+	if p.ProposalRevision > s.proposals.Revision {
+		s.proposalErr = fmt.Errorf("proposal state predates approved checkpoint")
+		return false, s.proposalErr
+	}
+	if len(p.AdmittedProposals) > maxProposals {
+		return false, fmt.Errorf("too many admitted proposals")
+	}
+	seenProposals := map[string]bool{}
+	for _, id := range p.AdmittedProposals {
+		if seenProposals[id] {
+			return false, fmt.Errorf("duplicate admitted proposal")
+		}
+		seenProposals[id] = true
+		found := false
+		for _, r := range s.proposals.Records {
+			if r.Proposal.ID == id && r.Rejection == nil {
+				found = true
+				break
+			}
+		}
+		if !found {
+			s.proposalErr = fmt.Errorf("admitted proposal missing or rejected")
+			return false, s.proposalErr
+		}
+	}
+	if p.Authorization != nil {
+		for _, id := range p.Authorization.ProposalIDs {
+			if !seenProposals[id] {
+				return false, fmt.Errorf("authorization proposal missing from admission receipt")
+			}
+		}
+	}
+	if p.IncidentRevision > s.incidents.Revision {
+		s.incidentErr = fmt.Errorf("incident state predates approved profile checkpoint")
+		return false, s.incidentErr
+	}
+	fresh := map[string]*binaryBaseline{}
+	for key, b := range p.Binaries {
+		if key == "" || b.Endpoints == nil || b.Children == nil || b.FileWrites == nil || b.Syscalls == nil {
+			return false, fmt.Errorf("invalid approved binary %q", key)
+		}
+		if len(b.ObservedSHAs) > maxArtifactHashes {
+			return false, fmt.Errorf("approved artifact hash capacity exceeded")
+		}
+		for h := range b.ObservedSHAs {
+			if !evidenceDigest(h) {
+				return false, fmt.Errorf("invalid approved artifact hash")
+			}
+		}
+		binary := b.Binary
+		if binary == "" {
+			binary = key
+		} // legacy binary-only snapshots
+		if ProfileKey(&Window{Binary: binary, Subject: b.Subject}) != key {
+			return false, fmt.Errorf("profile subject/key mismatch")
+		}
+		fresh[key] = &binaryBaseline{artifactSHAs: copySet(b.ObservedSHAs), binary: binary, subject: cloneSubject(b.Subject), firstSeen: b.FirstSeen, lastSeen: b.LastSeen, endpoints: b.Endpoints, children: b.Children, fileWrites: b.FileWrites, syscalls: b.Syscalls, totalEvents: b.TotalEvents, totalWindows: b.TotalWindows}
+	}
+	if p.Revision < s.approvedRevision || (p.Revision == s.approvedRevision && p.Hash != s.approvedHash && s.approvedHash != "") {
+		return false, fmt.Errorf("approval rollback or conflicting revision")
+	}
+	s.approvedWorkflows = append([]string(nil), p.Workflows...)
+	s.authorization = p.Authorization
+	s.baselines, s.approvedRevision, s.approvedHash = fresh, p.Revision, p.Hash
+	s.approvedProposals = append([]string(nil), p.AdmittedProposals...)
+	return true, nil
+}

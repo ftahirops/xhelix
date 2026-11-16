@@ -5,23 +5,23 @@
 // public surfaces that should be invariant for the lifetime of the
 // boot:
 //
-//   /proc/kallsyms   — every kernel symbol's address. A rootkit that
-//                      patches sys_call_table or sys_open changes the
-//                      address of those symbols (it relocates them
-//                      or trampolines them).
-//   /proc/modules    — list of loaded modules with addresses + sizes.
-//                      An attacker who hides their module from this
-//                      list (the classic LKM rootkit trick) shows up
-//                      as a missing module count.
-//   sys_call_table   — addresses of the first ~50 syscalls, parsed
-//                      from kallsyms. If they shift, someone is
-//                      hooking syscalls.
+//	/proc/kallsyms   — every kernel symbol's address. A rootkit that
+//	                   patches sys_call_table or sys_open changes the
+//	                   address of those symbols (it relocates them
+//	                   or trampolines them).
+//	/proc/modules    — list of loaded modules with addresses + sizes.
+//	                   An attacker who hides their module from this
+//	                   list (the classic LKM rootkit trick) shows up
+//	                   as a missing module count.
+//	sys_call_table   — addresses of the first ~50 syscalls, parsed
+//	                   from kallsyms. If they shift, someone is
+//	                   hooking syscalls.
 //
 // Method:
 //
-//   1. At startup, read all three sources and store baseline hashes.
-//   2. Periodically re-read and compare.
-//   3. On mismatch, emit a critical alert with which baseline broke.
+//  1. At startup, read all three sources and store baseline hashes.
+//  2. Periodically re-read and compare.
+//  3. On mismatch, emit a critical alert with which baseline broke.
 //
 // Limits — be honest:
 //
@@ -43,6 +43,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -56,15 +57,15 @@ type AlertFn func(reason string, tags map[string]string)
 
 // Config tunes the checker.
 type Config struct {
-	Interval  time.Duration // re-check cadence; default 60s
-	OnAlert   AlertFn
+	Interval time.Duration // re-check cadence; default 60s
+	OnAlert  AlertFn
 }
 
 // Checker holds the baseline + state.
 type Checker struct {
-	cfg    Config
-	mu     sync.Mutex
-	base   *baseline
+	cfg  Config
+	mu   sync.Mutex
+	base *baseline
 	// firedAt rate-limits each anomaly id (kallsyms_changed,
 	// modules_changed, syscall_address_drift) to one fire per hour.
 	// Without this, every 60-second tick after a real rootkit detection
@@ -74,61 +75,118 @@ type Checker struct {
 
 	running atomic.Bool
 	cancel  context.CancelFunc
+	lifeMu  sync.Mutex
+	started bool
+	stopped bool
+	done    chan struct{}
 
 	stats struct {
-		ticks  atomic.Uint64
-		fired  atomic.Uint64
+		ticks atomic.Uint64
+		fired atomic.Uint64
 	}
 }
 
 type baseline struct {
-	kallsymsHash    string
-	kallsymsCount   int
-	modulesList     []string // canonical "name size" pairs, sorted
-	syscallTable    map[string]string // syscall name → address (or "" if hidden)
-	capturedAt      time.Time
+	kallsymsHash  string
+	kallsymsCount int
+	modulesList   []string          // canonical "name size" pairs, sorted
+	syscallTable  map[string]string // syscall name → address (or "" if hidden)
+	capturedAt    time.Time
 }
 
 // New returns an unstarted checker.
 func New(cfg Config) *Checker {
-	if cfg.Interval == 0 {
+	if cfg.Interval <= 0 {
 		cfg.Interval = 60 * time.Second
 	}
-	return &Checker{cfg: cfg}
+	return &Checker{cfg: cfg, done: make(chan struct{})}
 }
 
 // Start captures the baseline and launches the periodic checker.
 func (c *Checker) Start(parent context.Context) error {
-	if !c.running.CompareAndSwap(false, true) {
+	c.lifeMu.Lock()
+	if c.stopped {
+		c.lifeMu.Unlock()
+		return fmt.Errorf("kintegrity: stopped")
+	}
+	if c.started {
+		c.lifeMu.Unlock()
 		return nil
 	}
-	if err := c.capture(); err != nil {
-		c.running.Store(false)
-		return fmt.Errorf("kintegrity baseline: %w", err)
-	}
+	c.started = true
+	c.running.Store(true)
+	c.done = make(chan struct{})
+	done := c.done
 	ctx, cancel := context.WithCancel(parent)
 	c.cancel = cancel
-	go c.loop(ctx)
+	c.lifeMu.Unlock()
+	if err := c.capture(); err != nil {
+		cancel()
+		c.lifeMu.Lock()
+		c.running.Store(false)
+		c.started = false
+		close(done)
+		c.lifeMu.Unlock()
+		return fmt.Errorf("kintegrity baseline: %w", err)
+	}
+	go func() {
+		defer func() {
+			cancel()
+			c.lifeMu.Lock()
+			c.stopped = true
+			c.running.Store(false)
+			close(done)
+			c.lifeMu.Unlock()
+		}()
+		c.loop(ctx)
+	}()
 	return nil
 }
 
-// Stop tears down the checker.
+// Stop cancels and joins the checker, including an active alert callback.
 func (c *Checker) Stop() {
-	if !c.running.CompareAndSwap(true, false) {
-		return
-	}
+	_ = c.Shutdown(context.Background())
+}
+
+// Shutdown is terminal and safe concurrently with Start or another shutdown.
+// ctx bounds this caller's wait, including baseline capture and alert callbacks.
+// After timeout, retry before closing callback dependencies. A callback must
+// not synchronously shut down its own checker.
+func (c *Checker) Shutdown(ctx context.Context) error {
+	c.lifeMu.Lock()
+	c.stopped = true
 	if c.cancel != nil {
 		c.cancel()
+	}
+	done := c.done
+	if !c.started {
+		select {
+		case <-done:
+		default:
+			close(done)
+		}
+	}
+	c.lifeMu.Unlock()
+	select {
+	case <-done:
+		return nil
+	default:
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
 // Stats reports counters.
 type Stats struct {
-	Ticks    uint64
-	Fired    uint64
-	BaselineAt time.Time
-	KallsymsCount int
-	ModulesCount  int
+	Ticks           uint64
+	Fired           uint64
+	BaselineAt      time.Time
+	KallsymsCount   int
+	ModulesCount    int
 	SyscallsTracked int
 }
 
@@ -160,11 +218,11 @@ func (c *Checker) capture() error {
 	syms, _ := readSyscalls()
 	c.mu.Lock()
 	c.base = &baseline{
-		kallsymsHash:    hash,
-		kallsymsCount:   count,
-		modulesList:     mods,
-		syscallTable:    syms,
-		capturedAt:      time.Now(),
+		kallsymsHash:  hash,
+		kallsymsCount: count,
+		modulesList:   mods,
+		syscallTable:  syms,
+		capturedAt:    time.Now(),
 	}
 	c.mu.Unlock()
 	return nil
@@ -178,6 +236,9 @@ func (c *Checker) loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			if ctx.Err() != nil {
+				return
+			}
 			c.tick()
 		}
 	}
@@ -250,17 +311,21 @@ func (c *Checker) fire(id, reason string, tags map[string]string) {
 // hashKallsyms reads /proc/kallsyms and produces a stable hash of the
 // (sorted, name-only) symbol set. Counts symbols. We don't hash
 // addresses because kASLR makes them boot-unique; we hash the SET of
-// symbol NAMES, which should be stable across the lifetime of the
-// boot and changes only when a module is loaded/unloaded or a kernel
-// rootkit relocates the table.
+// symbol NAMES. Legitimate module and BPF changes can alter this set during
+// a boot, so two live reads are not a deterministic stability fixture.
 func hashKallsyms() (string, int, error) {
 	f, err := os.Open("/proc/kallsyms")
 	if err != nil {
 		return "", 0, err
 	}
 	defer f.Close()
+	return hashSymbolNames(f)
+}
+
+// hashSymbolNames hashes the supplied snapshot without reading host state.
+func hashSymbolNames(r io.Reader) (string, int, error) {
 	var names []string
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 1<<16), 1<<20)
 	for sc.Scan() {
 		fields := strings.Fields(sc.Text())
@@ -323,8 +388,8 @@ func readSyscalls() (map[string]string, error) {
 		"__x64_sys_setuid": true, "__x64_sys_setreuid": true,
 		"__x64_sys_init_module": true, "__x64_sys_finit_module": true,
 		"__x64_sys_delete_module": true,
-		"sys_call_table": true,
-		"do_syscall_64":  true,
+		"sys_call_table":          true,
+		"do_syscall_64":           true,
 	}
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 1<<16), 1<<20)

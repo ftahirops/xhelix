@@ -4,10 +4,8 @@ package netids
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
-	"sync"
 	"sync/atomic"
 
 	"golang.org/x/sys/unix"
@@ -25,13 +23,11 @@ import (
 type AFPacketCapture struct {
 	iface string
 
-	mu      sync.Mutex
-	fd      int
-	cancel  context.CancelFunc
+	life    lifecycle
+	open    func() (int, error) // optional backend injection; configured before Start
 	dropped atomic.Uint64
 	bytes   atomic.Uint64
 	frames  atomic.Uint64
-	running atomic.Bool
 }
 
 // PacketFn is invoked once per captured packet.
@@ -40,28 +36,41 @@ type PacketFn func(data []byte)
 // New constructs a capture on iface. iface == "" means "every
 // interface" (kernel selects via ifindex 0).
 func NewAFPacket(iface string) *AFPacketCapture {
-	return &AFPacketCapture{iface: iface, fd: -1}
+	return &AFPacketCapture{iface: iface}
 }
 
 // Start opens the socket and begins the capture goroutine.
 func (a *AFPacketCapture) Start(parent context.Context, fn PacketFn) error {
-	if !a.running.CompareAndSwap(false, true) {
-		return errors.New("afpacket: already started")
-	}
+	return a.life.start(parent, "afpacket", func(ctx context.Context) (func(), error) {
+		open := a.open
+		if open == nil {
+			open = a.openSocket
+		}
+		fd, err := open()
+		if err != nil {
+			return nil, err
+		}
+		if err := unix.SetNonblock(fd, true); err != nil {
+			_ = unix.Close(fd)
+			return nil, err
+		}
+		return func() { defer unix.Close(fd); a.loop(ctx, fd, fn) }, nil
+	})
+}
+
+func (a *AFPacketCapture) openSocket() (int, error) {
 	const ETH_P_ALL = 0x0003
 	proto := int(htons(ETH_P_ALL))
-	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW, proto)
+	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, proto)
 	if err != nil {
-		a.running.Store(false)
-		return fmt.Errorf("afpacket socket: %w", err)
+		return -1, fmt.Errorf("afpacket socket: %w", err)
 	}
 
 	if a.iface != "" {
 		ifi, err := net.InterfaceByName(a.iface)
 		if err != nil {
 			_ = unix.Close(fd)
-			a.running.Store(false)
-			return fmt.Errorf("afpacket interface %q: %w", a.iface, err)
+			return -1, fmt.Errorf("afpacket interface %q: %w", a.iface, err)
 		}
 		sa := &unix.SockaddrLinklayer{
 			Protocol: htons(ETH_P_ALL),
@@ -69,38 +78,20 @@ func (a *AFPacketCapture) Start(parent context.Context, fn PacketFn) error {
 		}
 		if err := unix.Bind(fd, sa); err != nil {
 			_ = unix.Close(fd)
-			a.running.Store(false)
-			return fmt.Errorf("afpacket bind: %w", err)
+			return -1, fmt.Errorf("afpacket bind: %w", err)
 		}
 	}
 	// Promiscuous-style behaviour costs CAP_NET_ADMIN; we skip
 	// PACKET_ADD_MEMBERSHIP for v0.x and accept the host's own L2.
 
-	a.mu.Lock()
-	a.fd = fd
-	ctx, cancel := context.WithCancel(parent)
-	a.cancel = cancel
-	a.mu.Unlock()
-
-	go a.loop(ctx, fn)
-	return nil
+	return fd, nil
 }
 
-// Stop closes the socket and waits for the capture loop to exit.
-func (a *AFPacketCapture) Stop(_ context.Context) error {
-	if !a.running.CompareAndSwap(true, false) {
-		return nil
-	}
-	a.mu.Lock()
-	if a.cancel != nil {
-		a.cancel()
-	}
-	if a.fd >= 0 {
-		_ = unix.Close(a.fd)
-		a.fd = -1
-	}
-	a.mu.Unlock()
-	return nil
+// Stop cancels and joins the capture loop and callbacks. The loop closes its
+// own socket on exit, preventing descriptor reuse while it is still reading.
+// A context error leaves the generation pending and can be retried.
+func (a *AFPacketCapture) Stop(ctx context.Context) error {
+	return a.life.stop(ctx)
 }
 
 // Stats returns counters for the TUI.
@@ -118,7 +109,7 @@ func (a *AFPacketCapture) Stats() Stats {
 	}
 }
 
-func (a *AFPacketCapture) loop(ctx context.Context, fn PacketFn) {
+func (a *AFPacketCapture) loop(ctx context.Context, fd int, fn PacketFn) {
 	buf := make([]byte, 65536)
 	for {
 		select {
@@ -128,7 +119,7 @@ func (a *AFPacketCapture) loop(ctx context.Context, fn PacketFn) {
 		}
 		// Poll the fd for readability with a short timeout so Stop
 		// is responsive.
-		pfd := []unix.PollFd{{Fd: int32(a.fd), Events: unix.POLLIN}}
+		pfd := []unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}
 		_, err := unix.Poll(pfd, 250)
 		if err != nil {
 			if err == unix.EINTR {
@@ -139,7 +130,7 @@ func (a *AFPacketCapture) loop(ctx context.Context, fn PacketFn) {
 		if pfd[0].Revents&unix.POLLIN == 0 {
 			continue
 		}
-		n, _, err := unix.Recvfrom(a.fd, buf, 0)
+		n, _, err := unix.Recvfrom(fd, buf, unix.MSG_DONTWAIT)
 		if err != nil {
 			if err == unix.EAGAIN || err == unix.EINTR {
 				continue

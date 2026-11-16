@@ -13,6 +13,12 @@ DNS := xhelix-dnspoison
 WD  := xhelix-watchdog
 RPL := xhelix-replay
 DIST := dist
+CLANG ?= clang
+BPF_CPPFLAGS ?=
+PACKAGE_MODE ?= full
+RELEASE = python3 scripts/release.py
+RELEASE_FLAGS = --version '$(VERSION)' --commit '$(COMMIT)'
+BINARIES := xhelix xhelixctl xhelix-verify xhelix-launch-helper xhelix-honeysh xhelix-sinkhole xhelix-dnspoison xhelix-watchdog xhelix-replay xhub mynetgate xhelix-bridge xhelix-graph-server
 
 .PHONY: all build test vet clean tidy deb rpm static-check race docs-pdf ebpf vmlinux rules-lint sbom checksums verify-checksums govulncheck modverify supplychain corpus corpus-mega corpus-check xhelix-replay
 
@@ -25,37 +31,20 @@ vmlinux:
 	  > sensors/ebpf/progs/headers/vmlinux.h
 	@echo "vmlinux.h: $$(wc -l < sensors/ebpf/progs/headers/vmlinux.h) lines"
 
-# Compile the unified eBPF object. Requires clang and libbpf-dev.
+# Freshly compile the sensor, LSM and native task-probe objects under $(DIST)/bpf. Requires clang's
+# BPF backend and libbpf headers; CLANG and BPF_CPPFLAGS may point at a local toolchain.
 ebpf:
-	clang -O2 -g -Wall -target bpf \
-	  -D__TARGET_ARCH_x86 \
-	  -I sensors/ebpf/progs \
-	  -c sensors/ebpf/progs/all.bpf.c \
-	  -o sensors/ebpf/progs/xhelix-progs.o
-	@file sensors/ebpf/progs/xhelix-progs.o
+	BPF_CPPFLAGS='$(BPF_CPPFLAGS)' $(RELEASE) bpf --clang '$(CLANG)' --output '$(DIST)/bpf'
 
 # Compile the Phase I BPF-LSM program. Separate object so kernels
 # without BPF-LSM (or in dry-run / load-only mode) can use the main
 # xhelix-progs.o without pulling in LSM bindings.
-# Output: sensors/ebpf/progs/xhelix-lsm.o
+# Output: $(DIST)/bpf/xhelix-lsm.o
 # Deploy path: /usr/lib/xhelix/xhelix-lsm.o
-ebpf-lsm:
-	clang -O2 -g -Wall -target bpf \
-	  -D__TARGET_ARCH_x86 \
-	  -I sensors/ebpf/progs \
-	  -c sensors/ebpf/progs/bpflsm.bpf.c \
-	  -o sensors/ebpf/progs/xhelix-lsm.o
-	@file sensors/ebpf/progs/xhelix-lsm.o
+ebpf-lsm: ebpf
 
 build:
-	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN) ./cmd/xhelix
-	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o $(CTL) ./cmd/xhelixctl
-	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o $(VFY) ./cmd/xhelix-verify
-	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o $(HSH) ./cmd/xhelix-honeysh
-	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o $(SNK) ./cmd/xhelix-sinkhole
-	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o $(DNS) ./cmd/xhelix-dnspoison
-	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o $(WD)  ./cmd/xhelix-watchdog
-	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o $(RPL) ./cmd/xhelix-replay
+	$(RELEASE) build --output . $(RELEASE_FLAGS)
 
 xhelix-replay:
 	CGO_ENABLED=0 go build -trimpath -ldflags="$(LDFLAGS)" -o $(RPL) ./cmd/xhelix-replay
@@ -64,21 +53,7 @@ race:
 	go test -race -count=1 ./...
 
 static-check: build
-	@file ./$(BIN) | grep -q "statically linked" \
-	  && echo "static binary OK" \
-	  || (echo "FAIL: $(BIN) is not statically linked"; exit 1)
-	@file ./$(VFY) | grep -q "statically linked" \
-	  && echo "static verify binary OK" \
-	  || (echo "FAIL: $(VFY) is not statically linked"; exit 1)
-	@file ./$(HSH) | grep -q "statically linked" \
-	  && echo "static honeysh binary OK" \
-	  || (echo "FAIL: $(HSH) is not statically linked"; exit 1)
-	@file ./$(SNK) | grep -q "statically linked" \
-	  && echo "static sinkhole binary OK" \
-	  || (echo "FAIL: $(SNK) is not statically linked"; exit 1)
-	@file ./$(DNS) | grep -q "statically linked" \
-	  && echo "static dnspoison binary OK" \
-	  || (echo "FAIL: $(DNS) is not statically linked"; exit 1)
+	$(RELEASE) static --output .
 
 test:
 	go test -race -count=1 ./...
@@ -87,8 +62,7 @@ test:
 # `has(map[k])` that the engine accepts at parse time but rejects
 # at compile time. Wired into deb so bad rules never ship.
 rules-lint: build
-	./$(CTL) rules lint ruleset/core
-	./$(CTL) rules lint ruleset/dlcf || true   # dlcf has subdirs; tolerant
+	$(RELEASE) lint --output .
 
 vet:
 	go vet ./...
@@ -123,7 +97,7 @@ sbom:
 # SHA-256 manifest of shipped binaries. Operators verify post-install.
 checksums: build
 	@mkdir -p $(DIST)
-	@sha256sum $(BIN) $(CTL) $(VFY) $(HSH) $(SNK) $(DNS) $(WD) > $(DIST)/SHA256SUMS
+	@sha256sum $(BINARIES) > $(DIST)/SHA256SUMS
 	@echo "checksums: wrote $(DIST)/SHA256SUMS"
 	@cat $(DIST)/SHA256SUMS
 
@@ -172,55 +146,19 @@ tidy:
 	go mod tidy
 
 clean:
-	rm -f $(BIN) $(CTL) $(VFY) $(HSH) $(SNK) $(DNS) $(WD) $(RPL)
+	rm -f $(BINARIES)
 	rm -rf $(DIST)
 
-deb: build rules-lint
-	mkdir -p packaging/deb/usr/local/bin
-	cp $(BIN) $(CTL) $(VFY) packaging/deb/usr/local/bin/
-	# Sync the live ruleset into the package so deployment never
-	# drifts from what was lint-validated above. Wipe-and-replace
-	# to clean out renamed/removed files.
-	rm -rf packaging/deb/usr/share/xhelix/ruleset
-	mkdir -p packaging/deb/usr/share/xhelix/ruleset
-	cp -a ruleset/core packaging/deb/usr/share/xhelix/ruleset/
-	cp -a ruleset/dlcf packaging/deb/usr/share/xhelix/ruleset/
-	# runtime_categories.yaml maps code-emitted rule_ids (cap.gained,
-	# brp.hard_deny, ...) to verdict categories. The daemon loads it from
-	# <ruleset>/runtime_categories.yaml (one level up from core/). Without
-	# it the alert-bus category gate sees 0 runtime classifications and
-	# every code-emitted alert falls to the weak_signal default — observed
-	# as classified_rules=0 on a binary-only deploy (2026-05-30).
-	cp -a ruleset/runtime_categories.yaml packaging/deb/usr/share/xhelix/ruleset/
-	# Optional: include compiled eBPF programs if present.
-	@if [ -f sensors/ebpf/progs/xhelix-progs.o ]; then \
-	  mkdir -p packaging/deb/usr/lib/xhelix; \
-	  cp sensors/ebpf/progs/xhelix-progs.o packaging/deb/usr/lib/xhelix/; \
-	  echo "deb: bundled eBPF progs"; \
-	else \
-	  echo "deb: eBPF progs not built (run 'make ebpf' first to include)"; \
-	fi
-	@if [ -f sensors/ebpf/progs/xhelix-lsm.o ]; then \
-	  mkdir -p packaging/deb/usr/lib/xhelix; \
-	  cp sensors/ebpf/progs/xhelix-lsm.o packaging/deb/usr/lib/xhelix/; \
-	  echo "deb: bundled BPF-LSM prog"; \
-	else \
-	  echo "deb: BPF-LSM prog not built (run 'make ebpf-lsm' first to include)"; \
-	fi
-	mkdir -p $(DIST)
-	dpkg-deb --build packaging/deb $(DIST)/xhelix_$(VERSION)_amd64.deb
+deb:
+	BPF_CPPFLAGS='$(BPF_CPPFLAGS)' $(RELEASE) deb --output '$(DIST)' --mode '$(PACKAGE_MODE)' --clang '$(CLANG)' $(RELEASE_FLAGS)
 
-rpm: build
-	mkdir -p $(DIST)
-	rpmbuild -bb \
-	  --define "_topdir $(PWD)/.rpmbuild" \
-	  --define "_rpmdir $(PWD)/$(DIST)" \
-	  --define "_sourcedir $(PWD)" \
-	  --define "_builddir $(PWD)/.rpmbuild/BUILD" \
-	  --define "_specdir $(PWD)/packaging/rpm" \
-	  --define "_srcrpmdir $(PWD)/$(DIST)" \
-	  packaging/rpm/xhelix.spec || \
-	  (echo "rpmbuild failed. Install with: sudo dnf install rpm-build"; exit 1)
+rpm:
+	BPF_CPPFLAGS='$(BPF_CPPFLAGS)' $(RELEASE) rpm --output '$(DIST)' --mode '$(PACKAGE_MODE)' --clang '$(CLANG)' $(RELEASE_FLAGS)
+
+.PHONY: packaging-test ebpf-lsm
+packaging-test:
+	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'release_test.py' -v
+	go test -count=1 ./scripts
 
 docs-pdf:
 	@which pandoc >/dev/null 2>&1 || (echo "pandoc required for PDF generation"; exit 1)

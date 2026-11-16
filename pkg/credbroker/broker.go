@@ -1,23 +1,16 @@
 package credbroker
 
 import (
+	"encoding/json"
 	"fmt"
-	"os"
+	"reflect"
 	"sync"
 	"time"
 )
 
-// Broker is the central decision engine. USG.1a implements:
-//   - Seal: take plaintext + Meta, return a SealedFile
-//   - Unseal: take a SealedFile, return plaintext (audited)
-//   - Decide: take a Request against a sealed file, return Result
-//
-// Decide in USG.1a uses a stub allow-all-with-audit policy. The
-// real purpose-bound policy (lineage match + passport + 2FA) lands
-// in USG.1b. Shipping the broker now with a stub policy lets us
-// migrate `.aws/credentials` to sealed form today and harden the
-// decision logic incrementally without re-touching the on-disk
-// format.
+// Broker authenticates version-2 sealed objects and evaluates explicit legacy
+// lineage policies. It denies absent policy and unsupported attestation gates.
+// Lineage assertions do not establish isolated module or tenant identity.
 type Broker struct {
 	sealer       Sealer
 	contract     *Contract       // Layer-1: image-regex × class (defaults)
@@ -28,11 +21,15 @@ type Broker struct {
 	cap   int           // max audit records retained
 }
 
-// NewBroker constructs a Broker. cap is the audit ring-buffer
-// capacity (default 1024 when ≤0). contract may be nil for the
-// migration-only stub behaviour (allow + audit); production
-// daemon callers must pass a real contract.
+// NewBroker constructs a broker with bounded in-memory diagnostic history.
+// A nil sealer disables release; a nil contract denies authorization.
 func NewBroker(sealer Sealer, cap int) *Broker {
+	if sealer != nil {
+		v := reflect.ValueOf(sealer)
+		if v.Kind() == reflect.Pointer && v.IsNil() {
+			sealer = nil
+		}
+	}
 	if cap <= 0 {
 		cap = 1024
 	}
@@ -66,178 +63,155 @@ func (b *Broker) AppContracts() *AppContractSet { return b.appContracts }
 // Seal encrypts plaintext under sealer, embeds meta, returns the
 // SealedFile ready for Write. The caller chooses where to write it
 // (typically the original path with ".sealed" suffix).
+// Seal always creates a metadata-authenticated version-2 envelope. A version-1
+// caller input is upgraded; unsupported future formats are never downgraded.
 func (b *Broker) Seal(plaintext []byte, meta Meta) (*SealedFile, error) {
-	if meta.Version == 0 {
-		meta.Version = 1
+	if b.sealer == nil {
+		return nil, fmt.Errorf("broker sealer unavailable")
 	}
+	if len(plaintext) > MaxSecretPlaintext || meta.Version < 0 || meta.Version > 2 {
+		return nil, fmt.Errorf("unsupported or oversized sealed object")
+	}
+	meta.Version = 2
 	if meta.Created.IsZero() {
 		meta.Created = time.Now().UTC()
+	} else {
+		meta.Created = meta.Created.UTC()
 	}
 	if meta.KeyID == "" {
 		meta.KeyID = b.sealer.KeyID()
 	}
-	ct, err := b.sealer.Seal(plaintext)
+	if meta.KeyID != b.sealer.KeyID() {
+		return nil, fmt.Errorf("sealing key identity mismatch")
+	}
+	aad, err := metadataAAD(meta)
 	if err != nil {
-		return nil, fmt.Errorf("seal: %w", err)
+		return nil, err
+	}
+	sealer, ok := b.sealer.(metadataSealer)
+	if !ok {
+		return nil, fmt.Errorf("sealer lacks authenticated metadata support")
+	}
+	ct, err := sealer.SealAAD(plaintext, aad)
+	if err != nil {
+		return nil, err
 	}
 	return &SealedFile{Meta: meta, Ciphertext: ct}, nil
 }
 
-// Unseal decrypts a SealedFile's ciphertext and returns plaintext.
-// No policy check here — callers that respect the broker's gate use
-// Decide instead. This is exposed for the migration tool
-// (`xhelixctl credbroker unseal --force`) and operator recovery.
-func (b *Broker) Unseal(sf *SealedFile) ([]byte, error) {
-	if sf == nil {
-		return nil, fmt.Errorf("unseal: nil SealedFile")
-	}
-	// Check the sealer's KeyID matches; in v2 we'll consult a
-	// keyring of historical keys for rotation. v1 fails closed.
-	if sf.Meta.KeyID != "" && sf.Meta.KeyID != b.sealer.KeyID() {
-		return nil, fmt.Errorf("unseal: keyID mismatch (file=%q, sealer=%q) — key rotation not supported yet",
-			sf.Meta.KeyID, b.sealer.KeyID())
-	}
-	pt, err := b.sealer.Unseal(sf.Ciphertext)
-	if err != nil {
-		return nil, fmt.Errorf("unseal: %w", err)
-	}
-	return pt, nil
+type metadataSealer interface {
+	SealAAD([]byte, []byte) ([]byte, error)
+	UnsealAAD([]byte, []byte) ([]byte, error)
 }
 
-// Decide is the policy gate. USG.1a: stubAllowAll returns Allow +
-// audit. USG.1b will replace the body with real logic:
-//   1. lineage match against credcontract
-//   2. passport / request-contract presence
-//   3. 2FA attestation for sensitive classes
-//   4. honey-on-deny lookup
+const MaxSecretPlaintext = 4 << 20
+
+func metadataAAD(meta Meta) ([]byte, error) {
+	switch meta.Class {
+	case ClassAPIKey, ClassCredentials, ClassPaymentTok, ClassBackup, ClassSourceCode, ClassCanary:
+	default:
+		return nil, fmt.Errorf("unsupported sealed metadata class")
+	}
+	if meta.Version != 2 || meta.Created.IsZero() || len(meta.Purpose) > 4096 || len(meta.Issuer) > 1024 || len(meta.OrigPath) > 4096 || meta.KeyID == "" || len(meta.KeyID) > 256 {
+		return nil, fmt.Errorf("invalid sealed metadata")
+	}
+	raw, err := json.Marshal(meta)
+	if err != nil {
+		return nil, err
+	}
+	return append([]byte("xhelix.sealed.metadata.v2\x00"), raw...), nil
+}
+
+// Unseal authenticates all policy metadata and ciphertext before returning data.
+// It is an operator/provider primitive; application authorization is separate.
+func (b *Broker) Unseal(sf *SealedFile) ([]byte, error) {
+	if b.sealer == nil || sf == nil {
+		return nil, fmt.Errorf("broker sealer/object unavailable")
+	}
+	if sf.Meta.KeyID != b.sealer.KeyID() {
+		return nil, fmt.Errorf("sealed object key identity mismatch")
+	}
+	aad, err := metadataAAD(sf.Meta)
+	if err != nil {
+		return nil, err
+	}
+	if len(sf.Ciphertext) > MaxSecretPlaintext+64 {
+		return nil, fmt.Errorf("sealed ciphertext too large")
+	}
+	sealer, ok := b.sealer.(metadataSealer)
+	if !ok {
+		return nil, fmt.Errorf("sealer lacks authenticated metadata support")
+	}
+	return sealer.UnsealAAD(sf.Ciphertext, aad)
+}
+
+// RecoverLegacy is an explicit operator migration primitive, never a broker
+// authorization fallback. Version-2 ciphertext cannot downgrade through it.
+func (b *Broker) RecoverLegacy(sf *SealedFile) ([]byte, error) {
+	if b.sealer == nil || sf == nil || sf.Meta.Version != 1 || len(sf.Ciphertext) > MaxSecretPlaintext+64 {
+		return nil, fmt.Errorf("bounded legacy recovery object required")
+	}
+	return b.sealer.Unseal(sf.Ciphertext)
+}
+
+// Decide denies absent/unsupported authorization. Caller lineage is a legacy
+// adapter assertion, not independently verified module/tenant identity.
 func (b *Broker) Decide(sf *SealedFile, req Request) Result {
 	if req.Now.IsZero() {
 		req.Now = time.Now().UTC()
 	}
-	rec := AuditRecord{
-		Time:       req.Now,
-		SealedPath: req.SealedPath,
-		Class:      sf.Meta.Class,
-		PID:        req.PID,
-		Lineage:    req.Lineage,
-		Reason:     req.Reason,
-	}
+	rec := AuditRecord{Time: req.Now, SealedPath: req.SealedPath, PID: req.PID, Lineage: append([]LineageNode(nil), req.Lineage...), Reason: req.Reason}
 	if len(req.Lineage) > 0 {
 		rec.Comm = req.Lineage[0].Comm
 		rec.Image = req.Lineage[0].Image
 		rec.UID = req.Lineage[0].UID
 	}
-
-	// Layer-2 (per-app, path-anchored) takes precedence when any
-	// AppContract claims this sealed path. Authorisation is then
-	// exclusive — Layer-1 image-regex fallback is bypassed.
-	if b.appContracts != nil && b.appContracts.HasContractFor(req.SealedPath) {
-		m2 := b.appContracts.Match(req.Lineage, req.SealedPath, req.Now)
-		if m2.Matched {
-			pt, err := b.Unseal(sf)
-			if err != nil {
-				rec.Outcome = OutcomeDeny
-				rec.Reason = fmt.Sprintf("unseal failed: %v", err)
-				b.recordAudit(rec)
-				return Result{Outcome: OutcomeDeny, Audit: rec, Reason: rec.Reason}
-			}
-			rec.Outcome = OutcomeAllow
-			rec.Reason = m2.Reason
-			b.recordAudit(rec)
-			return Result{Outcome: OutcomeAllow, Plaintext: pt, Reason: rec.Reason, Audit: rec}
-		}
-		// Path is claimed by Layer-2 contracts but caller doesn't
-		// satisfy any. DENY — this is the universal-rock-solid
-		// guarantee: the credential's contract said "only these
-		// callers" and this caller isn't one.
+	deny := func(reason string) Result {
 		rec.Outcome = OutcomeDeny
-		rec.Reason = "Layer-2: " + m2.Reason
+		rec.Reason = reason
 		b.recordAudit(rec)
-		return Result{Outcome: OutcomeDeny, Audit: rec, Reason: rec.Reason}
+		return Result{Outcome: OutcomeDeny, Reason: reason, Audit: rec}
 	}
-
-	// No contract loaded: legacy fall-through (allow + audit).
-	// Production callers must pass a contract via WithContract.
-	if b.contract == nil {
-		pt, err := b.Unseal(sf)
-		if err != nil {
-			rec.Outcome = OutcomeDeny
-			rec.Reason = fmt.Sprintf("unseal failed: %v", err)
-			b.recordAudit(rec)
-			return Result{Outcome: OutcomeDeny, Audit: rec, Reason: rec.Reason}
-		}
-		rec.Outcome = OutcomeAllow
-		rec.Reason = "no contract loaded (migration-only stub)"
-		b.recordAudit(rec)
-		return Result{Outcome: OutcomeAllow, Plaintext: pt, Reason: rec.Reason, Audit: rec}
+	if sf == nil || b.sealer == nil {
+		return deny("broker object/sealer unavailable")
 	}
-
-	// Real policy: match the lineage against the contract.
-	m := b.contract.Match(req.Lineage, sf.Meta.Class)
-
-	if !m.Matched {
-		// Two cases:
-		//  - contract has DefaultDeny=true (strict)  → deny
-		//  - contract has DefaultDeny=false (legacy) → allow w/ warn
-		// USG.1c will add honey-on-deny here; for now we just deny.
-		if b.contract.DefaultDeny {
-			rec.Outcome = OutcomeDeny
-			rec.Reason = fmt.Sprintf(
-				"no contract rule matches lineage for class=%s (default_deny=true)",
-				sf.Meta.Class)
-			b.recordAudit(rec)
-			return Result{Outcome: OutcomeDeny, Audit: rec, Reason: rec.Reason}
-		}
-		// Not-strict: warn + allow. Operator can read the warning
-		// in `xhelixctl credbroker history` and tighten policy.
-		pt, err := b.Unseal(sf)
-		if err != nil {
-			rec.Outcome = OutcomeDeny
-			rec.Reason = fmt.Sprintf("unseal failed: %v", err)
-			b.recordAudit(rec)
-			return Result{Outcome: OutcomeDeny, Audit: rec, Reason: rec.Reason}
-		}
-		rec.Outcome = OutcomeAllow
-		rec.Reason = fmt.Sprintf(
-			"WARN: no contract rule for class=%s; allowed (default_deny=false)",
-			sf.Meta.Class)
-		b.recordAudit(rec)
-		return Result{Outcome: OutcomeAllow, Plaintext: pt, Reason: rec.Reason, Audit: rec}
-	}
-
-	// Matched rule. USG.1d enforces AttestRequired via Slack
-	// approval; until then we record the requirement and audit
-	// loudly. USG.1c adds honey-on-deny for repeat unattested.
-	if m.AttestRequired {
-		// For USG.1b, treat attest_required as warn+allow with a
-		// clear audit message. Real 2FA happens in USG.1d.
-		pt, err := b.Unseal(sf)
-		if err != nil {
-			rec.Outcome = OutcomeDeny
-			rec.Reason = fmt.Sprintf("unseal failed: %v", err)
-			b.recordAudit(rec)
-			return Result{Outcome: OutcomeDeny, Audit: rec, Reason: rec.Reason}
-		}
-		rec.Outcome = OutcomeAllow
-		rec.Reason = fmt.Sprintf(
-			"matched rule=%s (attest_required; not yet enforced, USG.1d)",
-			m.RuleName)
-		b.recordAudit(rec)
-		return Result{Outcome: OutcomeAllow, Plaintext: pt, Reason: rec.Reason, Audit: rec}
-	}
-
-	// Clean match — allow.
 	pt, err := b.Unseal(sf)
 	if err != nil {
-		rec.Outcome = OutcomeDeny
-		rec.Reason = fmt.Sprintf("unseal failed: %v", err)
-		b.recordAudit(rec)
-		return Result{Outcome: OutcomeDeny, Audit: rec, Reason: rec.Reason}
+		return deny("sealed object authentication unavailable or failed")
 	}
-	rec.Outcome = OutcomeAllow
-	rec.Reason = fmt.Sprintf("matched rule=%s", m.RuleName)
-	b.recordAudit(rec)
-	return Result{Outcome: OutcomeAllow, Plaintext: pt, Reason: rec.Reason, Audit: rec}
+	rec.Class = sf.Meta.Class
+	rec.MetadataVerified = true
+	keep := false
+	defer func() {
+		if !keep {
+			clear(pt)
+		}
+	}()
+	allow := func(reason string) Result {
+		keep = true
+		rec.Outcome = OutcomeAllow
+		rec.Reason = reason
+		b.recordAudit(rec)
+		return Result{Outcome: OutcomeAllow, Plaintext: pt, Reason: reason, Audit: rec}
+	}
+	if b.appContracts != nil && b.appContracts.HasContractFor(req.SealedPath) {
+		match := b.appContracts.Match(req.Lineage, req.SealedPath, req.Now)
+		if !match.Matched {
+			return deny("application credential contract mismatch")
+		}
+		return allow(match.Reason)
+	}
+	if b.contract == nil {
+		return deny("credential authorization contract unavailable")
+	}
+	match := b.contract.Match(req.Lineage, sf.Meta.Class)
+	if !match.Matched {
+		return deny("no credential authorization rule matches requester")
+	}
+	if match.AttestRequired || match.MaxFreshness != 0 {
+		return deny("required attestation/freshness verifier unavailable")
+	}
+	return allow("matched credential rule=" + match.RuleName)
 }
 
 // History returns a copy of the audit ring buffer (newest last).
@@ -246,13 +220,17 @@ func (b *Broker) History() []AuditRecord {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	out := make([]AuditRecord, len(b.audit))
-	copy(out, b.audit)
+	for i, r := range b.audit {
+		out[i] = r
+		out[i].Lineage = append([]LineageNode(nil), r.Lineage...)
+	}
 	return out
 }
 
 func (b *Broker) recordAudit(r AuditRecord) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	r.Lineage = append([]LineageNode(nil), r.Lineage...)
 	b.audit = append(b.audit, r)
 	if len(b.audit) > b.cap {
 		// Drop the oldest. O(n) shift is fine for cap=1024; we'll
@@ -273,35 +251,4 @@ func (b *Broker) recordAudit(r AuditRecord) {
 // as a v1 acceptable starting point, with TPM/KMS custody as
 // follow-on work. Keyguard's existing Signer interface (file →
 // TPM → KMS) is the model we'll extend in USG.1d.
-func LoadOrCreateMasterKey(path string) ([]byte, error) {
-	if data, err := os.ReadFile(path); err == nil {
-		if len(data) != 32 {
-			return nil, fmt.Errorf("master key at %s is %d bytes (want 32) — manually inspect; do NOT delete (it would brick every sealed file)",
-				path, len(data))
-		}
-		return data, nil
-	} else if !os.IsNotExist(err) {
-		return nil, fmt.Errorf("read master key: %w", err)
-	}
-	// Create.
-	key, err := GenerateMasterKey()
-	if err != nil {
-		return nil, err
-	}
-	if err := os.MkdirAll(parentDir(path), 0o700); err != nil {
-		return nil, fmt.Errorf("mkdir for key: %w", err)
-	}
-	if err := os.WriteFile(path, key, 0o600); err != nil {
-		return nil, fmt.Errorf("write master key: %w", err)
-	}
-	return key, nil
-}
-
-func parentDir(p string) string {
-	for i := len(p) - 1; i >= 0; i-- {
-		if p[i] == '/' {
-			return p[:i]
-		}
-	}
-	return "."
-}
+func LoadOrCreateMasterKey(path string) ([]byte, error) { return loadOrCreateMasterKey(path) }

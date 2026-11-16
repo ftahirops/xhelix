@@ -12,6 +12,10 @@ func (s *Sensor) startInotify(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	go w.Run(ctx)
+	s.workers.Add(1)
+	go func() {
+		defer s.workers.Done()
+		w.Run(ctx)
+	}()
 	return len(watched), nil
 }

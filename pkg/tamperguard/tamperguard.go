@@ -8,24 +8,24 @@
 //
 // Signals checked:
 //
-//   tracerpid       /proc/self/status TracerPid — must be 0
-//                   (anything else means someone is ptrace'ing us,
-//                   which is a sensor-tamper signal)
+//	tracerpid       /proc/self/status TracerPid — must be 0
+//	                (anything else means someone is ptrace'ing us,
+//	                which is a sensor-tamper signal)
 //
-//   binary_mtime    stat(/proc/self/exe) — modification time of the
-//                   on-disk binary as the kernel sees it. Drift means
-//                   the daemon has been replaced.
+//	binary_mtime    stat(/proc/self/exe) — modification time of the
+//	                on-disk binary as the kernel sees it. Drift means
+//	                the daemon has been replaced.
 //
-//   binary_inode    same path — inode change means a swap-and-reload
-//                   happened
+//	binary_inode    same path — inode change means a swap-and-reload
+//	                happened
 //
-//   auditd_alive    pgrep auditd — auditd is the redundant log
-//                   channel. If it disappears, an attacker is closing
-//                   the second eye.
+//	auditd_alive    pgrep auditd — auditd is the redundant log
+//	                channel. If it disappears, an attacker is closing
+//	                the second eye.
 //
-//   xhelix_pid_file the configured pid file still points to us. If
-//                   it's been rewritten to a different pid, someone
-//                   is tricking systemd into mis-restarting.
+//	xhelix_pid_file the configured pid file still points to us. If
+//	                it's been rewritten to a different pid, someone
+//	                is tricking systemd into mis-restarting.
 //
 // Cadence: 5s by default. Each anomaly emits exactly one alert (we
 // don't spam — once tamper is detected, the operator knows).
@@ -52,29 +52,33 @@ type AlertFn func(reason string, tags map[string]string)
 
 // Config tunes the watchdog.
 type Config struct {
-	Interval      time.Duration
-	PidFile       string  // optional; skipped if empty
-	CheckAuditd   bool    // require auditd to be alive
-	BinaryPath    string  // override for /proc/self/exe (testing)
-	Logger        *slog.Logger
-	OnAnomaly     AlertFn
+	Interval    time.Duration
+	PidFile     string // optional; skipped if empty
+	CheckAuditd bool   // require auditd to be alive
+	BinaryPath  string // override for /proc/self/exe (testing)
+	Logger      *slog.Logger
+	OnAnomaly   AlertFn
 }
 
 // Guard is the watchdog.
 type Guard struct {
-	cfg       Config
-	log       *slog.Logger
+	cfg Config
+	log *slog.Logger
 
-	running   atomic.Bool
-	cancel    context.CancelFunc
+	running atomic.Bool
+	cancel  context.CancelFunc
+	lifeMu  sync.Mutex
+	started bool
+	stopped bool
+	done    chan struct{}
 
-	mu         sync.Mutex
-	baseline   baseline
-	fired      map[string]time.Time
+	mu       sync.Mutex
+	baseline baseline
+	fired    map[string]time.Time
 
 	stats struct {
-		ticks  atomic.Uint64
-		fired  atomic.Uint64
+		ticks atomic.Uint64
+		fired atomic.Uint64
 	}
 }
 
@@ -87,44 +91,96 @@ type baseline struct {
 // New returns an unstarted guard. Capture the baseline at process
 // startup, before any attacker has had time to act.
 func New(cfg Config) *Guard {
-	if cfg.Interval == 0 {
+	if cfg.Interval <= 0 {
 		cfg.Interval = 5 * time.Second
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	return &Guard{cfg: cfg, log: cfg.Logger, fired: map[string]time.Time{}}
+	return &Guard{cfg: cfg, log: cfg.Logger, fired: map[string]time.Time{}, done: make(chan struct{})}
 }
 
 // Start captures the baseline and launches the watchdog goroutine.
 func (g *Guard) Start(parent context.Context) error {
-	if !g.running.CompareAndSwap(false, true) {
+	g.lifeMu.Lock()
+	if g.stopped {
+		g.lifeMu.Unlock()
+		return fmt.Errorf("tamperguard: stopped")
+	}
+	if g.started {
+		g.lifeMu.Unlock()
 		return nil
 	}
-	if err := g.captureBaseline(); err != nil {
-		g.running.Store(false)
-		return err
-	}
+	g.started = true
+	g.running.Store(true)
+	g.done = make(chan struct{})
+	done := g.done
 	ctx, cancel := context.WithCancel(parent)
 	g.cancel = cancel
-	go g.loop(ctx)
+	g.lifeMu.Unlock()
+	if err := g.captureBaseline(); err != nil {
+		cancel()
+		g.lifeMu.Lock()
+		g.running.Store(false)
+		g.started = false
+		close(done)
+		g.lifeMu.Unlock()
+		return err
+	}
+	go func() {
+		defer func() {
+			cancel()
+			g.lifeMu.Lock()
+			g.stopped = true
+			g.running.Store(false)
+			close(done)
+			g.lifeMu.Unlock()
+		}()
+		g.loop(ctx)
+	}()
 	return nil
 }
 
-// Stop signals shutdown.
+// Stop cancels and joins the watchdog, including an active anomaly callback.
 func (g *Guard) Stop() {
-	if !g.running.CompareAndSwap(true, false) {
-		return
-	}
+	_ = g.Shutdown(context.Background())
+}
+
+// Shutdown is terminal and safe concurrently with Start or another shutdown.
+// ctx bounds this caller's wait; retry after timeout before closing callback
+// dependencies. A callback must not synchronously shut down its own guard.
+func (g *Guard) Shutdown(ctx context.Context) error {
+	g.lifeMu.Lock()
+	g.stopped = true
 	if g.cancel != nil {
 		g.cancel()
+	}
+	done := g.done
+	if !g.started {
+		select {
+		case <-done:
+		default:
+			close(done)
+		}
+	}
+	g.lifeMu.Unlock()
+	select {
+	case <-done:
+		return nil
+	default:
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
 // Stats returns counters for the dashboard.
 type Stats struct {
-	Ticks  uint64
-	Fired  uint64
+	Ticks uint64
+	Fired uint64
 }
 
 func (g *Guard) Stats() Stats {
@@ -162,17 +218,24 @@ func (g *Guard) loop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			g.tick()
+			if ctx.Err() != nil {
+				return
+			}
+			g.tickContext(ctx)
 		}
 	}
 }
 
 func (g *Guard) tick() {
+	g.tickContext(context.Background())
+}
+
+func (g *Guard) tickContext(ctx context.Context) {
 	g.stats.ticks.Add(1)
 	g.checkTracerPid()
 	g.checkBinary()
 	if g.cfg.CheckAuditd {
-		g.checkAuditd()
+		g.checkAuditd(ctx)
 	}
 	if g.cfg.PidFile != "" {
 		g.checkPidFile()
@@ -237,10 +300,13 @@ func (g *Guard) checkBinary() {
 // an incident affecting scheduling) doesn't hang the whole watchdog
 // goroutine — that would silence the rest of the checks for the
 // duration of the stall.
-func (g *Guard) checkAuditd() {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+func (g *Guard) checkAuditd(parent context.Context) {
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
 	if err := exec.CommandContext(ctx, "pgrep", "-x", "auditd").Run(); err != nil {
+		if parent.Err() != nil {
+			return
+		}
 		g.fire("tamper.auditd_dead", "auditd process not running",
 			map[string]string{})
 	}

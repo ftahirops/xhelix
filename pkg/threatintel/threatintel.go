@@ -4,10 +4,10 @@
 //
 // Sources shipped by default (pure-text feeds, no API key):
 //
-//   spamhaus_drop      https://www.spamhaus.org/drop/drop.txt
-//   spamhaus_edrop     https://www.spamhaus.org/drop/edrop.txt
-//   tor_exits          https://check.torproject.org/torbulkexitlist
-//   firehol_level1     https://iplists.firehol.org/files/firehol_level1.netset
+//	spamhaus_drop      https://www.spamhaus.org/drop/drop.txt
+//	spamhaus_edrop     https://www.spamhaus.org/drop/edrop.txt
+//	tor_exits          https://check.torproject.org/torbulkexitlist
+//	firehol_level1     https://iplists.firehol.org/files/firehol_level1.netset
 //
 // Each is a plain CIDR-or-IP-per-line list. Comments start with `#` or `;`.
 //
@@ -35,8 +35,9 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
+
+	"github.com/xhelix/xhelix/pkg/daemon/lifecycle"
 )
 
 // Source is one feed.
@@ -58,15 +59,15 @@ func DefaultSources() []Source {
 
 // Config tunes the fetcher.
 type Config struct {
-	Sources       []Source       // default = DefaultSources()
-	ExtraSources  []Source
-	RefreshEvery  time.Duration  // default 6h
-	HTTPTimeout   time.Duration  // default 30s
-	Logger        *slog.Logger
+	Sources      []Source // default = DefaultSources()
+	ExtraSources []Source
+	RefreshEvery time.Duration // default 6h
+	HTTPTimeout  time.Duration // default 30s
+	Logger       *slog.Logger
 	// AllowOffline lets the daemon start with no feed if the first
 	// fetch fails. Default false — a hard fetch failure aborts Start
 	// so the operator notices before relying on intel.
-	AllowOffline  bool
+	AllowOffline bool
 }
 
 // Set is the queryable collection.
@@ -124,10 +125,10 @@ func (s *Set) Lookup(ip net.IP) Tagged {
 
 // Stats is the dashboard view.
 type Stats struct {
-	V4Ranges    int
-	V6Ranges    int
-	BySource    map[string]int
-	LoadedAt    time.Time
+	V4Ranges int
+	V6Ranges int
+	BySource map[string]int
+	LoadedAt time.Time
 }
 
 func (s *Set) Stats() Stats {
@@ -147,13 +148,20 @@ func (s *Set) Stats() Stats {
 
 // Fetcher manages periodic refreshes.
 type Fetcher struct {
-	cfg     Config
-	set     *Set
-	log     *slog.Logger
-	client  *http.Client
+	cfg    Config
+	set    *Set
+	log    *slog.Logger
+	client *http.Client
 
-	running atomic.Bool
-	cancel  context.CancelFunc
+	lifecycleMu sync.Mutex
+	active      *fetchRun
+	stopped     bool
+}
+
+type fetchRun struct {
+	group *lifecycle.Group
+	ready chan struct{}
+	err   error // published by closing ready
 }
 
 // New returns an unstarted fetcher. The Set is shared via Set().
@@ -202,26 +210,65 @@ func (f *Fetcher) Set() *Set { return f.set }
 // periodic refreshes. If the first fetch fails and AllowOffline is
 // false, returns the error.
 func (f *Fetcher) Start(parent context.Context) error {
-	if !f.running.CompareAndSwap(false, true) {
-		return nil
+	f.lifecycleMu.Lock()
+	if f.stopped {
+		f.lifecycleMu.Unlock()
+		return fmt.Errorf("threatintel: fetcher stopped")
 	}
-	if err := f.refresh(parent); err != nil && !f.cfg.AllowOffline {
-		f.running.Store(false)
-		return err
+	a := f.active
+	if a == nil {
+		a = &fetchRun{group: lifecycle.NewGroup(parent), ready: make(chan struct{})}
+		f.active = a
+		if !a.group.Go("threatintel-refresh", func(ctx context.Context) {
+			err := f.refresh(ctx)
+			if ctx.Err() != nil {
+				a.err = ctx.Err()
+			} else if err != nil && !f.cfg.AllowOffline {
+				a.err = err
+			}
+			close(a.ready)
+			if a.err == nil {
+				f.loop(ctx)
+			}
+		}) {
+			a.err = parent.Err()
+			close(a.ready)
+		}
 	}
-	ctx, cancel := context.WithCancel(parent)
-	f.cancel = cancel
-	go f.loop(ctx)
-	return nil
+	f.lifecycleMu.Unlock()
+	<-a.ready
+	if a.err != nil {
+		_ = a.group.Stop(context.Background())
+		f.lifecycleMu.Lock()
+		if f.active == a && !f.stopped {
+			f.active = nil // permit retry after an initial fetch failure
+		}
+		f.lifecycleMu.Unlock()
+	}
+	return a.err
 }
 
+// Stop cancels and joins startup and periodic work. A stopped fetcher cannot
+// be restarted; use Shutdown when the caller needs a bounded wait.
 func (f *Fetcher) Stop() {
-	if !f.running.CompareAndSwap(true, false) {
-		return
+	_ = f.Shutdown(context.Background())
+}
+
+// Shutdown cancels all HTTP requests and joins the refresh worker (including
+// its parallel source fetches). Concurrent calls and timeout retries are safe.
+func (f *Fetcher) Shutdown(ctx context.Context) error {
+	f.lifecycleMu.Lock()
+	f.stopped = true
+	a := f.active
+	f.lifecycleMu.Unlock()
+	if a == nil {
+		return nil
 	}
-	if f.cancel != nil {
-		f.cancel()
+	if err := a.group.Stop(ctx); err != nil {
+		return err
 	}
+	f.client.CloseIdleConnections()
+	return nil
 }
 
 func (f *Fetcher) loop(ctx context.Context) {
@@ -242,9 +289,9 @@ func (f *Fetcher) loop(ctx context.Context) {
 // refresh fetches all sources in parallel and atomically swaps the Set.
 func (f *Fetcher) refresh(ctx context.Context) error {
 	type result struct {
-		src   string
-		v4    []v4Range
-		v6    []v6Range
+		src string
+		v4  []v4Range
+		v6  []v6Range
 	}
 	ch := make(chan result, len(f.cfg.Sources))
 	var wg sync.WaitGroup
@@ -263,6 +310,9 @@ func (f *Fetcher) refresh(ctx context.Context) error {
 	}
 	wg.Wait()
 	close(ch)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	var allV4 []v4Range
 	var allV6 []v6Range
@@ -300,7 +350,10 @@ func (f *Fetcher) refresh(ctx context.Context) error {
 func (f *Fetcher) fetchOne(ctx context.Context, src Source) ([]v4Range, []v6Range, error) {
 	c, cancel := context.WithTimeout(ctx, f.cfg.HTTPTimeout)
 	defer cancel()
-	req, _ := http.NewRequestWithContext(c, "GET", src.URL, nil)
+	req, err := http.NewRequestWithContext(c, "GET", src.URL, nil)
+	if err != nil {
+		return nil, nil, err
+	}
 	req.Header.Set("User-Agent", "xhelix-threatintel/1")
 	resp, err := f.client.Do(req)
 	if err != nil {

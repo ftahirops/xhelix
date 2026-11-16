@@ -9,9 +9,9 @@ import (
 func TestHoneyGenerate(t *testing.T) {
 	h := NewHoneyFactory()
 	cases := []struct {
-		name       string
-		class      Class
-		sealedPath string
+		name        string
+		class       Class
+		sealedPath  string
 		mustContain []string
 	}{
 		{"aws", ClassCredentials, "/root/.aws/credentials.sealed",

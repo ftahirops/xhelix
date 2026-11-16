@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,6 +26,7 @@ type soakSink struct {
 	// is acceptable for a counter that operates on days.
 	savePath string
 	saveErrs atomic.Uint64
+	saveMu   sync.Mutex
 }
 
 func newSoakSink(s *enforce.Soak, savePath string) *soakSink {
@@ -42,6 +44,8 @@ func (s *soakSink) Send(_ context.Context, a model.Alert) error {
 }
 
 func (s *soakSink) Close() error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
 	if s.soak == nil || s.savePath == "" {
 		return nil
 	}
@@ -59,10 +63,10 @@ func (s *soakSink) runFlusher(ctx context.Context, interval time.Duration) {
 	for {
 		select {
 		case <-ctx.Done():
-			_ = s.soak.SaveTo(s.savePath)
+			_ = s.Close()
 			return
 		case <-t.C:
-			if err := s.soak.SaveTo(s.savePath); err != nil {
+			if err := s.Close(); err != nil {
 				s.saveErrs.Add(1)
 			}
 		}

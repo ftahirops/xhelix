@@ -213,7 +213,8 @@ func staticHostClass(ip, sni string, port uint16) Class {
 		"botpress.com", "mattermost.io",
 		"api.groupme.com", "open.rocket.chat", "api.signal.org",
 		"api.line.me", "qq.com", "api.whatsapp.com",
-		"web.whatsapp.com", "api.wechat.com"):
+		"web.whatsapp.com", "api.wechat.com",
+		"ntfy.sh"):
 		return AssetMessagingPlatform
 	case sniMatches(sni, "discord.com", "slack.com", "hooks.slack.com",
 		"webhook.site"):

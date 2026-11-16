@@ -34,6 +34,8 @@
   /var/log/xhelix/** rw,
   /run/xhelix/ rw,
   /run/xhelix/** rw,
+  /run/xhelix-runtime/ rw,
+  /run/xhelix-runtime/** rw,
 
   # BPF FS pin path.
   /sys/fs/bpf/xhelix/ rw,
@@ -48,6 +50,7 @@
   network inet6 stream,
   network unix stream,
   network unix dgram,
+  network unix seqpacket,
   network packet raw,
   network packet dgram,
 

@@ -19,11 +19,11 @@
 //
 // What we project from each event:
 //
-//   syscalls      counts of (sensor or syscall name)         — what it does
-//   children      set+counts of child comm names              — what it spawns
-//   endpoints     set+counts of (CIDR/16, port) tuples       — what it talks to
-//   file_writes   set+counts of write target paths           — what it touches
-//   uid_dist      counts of UIDs the binary ran as           — who runs it
+//	syscalls      counts of (sensor or syscall name)         — what it does
+//	children      set+counts of child comm names              — what it spawns
+//	endpoints     set+counts of (CIDR/16, port) tuples       — what it talks to
+//	file_writes   set+counts of write target paths           — what it touches
+//	uid_dist      counts of UIDs the binary ran as           — who runs it
 //
 // We deliberately keep cardinality bounded: top-N truncation per
 // window before persistence so a runaway binary can't blow up storage.
@@ -50,15 +50,31 @@ type Endpoint struct {
 
 // Window is one (binary, hour) feature record.
 type Window struct {
+	RelatedSHAs      map[string]uint64         `json:"related_shas,omitempty"` // contributing child executable hashes, not parent identity
+	LearningEvidence *LearningEvidenceCoverage `json:"learning_evidence,omitempty"`
+	// RuntimeCoverage is required for learning adapter-reported observations.
+	// Pending state remains serialized when flushed; later end reports cannot
+	// retroactively turn an already-emitted observation into clean evidence.
+	DatabaseUsage           map[string]*DatabaseUsage `json:"database_usage,omitempty"`
+	RuntimeCoverage         *RuntimeCoverage          `json:"runtime_coverage,omitempty"`
+	runtimeID               uint64
+	LearningExcluded        bool   `json:"learning_excluded,omitempty"`
+	LearningExclusionReason string `json:"learning_exclusion_reason,omitempty"`
+	Incomplete              bool   `json:"incomplete,omitempty"`
+	DroppedKeys             uint64 `json:"dropped_keys,omitempty"`
+	reservedBytes           uint64
+
+	Peers          map[string]uint64 `json:"peers"` // exact local peers; endpoints remains fleet cohorts
+	Subject        *Subject          `json:"subject,omitempty"`
 	Binary         string            `json:"binary"`
-	Hour           time.Time         `json:"hour"`        // truncated to hour
-	Events         uint64            `json:"events"`      // total events in window
-	Syscalls       map[string]uint64 `json:"syscalls"`    // sensor/syscall → count
-	Children       map[string]uint64 `json:"children"`    // child comm → count
-	Endpoints      map[string]uint64 `json:"endpoints"`   // "cidr:port" → count
-	FileWrites     map[string]uint64 `json:"file_writes"` // path → count
-	UIDs           map[uint32]uint64 `json:"uids"`        // uid → count
-	Severities     map[string]uint64 `json:"severities"`  // sensor severity tally
+	Hour           time.Time         `json:"hour"`                      // truncated to hour
+	Events         uint64            `json:"events"`                    // total events in window
+	Syscalls       map[string]uint64 `json:"syscalls"`                  // sensor/syscall → count
+	Children       map[string]uint64 `json:"children"`                  // child comm → count
+	Endpoints      map[string]uint64 `json:"endpoints"`                 // "cidr:port" → count
+	FileWrites     map[string]uint64 `json:"file_writes"`               // path → count
+	UIDs           map[uint32]uint64 `json:"uids"`                      // uid → count
+	Severities     map[string]uint64 `json:"severities"`                // sensor severity tally
 	SensitivePaths map[string]uint64 `json:"sensitive_paths,omitempty"` // "/etc/shadow" etc → count
 	BinarySHAs     map[string]uint64 `json:"binary_shas,omitempty"`     // exe_sha256 → count
 	ListenPorts    map[string]uint64 `json:"listen_ports,omitempty"`    // "tcp:443" → count
@@ -82,18 +98,30 @@ var sensitivePathPrefixes = []string{
 // Aggregator keeps the in-memory window state.
 //
 // State model:
-//   tracks[(binary, hour)] = *Window
+//
+//	tracks[(binary, hour)] = *Window
 //
 // Caller drives time progress via Observe(now=event.Timestamp). When
 // an event arrives whose hour is older than (newest_hour - keepHours),
 // older windows are flushed. Flushing also happens when a window's
 // cardinality exceeds caps.
 type Aggregator struct {
-	cfg    Config
-	mu     sync.Mutex
-	tracks map[key]*Window
+	runtime          map[string]*runtimeExecution
+	runtimeNextID    uint64
+	runtimeDropped   uint64
+	runtimeCompleted uint64
+	cfg              Config
+	mu               sync.Mutex
+	tracks           map[key]*Window
 	// flushQ holds windows ready for persistence; FlushReady() drains.
-	flushQ []*Window
+	flushQ                 []*Window
+	memoryBytes            uint64
+	droppedEvents          uint64
+	droppedFeatures        uint64
+	sourceLearningExcluded uint64
+	attributionExcluded    uint64
+	observedEvents         uint64
+	observedFeatures       uint64
 }
 
 type key struct {
@@ -103,6 +131,13 @@ type key struct {
 
 // Config tunes feature extraction.
 type Config struct {
+	RequireAuthenticatedAttribution bool
+	RequiredEvidencePolicy          string
+	Evidence                        func(model.Event) (LearningEvidence, error)
+	LearningGate                    func(model.Event) error
+	MaxWindows                      int   // active plus queued windows; default 4096
+	MaxBytes                        int64 // admission accounting budget; default 64 MiB
+
 	// KeepHours is how many hours of windows we hold in memory before
 	// flushing the tail. 2 = current + previous hour. Default 2.
 	KeepHours int
@@ -129,12 +164,22 @@ func NewAggregator(cfg Config) *Aggregator {
 	if cfg.MaxKeysPerWindow <= 0 {
 		cfg.MaxKeysPerWindow = 64
 	}
+	if cfg.MaxWindows <= 0 {
+		cfg.MaxWindows = 4096
+	}
+	if cfg.MaxBytes <= 0 {
+		cfg.MaxBytes = 64 << 20
+	}
+	if cfg.MaxKeysPerWindow > 4096 {
+		cfg.MaxKeysPerWindow = 4096
+	}
 	if cfg.IgnoreBinaries == nil {
 		cfg.IgnoreBinaries = map[string]bool{}
 	}
 	return &Aggregator{
-		cfg:    cfg,
-		tracks: map[key]*Window{},
+		cfg:     cfg,
+		tracks:  map[key]*Window{},
+		runtime: map[string]*runtimeExecution{},
 	}
 }
 
@@ -144,6 +189,18 @@ func NewAggregator(cfg Config) *Aggregator {
 // Events with neither are skipped — they can't be associated with a
 // behavioural baseline.
 func (a *Aggregator) Observe(e model.Event) {
+	a.observe(e, nil)
+}
+
+// ObserveWithAdmission consumes the pipeline's final admission result. The
+// result is an argument rather than Event metadata so sensor supplied fields
+// cannot self-authorize baseline learning. Aggregator policy and authenticated
+// attribution gates still apply independently.
+func (a *Aggregator) ObserveWithAdmission(e model.Event, admission LearningAdmission) {
+	a.observe(e, &admission)
+}
+
+func (a *Aggregator) observe(e model.Event, admission *LearningAdmission) {
 	binary := e.Image
 	if binary == "" {
 		binary = e.Comm
@@ -162,58 +219,121 @@ func (a *Aggregator) Observe(e model.Event) {
 		return
 	}
 	if a.cfg.IgnoreBinaries[binary] || a.cfg.IgnoreBinaries[e.Comm] || a.cfg.IgnoreBinaries[e.Sensor] {
+		a.mu.Lock()
+		a.abortRuntimeEvent(e)
+		a.mu.Unlock()
 		return
 	}
 
+	subject := SubjectFromEvent(e)
 	hour := e.Time.Truncate(time.Hour)
-	k := key{binary: binary, hour: hour.Unix()}
 
+	evidence, evidenceErr := a.eventEvidence(e)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	w, ok := a.tracks[k]
-	if !ok {
-		w = newWindow(binary, hour)
-		a.tracks[k] = w
+	a.observedEvents++
+	w := a.getWindow(binary, subject, hour)
+	if w == nil {
+		a.abortRuntimeEvent(e)
+		return
 	}
 
+	a.recordEvidence(w, e, evidence, evidenceErr)
+	if assessment := model.AssessAttribution(e); a.cfg.RequireAuthenticatedAttribution && !assessment.Learnable {
+		w.LearningExcluded = true
+		if assessment.ScopeComplete {
+			if a.sourceLearningExcluded < ^uint64(0) {
+				a.sourceLearningExcluded++
+			}
+		} else if a.attributionExcluded < ^uint64(0) {
+			a.attributionExcluded++
+		}
+	}
+	if admission != nil && !admission.Allowed {
+		w.LearningExcluded = true
+		reason := admissionReason(admission.Reason)
+		if reason == "" {
+			reason = "baseline admission denied"
+		}
+		if w.LearningExclusionReason == "" {
+			w.LearningExclusionReason = reason
+		}
+	}
+	if reason := admissionReason(e.Tags["learning_exclusion"]); reason != "" {
+		w.LearningExcluded = true
+		if w.LearningExclusionReason == "" {
+			w.LearningExclusionReason = reason
+		}
+	}
+	if err := a.LearningAllowed(e); err != nil {
+		w.LearningExcluded = true
+		if w.LearningExclusionReason == "" {
+			w.LearningExclusionReason = admissionReason(err.Error())
+		}
+	}
+	if e.Execution != nil && e.Execution.Authenticated {
+		a.observeRuntime(w, e)
+	}
 	w.Events++
+	a.observeDatabaseUsage(w, e)
 	if e.Sensor != "" {
-		w.Syscalls[e.Sensor]++
+		a.increment(w, w.Syscalls, e.Sensor)
+	}
+	if _, key, ok := model.RuntimeFeature(e); ok {
+		a.increment(w, w.Syscalls, key)
 	}
 	if e.UID != 0 || hasUIDTag(e) {
-		w.UIDs[e.UID]++
+		a.incrementUID(w, e.UID)
 	}
 
 	// Severities is a coarse stress signal: even before we fire alerts,
 	// a binary suddenly producing more high-severity events than usual
 	// is a feature.
-	w.Severities[e.Severity.String()]++
+	a.increment(w, w.Severities, e.Severity.String())
 
 	// Children: when an exec event names a parent, attribute the child
 	// comm to the parent's window.
-	if parent := tagOr(e, "parent_comm", "ppid_comm"); parent != "" && e.Comm != "" && e.Comm != parent {
+	if parent := tagOr(e, "parent_comm", "ppid_comm"); parent != "" && e.Comm != "" && e.Comm != parent && (subject == nil || e.Tags["parent_app_id"] == subject.Application) {
 		// This event represents `parent → e.Comm`. Attribute to parent's window.
-		pk := key{binary: parent, hour: hour.Unix()}
-		pw, ok := a.tracks[pk]
-		if !ok {
-			pw = newWindow(parent, hour)
-			a.tracks[pk] = pw
+		parentSubject := subject
+		if a.cfg.RequireAuthenticatedAttribution {
+			parentSubject = nil
 		}
-		pw.Children[e.Comm]++
+		pw := a.getWindow(parent, parentSubject, hour)
+		if pw != nil {
+			if a.cfg.RequireAuthenticatedAttribution {
+				pw.LearningExcluded = true
+			}
+			a.recordEvidence(pw, e, evidence, evidenceErr)
+			pw.LearningExcluded = pw.LearningExcluded || w.LearningExcluded
+			a.increment(pw, pw.Children, e.Comm)
+			if sha := e.Tags["exe_sha256"]; sha != "" {
+				if pw.RelatedSHAs == nil {
+					pw.RelatedSHAs = map[string]uint64{}
+				}
+				a.increment(pw, pw.RelatedSHAs, sha)
+			}
+		} else {
+			w.Incomplete = true
+		}
 	}
 
 	// Network endpoint: any tag with dst_ip + dst_port. Built via the
 	// exported EndpointKey so the agent's verdict-router lookup key and
 	// the uploaded key can never drift.
 	if ek := EndpointKey(e.Tags["dst_ip"], e.Tags["dst_port"]); ek != "" {
-		w.Endpoints[ek]++
+		a.increment(w, w.Endpoints, ek)
+	}
+
+	if peer := PeerKey(e); peer != "" {
+		a.increment(w, w.Peers, peer)
 	}
 
 	// File writes: any FIM event with path.
 	if (strings.HasPrefix(e.Sensor, "fim") || e.Tags["op"] == "write" ||
 		e.Tags["event_type"] == "fim_write") && e.Tags["path"] != "" {
-		w.FileWrites[e.Tags["path"]]++
+		a.increment(w, w.FileWrites, e.Tags["path"])
 	}
 
 	// Sensitive-path touches: file_write or open of high-value system
@@ -227,7 +347,7 @@ func (a *Aggregator) Observe(e model.Event) {
 				if pref == "/home/" && !strings.Contains(p, "/.ssh/") && !strings.Contains(p, "authorized_keys") {
 					continue
 				}
-				w.SensitivePaths[p]++
+				a.increment(w, w.SensitivePaths, p)
 				break
 			}
 		}
@@ -236,7 +356,7 @@ func (a *Aggregator) Observe(e model.Event) {
 	// Binary SHA: capture on spawn. The aggregator doesn't filter on
 	// sensor kind — any event carrying exe_sha256 contributes.
 	if sha := e.Tags["exe_sha256"]; sha != "" {
-		w.BinarySHAs[sha]++
+		a.increment(w, w.BinarySHAs, sha)
 	}
 
 	// Listen ports: capture on net_bind. proto defaults to tcp.
@@ -246,7 +366,7 @@ func (a *Aggregator) Observe(e model.Event) {
 			proto = p
 		}
 		if port := e.Tags["dst_port"]; port != "" {
-			w.ListenPorts[proto+":"+port]++
+			a.increment(w, w.ListenPorts, proto+":"+port)
 		}
 	}
 
@@ -263,11 +383,13 @@ func (a *Aggregator) Observe(e model.Event) {
 func (a *Aggregator) FlushReady(now time.Time) []*Window {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.expireRuntime(now)
 	a.maybeFlushOldUnlocked(now)
 	out := a.flushQ
 	a.flushQ = nil
 	for _, w := range out {
 		w.truncateTopN(a.cfg.MaxKeysPerWindow)
+		a.release(w)
 	}
 	return out
 }
@@ -282,12 +404,31 @@ func (a *Aggregator) FlushAll() []*Window {
 		w.truncateTopN(a.cfg.MaxKeysPerWindow)
 		out = append(out, w)
 	}
+	for id, st := range a.runtime {
+		a.rejectRuntime(st)
+		a.releaseRuntime(id, st)
+		a.runtimeDropped++
+	}
 	a.tracks = map[key]*Window{}
+	for _, w := range out {
+		a.release(w)
+	}
 	return out
 }
 
 // Stats reports current aggregator state for the dashboard.
 type Stats struct {
+	SourceLearningExcluded uint64
+	AttributionExcluded    uint64
+	RuntimeActive          int
+	RuntimeDropped         uint64
+	RuntimeCompleted       uint64
+	MemoryBytes            uint64
+	ObservedEvents         uint64
+	ObservedFeatures       uint64
+	DroppedEvents          uint64
+	DroppedFeatures        uint64
+
 	OpenWindows int
 	QueuedFlush int
 	Binaries    int
@@ -301,6 +442,7 @@ func (a *Aggregator) Stats() Stats {
 		bins[k.binary] = struct{}{}
 	}
 	return Stats{
+		SourceLearningExcluded: a.sourceLearningExcluded, AttributionExcluded: a.attributionExcluded, RuntimeActive: len(a.runtime), RuntimeDropped: a.runtimeDropped, RuntimeCompleted: a.runtimeCompleted, MemoryBytes: a.memoryBytes, ObservedEvents: a.observedEvents, ObservedFeatures: a.observedFeatures, DroppedEvents: a.droppedEvents, DroppedFeatures: a.droppedFeatures,
 		OpenWindows: len(a.tracks),
 		QueuedFlush: len(a.flushQ),
 		Binaries:    len(bins),
@@ -321,6 +463,7 @@ func (a *Aggregator) maybeFlushOldUnlocked(now time.Time) {
 
 func newWindow(binary string, hour time.Time) *Window {
 	return &Window{
+		Peers:          map[string]uint64{},
 		Binary:         binary,
 		Hour:           hour.UTC(),
 		Syscalls:       map[string]uint64{},
@@ -339,12 +482,20 @@ func newWindow(binary string, hour time.Time) *Window {
 // run this on flush rather than on insert so cardinality scaling
 // is bounded by N events of work per flush, not per insert.
 func (w *Window) truncateTopN(n int) {
+	for _, values := range []map[string]uint64{w.Syscalls, w.Children, w.Endpoints, w.Peers, w.FileWrites, w.SensitivePaths, w.BinarySHAs, w.RelatedSHAs, w.ListenPorts} {
+		if len(values) > n {
+			w.Incomplete = true
+			w.DroppedKeys += uint64(len(values) - n)
+		}
+	}
 	w.Syscalls = topNStr(w.Syscalls, n)
 	w.Children = topNStr(w.Children, n)
 	w.Endpoints = topNStr(w.Endpoints, n)
+	w.Peers = topNStr(w.Peers, n)
 	w.FileWrites = topNStr(w.FileWrites, n)
 	w.SensitivePaths = topNStr(w.SensitivePaths, n)
 	w.BinarySHAs = topNStr(w.BinarySHAs, n)
+	w.RelatedSHAs = topNStr(w.RelatedSHAs, n)
 	w.ListenPorts = topNStr(w.ListenPorts, n)
 	// UIDs and Severities are naturally low-cardinality; leave intact.
 }
@@ -419,4 +570,18 @@ func tagOr(e model.Event, keys ...string) string {
 func hasUIDTag(e model.Event) bool {
 	_, ok := e.Tags["uid"]
 	return ok
+}
+
+// LearningAllowed reports an independent incident admission decision. Observation
+// continues even when learning is excluded.
+func (a *Aggregator) LearningAllowed(e model.Event) error {
+	if a.cfg.RequireAuthenticatedAttribution {
+		if err := model.AssessAttribution(e).CheckLearning(); err != nil {
+			return err
+		}
+	}
+	if a.cfg.LearningGate != nil {
+		return a.cfg.LearningGate(e)
+	}
+	return nil
 }

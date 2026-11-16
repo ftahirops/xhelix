@@ -4,10 +4,18 @@
 package synth
 
 import (
+	"errors"
+	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/xhelix/xhelix/pkg/recorder"
 )
+
+var ErrScopedEvidence = errors.New("synth: scoped evidence requires a semantic contract exporter; kernel BRP synthesis must not flatten it")
+
+// Kept for existing callers; process scope must also remain intact.
+var ErrScopedRuntimeEvidence = ErrScopedEvidence
 
 // ShapeReader is the slice of *recorder.Store the synthesizer needs. An
 // interface so synth is testable without a live DB.
@@ -36,6 +44,9 @@ func Gather(r ShapeReader, appID string) (Observed, error) {
 	writeDirs := map[string]map[string]struct{}{}
 	total := 0
 	for _, sh := range shapes {
+		if sh.ScopeJSON != "" || strings.HasPrefix(sh.RootType, "runtime_") {
+			return Observed{}, fmt.Errorf("%w: %s", ErrScopedRuntimeEvidence, sh.ShapeHash)
+		}
 		total += int(sh.Count)
 		ex, err := r.ExemplarsByKey(appID, sh.ShapeHash, recorder.EdgeExec)
 		if err != nil {

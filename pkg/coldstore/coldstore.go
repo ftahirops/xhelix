@@ -22,6 +22,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -73,9 +74,11 @@ type Store struct {
 	flushInterval time.Duration
 	retentionDays int
 
-	queueMu   sync.Mutex
-	queue     []*model.Event // ring buffer-ish — append, drop-oldest on overflow
-	queueCond *sync.Cond
+	queueMu  sync.Mutex
+	queue    []*model.Event // ring buffer-ish — append, drop-oldest on overflow
+	wake     chan struct{}
+	flushMu  sync.Mutex // serialize batches, including final drain
+	flushErr error      // first persistence error, guarded by flushMu
 
 	// Daily partition state.
 	currentTableMu sync.Mutex
@@ -89,9 +92,13 @@ type Store struct {
 	flushErrs atomic.Uint64
 	rotations atomic.Uint64
 
-	started atomic.Bool
-	closed  atomic.Bool
-	done    chan struct{}
+	started     atomic.Bool
+	closed      atomic.Bool
+	done        chan struct{}
+	flusherDone chan struct{}
+	closeOnce   sync.Once
+	closeDone   chan struct{}
+	closeErr    error
 }
 
 // New opens the SQLite database, applies pragmas, and prepares the
@@ -158,8 +165,10 @@ func New(opts Options) (*Store, error) {
 		retentionDays: opts.RetentionDays,
 		queue:         make([]*model.Event, 0, opts.QueueSize),
 		done:          make(chan struct{}),
+		flusherDone:   make(chan struct{}),
+		closeDone:     make(chan struct{}),
+		wake:          make(chan struct{}, 1),
 	}
-	s.queueCond = sync.NewCond(&s.queueMu)
 
 	// Pre-create today's table so the first event lands without
 	// extra schema work.
@@ -172,31 +181,86 @@ func New(opts Options) (*Store, error) {
 
 // Start launches the flusher goroutine. Safe to call once.
 func (s *Store) Start(ctx context.Context) {
-	if !s.started.CompareAndSwap(false, true) {
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	if s.started.Load() || s.closed.Load() {
 		return
 	}
-	go s.runFlusher(ctx)
+	s.started.Store(true)
+	stopCancel := context.AfterFunc(ctx, func() {
+		s.queueMu.Lock()
+		s.sealLocked()
+		s.queueMu.Unlock()
+	})
+	go func() {
+		defer stopCancel()
+		s.runFlusher(ctx)
+	}()
 }
 
-// Close stops the flusher (drains the queue once) and closes the DB.
+// Close seals admission, drains every batch, and closes the DB. Concurrent
+// callers wait for the same completion and receive the same result.
 func (s *Store) Close() error {
-	if !s.closed.CompareAndSwap(false, true) {
-		return nil
+	return s.Shutdown(context.Background())
+}
+
+// Shutdown seals admission, drains every accepted batch, then closes SQLite.
+// ctx bounds only the caller's wait; draining continues after a timeout. All
+// callers share completion and the first persistence error (if any). Stop other
+// query/retention users before shutdown. Cancellation of Start's context seals
+// and drains the queue too, but Close/Shutdown still owns DB release.
+func (s *Store) Shutdown(ctx context.Context) error {
+	s.closeOnce.Do(func() {
+		s.queueMu.Lock()
+		s.sealLocked()
+		if !s.started.Load() {
+			s.started.Store(true)
+			go s.runFlusher(context.Background())
+		}
+		s.queueMu.Unlock()
+		go func() {
+			<-s.flusherDone
+			s.flushMu.Lock()
+			s.closeErr = errors.Join(s.flushErr, s.db.Close())
+			s.flushMu.Unlock()
+			close(s.closeDone)
+		}()
+	})
+	select {
+	case <-s.closeDone:
+		return s.closeErr
+	default:
 	}
-	close(s.done)
-	// Wake the flusher in case it's blocked on the condvar.
-	s.queueMu.Lock()
-	s.queueCond.Broadcast()
-	s.queueMu.Unlock()
-	// Best-effort final flush in the calling goroutine.
-	_ = s.flushOnce()
-	return s.db.Close()
+	select {
+	case <-s.closeDone:
+		return s.closeErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// sealLocked establishes the admission boundary under queueMu.
+func (s *Store) sealLocked() {
+	if !s.closed.Load() {
+		s.closed.Store(true)
+		close(s.done)
+	}
 }
 
 // Submit enqueues an event for durable write. Never blocks; if the
 // queue is full, drops the oldest entry and bumps the dropped counter.
+// Non-nil submissions after cancellation/shutdown count as submitted and dropped.
+// Callers must not mutate the event during Submit; changes after return cannot
+// affect the persisted snapshot. Nil submissions are ignored.
 func (s *Store) Submit(e *model.Event) {
-	if e == nil || s.closed.Load() {
+	if e == nil {
+		return
+	}
+	s.submitted.Add(1)
+	s.queueMu.Lock()
+	defer s.queueMu.Unlock()
+	if s.closed.Load() {
+		s.dropped.Add(1)
 		return
 	}
 	// Snapshot the Tags map before enqueueing. The flusher goroutine
@@ -218,42 +282,61 @@ func (s *Store) Submit(e *model.Event) {
 		}
 		snap.Tags = tags
 	}
-	s.submitted.Add(1)
-	s.queueMu.Lock()
+	snap.Raw, snap.ProcTree = nil, nil // not persisted; avoid shared mutable data
 	if len(s.queue) >= s.queueSize {
 		// Drop oldest by reslicing — keep the tail.
+		s.queue[0] = nil
 		s.queue = s.queue[1:]
 		s.dropped.Add(1)
 	}
 	s.queue = append(s.queue, &snap)
 	// Signal if a flusher is waiting.
 	if len(s.queue) >= s.batchSize {
-		s.queueCond.Signal()
+		select {
+		case s.wake <- struct{}{}:
+		default:
+		}
 	}
-	s.queueMu.Unlock()
 }
 
 // runFlusher loops until ctx or Close signals shutdown, flushing
 // either when a full batch is available or on each ticker tick.
 func (s *Store) runFlusher(ctx context.Context) {
+	defer close(s.flusherDone)
 	t := time.NewTicker(s.flushInterval)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			_ = s.flushOnce()
-			return
+			s.queueMu.Lock()
+			s.sealLocked()
+			s.queueMu.Unlock()
 		case <-s.done:
-			return
+		case <-s.wake:
 		case <-t.C:
-			_ = s.flushOnce()
+		}
+		_ = s.flushOnce()
+		s.queueMu.Lock()
+		stopping := s.closed.Load()
+		empty := len(s.queue) == 0
+		if !empty {
+			select {
+			case s.wake <- struct{}{}:
+			default:
+			}
+		}
+		s.queueMu.Unlock()
+		if stopping && empty {
+			return
 		}
 	}
 }
 
 // flushOnce pulls up to batchSize events off the queue and writes
 // them in one transaction. Returns nil if there was nothing to write.
-func (s *Store) flushOnce() error {
+func (s *Store) flushOnce() (err error) {
+	s.flushMu.Lock()
+	defer s.flushMu.Unlock()
 	s.queueMu.Lock()
 	if len(s.queue) == 0 {
 		s.queueMu.Unlock()
@@ -265,8 +348,21 @@ func (s *Store) flushOnce() error {
 	}
 	batch := make([]*model.Event, n)
 	copy(batch, s.queue[:n])
+	clear(s.queue[:n])
 	s.queue = s.queue[n:]
 	s.queueMu.Unlock()
+	// Count every removed but uncommitted row, including remaining day groups
+	// after an error. Successfully committed groups are never counted as lost.
+	committed := 0
+	defer func() {
+		if err != nil {
+			s.flushErrs.Add(1)
+			s.dropped.Add(uint64(len(batch) - committed))
+			if s.flushErr == nil {
+				s.flushErr = err
+			}
+		}
+	}()
 
 	// Group by UTC day so a batch never spans tables.
 	// Common case: one day, single transaction.
@@ -283,9 +379,9 @@ func (s *Store) flushOnce() error {
 			return err
 		}
 		if err := s.writeBatch(table, curRows); err != nil {
-			s.flushErrs.Add(1)
 			return err
 		}
+		committed += len(curRows)
 		s.written.Add(uint64(len(curRows)))
 		s.batches.Add(1)
 		return nil
@@ -410,7 +506,11 @@ func dayKey(t time.Time) string {
 	return t.UTC().Format("20060102")
 }
 
-// Stats is the snapshot for health.snapshot and operator dashboards.
+// Stats is the snapshot for health.snapshot and operator dashboards. Submitted
+// counts non-nil Submit attempts; Dropped includes overflow, rejected attempts,
+// and every removed row that failed persistence. FlushErrs counts failed flush
+// operations, including table creation failures. Counters are monotonic and read
+// independently; after shutdown and producers finish, Submitted=Written+Dropped.
 type Stats struct {
 	Path         string `json:"path"`
 	QueueSize    int    `json:"queue_size"`

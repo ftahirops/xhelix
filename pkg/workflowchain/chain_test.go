@@ -12,6 +12,7 @@ func TestCompute_WebRequest_Learnable(t *testing.T) {
 		RootID:           7,
 		RootType:         lineage.RootWeb,
 		RequestID:        "req-abc",
+		RequestVerified:  true,
 		AdminShell:       false,
 		RedZone:          false,
 		RecordWindowOpen: true,
@@ -192,4 +193,15 @@ func TestResult_Apply_NilMapIsNoOp(t *testing.T) {
 		}
 	}()
 	Result{ChainID: "x"}.Apply(nil)
+}
+
+func TestRequestIDAloneDoesNotProvePrecision(t *testing.T) {
+	in := Inputs{AppID: "app", RootID: 1, RootType: lineage.RootWeb, RequestID: "caller-supplied", RecordWindowOpen: true}
+	if Compute(in).Fidelity != "coarse" {
+		t.Fatal("request string upgraded evidence precision")
+	}
+	in.Ambiguous = true
+	if Compute(in).Learnable {
+		t.Fatal("ambiguous provenance became learnable")
+	}
 }

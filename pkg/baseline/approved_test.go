@@ -1,0 +1,67 @@
+package baseline
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestApprovedEnvelopeSurvivesRetentionAndRestart(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	dir := t.TempDir()
+	s := NewScorer(ScorerConfig{BaselineDir: dir, HysteresisN: 1})
+	s.Score(&Window{Binary: "app", Hour: now, Endpoints: map[string]uint64{"approved": 1}}, now)
+	if err := s.SealApproved("operator", "reviewed workflow"); err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewScorer(ScorerConfig{BaselineDir: dir, HysteresisN: 1})
+	if _, err := restarted.LoadBaseline(now.AddDate(1, 0, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if restarted.Score(&Window{Binary: "app", Hour: now.Add(time.Hour), Endpoints: map[string]uint64{"attacker": 1}}, now) == nil {
+		t.Fatal("sealed profile resumed warmup")
+	}
+	if restarted.Score(&Window{Binary: "foreign", Hour: now.Add(time.Hour), Endpoints: map[string]uint64{"attacker": 1}}, now) == nil {
+		t.Fatal("unknown binary learned after seal")
+	}
+	if _, ok := restarted.baselines["foreign"]; ok {
+		t.Fatal("foreign binary admitted")
+	}
+	if err := restarted.MarkBenign("app", "endpoint", "attacker"); err == nil {
+		t.Fatal("sealed mutation did not report rejection")
+	}
+	if _, ok := restarted.baselines["app"].endpoints["attacker"]; ok {
+		t.Fatal("legacy feedback expanded sealed profile")
+	}
+}
+
+func TestCorruptApprovalDoesNotFallBackToHistory(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "approved-profile.json"), []byte("{broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := NewScorer(ScorerConfig{BaselineDir: dir})
+	if _, err := s.LoadBaseline(time.Now()); err == nil {
+		t.Fatal("corrupt approval accepted")
+	}
+	now := time.Now()
+	if s.Score(&Window{Binary: "app", Hour: now, Endpoints: map[string]uint64{"peer": 1}}, now) == nil {
+		t.Fatal("invalid approval resumed learning")
+	}
+	if len(s.baselines) != 0 {
+		t.Fatal("invalid approval admitted a new binary")
+	}
+}
+
+func TestFailedApprovalDoesNotPublishSeal(t *testing.T) {
+	now := time.Now()
+	s := NewScorer(ScorerConfig{BaselineDir: filepath.Join(t.TempDir(), "missing")})
+	s.Score(&Window{Binary: "app", Hour: now}, now)
+	if err := s.SealApproved("operator", "review"); err == nil {
+		t.Fatal("expected persistence failure")
+	}
+	if s.approvedRevision != 0 {
+		t.Fatal("published failed seal")
+	}
+}

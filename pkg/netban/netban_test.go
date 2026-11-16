@@ -1,21 +1,38 @@
 package netban
 
 import (
+	"context"
+	"errors"
 	"net"
+	"strings"
 	"testing"
 	"time"
 )
 
 type fakeXDP struct {
-	added   map[string]bool
-	removed map[string]bool
+	added     map[string]bool
+	removed   map[string]bool
+	addErr    error
+	removeErr error
 }
 
 func newFake() *fakeXDP {
 	return &fakeXDP{added: map[string]bool{}, removed: map[string]bool{}}
 }
-func (f *fakeXDP) Add(ip net.IP) error    { f.added[ip.String()] = true; return nil }
-func (f *fakeXDP) Remove(ip net.IP) error { f.removed[ip.String()] = true; return nil }
+func (f *fakeXDP) Add(ip net.IP) error {
+	if f.addErr != nil {
+		return f.addErr
+	}
+	f.added[ip.String()] = true
+	return nil
+}
+func (f *fakeXDP) Remove(ip net.IP) error {
+	if f.removeErr != nil {
+		return f.removeErr
+	}
+	f.removed[ip.String()] = true
+	return nil
+}
 func (f *fakeXDP) List() ([]net.IP, error) {
 	out := make([]net.IP, 0, len(f.added))
 	for s := range f.added {
@@ -58,5 +75,153 @@ func TestSweepExpiresEntries(t *testing.T) {
 	}
 	if !x.removed["1.2.3.4"] {
 		t.Error("XDP did not see expiry-driven removal")
+	}
+}
+
+func TestEnsureNFTVerifiesInstalledSetsAndDropRules(t *testing.T) {
+	b := NewBanner(nil, true)
+	var calls []string
+	b.nftRun = func(_ context.Context, args ...string) ([]byte, error) {
+		command := strings.Join(args, " ")
+		calls = append(calls, command)
+		switch command {
+		case "nft list set inet xhelix bad_ips_v4":
+			return []byte("set bad_ips_v4 { type ipv4_addr; flags timeout; elements = { }; }"), nil
+		case "nft list set inet xhelix bad_ips_v6":
+			return []byte("set bad_ips_v6 { type ipv6_addr; flags timeout; elements = { }; }"), nil
+		case "nft list chain inet xhelix input":
+			return []byte("chain input { type filter hook input priority -10; ip saddr @bad_ips_v4 drop; ip6 saddr @bad_ips_v6 drop; }"), nil
+		default:
+			return nil, nil
+		}
+	}
+	if err := b.EnsureNFT(context.Background()); err != nil {
+		t.Fatalf("ensure nft: %v", err)
+	}
+	if len(calls) != 9 { // six idempotent adds followed by three independent list readbacks
+		t.Fatalf("commands = %d, want 9: %v", len(calls), calls)
+	}
+}
+
+func TestEnsureNFTIgnoresOnlyExistingObjects(t *testing.T) {
+	b := NewBanner(nil, true)
+	b.nftRun = func(_ context.Context, args ...string) ([]byte, error) {
+		command := strings.Join(args, " ")
+		if strings.HasPrefix(command, "nft add ") {
+			return []byte("Error: File exists"), errors.New("exit status 1")
+		}
+		switch command {
+		case "nft list set inet xhelix bad_ips_v4":
+			return []byte("type ipv4_addr; flags timeout"), nil
+		case "nft list set inet xhelix bad_ips_v6":
+			return []byte("type ipv6_addr; flags timeout"), nil
+		case "nft list chain inet xhelix input":
+			return []byte("hook input; ip saddr @bad_ips_v4 drop; ip6 saddr @bad_ips_v6 drop"), nil
+		default:
+			return nil, errors.New("unexpected command")
+		}
+	}
+	if err := b.EnsureNFT(context.Background()); err != nil {
+		t.Fatalf("existing nft objects should be read back and accepted: %v", err)
+	}
+}
+
+func TestEnsureNFTPropagatesSetupAndReadbackFailures(t *testing.T) {
+	setupFailure := errors.New("permission denied")
+	b := NewBanner(nil, true)
+	b.nftRun = func(_ context.Context, args ...string) ([]byte, error) {
+		if strings.Join(args, " ") == "nft add set inet xhelix bad_ips_v4 { type ipv4_addr; flags timeout; }" {
+			return []byte("operation not permitted"), setupFailure
+		}
+		return nil, nil
+	}
+	if err := b.EnsureNFT(context.Background()); !errors.Is(err, setupFailure) {
+		t.Fatalf("setup error was hidden: %v", err)
+	}
+
+	b = NewBanner(nil, true)
+	b.nftRun = func(_ context.Context, args ...string) ([]byte, error) {
+		command := strings.Join(args, " ")
+		switch command {
+		case "nft list set inet xhelix bad_ips_v4":
+			return []byte("type ipv4_addr; flags timeout"), nil
+		case "nft list set inet xhelix bad_ips_v6":
+			return []byte("type ipv6_addr; flags timeout"), nil
+		case "nft list chain inet xhelix input":
+			return []byte("hook input; ip saddr @bad_ips_v4 drop"), nil // missing IPv6 enforcement rule
+		default:
+			return nil, nil
+		}
+	}
+	if err := b.EnsureNFT(context.Background()); err == nil || !strings.Contains(err.Error(), "ip6 saddr @bad_ips_v6 drop") {
+		t.Fatalf("incomplete chain readback accepted: %v", err)
+	}
+}
+
+type allowVeto struct{ allow bool }
+
+func (v allowVeto) AllowAlways(net.IP) bool { return v.allow }
+
+func TestBanRejectsFalseSuccessAndKeepsStateForRetry(t *testing.T) {
+	ip := net.ParseIP("198.51.100.8")
+	if err := NewBanner(nil, false).Ban(ip, "test", time.Minute); !errors.Is(err, ErrBackendUnavailable) {
+		t.Fatalf("missing backend error = %v", err)
+	}
+	x := newFake()
+	b := NewBanner(x, true)
+	b.nftRun = func(_ context.Context, args ...string) ([]byte, error) {
+		if strings.Contains(strings.Join(args, " "), "add element") {
+			return nil, errors.New("permission denied")
+		}
+		return nil, nil
+	}
+	if err := b.Ban(ip, "test", time.Minute); err == nil {
+		t.Fatal("expected nft add failure")
+	}
+	if len(x.added) != 1 {
+		t.Fatal("expected XDP add before failed NFT transaction")
+	}
+	if list, _ := b.List(); len(list) != 0 {
+		t.Fatalf("rolled back ban unexpectedly remains listed: %v", list)
+	}
+	if !x.removed[ip.String()] {
+		t.Fatal("failed NFT transaction did not roll back XDP")
+	}
+
+	x = newFake()
+	x.removeErr = errors.New("rollback failed")
+	b = NewBanner(x, true)
+	b.nftRun = func(_ context.Context, args ...string) ([]byte, error) {
+		if strings.Contains(strings.Join(args, " "), "add element") {
+			return nil, errors.New("permission denied")
+		}
+		return nil, nil
+	}
+	if err := b.Ban(ip, "test", time.Minute); err == nil {
+		t.Fatal("expected failed rollback to be surfaced")
+	}
+	if list, _ := b.List(); len(list) != 1 {
+		t.Fatalf("failed rollback lost retry state: %v", list)
+	}
+
+	x = newFake()
+	b = NewBanner(x, false)
+	if err := b.Ban(ip, "test", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	x.removeErr = errors.New("remove failed")
+	if err := b.Unban(ip); err == nil {
+		t.Fatal("expected unban failure")
+	}
+	if list, _ := b.List(); len(list) != 1 {
+		t.Fatalf("failed removal lost retry state: %v", list)
+	}
+}
+
+func TestSafetyVetoIsNotReportedAsSuccessfulBan(t *testing.T) {
+	b := NewBanner(newFake(), false)
+	b.SetSafetyNet(allowVeto{allow: true})
+	if err := b.Ban(net.ParseIP("198.51.100.9"), "test", time.Minute); !errors.Is(err, ErrSafetyVetoed) {
+		t.Fatalf("safety veto result = %v", err)
 	}
 }

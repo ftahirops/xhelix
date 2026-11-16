@@ -3,6 +3,7 @@ package ebpf
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 // backend. The backend produces events on an internal channel; the
 // Sensor projects them into model.Event and writes to out.
 type Sensor struct {
+	lifeMu  sync.Mutex
 	cfg     Config
 	backend Backend
 	out     chan<- model.Event
@@ -32,6 +34,8 @@ func (s *Sensor) Name() string { return "ebpf" }
 
 // Start implements sensors.Sensor.
 func (s *Sensor) Start(parent context.Context, out chan<- model.Event) error {
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
 	if !s.running.CompareAndSwap(false, true) {
 		return errors.New("ebpf: already started")
 	}
@@ -48,9 +52,9 @@ func (s *Sensor) Start(parent context.Context, out chan<- model.Event) error {
 
 // Stop implements sensors.Sensor.
 func (s *Sensor) Stop(ctx context.Context) error {
-	if !s.running.CompareAndSwap(true, false) {
-		return nil
-	}
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
+	s.running.Store(false)
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -59,6 +63,9 @@ func (s *Sensor) Stop(ctx context.Context) error {
 
 // Health implements sensors.Sensor.
 func (s *Sensor) Health() sensors.Health {
+	if backend, ok := s.backend.(interface{ Health() sensors.Health }); ok {
+		return backend.Health()
+	}
 	return sensors.Health{
 		Healthy:          s.backend.Healthy(),
 		DropCount:        s.backend.Drops(),

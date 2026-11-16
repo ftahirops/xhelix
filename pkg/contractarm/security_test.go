@@ -59,7 +59,9 @@ func TestArm_RollsBackOnPartialFailure(t *testing.T) {
 	// Second unit's name forces a write failure: make its drop-in dir a
 	// FILE so MkdirAll fails.
 	badDir := filepath.Join(dir, "bad.service.d")
-	if err := os.WriteFile(badDir, []byte("x"), 0o644); err != nil { t.Fatal(err) }
+	if err := os.WriteFile(badDir, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	specs := []ServiceSpec{
 		{Unit: "good.service", SeccompDirective: "SystemCallFilter=~ptrace"},
 		{Unit: "bad.service", SeccompDirective: "SystemCallFilter=~bpf"},
@@ -71,6 +73,88 @@ func TestArm_RollsBackOnPartialFailure(t *testing.T) {
 	goodPath := filepath.Join(dir, "good.service.d", DropInName("app"))
 	if _, err := os.Stat(goodPath); !os.IsNotExist(err) {
 		t.Errorf("good drop-in should have been rolled back, still exists: %v", err)
+	}
+}
+
+func TestArm_DaemonReloadFailureRestoresPriorDropIn(t *testing.T) {
+	dir := t.TempDir()
+	existingDir := filepath.Join(dir, "existing.service.d")
+	if err := os.MkdirAll(existingDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	existingPath := filepath.Join(existingDir, DropInName("app"))
+	prior := []byte("# previously reviewed contract\n[Service]\nSystemCallFilter=~mount\n")
+	if err := os.WriteFile(existingPath, prior, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var reloads int
+	a := &Armorer{
+		SystemdDir: dir, Apparmor: false, Now: fixedNow,
+		Runner: func(args ...string) error {
+			if len(args) > 0 && args[0] == "daemon-reload" {
+				reloads++
+				if reloads == 1 {
+					return errors_New("injected reload failure")
+				}
+			}
+			return nil
+		},
+	}
+	_, err := a.Arm("app", "locked", []ServiceSpec{
+		{Unit: "existing.service", SeccompDirective: "SystemCallFilter=~ptrace"},
+		{Unit: "new.service", SeccompDirective: "SystemCallFilter=~bpf"},
+	})
+	if err == nil || !strings.Contains(err.Error(), "rolled back") {
+		t.Fatalf("expected reload failure with successful rollback, got %v", err)
+	}
+	got, err := os.ReadFile(existingPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(prior) {
+		t.Fatalf("previous reviewed drop-in was not restored: %q", got)
+	}
+	info, err := os.Stat(existingPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("previous mode not restored: got %o, want 600", info.Mode().Perm())
+	}
+	newPath := filepath.Join(dir, "new.service.d", DropInName("app"))
+	if _, err := os.Stat(newPath); !os.IsNotExist(err) {
+		t.Fatalf("new policy remained after rollback: %v", err)
+	}
+	if reloads != 2 {
+		t.Fatalf("expected failed apply reload and restore reload, got %d calls", reloads)
+	}
+}
+
+func TestArm_RejectsSymlinkAtManagedDropInPath(t *testing.T) {
+	dir := t.TempDir()
+	unitDir := filepath.Join(dir, "nginx.service.d")
+	if err := os.MkdirAll(unitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(t.TempDir(), "outside.conf")
+	prior := []byte("protected external content\n")
+	if err := os.WriteFile(target, prior, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(unitDir, DropInName("app"))
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	a := &Armorer{SystemdDir: dir, Apparmor: false, Now: fixedNow, Runner: func(...string) error { return nil }}
+	if _, err := a.Arm("app", "locked", []ServiceSpec{{Unit: "nginx.service", SeccompDirective: "SystemCallFilter=~bpf"}}); err == nil {
+		t.Fatal("symlink at managed drop-in path accepted")
+	}
+	got, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != string(prior) {
+		t.Fatalf("symlink target was modified: %q", got)
 	}
 }
 
@@ -89,7 +173,9 @@ func TestRestartAndVerify_RollsBackBrickedService(t *testing.T) {
 		SystemdDir: dir, Apparmor: false, SettleDelay: 0, SettleTries: 1,
 		Runner: func(args ...string) error {
 			joined := args[0]
-			for _, x := range args[1:] { joined += " " + x }
+			for _, x := range args[1:] {
+				joined += " " + x
+			}
 			calls = append(calls, joined)
 			// is-active on broken.service → non-zero (inactive).
 			if args[0] == "is-active" {
@@ -99,7 +185,9 @@ func TestRestartAndVerify_RollsBackBrickedService(t *testing.T) {
 		},
 	}
 	rolled, err := a.RestartAndVerify("app", []string{"broken.service"})
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(rolled) != 1 || rolled[0].Unit != "broken.service" {
 		t.Fatalf("expected broken.service rolled back, got %v", rolled)
 	}
@@ -110,5 +198,7 @@ func TestRestartAndVerify_RollsBackBrickedService(t *testing.T) {
 }
 
 func errors_New(s string) error { return &simpleErr{s} }
+
 type simpleErr struct{ s string }
+
 func (e *simpleErr) Error() string { return e.s }

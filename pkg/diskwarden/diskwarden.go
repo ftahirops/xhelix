@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -54,7 +55,11 @@ type Config struct {
 
 // Warden runs the periodic check + prune loop.
 type Warden struct {
-	cfg Config
+	cfg     Config
+	lifeMu  sync.Mutex
+	cancel  context.CancelFunc
+	done    chan struct{}
+	stopped bool
 
 	stats struct {
 		runs            atomic.Uint64
@@ -95,7 +100,16 @@ func New(cfg Config) *Warden {
 // loop runs in a goroutine. First check fires after a 10s delay so
 // initial baseline build can settle.
 func (w *Warden) Start(ctx context.Context) {
+	w.lifeMu.Lock()
+	defer w.lifeMu.Unlock()
+	if w.done != nil || w.stopped {
+		return
+	}
+	ctx, w.cancel = context.WithCancel(ctx)
+	w.done = make(chan struct{})
 	go func() {
+		defer close(w.done)
+		defer w.cancel()
 		first := time.NewTimer(10 * time.Second)
 		defer first.Stop()
 		select {
@@ -117,9 +131,35 @@ func (w *Warden) Start(ctx context.Context) {
 	}()
 }
 
+// Stop cancels and joins the background pass, including any in-flight file I/O.
+// It is idempotent. Each Warden supports only one Start; Start after Stop is a no-op.
+// Independently invoked Tick calls remain the caller's responsibility.
+func (w *Warden) Stop() {
+	w.lifeMu.Lock()
+	w.stopped = true
+	if w.cancel != nil {
+		w.cancel()
+	}
+	w.lifeMu.Unlock()
+	w.Wait()
+}
+
+// Wait joins the started worker without cancelling it; before Start it returns.
+func (w *Warden) Wait() {
+	w.lifeMu.Lock()
+	done := w.done
+	w.lifeMu.Unlock()
+	if done != nil {
+		<-done
+	}
+}
+
 // Tick runs one check + prune pass. Exported so operator CLI can
 // invoke on demand ('xhelixctl diskwarden sweep').
 func (w *Warden) Tick(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	w.stats.runs.Add(1)
 	owned := dirSize(w.cfg.StateDir) + dirSize(w.cfg.LogDir)
 	w.stats.lastBytesOwned.Store(owned)
@@ -151,8 +191,14 @@ func (w *Warden) Tick(ctx context.Context) {
 
 // prune executes the prune order, returns bytes reclaimed.
 func (w *Warden) prune(ctx context.Context) int64 {
+	if ctx.Err() != nil {
+		return 0
+	}
 	var total int64
 	total += w.gzipYesterdayRollup()
+	if ctx.Err() != nil {
+		return total
+	}
 	total += w.deleteOldRollups()
 	return total
 }

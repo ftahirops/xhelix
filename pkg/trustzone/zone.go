@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/daemon/lifecycle"
 	"gopkg.in/yaml.v3"
 )
 
@@ -74,6 +75,14 @@ type Manager struct {
 	defaultLbl  Label
 	assignments []Assignment
 	path        string
+	lifecycleMu sync.Mutex
+	watchers    map[*watcher]struct{}
+	stopped     bool
+}
+
+type watcher struct {
+	cancel context.CancelFunc
+	task   *lifecycle.Task
 }
 
 // New creates an empty Manager. Call Reload to populate from disk.
@@ -258,25 +267,68 @@ func (m *Manager) persist() error {
 }
 
 // StartWatcher kicks off a periodic re-scan of the zone file. Returns
-// a stop func; safe to call on a nil Manager. Reloads every 30s; logs
+// a cancel-and-join func; safe to call on a nil Manager. Reloads every 30s; logs
 // nothing here (caller can wrap with logging). Errors are swallowed —
 // the daemon keeps the previous good state.
 func (m *Manager) StartWatcher(ctx context.Context) func() {
 	if m == nil {
 		return func() {}
 	}
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	if m.stopped {
+		return func() {}
+	}
 	sub, cancel := context.WithCancel(ctx)
-	go func() {
+	w := &watcher{cancel: cancel}
+	if m.watchers == nil {
+		m.watchers = make(map[*watcher]struct{})
+	}
+	m.watchers[w] = struct{}{}
+	w.task = lifecycle.StartTask(sub, func(ctx context.Context) {
+		defer cancel()
 		t := time.NewTicker(30 * time.Second)
 		defer t.Stop()
 		for {
 			select {
-			case <-sub.Done():
+			case <-ctx.Done():
 				return
 			case <-t.C:
 				_, _ = m.Reload()
 			}
 		}
-	}()
-	return cancel
+	})
+	return func() {
+		cancel()
+		_ = w.task.Stop(context.Background())
+		m.lifecycleMu.Lock()
+		delete(m.watchers, w)
+		m.lifecycleMu.Unlock()
+	}
+}
+
+// Shutdown cancels all watchers before joining them within ctx's deadline.
+// It is safe concurrently, on nil managers, and before StartWatcher. Once
+// shutdown begins, StartWatcher returns a no-op stop function.
+func (m *Manager) Shutdown(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	m.lifecycleMu.Lock()
+	m.stopped = true
+	watchers := make([]*watcher, 0, len(m.watchers))
+	for w := range m.watchers {
+		w.cancel()
+		watchers = append(watchers, w)
+	}
+	m.lifecycleMu.Unlock()
+	for _, w := range watchers {
+		if err := w.task.Stop(ctx); err != nil {
+			return fmt.Errorf("trustzone watcher shutdown: %w", err)
+		}
+		m.lifecycleMu.Lock()
+		delete(m.watchers, w)
+		m.lifecycleMu.Unlock()
+	}
+	return nil
 }

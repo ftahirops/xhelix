@@ -6,6 +6,7 @@
 package workflowchain
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"hash/fnv"
@@ -18,14 +19,20 @@ import (
 // already on the event at the stamp point. Keeping this a plain struct makes
 // the engine fully unit-testable without a live pipeline.
 type Inputs struct {
-	AppID            string            // ev.Tags["app_id"]; "" when unattributed
-	RootID           lineage.LineageID // proctree.SourceOf(pid); 0 when no root
-	RootType         lineage.RootType  // lineage.Store.Get(RootID).Type
-	RequestID        string            // ev.Tags["request_id"]; "" server-side until L7 emitter
-	JobID            string            // ev.Tags["job_id"]; "" unless a queue/cron root stamped it
-	AdminShell       bool              // interactive ssh/sudo/pam root → admin noise, never learnable
-	RedZone          bool              // event hit a red-zone signal
-	RecordWindowOpen bool              // operator-asserted clean record window (NOT self-certified)
+	RuntimeKey             string
+	CausalChainID          string
+	RuntimeKind            string
+	RuntimeLearningAllowed bool
+	RequestVerified        bool              // independently verified request binding, not mere ID presence
+	Ambiguous              bool              // multiple possible causal roots; never learn
+	AppID                  string            // ev.Tags["app_id"]; "" when unattributed
+	RootID                 lineage.LineageID // proctree.SourceOf(pid); 0 when no root
+	RootType               lineage.RootType  // lineage.Store.Get(RootID).Type
+	RequestID              string            // ev.Tags["request_id"]; "" server-side until L7 emitter
+	JobID                  string            // ev.Tags["job_id"]; "" unless a queue/cron root stamped it
+	AdminShell             bool              // interactive ssh/sudo/pam root → admin noise, never learnable
+	RedZone                bool              // event hit a red-zone signal
+	RecordWindowOpen       bool              // operator-asserted clean record window (NOT self-certified)
 }
 
 // Result is the stamp. Apply writes it onto an event's Tags.
@@ -42,6 +49,19 @@ type Result struct {
 
 // Compute derives the chain stamp. Deterministic for identical inputs.
 func Compute(in Inputs) Result {
+
+	if in.RuntimeKey != "" && (in.RuntimeKind == "request" || in.RuntimeKind == "job") {
+		h := sha256.Sum256(append([]byte("xhelix.workflow.runtime.v1\x00"), []byte(in.RuntimeKey)...))
+		chain := hex.EncodeToString(h[:])
+		if in.CausalChainID != "" {
+			chain = in.CausalChainID
+		}
+		phase := "request"
+		if in.RuntimeKind == "job" {
+			phase = "job"
+		}
+		return Result{ChainID: chain, RootID: "runtime:" + in.RuntimeKey, RootType: "runtime_" + in.RuntimeKind, RequestID: in.RequestID, JobID: in.JobID, Phase: phase, Fidelity: "adapter_reported", Learnable: in.AppID != "" && in.RuntimeLearningAllowed && in.RecordWindowOpen && !in.RedZone && !in.AdminShell && !in.Ambiguous}
+	}
 	reqOrJob := in.RequestID
 	if reqOrJob == "" {
 		reqOrJob = in.JobID
@@ -53,8 +73,8 @@ func Compute(in Inputs) Result {
 		RequestID: in.RequestID,
 		JobID:     in.JobID,
 		Phase:     phase(in.RootType, in.RequestID != "", in.JobID != ""),
-		Learnable: in.AppID != "" && in.RootID != 0 && !in.RedZone && !in.AdminShell && in.RecordWindowOpen,
-		Fidelity:  fidelity(in.RequestID),
+		Learnable: in.AppID != "" && in.RootID != 0 && !in.RedZone && !in.AdminShell && !in.Ambiguous && in.RecordWindowOpen,
+		Fidelity:  fidelity(in.RequestID, in.RequestVerified),
 	}
 }
 
@@ -99,8 +119,8 @@ func phase(rt lineage.RootType, hasReq, hasJob bool) string {
 
 // fidelity is "precise" only when an L7 request id backs the event; otherwise
 // "coarse." Never claims precision the kernel cannot supply (scope-lock §6).
-func fidelity(requestID string) string {
-	if requestID != "" {
+func fidelity(requestID string, verified bool) string {
+	if requestID != "" && verified {
 		return "precise"
 	}
 	return "coarse"

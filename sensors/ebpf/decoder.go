@@ -56,9 +56,8 @@ func sanitiseArgv(body []byte) string {
 	return string(strings.TrimSpace(string(out)))
 }
 
-// xhEventHdr mirrors the C struct xh_event_hdr. Layout is stable
-// across releases: existing kinds never change, new event types add
-// new kind values.
+// xhEventHdr is the stable legacy prefix. Kind bit 31 declares the v2
+// process-generation extension; unmarked records retain their old offsets.
 type xhEventHdr struct {
 	TsNs     uint64
 	Kind     uint32
@@ -105,6 +104,17 @@ func Decode(raw []byte) (model.Event, error) {
 	if err := binary.Read(r, binary.LittleEndian, &h); err != nil {
 		return model.Event{}, fmt.Errorf("ebpf decode header: %w", err)
 	}
+	offset := hdrSize
+	var startBootNS, eventBootNS uint64
+	if h.Kind&(1<<31) != 0 {
+		h.Kind &^= 1 << 31
+		if len(raw) < hdrSize+16 {
+			return model.Event{}, fmt.Errorf("ebpf decode: truncated v2 identity header")
+		}
+		startBootNS = binary.LittleEndian.Uint64(raw[hdrSize : hdrSize+8])
+		eventBootNS = binary.LittleEndian.Uint64(raw[hdrSize+8 : hdrSize+16])
+		offset += 16
+	}
 
 	ev := model.NewEvent(sensorForKind(EventKind(h.Kind)), severityForKind(EventKind(h.Kind)))
 	ev.PID = h.PID
@@ -114,6 +124,9 @@ func Decode(raw []byte) (model.Event, error) {
 	ev.GID = h.GID
 	ev.CGroupID = h.CGroupID
 	ev.Comm = nullTerm(h.Comm[:])
+	if startBootNS != 0 && eventBootNS >= startBootNS {
+		ev.KernelIdentity = &model.KernelIdentity{StartBootNS: startBootNS, EventBootNS: eventBootNS}
+	}
 	// Pre-populate every documented bool-shaped tag with "false" so
 	// CEL rules that test `event.tags["X"] == "true"` never error
 	// on missing keys. Later decode functions override the ones
@@ -124,7 +137,7 @@ func Decode(raw []byte) (model.Event, error) {
 	ev.Tags["kind"] = EventKind(h.Kind).String()
 	ev.Tags["ts_ns"] = fmt.Sprintf("%d", h.TsNs)
 
-	payload := raw[hdrSize:]
+	payload := raw[offset:]
 	switch EventKind(h.Kind) {
 	case KindProcSpawn:
 		decodeProcSpawn(payload, &ev)
@@ -718,6 +731,8 @@ func sensorForKind(k EventKind) string {
 	switch k {
 	case KindProcSpawn, KindProcCred:
 		return "ebpf.proc"
+	case KindProcExit:
+		return "ebpf.exit"
 	case KindFileOpen:
 		return "ebpf.file"
 	case KindNetConnect, KindNetBind, KindNetRawSock, KindNetICMP, KindNetBytes:

@@ -178,9 +178,9 @@ func TestGroupsFor_PetalsByKind(t *testing.T) {
 	// For PID 270 (curl): spawn x1, net_connect x1
 	wantByPidKind := map[string]int{
 		"200|spawn": 1, "200|file_read": 2, "200|net_connect": 1,
-		"250|identity":   1,
-		"260|spawn":      1, "260|secret_access": 1, "260|file_write": 1,
-		"270|spawn":      1, "270|net_connect": 1,
+		"250|identity": 1,
+		"260|spawn":    1, "260|secret_access": 1, "260|file_write": 1,
+		"270|spawn": 1, "270|net_connect": 1,
 	}
 	got := map[string]int{}
 	for _, g := range groups {
@@ -268,4 +268,3 @@ func TestSweepEventsOlderThan(t *testing.T) {
 		t.Errorf("remaining count=%d, want 6", remain)
 	}
 }
-

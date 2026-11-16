@@ -14,9 +14,9 @@ import (
 
 // EventKind mirrors the kernel-side enum.
 //
-// Wire format with the kernel programs is stable across releases:
-// new event types add new kind values; existing kinds never change
-// layout.
+// Low 31-bit kind values and the legacy header prefix remain stable.
+// Bit 31 explicitly marks the v2 generation header; unmarked objects retain
+// their original payload offsets. New event types add new low-bit values.
 type EventKind uint32
 
 // These constants MUST match enum xh_event_kind in
@@ -121,6 +121,8 @@ type Backend interface {
 
 // Config carries operator-tunable knobs.
 type Config struct {
+	// ObjectPath overrides discovery. An explicit path never falls back.
+	ObjectPath    string
 	RingbufSizeMB uint
 	WatchPaths    []string
 	BadIPs        []string

@@ -23,10 +23,8 @@ func TestRollupWritesAndReads(t *testing.T) {
 	if err := r.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// Let the immediate write happen.
-	time.Sleep(50 * time.Millisecond)
 	cancel()
-	time.Sleep(50 * time.Millisecond)
+	r.Wait()
 
 	today := time.Now().UTC().Format("2006-01-02")
 	files, _ := filepath.Glob(filepath.Join(dir, "*.jsonl"))
@@ -76,6 +74,7 @@ func TestRollupCreatesDir(t *testing.T) {
 		t.Fatalf("Start should mkdir: %v", err)
 	}
 	cancel()
+	r.Wait()
 	if _, err := os.Stat(subdir); err != nil {
 		t.Errorf("dir not created: %v", err)
 	}

@@ -48,7 +48,9 @@ func makeEvent(t time.Time, sensor string, sev model.Severity) *model.Event {
 func TestStore_Submit_SnapshotsTags(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s := tmpStore(t, Options{BatchSize: 1, FlushInterval: time.Millisecond})
+	// Bound the stress backlog: Close now drains every accepted item, so this
+	// map-race test should not enqueue hundreds of thousands of duplicate rows.
+	s := tmpStore(t, Options{QueueSize: 128, BatchSize: 1, FlushInterval: time.Millisecond})
 	s.Start(ctx)
 
 	stop := make(chan struct{})
@@ -270,9 +272,9 @@ func TestStore_Submit_AfterClose_IsNoOp(t *testing.T) {
 	s := tmpStore(t, Options{})
 	_ = s.Close()
 	s.Submit(makeEvent(time.Now().UTC(), "x", model.SeverityNotice))
-	// No panic, no counter bump.
-	if s.Stats().Submitted != 0 {
-		t.Errorf("post-close submit should be a no-op; submitted=%d", s.Stats().Submitted)
+	// Rejected work must contribute to the monotonic loss counters.
+	if st := s.Stats(); st.Submitted != 1 || st.Dropped != 1 || st.QueueSize != 0 {
+		t.Errorf("post-close submit counters: %+v", st)
 	}
 }
 

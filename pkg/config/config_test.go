@@ -20,6 +20,25 @@ func TestDefault(t *testing.T) {
 	}
 }
 
+func TestTelemetryHealthDefaultsAndOverrides(t *testing.T) {
+	defaults := Default().TelemetryHealth
+	if !defaults.Enabled || defaults.Interval != 10*time.Second || defaults.MinLost != 1 || defaults.Cooldown != 5*time.Minute {
+		t.Fatalf("unexpected loss-monitor defaults: %+v", defaults)
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("telemetry_health:\n  enabled: false\n  interval: 2s\n  min_lost: 9\n  cooldown: 1m\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := cfg.TelemetryHealth
+	if h.Enabled || h.Interval != 2*time.Second || h.MinLost != 9 || h.Cooldown != time.Minute {
+		t.Fatalf("overrides lost: %+v", h)
+	}
+}
+
 func TestLoadMissingFileReturnsDefault(t *testing.T) {
 	cfg, err := Load("/does/not/exist.yaml")
 	if err != nil {
@@ -351,5 +370,23 @@ func TestConfig_Recorder_DefaultDisabled(t *testing.T) {
 	}
 	if c.Recorder.IdleFlushSeconds != 60 {
 		t.Errorf("recorder idle flush seconds wrong: %d", c.Recorder.IdleFlushSeconds)
+	}
+}
+
+func TestRequiredIntelligenceConfigIsExplicit(t *testing.T) {
+	if len(Default().Baseline.RequiredIntelligence) != 0 {
+		t.Fatal("unexpected implicit source requirement")
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("baseline:\n  required_intelligence:\n    - name: static:operator\n      max_age: 24h\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := cfg.Baseline.RequiredIntelligence
+	if len(p) != 1 || p[0].Name != "static:operator" || p[0].MaxAge != 24*time.Hour {
+		t.Fatal("source policy lost", p)
 	}
 }

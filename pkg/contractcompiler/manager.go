@@ -110,13 +110,31 @@ func (m *Manager) Get(appName string) *CompiledContract {
 	return m.compiled[appName]
 }
 
+// HasEnforcingContracts reports whether any locked or sealed contract has at
+// least one cgroup-scoped service policy. The exec hook uses this when the
+// kernel-reported PID cannot be resolved to a cgroup: silently treating an
+// identity failure as "no policy" would bypass every scoped allow-list.
+func (m *Manager) HasEnforcingContracts() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, cc := range m.compiled {
+		if (cc.Mode == appregistry.ModeLocked || cc.Mode == appregistry.ModeSealed) && len(cc.Services) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // ExecDecisionFor is the hot path consulted by the execguard policy hook
 // on every exec. It resolves the exec'ing process's cgroup to a compiled
 // app contract and decides:
 //
 //   - locked/sealed: Allow if binaryPath ∈ ExecAllow, else Deny.
 //   - shadow:        compute would-deny, log + tally, but return Pass
-//                    (shadow never actually denies).
+//     (shadow never actually denies).
 //   - observe/guarded or no match: Pass (global red-zone floor applies).
 //
 // Returns (DecisionPass, "") when no compiled contract claims this cgroup.

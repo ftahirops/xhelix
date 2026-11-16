@@ -3,9 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
-	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -56,11 +54,11 @@ remote-attestation checks. Use --force to acknowledge this.`,
 
 func newCredbrokerSealCmd() *cobra.Command {
 	var (
-		keyPath string
-		class   string
-		purpose string
-		issuer  string
-		outPath string
+		keyPath  string
+		class    string
+		purpose  string
+		issuer   string
+		outPath  string
 		keepOrig bool
 	)
 	cmd := &cobra.Command{
@@ -136,9 +134,10 @@ After verifying the sealed file unseals back to the original, run:
 
 func newCredbrokerUnsealCmd() *cobra.Command {
 	var (
-		keyPath string
-		force   bool
-		outPath string
+		legacyRecovery bool
+		keyPath        string
+		force          bool
+		outPath        string
 	)
 	cmd := &cobra.Command{
 		Use:   "unseal <sealed-file>",
@@ -152,7 +151,7 @@ func newCredbrokerUnsealCmd() *cobra.Command {
 			if err != nil {
 				return err
 			}
-			key, err := credbroker.LoadOrCreateMasterKey(keyPath)
+			key, err := credbroker.ReadMasterKey(keyPath)
 			if err != nil {
 				return fmt.Errorf("master key: %w", err)
 			}
@@ -161,18 +160,37 @@ func newCredbrokerUnsealCmd() *cobra.Command {
 				return fmt.Errorf("sealer: %w", err)
 			}
 			b := credbroker.NewBroker(sealer, 0)
-			pt, err := b.Unseal(sf)
+			var pt []byte
+			if legacyRecovery {
+				pt, err = b.RecoverLegacy(sf)
+			} else {
+				pt, err = b.Unseal(sf)
+			}
 			if err != nil {
 				return err
 			}
+			defer clear(pt)
 			if outPath == "" || outPath == "-" {
-				_, _ = io.Copy(os.Stdout, strings.NewReader(string(pt)))
-				return nil
+				_, err := os.Stdout.Write(pt)
+				return err
 			}
-			return os.WriteFile(outPath, pt, 0o600)
+			// Never follow a destination symlink or retain a public file's mode.
+			out, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+			if err != nil {
+				return err
+			}
+			defer out.Close()
+			if _, err := out.Write(pt); err != nil {
+				return err
+			}
+			if err := out.Sync(); err != nil {
+				return err
+			}
+			return out.Close()
 		},
 	}
 	cmd.Flags().StringVar(&keyPath, "master-key", defaultMasterKey, "path to master key file")
+	cmd.Flags().BoolVar(&legacyRecovery, "legacy-recovery", false, "explicitly recover unauthenticated v1 metadata for migration; never broker authorization")
 	cmd.Flags().BoolVar(&force, "force", false, "acknowledge that this bypasses the broker policy")
 	cmd.Flags().StringVar(&outPath, "out", "-", "output path (default stdout)")
 	return cmd
@@ -191,6 +209,7 @@ func newCredbrokerStatusCmd() *cobra.Command {
 				return err
 			}
 			b, _ := json.MarshalIndent(sf.Meta, "", "  ")
+			fmt.Fprintln(cmd.OutOrStdout(), "metadata is unverified until authenticated unseal")
 			fmt.Println(string(b))
 			fmt.Printf("ciphertext: %d bytes\n", len(sf.Ciphertext))
 			return nil

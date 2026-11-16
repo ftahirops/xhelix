@@ -21,27 +21,32 @@ import (
 // daemon restart — only the *history* survives, which is what
 // "analytics" actually needs.
 type Rollup struct {
-	obs     *Observer
-	dir     string
-	period  time.Duration
-	host    string
+	obs    *Observer
+	dir    string
+	period time.Duration
+	host   string
 
 	mu      sync.Mutex
 	curFile *os.File
 	curDate string // YYYY-MM-DD of curFile
+	lifeMu  sync.Mutex
+	cancel  context.CancelFunc
+	done    chan struct{}
+	stopped bool
 }
 
 // RollupRecord is one line in the daily JSONL.
 type RollupRecord struct {
-	At    time.Time         `json:"at"`
-	Host  string            `json:"host,omitempty"`
-	Stats PerLineageStats   `json:"stats"`
+	At    time.Time       `json:"at"`
+	Host  string          `json:"host,omitempty"`
+	Stats PerLineageStats `json:"stats"`
 }
 
 // NewRollup constructs a Rollup writer.
-//   dir    : where to write YYYY-MM-DD.jsonl (created if missing).
-//   period : how often to write a snapshot (zero = 60s default).
-//   host   : optional host identifier baked into each record.
+//
+//	dir    : where to write YYYY-MM-DD.jsonl (created if missing).
+//	period : how often to write a snapshot (zero = 60s default).
+//	host   : optional host identifier baked into each record.
 func NewRollup(obs *Observer, dir string, period time.Duration, host string) *Rollup {
 	if period <= 0 {
 		period = 60 * time.Second
@@ -52,10 +57,20 @@ func NewRollup(obs *Observer, dir string, period time.Duration, host string) *Ro
 // Start runs the rollup loop until ctx is cancelled. Writes one
 // snapshot per period; rotates on UTC date change.
 func (r *Rollup) Start(ctx context.Context) error {
+	r.lifeMu.Lock()
+	defer r.lifeMu.Unlock()
+	if r.done != nil || r.stopped {
+		return nil
+	}
 	if err := os.MkdirAll(r.dir, 0o755); err != nil {
 		return fmt.Errorf("mkdir %s: %w", r.dir, err)
 	}
+	ctx, r.cancel = context.WithCancel(ctx)
+	r.done = make(chan struct{})
 	go func() {
+		defer close(r.done)
+		defer r.cancel()
+		defer r.close()
 		t := time.NewTicker(r.period)
 		defer t.Stop()
 		// Immediate first write so analytics CLI has data even right
@@ -64,7 +79,6 @@ func (r *Rollup) Start(ctx context.Context) error {
 		for {
 			select {
 			case <-ctx.Done():
-				r.close()
 				return
 			case <-t.C:
 				_ = r.writeOnce()
@@ -72,6 +86,28 @@ func (r *Rollup) Start(ctx context.Context) error {
 		}
 	}()
 	return nil
+}
+
+// Stop cancels and joins the worker, waiting for writes and file closure.
+// It is idempotent; each Rollup supports one Start, including after cancellation.
+func (r *Rollup) Stop() {
+	r.lifeMu.Lock()
+	r.stopped = true
+	if r.cancel != nil {
+		r.cancel()
+	}
+	r.lifeMu.Unlock()
+	r.Wait()
+}
+
+// Wait joins the started worker without cancelling it; before Start it returns.
+func (r *Rollup) Wait() {
+	r.lifeMu.Lock()
+	done := r.done
+	r.lifeMu.Unlock()
+	if done != nil {
+		<-done
+	}
 }
 
 func (r *Rollup) writeOnce() error {

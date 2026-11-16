@@ -20,9 +20,9 @@
 //
 // Backend selection (locked in build spec §0 + C.1 spec):
 //
-//	1. eBPF cgroup/connect-family — primary, when kernel ≥ 5.15 + CAP_BPF
-//	2. nftables per-cgroup — fallback when eBPF unavailable
-//	3. Observe-only — emergency degradation if both backends fail
+//  1. eBPF cgroup/connect-family — primary, when kernel ≥ 5.15 + CAP_BPF
+//  2. nftables per-cgroup — fallback when eBPF unavailable
+//  3. Observe-only — emergency degradation if both backends fail
 package egressguard
 
 import (
@@ -33,9 +33,11 @@ import (
 type Decision uint8
 
 const (
-	// EgressAllow — destination is declared or otherwise approved.
+	// EgressAllow — this layer does not deny the operation. Legacy unprofiled
+	// fallback can also produce Allow; it is not independent permission proof.
 	EgressAllow Decision = iota
-	// EgressVerify — outside the role envelope but not absolute-bad.
+	// EgressVerify — outside the role envelope or lacking scoped authorization
+	// evidence, without establishing absolute-bad behavior.
 	// Caller (pipeline) routes to the verifier for scoring.
 	EgressVerify
 	// EgressDeny — known-bad pattern (raw-IP from protected role,

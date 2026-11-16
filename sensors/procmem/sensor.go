@@ -7,11 +7,12 @@ package procmem
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
-	pmem "github.com/xhelix/xhelix/pkg/procmem"
 	"github.com/xhelix/xhelix/pkg/model"
+	pmem "github.com/xhelix/xhelix/pkg/procmem"
 	"github.com/xhelix/xhelix/sensors"
 )
 
@@ -19,12 +20,12 @@ import (
 type Sensor struct {
 	host     string
 	interval time.Duration
-	scanner  *pmem.Scanner
+	scanner  interface{ Scan() []pmem.Finding }
 
-	running atomic.Bool
+	life    lifecycle
+	mu      sync.Mutex
 	healthy atomic.Bool
 	reason  string
-	cancel  context.CancelFunc
 
 	lastFindings atomic.Uint64
 }
@@ -53,30 +54,28 @@ func (s *Sensor) Name() string { return "procmem" }
 
 // Start begins the scan loop.
 func (s *Sensor) Start(parent context.Context, out chan<- model.Event) error {
-	if !s.running.CompareAndSwap(false, true) {
-		return fmt.Errorf("procmem: already started")
-	}
-	ctx, cancel := context.WithCancel(parent)
-	s.cancel = cancel
-	s.healthy.Store(true)
-	s.reason = "running"
-	go s.loop(ctx, out)
-	return nil
+	return s.life.start(parent, "procmem", func(ctx context.Context) (func(), error) {
+		s.mu.Lock()
+		s.reason = "running"
+		s.healthy.Store(true)
+		s.mu.Unlock()
+		return func() {
+			defer s.healthy.Store(false)
+			s.loop(ctx, out)
+		}, nil
+	})
 }
 
-// Stop cancels the scan loop.
-func (s *Sensor) Stop(_ context.Context) error {
-	if !s.running.CompareAndSwap(true, false) {
-		return nil
-	}
-	if s.cancel != nil {
-		s.cancel()
-	}
-	return nil
+// Stop cancels and joins the scan loop. Scan itself cannot be interrupted;
+// on a context error callers must retain dependencies and retry the join.
+func (s *Sensor) Stop(ctx context.Context) error {
+	return s.life.stop(ctx)
 }
 
 // Health implements sensors.Sensor.
 func (s *Sensor) Health() sensors.Health {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return sensors.Health{
 		Healthy: s.healthy.Load(),
 		Reason:  fmt.Sprintf("%s; last_scan_findings=%d", s.reason, s.lastFindings.Load()),
@@ -100,6 +99,9 @@ func (s *Sensor) loop(ctx context.Context, out chan<- model.Event) {
 }
 
 func (s *Sensor) runOne(ctx context.Context, out chan<- model.Event) {
+	if ctx.Err() != nil {
+		return
+	}
 	fs := s.scanner.Scan()
 	s.lastFindings.Store(uint64(len(fs)))
 	for _, f := range fs {

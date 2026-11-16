@@ -350,8 +350,9 @@ func (g *FanGate) Stop() {
 const fanEventMetadataSize = 24 // sizeof(struct fanotify_event_metadata)
 
 // fanotify_response struct (kernel ABI):
-//   __s32 fd
-//   __u32 response
+//
+//	__s32 fd
+//	__u32 response
 const fanResponseSize = 8
 
 func (g *FanGate) loop(ctx context.Context) {

@@ -23,6 +23,7 @@
 package localapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -33,25 +34,37 @@ import (
 	"os"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // Server is the local-socket dispatcher.
 type Server struct {
-	path        string
-	allowUIDs   map[uint32]struct{}
-	mu          sync.RWMutex
-	handlers    map[string]Handler
-	streamers   map[string]Streamer
-	listener    net.Listener
-	stopped     chan struct{}
+	path      string
+	allowUIDs map[uint32]struct{}
+	mu        sync.RWMutex
+	handlers  map[string]Handler
+	streamers map[string]Streamer
+	run       *serverRun
+	stopped   bool
+}
+
+type serverRun struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	listener *net.UnixListener
+	socket   os.FileInfo
+	conns    map[net.Conn]struct{} // guarded by Server.mu
+	wg       sync.WaitGroup        // accept loop, connections, and stream callbacks
+	done     chan struct{}
 }
 
 // Handler is a single-request → single-response method.
 type Handler func(ctx context.Context, req json.RawMessage) (any, error)
 
 // Streamer is a single-request → many-responses method. The
-// handler writes onto `out` until either it's done (close the
-// channel) or ctx is cancelled.
+// handler writes onto out until it returns or ctx is cancelled. It may
+// close out before returning. It must honor ctx and join any work it spawns
+// before returning, as must unary handlers.
 type Streamer func(ctx context.Context, req json.RawMessage, out chan<- any) error
 
 // Option mutates the Server.
@@ -75,7 +88,6 @@ func NewServer(path string, opts ...Option) *Server {
 		allowUIDs: map[uint32]struct{}{},
 		handlers:  map[string]Handler{},
 		streamers: map[string]Streamer{},
-		stopped:   make(chan struct{}),
 	}
 	for _, o := range opts {
 		o(s)
@@ -101,49 +113,137 @@ func (s *Server) RegisterStreamer(method string, h Streamer) {
 }
 
 // Start binds the socket and begins accepting connections in a
-// background goroutine. Returns immediately.
+// background goroutine. Repeated calls while running are idempotent; the
+// first context owns the server. The socket directory must be trusted and
+// protected from concurrent path replacement. Existing paths are never removed.
 func (s *Server) Start(ctx context.Context) error {
-	_ = os.Remove(s.path)
-	ln, err := net.Listen("unix", s.path)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		return errors.New("localapi: server stopped")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.run != nil {
+		return nil
+	}
+	// Never unlink an existing path, even a seemingly stale socket: probing
+	// and then removing it can race another server binding that path.
+	ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: s.path, Net: "unix"})
 	if err != nil {
 		return fmt.Errorf("localapi: listen: %w", err)
 	}
+	ln.SetUnlinkOnClose(false)
+	info, err := os.Lstat(s.path)
+	if err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("localapi: stat socket: %w", err)
+	}
 	if err := os.Chmod(s.path, 0o660); err != nil {
 		_ = ln.Close()
+		removeSocket(s.path, info)
 		return fmt.Errorf("localapi: chmod: %w", err)
 	}
-	s.listener = ln
-	go s.serve(ctx)
+	runCtx, cancel := context.WithCancel(ctx)
+	r := &serverRun{ctx: runCtx, cancel: cancel, listener: ln, socket: info,
+		conns: make(map[net.Conn]struct{}), done: make(chan struct{})}
+	s.run = r
+	r.wg.Add(1)
+	go s.serve(r)
+	go func() {
+		<-runCtx.Done()
+		s.beginShutdown()
+	}()
+	go func() {
+		r.wg.Wait()
+		close(r.done)
+	}()
 	return nil
 }
 
-// Stop closes the listener. Safe to call multiple times.
+// Stop cancels all connections and waits up to five seconds for callbacks.
+// Use Shutdown to supply the dependency teardown budget explicitly.
 func (s *Server) Stop() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return s.Shutdown(ctx)
+}
+
+// Shutdown stops admission, cancels callbacks, closes accepted connections,
+// and joins all server work. A nil return guarantees callbacks have exited.
+// On ctx.Err(), uncooperative callbacks may still use dependencies: callers
+// must not close those dependencies until a subsequent Shutdown succeeds.
+// The server is single-use; Start after shutdown returns an error.
+func (s *Server) Shutdown(ctx context.Context) error {
+	r := s.beginShutdown()
+	if r == nil {
+		return nil
+	}
 	select {
-	case <-s.stopped:
+	case <-r.done:
 		return nil
 	default:
 	}
-	close(s.stopped)
-	if s.listener != nil {
-		_ = s.listener.Close()
+	select {
+	case <-r.done:
+		return nil
+	case <-ctx.Done():
+		return fmt.Errorf("localapi: shutdown: %w", ctx.Err())
 	}
-	_ = os.Remove(s.path)
-	return nil
 }
 
-func (s *Server) serve(ctx context.Context) {
-	for {
-		conn, err := s.listener.Accept()
-		if err != nil {
-			select {
-			case <-s.stopped:
-				return
-			default:
-				return
-			}
+func (s *Server) beginShutdown() *serverRun {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.run
+	if s.stopped {
+		return r
+	}
+	s.stopped = true
+	if r != nil {
+		r.cancel()
+		_ = r.listener.Close()
+		for conn := range r.conns {
+			_ = conn.Close()
 		}
-		go s.handleConn(ctx, conn)
+		removeSocket(s.path, r.socket)
+	}
+	return r
+}
+
+func removeSocket(path string, owned os.FileInfo) {
+	if current, err := os.Lstat(path); err == nil && os.SameFile(current, owned) {
+		_ = os.Remove(path)
+	}
+}
+
+func (s *Server) serve(r *serverRun) {
+	defer r.wg.Done()
+	defer s.beginShutdown()
+	for {
+		conn, err := r.listener.Accept()
+		if err != nil {
+			return
+		}
+		s.mu.Lock()
+		if s.stopped || r.ctx.Err() != nil {
+			s.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		r.conns[conn] = struct{}{}
+		r.wg.Add(1)
+		s.mu.Unlock()
+		go func() {
+			defer r.wg.Done()
+			defer func() {
+				s.mu.Lock()
+				delete(r.conns, conn)
+				s.mu.Unlock()
+			}()
+			s.handleConn(r, conn)
+		}()
 	}
 }
 
@@ -155,20 +255,22 @@ func peerUID(conn net.Conn) (uint32, bool) {
 	if !ok {
 		return 0, false
 	}
-	f, err := uc.File()
+	raw, err := uc.SyscallConn()
 	if err != nil {
 		return 0, false
 	}
-	defer f.Close()
-	cred, err := syscall.GetsockoptUcred(int(f.Fd()),
-		syscall.SOL_SOCKET, syscall.SO_PEERCRED)
-	if err != nil {
+	var cred *syscall.Ucred
+	var credErr error
+	err = raw.Control(func(fd uintptr) {
+		cred, credErr = syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED)
+	})
+	if err != nil || credErr != nil || cred == nil {
 		return 0, false
 	}
 	return cred.Uid, true
 }
 
-func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
+func (s *Server) handleConn(r *serverRun, conn net.Conn) {
 	defer conn.Close()
 	uid, ok := peerUID(conn)
 	if !ok {
@@ -183,12 +285,40 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		return
 	}
 
-	for {
-		var req frame
-		if err := readFrame(conn, &req); err != nil {
-			return
+	ctx, cancel := context.WithCancel(r.ctx)
+	requests := make(chan frame)
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		defer cancel()
+		defer close(requests)
+		for {
+			var req frame
+			if err := readFrame(conn, &req); err != nil {
+				return
+			}
+			select {
+			case requests <- req:
+			case <-ctx.Done():
+				return
+			}
 		}
-		s.dispatch(ctx, conn, req)
+	}()
+	defer func() {
+		cancel()
+		_ = conn.Close()
+		<-readerDone
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case req, ok := <-requests:
+			if !ok || ctx.Err() != nil {
+				return
+			}
+			s.dispatch(ctx, r, conn, req)
+		}
 	}
 }
 
@@ -211,7 +341,7 @@ type envelope struct {
 // reader concise.
 type frame = envelope
 
-func (s *Server) dispatch(ctx context.Context, conn net.Conn, req frame) {
+func (s *Server) dispatch(ctx context.Context, r *serverRun, conn net.Conn, req frame) {
 	s.mu.RLock()
 	h := s.handlers[req.Method]
 	st := s.streamers[req.Method]
@@ -220,6 +350,9 @@ func (s *Server) dispatch(ctx context.Context, conn net.Conn, req frame) {
 	switch {
 	case h != nil:
 		out, err := h(ctx, req.Params)
+		if ctx.Err() != nil {
+			return
+		}
 		if err != nil {
 			writeFrame(conn, envelope{Method: req.Method, Err: err.Error()})
 			return
@@ -228,30 +361,57 @@ func (s *Server) dispatch(ctx context.Context, conn net.Conn, req frame) {
 	case st != nil:
 		ch := make(chan any, 16)
 		streamCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
 		// Run the streamer in a goroutine; all wire writes happen
 		// from the dispatch goroutine so they can't interleave.
 		errCh := make(chan error, 1)
+		r.wg.Add(1)
 		go func() {
-			err := st(streamCtx, req.Params, ch)
-			close(ch)
-			errCh <- err
+			defer r.wg.Done()
+			errCh <- st(streamCtx, req.Params, ch)
 		}()
-		for v := range ch {
-			if err := writeFrame(conn, envelope{Method: req.Method, Data: v}); err != nil {
-				cancel()
-				for range ch {
-				}
-				<-errCh
+		var streamErr error
+	streamLoop:
+		for {
+			select {
+			case <-ctx.Done():
 				return
+			case v, ok := <-ch:
+				if !ok {
+					ch = nil
+					continue
+				}
+				if err := writeFrame(conn, envelope{Method: req.Method, Data: v}); err != nil {
+					return
+				}
+			case streamErr = <-errCh:
+				// The callback has exited; flush its buffered frames before End.
+				for {
+					select {
+					case v, ok := <-ch:
+						if !ok {
+							break streamLoop
+						}
+						if ctx.Err() != nil {
+							return
+						}
+						if err := writeFrame(conn, envelope{Method: req.Method, Data: v}); err != nil {
+							return
+						}
+					default:
+						break streamLoop
+					}
+				}
 			}
 		}
-		streamErr := <-errCh
+		if ctx.Err() != nil {
+			return
+		}
 		if streamErr != nil {
 			writeFrame(conn, envelope{Method: req.Method, Err: streamErr.Error(), End: true})
 		} else {
 			writeFrame(conn, envelope{Method: req.Method, End: true})
 		}
-		cancel()
 	default:
 		writeFrame(conn, envelope{Method: req.Method, Err: "unknown_method"})
 	}
@@ -272,7 +432,7 @@ func readFrame(r io.Reader, f *frame) error {
 	if _, err := io.ReadFull(r, buf); err != nil {
 		return err
 	}
-	return json.Unmarshal(buf, f)
+	return decodeEnvelope(buf, f)
 }
 
 func writeFrame(w io.Writer, e envelope) error {
@@ -340,6 +500,22 @@ func (c *Client) Call(method string, params any, out any) error {
 // Stream issues a streaming request; emit is called for each
 // inbound frame's Data. Returns when the server signals End.
 func (c *Client) Stream(ctx context.Context, method string, params any, emit func(json.RawMessage) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// Cancellation must interrupt a blocked read (including a silent stream).
+	// Closing also tells the server to cancel its stream callback. A cancelled
+	// or abandoned stream consumes the connection; it cannot be reused safely.
+	cancelled := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		_ = c.conn.Close()
+		close(cancelled)
+	})
+	defer func() {
+		if !stop() {
+			<-cancelled
+		}
+	}()
 	pb, err := json.Marshal(params)
 	if err != nil {
 		return err
@@ -355,6 +531,9 @@ func (c *Client) Stream(ctx context.Context, method string, params any, emit fun
 		}
 		var resp envelope
 		if err := readResponse(c.conn, &resp); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return err
 		}
 		if resp.Err != "" {
@@ -366,6 +545,7 @@ func (c *Client) Stream(ctx context.Context, method string, params any, emit fun
 		if resp.Data != nil && emit != nil {
 			rb, _ := json.Marshal(resp.Data)
 			if err := emit(rb); err != nil {
+				_ = c.conn.Close()
 				return err
 			}
 		}
@@ -391,5 +571,23 @@ func readResponse(r io.Reader, e *envelope) error {
 	if _, err := io.ReadFull(r, buf); err != nil {
 		return err
 	}
-	return json.Unmarshal(buf, e)
+	return decodeEnvelope(buf, e)
+}
+
+// Preserve integer literals while carrying an untyped response payload. Unary
+// typed/raw results and streaming callbacks must not round through float64.
+func decodeEnvelope(raw []byte, out *envelope) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(out); err != nil {
+		return err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("localapi: trailing JSON")
+	}
+	return nil
 }

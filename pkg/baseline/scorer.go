@@ -2,6 +2,7 @@ package baseline
 
 import (
 	"compress/gzip"
+	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -42,16 +43,40 @@ import (
 //     after triage; that feature is added to the baseline so future
 //     scoring won't fire on it.
 type Scorer struct {
-	cfg ScorerConfig
+	reviewEvidenceHash string
+	reviewEvidenceSet  bool
+	checkpointWriter   func(string, []byte) error // per-instance fault injection; nil uses durable filesystem writer
+	proposals          ProposalStore
+	proposalErr        error
+	approvedProposals  []string
+	incidents          IncidentState
+	incidentsLoaded    bool
+	incidentErr        error
+	cfg                ScorerConfig
+	approvedRevision   uint64
+	approvedHash       string
+	approvalBlocked    bool
+	evidenceBlocked    bool
+	approvedWorkflows  []string
+	authorization      *Authorization
 
 	mu        sync.RWMutex
 	baselines map[string]*binaryBaseline
-	repeats   map[string]map[string]int // binary → feature → consecutive seen
+	repeats   map[string]map[string]int      // binary → feature → consecutive seen
 	fleetRare map[string]map[string]struct{} // binary → set of fleet-rare endpoints
 }
 
 // ScorerConfig tunes the scorer.
 type ScorerConfig struct {
+	NegativeAdmission            func(AdmissionIndicators) error
+	NegativeRevision             func() (uint64, error)
+	RequiredEvidencePolicy       string
+	EvidenceStamp                func() (string, error)
+	RequireAuthenticatedIdentity bool
+	RequireSignedApprovals       bool
+	ApprovalTarget               string
+	ApprovalKeys                 map[string]ed25519.PublicKey
+
 	// BaselineDir is the JSONL directory the scorer reads from to
 	// build its baseline. Typically the same dir Store writes to.
 	BaselineDir string
@@ -73,6 +98,7 @@ type ScorerConfig struct {
 
 // binaryBaseline holds the learned "union of seen features" per binary.
 type binaryBaseline struct {
+	artifactSHAs map[string]struct{}
 	binary       string
 	firstSeen    time.Time // earliest window hour observed
 	lastSeen     time.Time
@@ -82,19 +108,28 @@ type binaryBaseline struct {
 	syscalls     map[string]struct{}
 	totalEvents  uint64
 	totalWindows int
+	incomplete   bool
+	subject      *Subject
 }
 
 // Verdict is one anomaly report.
 type Verdict struct {
-	Binary           string    `json:"binary"`
-	Hour             time.Time `json:"hour"`
-	NewEndpoints     []string  `json:"new_endpoints,omitempty"`
-	NewChildren      []string  `json:"new_children,omitempty"`
-	NewFileWrites    []string  `json:"new_file_writes,omitempty"`
-	NewSyscalls      []string  `json:"new_syscalls,omitempty"`
-	BaselineWindows  int       `json:"baseline_windows"`
-	BaselineEvents   uint64    `json:"baseline_events"`
-	HoursSinceFirst  float64   `json:"hours_since_first"`
+	ReferenceUnavailable bool      `json:"reference_unavailable,omitempty"`
+	AttributionUnknown   bool      `json:"attribution_unknown,omitempty"`
+	LearningFrozen       bool      `json:"learning_frozen,omitempty"`
+	EvidenceIncomplete   bool      `json:"evidence_incomplete,omitempty"`
+	Unprofiled           bool      `json:"unprofiled,omitempty"`
+	ProfileID            string    `json:"profile_id,omitempty"`
+	Subject              *Subject  `json:"subject,omitempty"`
+	Binary               string    `json:"binary"`
+	Hour                 time.Time `json:"hour"`
+	NewEndpoints         []string  `json:"new_endpoints,omitempty"`
+	NewChildren          []string  `json:"new_children,omitempty"`
+	NewFileWrites        []string  `json:"new_file_writes,omitempty"`
+	NewSyscalls          []string  `json:"new_syscalls,omitempty"`
+	BaselineWindows      int       `json:"baseline_windows"`
+	BaselineEvents       uint64    `json:"baseline_events"`
+	HoursSinceFirst      float64   `json:"hours_since_first"`
 	// FleetRareEndpoints is the subset of NewEndpoints that the fleet
 	// hub reports as rare across other hosts in the same role —
 	// strong cross-fleet evidence that the endpoint is genuinely
@@ -142,11 +177,19 @@ func NewScorer(cfg ScorerConfig) *Scorer {
 	if cfg.IgnoreBinaries == nil {
 		cfg.IgnoreBinaries = map[string]bool{}
 	}
-	return &Scorer{
+	keys := make(map[string]ed25519.PublicKey, len(cfg.ApprovalKeys))
+	for id, key := range cfg.ApprovalKeys {
+		keys[id] = append(ed25519.PublicKey(nil), key...)
+	}
+	cfg.ApprovalKeys = keys
+	s := &Scorer{
 		cfg:       cfg,
 		baselines: map[string]*binaryBaseline{},
 		repeats:   map[string]map[string]int{},
 	}
+	_ = s.ensureIncidentsLocked() // invalid state is retained as a learning/promotion blocker
+	_ = s.loadProposalsLocked()
+	return s
 }
 
 // LoadBaseline reads every .jsonl and .jsonl.gz file in BaselineDir
@@ -154,12 +197,42 @@ func NewScorer(cfg ScorerConfig) *Scorer {
 // Window, and folds it into the per-binary baseline. Atomically
 // replaces any prior in-memory baseline.
 //
-// Returns the number of binaries learned and any non-fatal error
-// reading specific files (it logs but doesn't abort — partial
-// baselines are preferable to no baseline).
+// Returns the number of binaries loaded. Corrupt or unreadable history
+// aborts the rebuild and preserves the prior baseline. Only initial warmup
+// observations seed features; warmed live envelopes survive maintenance.
+// Explicit signed approvals are loaded independently of observation retention.
 func (s *Scorer) LoadBaseline(now time.Time) (int, error) {
 	if s.cfg.BaselineDir == "" {
 		return 0, fmt.Errorf("scorer: empty BaselineDir")
+	}
+	if err := ValidateEvidenceDirectory(s.cfg.BaselineDir); err != nil {
+		return 0, fmt.Errorf("baseline evidence custody: %w", err)
+	}
+	// Once explicitly approved, retention/rebuilds must never relearn trust.
+	s.mu.Lock()
+	if err := s.loadIncidentsLocked(); err != nil {
+		s.mu.Unlock()
+		return 0, err
+	}
+	if err := s.loadProposalsLocked(); err != nil {
+		s.mu.Unlock()
+		return 0, err
+	}
+	proposalRevision := s.proposals.Revision
+	incidentRevision := s.incidents.Revision
+	loaded, approvalErr := s.loadApprovedLocked()
+	s.approvalBlocked = approvalErr != nil
+	count := len(s.baselines)
+	s.mu.Unlock()
+	if approvalErr != nil {
+		return 0, fmt.Errorf("load approved profile: %w", approvalErr)
+	}
+	if loaded {
+		return count, nil
+	}
+	negativeRevision, err := s.negativeRevision()
+	if err != nil {
+		return 0, err
 	}
 	cutoff := now.UTC().AddDate(0, 0, -s.cfg.LookbackDays).Format("2006-01-02")
 
@@ -184,27 +257,54 @@ func (s *Scorer) LoadBaseline(now time.Time) (int, error) {
 	sort.Strings(files)
 
 	fresh := map[string]*binaryBaseline{}
-	for _, f := range files {
-		if err := s.loadFileInto(f, fresh); err != nil {
-			// Continue on file-level error; a corrupt one shouldn't
-			// blank the baseline.
-			continue
+	for _, metadataOnly := range []bool{true, false} {
+		for _, f := range files {
+			if err := s.loadFileInto(f, fresh, metadataOnly); err != nil {
+				return 0, fmt.Errorf("load baseline %s: %w", f, err)
+			}
 		}
 	}
 
+	for _, b := range fresh {
+		if s.binaryNegativeAllowed(ApprovedBinary{ObservedSHAs: b.artifactSHAs, Endpoints: b.endpoints}) != nil {
+			return 0, fmt.Errorf("negative intelligence rejected rebuilt candidate")
+		}
+	}
 	s.mu.Lock()
+	if err := s.negativeRevisionUnchanged(negativeRevision); err != nil {
+		s.mu.Unlock()
+		return 0, err
+	}
+	if s.incidents.Revision != incidentRevision || s.incidentErr != nil || s.proposals.Revision != proposalRevision || s.proposalErr != nil {
+		s.mu.Unlock()
+		return 0, fmt.Errorf("incident state changed during history rebuild")
+	}
+	// A maintenance rebuild must not replace an established envelope with
+	// a sliding historical union. Explicit admissions remain intact.
+	for binary, old := range s.baselines {
+		if old.lastSeen.Sub(old.firstSeen).Hours() >= float64(s.cfg.WarmupHours) {
+			fresh[binary] = old
+		}
+	}
 	s.baselines = fresh
 	s.mu.Unlock()
 	return len(fresh), nil
 }
 
-func (s *Scorer) loadFileInto(path string, into map[string]*binaryBaseline) error {
-	f, err := os.Open(path)
+// walkHistory streams a file without buffering a day's observations in RAM.
+func walkHistory(path string, visit func(Window)) error {
+	return walkHistoryBounded(path, visit, maxEvidenceFileBytes)
+}
+
+func walkHistoryBounded(path string, visit func(Window), decodedLimit int64) error {
+	if decodedLimit <= 0 || decodedLimit > maxEvidenceFileBytes {
+		return errEvidenceReadBudget
+	}
+	f, err := openEvidenceFile(filepath.Dir(path), filepath.Base(path), maxEvidenceFileBytes)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-
 	var r io.Reader = f
 	if strings.HasSuffix(path, ".gz") {
 		gz, err := gzip.NewReader(f)
@@ -214,38 +314,54 @@ func (s *Scorer) loadFileInto(path string, into map[string]*binaryBaseline) erro
 		defer gz.Close()
 		r = gz
 	}
-
-	dec := json.NewDecoder(r)
-	for dec.More() {
+	dec := json.NewDecoder(boundedEvidenceReader(r, decodedLimit))
+	for {
 		var w Window
-		if err := dec.Decode(&w); err != nil {
-			break
+		if err := dec.Decode(&w); err == io.EOF {
+			return nil
+		} else if err != nil {
+			return err
 		}
-		if s.cfg.IgnoreBinaries[w.Binary] {
-			continue
-		}
-		b, ok := into[w.Binary]
-		if !ok {
-			b = &binaryBaseline{
-				binary:     w.Binary,
-				firstSeen:  w.Hour,
-				lastSeen:   w.Hour,
-				endpoints:  map[string]struct{}{},
-				children:   map[string]struct{}{},
-				fileWrites: map[string]struct{}{},
-				syscalls:   map[string]struct{}{},
+		visit(w)
+	}
+}
+
+func (s *Scorer) loadFileInto(path string, into map[string]*binaryBaseline, metadataOnly bool) error {
+	// Establish the earliest timestamp before admitting features, even when
+	// windows were persisted out of order. Metadata is counted exactly once.
+	if metadataOnly {
+		return walkHistory(path, func(w Window) {
+			if w.Binary == "" || s.cfg.IgnoreBinaries[w.Binary] || !s.subjectLearningAllowed(w.Subject) || w.LearningExcluded || s.windowNegativeAllowed(&w) != nil || !s.windowPolicyEligible(&w) || runtimeEvidenceIncomplete(&w) || s.learningWindowAllowed(w.Subject, w.Hour) != nil {
+				return
 			}
-			into[w.Binary] = b
+			b := into[ProfileKey(&w)]
+			if b == nil {
+				b = &binaryBaseline{binary: w.Binary, subject: cloneSubject(w.Subject), firstSeen: w.Hour, lastSeen: w.Hour,
+					endpoints: map[string]struct{}{}, children: map[string]struct{}{},
+					fileWrites: map[string]struct{}{}, syscalls: map[string]struct{}{}}
+				into[ProfileKey(&w)] = b
+			}
+			if w.Hour.Before(b.firstSeen) {
+				b.firstSeen = w.Hour
+			}
+			if w.Hour.After(b.lastSeen) {
+				b.lastSeen = w.Hour
+			}
+			if w.Incomplete {
+				b.incomplete = true
+			}
+			retainArtifactHashes(b, w.BinarySHAs)
+			retainArtifactHashes(b, w.RelatedSHAs)
+			b.totalWindows++
+			b.totalEvents += w.Events
+		})
+	}
+	return walkHistory(path, func(w Window) {
+		b := into[ProfileKey(&w)]
+		if b == nil || !s.subjectLearningAllowed(w.Subject) || !windowEvidenceEligible(&w) || s.windowNegativeAllowed(&w) != nil || !s.windowPolicyEligible(&w) || s.learningWindowAllowed(w.Subject, w.Hour) != nil || w.Hour.Sub(b.firstSeen).Hours() >= float64(s.cfg.WarmupHours) {
+			return
 		}
-		if w.Hour.Before(b.firstSeen) {
-			b.firstSeen = w.Hour
-		}
-		if w.Hour.After(b.lastSeen) {
-			b.lastSeen = w.Hour
-		}
-		b.totalWindows++
-		b.totalEvents += w.Events
-		for k := range w.Endpoints {
+		for k := range scoringEndpoints(&w) {
 			b.endpoints[k] = struct{}{}
 		}
 		for k := range w.Children {
@@ -257,8 +373,7 @@ func (s *Scorer) loadFileInto(path string, into map[string]*binaryBaseline) erro
 		for k := range w.Syscalls {
 			b.syscalls[k] = struct{}{}
 		}
-	}
-	return nil
+	})
 }
 
 // Score compares one fresh window against the learned baseline. It
@@ -292,12 +407,27 @@ func (s *Scorer) Score(w *Window, now time.Time) *Verdict {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	b, hasBaseline := s.baselines[w.Binary]
+	if !s.subjectLearningAllowed(w.Subject) {
+		return &Verdict{AttributionUnknown: true, LearningFrozen: true, EvidenceIncomplete: true, ProfileID: ProfileKey(w), Subject: cloneSubject(w.Subject), Binary: w.Binary, Hour: w.Hour}
+	}
+	if w.Incomplete {
+		s.evidenceBlocked = true
+		return &Verdict{EvidenceIncomplete: true, Binary: w.Binary, ProfileID: ProfileKey(w), Subject: cloneSubject(w.Subject), Hour: w.Hour}
+	}
+	b, hasBaseline := s.baselines[ProfileKey(w)]
+	runtimeIncomplete := runtimeEvidenceIncomplete(w)
+	frozen := s.windowNegativeAllowed(w) != nil || !s.windowPolicyEligible(w) || w.LearningExcluded || runtimeIncomplete || s.learningIncidentLocked(w.Subject, w.Hour, w.Hour.Add(time.Hour)) != nil
+	if frozen && !hasBaseline {
+		return &Verdict{ReferenceUnavailable: true, EvidenceIncomplete: runtimeIncomplete, LearningFrozen: true, ProfileID: ProfileKey(w), Subject: cloneSubject(w.Subject), Binary: w.Binary, Hour: w.Hour}
+	}
 
 	// Without a baseline we can't score. We DO update the in-memory
 	// baseline live so subsequent windows get the benefit of what we
 	// just saw — but we don't score this very first window for a
 	// binary, since by definition every feature is "new".
+	if !hasBaseline && (s.approvedRevision != 0 || s.approvalBlocked) {
+		return &Verdict{Unprofiled: true, ProfileID: ProfileKey(w), Subject: cloneSubject(w.Subject), Binary: w.Binary, Hour: w.Hour, NewEndpoints: setDiff(scoringEndpoints(w), nil), NewChildren: setDiff(w.Children, nil), NewFileWrites: setDiff(w.FileWrites, nil), NewSyscalls: setDiff(w.Syscalls, nil)}
+	}
 	if !hasBaseline {
 		s.absorbNewBinaryLocked(w)
 		return nil
@@ -305,14 +435,14 @@ func (s *Scorer) Score(w *Window, now time.Time) *Verdict {
 
 	// Warmup: reject if the binary has been observed for too short a span.
 	hoursSeen := w.Hour.Sub(b.firstSeen).Hours()
-	if hoursSeen < float64(s.cfg.WarmupHours) {
+	if !frozen && s.approvedRevision == 0 && !s.approvalBlocked && hoursSeen < float64(s.cfg.WarmupHours) {
 		// Update baseline so warmup actually accrues.
 		s.absorbIntoLocked(b, w)
 		return nil
 	}
 
 	// Set-diff per feature class.
-	newEndpoints := setDiff(w.Endpoints, b.endpoints)
+	newEndpoints := setDiff(scoringEndpoints(w), b.endpoints)
 	newChildren := setDiff(w.Children, b.children)
 	newFileWrites := setDiff(w.FileWrites, b.fileWrites)
 	newSyscalls := setDiff(w.Syscalls, b.syscalls)
@@ -332,17 +462,25 @@ func (s *Scorer) Score(w *Window, now time.Time) *Verdict {
 	}
 
 	// Apply hysteresis to each individual feature.
-	keptEndpoints := s.applyHysteresisLocked(w.Binary, "endpoint", newEndpoints)
-	keptChildren := s.applyHysteresisLocked(w.Binary, "child", newChildren)
-	keptFileWrites := s.applyHysteresisLocked(w.Binary, "file_write", newFileWrites)
-	keptSyscalls := s.applyHysteresisLocked(w.Binary, "syscall", newSyscalls)
+	keptEndpoints := s.applyHysteresisLocked(ProfileKey(w), "endpoint", newEndpoints)
+	keptChildren := s.applyHysteresisLocked(ProfileKey(w), "child", newChildren)
+	keptFileWrites := s.applyHysteresisLocked(ProfileKey(w), "file_write", newFileWrites)
+	keptSyscalls := s.applyHysteresisLocked(ProfileKey(w), "syscall", newSyscalls)
 
-	// Update baseline metadata + absorb known-good features. Features
-	// still pending hysteresis stay OUT of the baseline so the next
-	// window correctly sees them as "new" again. Once hysteresis
-	// confirms (kept[] non-empty), absorb that feature.
-	s.absorbConfirmedLocked(b, w, keptEndpoints, keptChildren, keptFileWrites, keptSyscalls)
+	// Reporting a deviation is not permission to learn it. Only explicit
+	// MarkBenign admission may expand a warmed baseline.
+	if !frozen {
+		if s.approvedRevision == 0 && !s.approvalBlocked {
+			retainArtifactHashes(b, w.BinarySHAs)
+			retainArtifactHashes(b, w.RelatedSHAs)
+		}
+		if w.Hour.After(b.lastSeen) {
+			b.lastSeen = w.Hour
+		}
+		b.totalWindows++
+		b.totalEvents += w.Events
 
+	}
 	// Re-count classes after hysteresis filtering.
 	classes = 0
 	if len(keptEndpoints) > 0 {
@@ -362,6 +500,9 @@ func (s *Scorer) Score(w *Window, now time.Time) *Verdict {
 	}
 
 	v := &Verdict{
+		EvidenceIncomplete: runtimeIncomplete,
+		LearningFrozen:     frozen,
+		ProfileID:          ProfileKey(w), Subject: cloneSubject(w.Subject),
 		Binary:          w.Binary,
 		Hour:            w.Hour,
 		NewEndpoints:    keptEndpoints,
@@ -378,7 +519,7 @@ func (s *Scorer) Score(w *Window, now time.Time) *Verdict {
 	// (We're already inside Score's outer s.mu.Lock() — direct map
 	// read; the prior RLock here would deadlock under the new locking
 	// regime since RWMutex doesn't allow lock-downgrade from write.)
-	rare := s.fleetRare[w.Binary]
+	rare := s.fleetRare[ProfileKey(w)]
 	if rare != nil {
 		for _, ep := range keptEndpoints {
 			if _, ok := rare[ep]; ok {
@@ -389,15 +530,38 @@ func (s *Scorer) Score(w *Window, now time.Time) *Verdict {
 	return v
 }
 
-// MarkBenign teaches the scorer that a feature for this binary is
-// known-good. Subsequent scoring won't flag it. Callers (operator UI,
-// xhub feedback) call this after triaging a Verdict as a false positive.
-func (s *Scorer) MarkBenign(binary, featureClass, value string) {
+// MarkBenign is a legacy local helper for unsigned, unsealed candidates.
+// Signed production policy requires an explicitly reviewed replacement.
+// Current negative intelligence always takes precedence over feedback.
+func (s *Scorer) MarkBenign(binary, featureClass, value string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.cfg.RequireSignedApprovals || s.approvedRevision != 0 || s.approvalBlocked {
+		return fmt.Errorf("signed, sealed or invalid approval requires a reviewed replacement")
+	}
 	b, ok := s.baselines[binary]
 	if !ok {
-		return
+		return fmt.Errorf("unknown binary %q", binary)
+	}
+	if err := s.learningIncidentLocked(b.subject, time.Now().UTC(), time.Now().UTC().Add(time.Nanosecond)); err != nil {
+		return err
+	}
+
+	candidate := ApprovedBinary{ObservedSHAs: copySet(b.artifactSHAs), Endpoints: copySet(b.endpoints), Children: copySet(b.children), FileWrites: copySet(b.fileWrites), Syscalls: copySet(b.syscalls)}
+	switch featureClass {
+	case "endpoint":
+		candidate.Endpoints[value] = struct{}{}
+	case "child":
+		candidate.Children[value] = struct{}{}
+	case "file_write":
+		candidate.FileWrites[value] = struct{}{}
+	case "syscall":
+		candidate.Syscalls[value] = struct{}{}
+	default:
+		return fmt.Errorf("unknown feature class")
+	}
+	if err := s.binaryNegativeAllowed(candidate); err != nil {
+		return fmt.Errorf("negative intelligence rejected explicit admission")
 	}
 	switch featureClass {
 	case "endpoint":
@@ -408,14 +572,17 @@ func (s *Scorer) MarkBenign(binary, featureClass, value string) {
 		b.fileWrites[value] = struct{}{}
 	case "syscall":
 		b.syscalls[value] = struct{}{}
+	default:
+		return fmt.Errorf("unknown feature class %q", featureClass)
 	}
+	return nil
 }
 
 // Stats reports current scorer state for the dashboard.
 type ScorerStats struct {
-	Binaries   int
-	Warmed     int
-	UnderWarmup int
+	Binaries     int
+	Warmed       int
+	UnderWarmup  int
 	OldestWindow time.Time
 	NewestWindow time.Time
 }
@@ -446,11 +613,12 @@ func (s *Scorer) Stats(now time.Time) ScorerStats {
 // firstSeen is this window's hour, so it won't be scoring-eligible
 // until WarmupHours pass.
 func (s *Scorer) absorbNewBinaryLocked(w *Window) {
-	if _, ok := s.baselines[w.Binary]; ok {
+	if _, ok := s.baselines[ProfileKey(w)]; ok {
 		return
 	}
 	b := &binaryBaseline{
 		binary:     w.Binary,
+		subject:    cloneSubject(w.Subject),
 		firstSeen:  w.Hour,
 		lastSeen:   w.Hour,
 		endpoints:  map[string]struct{}{},
@@ -458,7 +626,7 @@ func (s *Scorer) absorbNewBinaryLocked(w *Window) {
 		fileWrites: map[string]struct{}{},
 		syscalls:   map[string]struct{}{},
 	}
-	for k := range w.Endpoints {
+	for k := range scoringEndpoints(w) {
 		b.endpoints[k] = struct{}{}
 	}
 	for k := range w.Children {
@@ -470,9 +638,11 @@ func (s *Scorer) absorbNewBinaryLocked(w *Window) {
 	for k := range w.Syscalls {
 		b.syscalls[k] = struct{}{}
 	}
+	retainArtifactHashes(b, w.BinarySHAs)
+	retainArtifactHashes(b, w.RelatedSHAs)
 	b.totalWindows = 1
 	b.totalEvents = w.Events
-	s.baselines[w.Binary] = b
+	s.baselines[ProfileKey(w)] = b
 }
 
 // absorbIntoLocked folds every key of w into b. Caller must hold
@@ -480,12 +650,14 @@ func (s *Scorer) absorbNewBinaryLocked(w *Window) {
 // grow as fast as possible — there's no scoring during warmup, so
 // over-absorbing is correct.
 func (s *Scorer) absorbIntoLocked(b *binaryBaseline, w *Window) {
+	retainArtifactHashes(b, w.BinarySHAs)
+	retainArtifactHashes(b, w.RelatedSHAs)
 	if w.Hour.After(b.lastSeen) {
 		b.lastSeen = w.Hour
 	}
 	b.totalWindows++
 	b.totalEvents += w.Events
-	for k := range w.Endpoints {
+	for k := range scoringEndpoints(w) {
 		b.endpoints[k] = struct{}{}
 	}
 	for k := range w.Children {
@@ -495,35 +667,6 @@ func (s *Scorer) absorbIntoLocked(b *binaryBaseline, w *Window) {
 		b.fileWrites[k] = struct{}{}
 	}
 	for k := range w.Syscalls {
-		b.syscalls[k] = struct{}{}
-	}
-}
-
-// absorbConfirmedLocked updates metadata + absorbs only features
-// that are either already in the baseline (untouched) or have just
-// been confirmed by hysteresis (newly added). Caller must hold s.mu.
-// New-but-pending-hysteresis features are NOT absorbed — that's
-// what lets the next window continue to see them as new and
-// accumulate hysteresis count.
-func (s *Scorer) absorbConfirmedLocked(b *binaryBaseline, w *Window,
-	keptEndpoints, keptChildren, keptFileWrites, keptSyscalls []string) {
-	if w.Hour.After(b.lastSeen) {
-		b.lastSeen = w.Hour
-	}
-	b.totalWindows++
-	b.totalEvents += w.Events
-	// Features in the window that ARE already in baseline don't need
-	// to be re-added (no-op). The ones we ADD are the kept[] features.
-	for _, k := range keptEndpoints {
-		b.endpoints[k] = struct{}{}
-	}
-	for _, k := range keptChildren {
-		b.children[k] = struct{}{}
-	}
-	for _, k := range keptFileWrites {
-		b.fileWrites[k] = struct{}{}
-	}
-	for _, k := range keptSyscalls {
 		b.syscalls[k] = struct{}{}
 	}
 }
@@ -533,7 +676,7 @@ func (s *Scorer) absorbConfirmedLocked(b *binaryBaseline, w *Window,
 // consecutive Score() calls for this binary. State is tracked per
 // (binary, feature_class+value). Caller must hold s.mu.
 func (s *Scorer) applyHysteresisLocked(binary, class string, candidates []string) []string {
-	if s.cfg.HysteresisN <= 1 || len(candidates) == 0 {
+	if s.cfg.HysteresisN <= 1 {
 		return candidates
 	}
 	if s.repeats[binary] == nil {

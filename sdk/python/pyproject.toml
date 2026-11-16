@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xhelix-runtime-context"
+version = "0.1.0"
+description = "Linux authenticated, explicitly scoped xhelix runtime telemetry"
+requires-python = ">=3.10"
+license = {text = "Apache-2.0"}
+dependencies = ["cryptography>=41,<47"]
+classifiers = [
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+]
+
+[tool.setuptools]
+packages = ["xhelix_runtime"]

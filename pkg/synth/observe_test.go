@@ -1,19 +1,27 @@
 package synth
 
 import (
+	"errors"
 	"sort"
 	"testing"
 
 	"github.com/xhelix/xhelix/pkg/recorder"
 )
 
+func TestGatherRefusesToFlattenRuntimeModuleScope(t *testing.T) {
+	r := fakeReader{shapes: []recorder.ShapeRow{{AppID: "shop", ShapeHash: "scoped", ScopeJSON: `{"module":"orders"}`, RootType: "runtime_request", Count: 100}}}
+	if _, err := Gather(r, "shop"); !errors.Is(err, ErrScopedRuntimeEvidence) {
+		t.Fatal("runtime scope silently projected into kernel BRP candidate", err)
+	}
+}
+
 type fakeReader struct {
-	shapes   []recorder.ShapeRow
-	byKey    map[string]map[recorder.EdgeKind]map[string][]string // shapeHash -> kind -> key -> raws
+	shapes []recorder.ShapeRow
+	byKey  map[string]map[recorder.EdgeKind]map[string][]string // shapeHash -> kind -> key -> raws
 }
 
 func (f fakeReader) Shapes(_ string) ([]recorder.ShapeRow, error) { return f.shapes, nil }
-func (f fakeReader) ExemplarsByKey(_ , shapeHash string, kind recorder.EdgeKind) (map[string][]string, error) {
+func (f fakeReader) ExemplarsByKey(_, shapeHash string, kind recorder.EdgeKind) (map[string][]string, error) {
 	if m, ok := f.byKey[shapeHash]; ok {
 		return m[kind], nil
 	}
@@ -58,5 +66,15 @@ func TestGather_UnionsAcrossShapes(t *testing.T) {
 	}
 	if len(got.WriteDirs["/u/logs"]) != 1 {
 		t.Errorf("WriteDirs[/u/logs] = %v, want 1", got.WriteDirs["/u/logs"])
+	}
+}
+
+func TestGatherRefusesToFlattenAuthenticatedProcessScope(t *testing.T) {
+	r := fakeReader{shapes: []recorder.ShapeRow{{AppID: "shop", ShapeHash: "native", ScopeJSON: `{"Version":2,"Tenant":"tenant-a","DeploymentDigest":"v1","Role":"web","Fidelity":"process_observed"}`, RootType: "process", Count: 100}}}
+	if _, err := Gather(r, "shop"); !errors.Is(err, ErrScopedEvidence) {
+		t.Fatal("native tenant/version/role scope flattened into an app-wide BRP", err)
+	}
+	if !errors.Is(ErrScopedRuntimeEvidence, ErrScopedEvidence) {
+		t.Fatal("runtime scope error compatibility lost")
 	}
 }

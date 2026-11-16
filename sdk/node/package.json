@@ -1,0 +1,13 @@
+{
+  "name": "@xhelix/runtime-context",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Linux process-authenticated, assertion-scoped xhelix runtime telemetry",
+  "main": "src/index.js",
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "build": "node scripts/build.js",
+    "test": "node --test test/*.test.js"
+  },
+  "license": "Apache-2.0"
+}

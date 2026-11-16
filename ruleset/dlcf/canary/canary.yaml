@@ -12,6 +12,7 @@
 #     catalog-derived class strings onto events.
 ---
 id: dlcf_canary_file_opened
+category: hard_deny
 desc: A canary file was opened (catalog-declared canary path)
 severity: critical
 mitre: [T1552.001, T1005]
@@ -31,6 +32,7 @@ remediation: |
 test_id: DLCF-CAN-01
 ---
 id: dlcf_canary_backup_read
+category: hard_deny
 desc: A canary backup archive was read
 severity: critical
 mitre: [T1005, T1041]
@@ -47,6 +49,7 @@ remediation: |
 test_id: DLCF-CAN-02
 ---
 id: dlcf_canary_ssh_key_touched
+category: hard_deny
 desc: A canary SSH private key was opened or copied
 severity: critical
 mitre: [T1552.004, T1098.004]
@@ -65,6 +68,7 @@ remediation: |
 test_id: DLCF-CAN-03
 ---
 id: dlcf_canary_aws_key_referenced
+category: hard_deny
 desc: A canary AWS access key string appeared in an event
 severity: critical
 mitre: [T1552.001, T1078.004]
@@ -80,6 +84,7 @@ remediation: |
 test_id: DLCF-CAN-04
 ---
 id: dlcf_canary_token_in_argv
+category: hard_deny
 desc: A canary marker appeared on a process command line
 severity: critical
 mitre: [T1059]
@@ -94,6 +99,7 @@ remediation: |
 test_id: DLCF-CAN-05
 ---
 id: dlcf_canary_path_unlinked
+category: hard_deny
 desc: A canary file was deleted (anti-forensics attempt)
 severity: critical
 mitre: [T1070.004]
@@ -114,6 +120,7 @@ remediation: |
 test_id: DLCF-CAN-06
 ---
 id: dlcf_canary_path_renamed
+category: hard_deny
 desc: A canary file was renamed or moved
 severity: high
 mitre: [T1070.004]
@@ -132,6 +139,9 @@ remediation: |
 test_id: DLCF-CAN-07
 ---
 id: dlcf_canary_dir_listed
+# Includes listing /srv/backups itself: legitimate operators do this too.
+# Enumeration alone contributes evidence; it is not a canary-use invariant.
+category: weak_signal
 desc: A canary directory was listed (recon)
 severity: high
 mitre: [T1083]
@@ -151,6 +161,7 @@ remediation: |
 test_id: DLCF-CAN-08
 ---
 id: dlcf_canary_outbound_after_touch
+category: hard_deny
 desc: Process that touched a canary then made an outbound connection
 severity: critical
 mitre: [T1041]
@@ -166,6 +177,7 @@ remediation: |
 test_id: DLCF-CAN-09
 ---
 id: dlcf_canary_data_classes_tag
+category: hard_deny
 desc: Generic forward-compatible canary detector via data_classes tag
 severity: critical
 mitre: [T1005]

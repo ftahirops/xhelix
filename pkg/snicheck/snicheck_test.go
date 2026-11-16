@@ -17,6 +17,7 @@ func TestNote_AllowedComm_Skipped(t *testing.T) {
 	out := make(chan model.Event, 8)
 	d := New(connstate.New(0), out, Config{Host: "h", EvalDelay: 10 * time.Millisecond})
 	d.Start(context.Background())
+	t.Cleanup(d.Stop)
 	d.Note(1, "apt", "/usr/bin/apt", 0, net.ParseIP("1.2.3.4"), 443)
 	if s := d.Stats(); s.Seen != 0 || s.Skipped != 1 {
 		t.Fatalf("expected seen=0 skipped=1, got %+v", s)
@@ -31,6 +32,7 @@ func TestNote_AllowedCIDR_Skipped(t *testing.T) {
 		AllowCIDRs: []string{"169.254.169.254/32"},
 	})
 	d.Start(context.Background())
+	t.Cleanup(d.Stop)
 	d.Note(1, "curl", "/usr/bin/curl", 0, net.ParseIP("169.254.169.254"), 443)
 	if s := d.Stats(); s.Seen != 0 || s.Skipped != 1 {
 		t.Fatalf("expected skipped=1 got %+v", s)
@@ -41,6 +43,7 @@ func TestNote_NonTLSPort_Ignored(t *testing.T) {
 	out := make(chan model.Event, 8)
 	d := New(connstate.New(0), out, Config{Host: "h", EvalDelay: 10 * time.Millisecond})
 	d.Start(context.Background())
+	t.Cleanup(d.Stop)
 	d.Note(1, "curl", "/usr/bin/curl", 0, net.ParseIP("1.2.3.4"), 80)
 	if s := d.Stats(); s.Seen != 0 {
 		t.Fatalf("expected seen=0, got %+v", s)
@@ -61,6 +64,7 @@ func TestEvaluate_FlagsNoSNI(t *testing.T) {
 	out := make(chan model.Event, 8)
 	d := New(tab, out, Config{Host: "h", EvalDelay: 5 * time.Millisecond})
 	d.Start(context.Background())
+	t.Cleanup(d.Stop)
 	d.Note(42, "evil", "/tmp/x", 0, net.ParseIP("1.2.3.4"), 443)
 
 	select {
@@ -89,6 +93,7 @@ func TestEvaluate_SNIAttached_NoAlert(t *testing.T) {
 	out := make(chan model.Event, 8)
 	d := New(tab, out, Config{Host: "h", EvalDelay: 5 * time.Millisecond})
 	d.Start(context.Background())
+	t.Cleanup(d.Stop)
 	d.Note(42, "curl", "/usr/bin/curl", 0, net.ParseIP("1.2.3.4"), 443)
 
 	select {

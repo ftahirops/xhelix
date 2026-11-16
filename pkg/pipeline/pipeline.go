@@ -93,6 +93,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/webroot"
 	"github.com/xhelix/xhelix/pkg/webshellguard"
 	"github.com/xhelix/xhelix/pkg/workflowchain"
+	"github.com/xhelix/xhelix/pkg/workloadidentity"
 	"github.com/xhelix/xhelix/pkg/yara"
 	"github.com/xhelix/xhelix/sensors/dnsresolver"
 	"github.com/xhelix/xhelix/sensors/netids"
@@ -104,14 +105,16 @@ import (
 // The daemon constructs a single Pipeline and passes it to the
 // dispatch goroutine.
 type Pipeline struct {
-	Log         *slog.Logger
-	HotStore    *store.HotStore
-	Rules       *rules.Engine
-	Correlator  *correlator.Engine
-	YaraScanner *yara.Scanner
-	IntelMgr    *intel.Manager
-	MLDetector  *ml.AnomalyDetector
-	ProcTree    *proctree.Graph
+	RequireAuthenticatedAttribution bool
+	Workloads                       *workloadidentity.Registry
+	Log                             *slog.Logger
+	HotStore                        *store.HotStore
+	Rules                           *rules.Engine
+	Correlator                      *correlator.Engine
+	YaraScanner                     *yara.Scanner
+	IntelMgr                        *intel.Manager
+	MLDetector                      *ml.AnomalyDetector
+	ProcTree                        *proctree.Graph
 	// HotGraph is the PID-reuse-safe causal process DAG (P6). Populated
 	// here on proc spawn/exit so its Ancestors/Descendants/ByLineage/
 	// ByOriginIP/ByCgroup queries (already exposed via LocalAPI) return
@@ -124,6 +127,8 @@ type Pipeline struct {
 	SessionTracker   *session.Tracker
 	BeaconDet        *beacon.Detector
 	DNSExfilDet      *dnsexfil.Detector
+	FreezeLearning   func(model.Event) (string, error)
+	LearningGate     func(model.Event) error
 	BaselineAgg      *baseline.Aggregator
 	CGroupClassifier *cgroupclass.Classifier
 	ConnTable        *connstate.Table
@@ -478,6 +483,29 @@ func (p *Pipeline) observeTLSPlaintext(ev model.Event) {
 }
 
 func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
+	if ev.Tags == nil {
+		ev.Tags = map[string]string{}
+	}
+	delete(ev.Tags, "baseline_known")
+	delete(ev.Tags, "baseline_observing")
+	delete(ev.Tags, "request_context_verified") // raw tags cannot authenticate runtime requests
+
+	if ev.Execution != nil && ev.Execution.Authenticated && p.Workloads != nil {
+		if err := p.Workloads.RevalidateReportedEvent(&ev); err != nil {
+			delete(ev.Tags, "runtime_contract_violation")
+			ev.Tags["learning_exclusion"] = err.Error()
+		}
+	} else {
+		ev.Execution = nil
+		delete(ev.Tags, "runtime_contract_violation")
+		if p.Workloads != nil {
+			p.Workloads.ObserveAndEnrich(&ev)
+		} else {
+			ev.Workload = nil
+			delete(ev.Tags, "workload_identity_verified")
+		}
+	}
+
 	// Phase TLS-L2: opt-in plaintext capture. Extracted to a named,
 	// unit-tested method as the first step of the P-RF.8 incremental
 	// Handle() decomposition (see docs/PIPELINE_HANDLE_DECOMPOSITION.md).
@@ -612,6 +640,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 			DestClass: ev.Tags["dest_class"],
 			Country:   ev.Tags["dst_country"],
 			ASN:       ev.Tags["dst_asn"],
+			Workload:  ev.Workload,
 		}
 		decision := p.EgressPolicy.Decide(req)
 		if ev.Tags == nil {
@@ -685,15 +714,15 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	// SHA-anchored ImageKey (exe_sha256 tag) is set when Observe/
 	// IsKnown are called. A binary swap at the same path is
 	// invisible without this ordering.
-	if p.ImageCache != nil && ev.Sensor == "ebpf.spawn" {
-		if path := ev.Tags["path"]; path != "" {
-			if img, err := p.ImageCache.Compute(ctx, path); err == nil {
-				if ev.Tags == nil {
-					ev.Tags = map[string]string{}
-				}
-				ev.Tags["exe_sha256"] = img.SHA256
-			}
-		}
+	p.enrichExecutableIdentity(ctx, &ev)
+
+	// Resolve declared application identity before legacy baseline admission.
+	p.identifyApplication(&ev)
+	p.stampAttribution(&ev)
+	if err := p.learningAllowed(ev); err != nil {
+		ev.Tags["learnable"] = "false"
+		ev.Tags["learning_exclusion"] = err.Error()
+		delete(ev.Tags, "baseline_known")
 	}
 
 	// Autobaseline (P-AB.1): self-configuring per-host suppression.
@@ -701,18 +730,26 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	// the event so destructive rules know they're in the learning
 	// window. In ModeDetect we tag matches against the sealed
 	// profile so rules can branch on baseline_known.
+	if p.AutoBaseline == nil && p.knownMaliciousIndicator(ev) && p.Emit != nil {
+		p.Emit(model.Alert{Event: ev, RuleID: "baseline.poison_attempt", Reason: "Known malicious indicator excluded from baseline learning", Mode: model.ModeDetect, Action: "log", Class: 1})
+	}
 	if p.AutoBaseline != nil {
+		// Even events without a legacy behavior projection must not train a
+		// known-malicious executable into hourly expectations.
+		b, _ := autobaseline.EventToBehavior(ev)
+		if p.AutoBaseline.RejectIOC(autobaseline.ImageKey(ev), b) {
+			ev.Tags["learnable"] = "false"
+			ev.Tags["learning_exclusion"] = "known malicious indicator"
+			delete(ev.Tags, "baseline_known")
+		}
 		switch p.AutoBaseline.Mode() {
 		case autobaseline.ModeObserve:
-			if b, ok := autobaseline.EventToBehavior(ev); ok {
-				p.AutoBaseline.Observe(autobaseline.ImageKey(ev), b)
-			}
 			if ev.Tags == nil {
 				ev.Tags = map[string]string{}
 			}
 			ev.Tags["baseline_observing"] = "true"
 		case autobaseline.ModeDetect:
-			if b, ok := autobaseline.EventToBehavior(ev); ok {
+			if b, ok := autobaseline.EventToBehavior(ev); ok && p.baselineFamiliarityAllowed(ev) {
 				if p.AutoBaseline.IsKnown(autobaseline.ImageKey(ev), b) {
 					if ev.Tags == nil {
 						ev.Tags = map[string]string{}
@@ -871,25 +908,6 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 		}
 	}
 
-	// Durable persistence first. Non-blocking; the cold
-	// store drops on overflow and counts it.
-	//
-	// HIGH-VOLUME FILTER (2026-05-25): drop noisy event classes from
-	// cold persistence. ebpf.net alone produced 15.8M rows/day (~89%
-	// of cold.db) and pushed disk to 98% in <24h. Network telemetry
-	// stays in the hot store, the forensic chain, and the source
-	// graph — those are the actually-queried surfaces. Cold persists
-	// only the events operators ever forensically replay against.
-	//
-	// Filter strategy:
-	//   - ebpf.net: drop entirely (15.8M/day; high volume, low forensic value)
-	//   - heartbeat: drop (liveness only; chain already has it)
-	//   - ebpf.self: drop (daemon internal noise)
-	//   - everything else: persist
-	if p.ColdStore != nil && shouldPersistCold(ev) {
-		evCopy := ev
-		p.ColdStore.Submit(&evCopy)
-	}
 	// Feed session tracker first — it consumes identity
 	// events to open/close sessions and tags subsequent
 	// process spawns with the active session.
@@ -919,11 +937,6 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 				p.ProcTree.AttributeSource(ev.PID, lineage.LineageID(id))
 			}
 		}
-	}
-	// Per-binary baseline aggregator. Every event becomes a
-	// counter increment in the matching (binary, hour) window.
-	if p.BaselineAgg != nil {
-		p.BaselineAgg.Observe(ev)
 	}
 	// LOTL scoring (P-B.7): on exec events, look up the
 	// (binary, parent_comm) risk score from the catalog
@@ -956,6 +969,10 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	if p.ProcTree != nil {
 		switch ev.Sensor {
 		case "ebpf.spawn", "ebpf.proc":
+			if ev.Sensor == "ebpf.proc" && ev.Tags["kind"] != "" && ev.Tags["kind"] != "proc_spawn" {
+				p.ProcTree.Touch(ev.PID)
+				break
+			}
 			// If the spawn event carries an explicit source_anchor_id
 			// (sensor pre-attribution, rare), honour it. Otherwise
 			// proctree.OnSpawn inherits PrimarySource + CausalSet from
@@ -993,6 +1010,9 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 			// here. This is what makes Dockerised WordPress learnable/lockable.
 			p.attributeContainerRoot(ctx, ev.PID)
 		case "ebpf.exit":
+			if ev.TID != 0 && ev.TID != ev.PID {
+				break
+			} // a worker-thread exit does not retire its TGID
 			p.ProcTree.OnExit(ev.PID)
 			if p.HotGraph != nil && p.ProcKeys != nil && ev.PID != 0 {
 				// Cache-only lookup — the process is gone, so don't read
@@ -1094,6 +1114,8 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	// request as their source root. Join-free — worker PID + request identity
 	// ride the same fcgi_request event. Guarded on kind + non-nil deps inside.
 	p.attributeFcgiRoot(ctx, &ev)
+	p.attributeWebRoot(ctx, &ev)
+	p.stampWorkflowChain(&ev)
 
 	// EgressLedger second-pass enrichment (dst_port, bytes, cgroup_id)
 	// runs from the top-of-Handle hook above.
@@ -1137,22 +1159,6 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	// carry the tag for forensic review.
 	if p.ProcScrape != nil && ev.Tags["kind"] == "proc_scrape" {
 		p.ProcScrape.Enrich(&ev)
-	}
-
-	// Store. Submit is a non-blocking enqueue onto the hot store's async
-	// write-behind queue (when StartWriter was called at setup): a SQLite
-	// stall can no longer block this single dispatch goroutine and back-
-	// pressure sensors into event drops. If the writer was not started,
-	// Submit falls back to a synchronous Insert.
-	if p.HotStore != nil {
-		p.HotStore.Submit(ev)
-	}
-
-	// Chain
-	if p.ForensicsChain != nil {
-		if err := p.ForensicsChain.Add(ev); err != nil {
-			p.Log.Warn("chain add failed", "err", err)
-		}
 	}
 
 	// Asset classification (Phase B.1 / J.3). Stamped BEFORE the
@@ -1483,74 +1489,6 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	// vhost (cached), reuse for every later request to the same vhost. The
 	// worker PID is an existing serving process (already graphed), so
 	// AttributeSource lands inline — no spawn-ordering concern.
-	p.attributeWebRoot(ctx, &ev)
-
-	// App identification (P-EGRESS.M1.app) — derive a sticky AppID
-	// for this lineage and stamp ev.Tags["app_id"]. Nil-safe.
-	// Done before the egress observer block so the observer sees the
-	// app via SetAppID.
-	if p.AppIdent != nil && (ev.PID != 0 || ev.CGroupID != 0) {
-		sig := appident.Signals{
-			LineageID:  uint64(ev.CGroupID),
-			CgroupPath: ev.Container, // ev.Container holds cgroup path on Linux events
-			ExePath:    ev.Image,
-			ArgvJoined: ev.Tags["argv"],
-			Comm:       ev.Comm,
-		}
-		// Stable-lineage fix: when the sensor didn't stamp CGroupID,
-		// resolve it from /proc/<pid>/cgroup → /sys/fs/cgroup/... inode.
-		// Survives worker PID churn within the same cgroup.
-		if sig.LineageID == 0 && ev.PID != 0 {
-			if cgid := appident.ResolveCGroupID(ev.PID); cgid != 0 {
-				sig.LineageID = cgid
-				ev.CGroupID = cgid
-				if ev.Tags == nil {
-					ev.Tags = map[string]string{}
-				}
-				ev.Tags["cgroup_id_resolved"] = "proc"
-			}
-		}
-		if sig.LineageID == 0 {
-			sig.LineageID = uint64(ev.PID)
-		}
-		// Many sensor event types don't populate Container/Image/argv
-		// (e.g. tcp_connect from kprobe only has PID + dst). Enrich
-		// from /proc/<pid>/* before identification so heuristics get
-		// the signals they need. The identifier caches per-lineage so
-		// this proc work happens only on first sight per lineage.
-		if sig.CgroupPath == "" || sig.ExePath == "" || sig.ArgvJoined == "" {
-			sig = appident.EnrichFromProc(ev.PID, sig)
-		}
-		a := p.AppIdent.Identify(sig)
-		if !a.Empty() {
-			if ev.Tags == nil {
-				ev.Tags = map[string]string{}
-			}
-			ev.Tags["app_id"] = a.String()
-			// app_name is the bare app name (no :vhost suffix). BRP's
-			// matcher compares against ProfileKey.App which is just the
-			// name — using app_id would never match because it carries
-			// the vhost.
-			ev.Tags["app_name"] = a.Name
-			if a.Kind != "" {
-				ev.Tags["app_kind"] = string(a.Kind)
-			}
-			if p.EgressObserver != nil {
-				lid := egressmon.LineageID(ev.CGroupID)
-				if lid == 0 {
-					lid = egressmon.LineageID(ev.PID)
-				}
-				p.EgressObserver.SetAppID(lid, a.String(), string(a.Kind))
-			}
-		}
-	}
-
-	// Workflow-chain stamp (SP-2): label this event with its chain identity
-	// now that app_id (AppIdent, above) is set, before BRP eval consumes it.
-	p.stampWorkflowChain(&ev)
-	if p.Recorder != nil {
-		p.Recorder.Observe(ev)
-	}
 
 	// Egress observer (P-EGRESS.M1) — classify every outbound connect
 	// and stamp the result on event tags; tally bytes on outbound
@@ -1724,16 +1662,6 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 				})
 			}
 		}
-	}
-
-	// ML anomaly detection
-	if p.MLDetector != nil && p.MLDetector.Observe(ev) {
-		p.Emit(model.Alert{
-			Event:  ev,
-			RuleID: "ml.anomaly",
-			Reason: fmt.Sprintf("Anomalous behavior: %s uid=%d", ev.Comm, ev.UID),
-			Mode:   model.ModeDetect,
-		})
 	}
 
 	// Gated critical alert
@@ -1959,6 +1887,100 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 		}
 	}
 
+	if ev.Execution != nil && ev.Execution.Authenticated && ev.Tags["runtime_contract_violation"] == "true" {
+		if p.FreezeLearning != nil {
+			id, err := p.FreezeLearning(ev)
+			if err != nil {
+				ev.Tags["learning_exclusion"] = "detector incident admission failed"
+				ev.Tags["learning_incident_error"] = err.Error()
+			} else {
+				ev.Tags["learning_incident_id"] = id
+			}
+		}
+		if p.Emit != nil {
+			p.Emit(model.Alert{Event: ev, RuleID: "runtime.module_sensitive_access", Reason: "Authenticated runtime adapter reported module access outside its declared database/secret contract", Mode: model.ModeDetect, Action: "log", Class: 1})
+		}
+	}
+
+	// Final learning decision includes the risk context computed above.
+	p.stampWorkflowChain(&ev)
+	if ev.Tags["learning_exclusion"] != "" {
+		ev.Tags["learnable"] = "false"
+	}
+	if ev.Tags["brp_decision"] == "hard_deny" || ev.Tags["verify_outcome"] == "promote" || ev.Tags["verify_outcome"] == "suspicious" || ev.Tags["egress_decision"] == "deny" {
+		ev.Tags["learnable"] = "false"
+		ev.Tags["learning_exclusion"] = "suspicious behavior verdict"
+	}
+	if err := p.learningAllowed(ev); err != nil {
+		ev.Tags["learnable"] = "false"
+		ev.Tags["learning_exclusion"] = err.Error()
+		delete(ev.Tags, "baseline_known")
+	}
+	if p.BaselineAgg != nil {
+		admission := baseline.LearningAdmission{Allowed: true}
+		if reason := ev.Tags["learning_exclusion"]; reason != "" {
+			admission.Allowed = false
+			admission.Reason = reason
+		}
+		p.BaselineAgg.ObserveWithAdmission(ev, admission)
+	}
+	// Legacy observation and volume expectations receive the final risk context.
+	if p.AutoBaseline != nil && ev.Tags["learning_exclusion"] == "" {
+		if b, ok := autobaseline.EventToBehavior(ev); ok {
+			p.AutoBaseline.Observe(autobaseline.ImageKey(ev), b)
+		}
+	}
+	// ML anomaly detection
+	if p.MLDetector != nil && p.MLDetector.Observe(ev) {
+		p.Emit(model.Alert{
+			Event:  ev,
+			RuleID: "ml.anomaly",
+			Reason: fmt.Sprintf("Anomalous behavior: %s uid=%d", ev.Comm, ev.UID),
+			Mode:   model.ModeDetect,
+		})
+	}
+
+	if p.Recorder != nil {
+		p.Recorder.Observe(ev)
+	}
+	// Persist the enriched event, including final application/secret/BRP tags.
+	// Persist enriched evidence. Non-blocking; the cold
+	// store drops on overflow and counts it.
+	//
+	// HIGH-VOLUME FILTER (2026-05-25): drop noisy event classes from
+	// cold persistence. ebpf.net alone produced 15.8M rows/day (~89%
+	// of cold.db) and pushed disk to 98% in <24h. Network telemetry
+	// stays in the hot store, the forensic chain, and the source
+	// graph — those are the actually-queried surfaces. Cold persists
+	// only the events operators ever forensically replay against.
+	//
+	// Filter strategy:
+	//   - ebpf.net: drop entirely (15.8M/day; high volume, low forensic value)
+	//   - heartbeat: drop (liveness only; chain already has it)
+	//   - ebpf.self: drop (daemon internal noise)
+	//   - everything else: persist
+	if p.ColdStore != nil && shouldPersistCold(ev) {
+		evCopy := ev
+		p.ColdStore.Submit(&evCopy)
+	}
+	// Store. Submit is a non-blocking enqueue onto the hot store's async
+	// write-behind queue (when StartWriter was called at setup): a SQLite
+	// stall can no longer block this single dispatch goroutine and back-
+	// pressure sensors into event drops. If the writer was not started,
+	// Submit falls back to a synchronous Insert.
+	if p.HotStore != nil {
+		p.HotStore.Submit(ev)
+	}
+
+	// Chain
+	if p.ForensicsChain != nil {
+		if err := p.ForensicsChain.Add(ev); err != nil {
+			if p.Log != nil {
+				p.Log.Warn("chain add failed", "err", err)
+			}
+		}
+	}
+
 	// Incident-graph observation (Phase D.1). Bridges every enriched
 	// event into the incidentgraph engine, where it's grouped by
 	// source_anchor_id (or lineage fallback) into an Incident. Alerts
@@ -2028,12 +2050,16 @@ func (p *Pipeline) stampWorkflowChain(ev *model.Event) {
 	in := workflowchain.Inputs{
 		AppID:            ev.Tags["app_id"],
 		RequestID:        ev.Tags["request_id"],
+		RequestVerified:  ev.Tags["request_context_verified"] == "true",
 		JobID:            ev.Tags["job_id"],
 		RedZone:          ev.Severity >= model.SeverityCritical,
 		RecordWindowOpen: p.RecordWindow.Open(),
 	}
 	if p.ProcTree != nil && ev.PID != 0 {
-		if rootID, _ := p.ProcTree.SourceOf(ev.PID); rootID != 0 {
+		if rootID, causalSet := p.ProcTree.SourceOf(ev.PID); rootID != 0 {
+			if causalSet.Ambiguous() {
+				in.Ambiguous = true
+			}
 			in.RootID = rootID
 			if p.Origins != nil {
 				if o, ok := p.Origins.Get(rootID); ok {
@@ -2048,8 +2074,25 @@ func (p *Pipeline) stampWorkflowChain(ev *model.Event) {
 			}
 		}
 	}
+	if ev.Execution != nil && ev.Execution.Authenticated && ev.Workload != nil && ev.Workload.Authenticated {
+		in.RuntimeKey = ev.Execution.Key
+		in.CausalChainID = ev.Execution.CausalChainID
+		in.RuntimeKind = ev.Execution.Kind
+		in.RuntimeLearningAllowed = ev.Execution.LearningAllowed
+		in.RequestID = ""
+		in.JobID = ""
+		if ev.Execution.Kind == "request" {
+			in.RequestID = ev.Execution.Key
+		} else {
+			in.JobID = ev.Execution.Key
+		}
+	}
+
 	res := workflowchain.Compute(in)
 	res.Apply(ev.Tags)
+	if ev.Execution != nil && ev.Execution.Authenticated {
+		ev.Tags["causal_context_state"] = ev.Execution.CausalContextState
+	}
 	// Diagnostic (debug-level): pin why candidate events do/don't become
 	// learnable. Fires only for events with a resolved lineage root OR an
 	// app-scoped spawn/net event — low volume. Enable with log_level: debug
@@ -2658,13 +2701,13 @@ func (p *Pipeline) evaluateBRP(ev model.Event) {
 				// BaselineKnown — prefer direct AutoBaseline.Manager
 				// call (explicit dependency); fall back to the tag set
 				// earlier in Handle. Both end up false in ModeObserve.
-				if p.AutoBaseline != nil {
+				if p.baselineFamiliarityAllowed(ev) && p.AutoBaseline != nil {
 					if b, ok := autobaseline.EventToBehavior(ev); ok {
 						vin.BaselineKnown = p.AutoBaseline.IsKnown(
 							autobaseline.ImageKey(ev), b)
 					}
 				}
-				if !vin.BaselineKnown {
+				if p.baselineFamiliarityAllowed(ev) && !vin.BaselineKnown {
 					vin.BaselineKnown = ev.Tags["baseline_known"] == "true"
 				}
 				if saStr := ev.Tags["source_anchor_id"]; saStr != "" {
@@ -2955,4 +2998,93 @@ func webdropModelSeverity(s webdrop.Severity) model.Severity {
 	default:
 		return model.SeverityWarn
 	}
+}
+
+func (p *Pipeline) identifyApplication(ev *model.Event) {
+	if ev.Workload != nil && ev.Workload.Authenticated {
+		return
+	}
+	// App identification (P-EGRESS.M1.app) — derive a sticky AppID
+	// for this lineage and stamp ev.Tags["app_id"]. Nil-safe.
+	// Done before the egress observer block so the observer sees the
+	// app via SetAppID.
+	if p.AppIdent != nil && (ev.PID != 0 || ev.CGroupID != 0) {
+		sig := appident.Signals{
+			LineageID:  uint64(ev.CGroupID),
+			CgroupPath: ev.Container, // ev.Container holds cgroup path on Linux events
+			ExePath:    ev.Image,
+			ArgvJoined: ev.Tags["argv"],
+			Comm:       ev.Comm,
+		}
+		// Stable-lineage fix: when the sensor didn't stamp CGroupID,
+		// resolve it from /proc/<pid>/cgroup → /sys/fs/cgroup/... inode.
+		// Survives worker PID churn within the same cgroup.
+		if sig.LineageID == 0 && ev.PID != 0 {
+			if cgid := appident.ResolveCGroupID(ev.PID); cgid != 0 {
+				sig.LineageID = cgid
+				ev.CGroupID = cgid
+				if ev.Tags == nil {
+					ev.Tags = map[string]string{}
+				}
+				ev.Tags["cgroup_id_resolved"] = "proc"
+			}
+		}
+		if sig.LineageID == 0 {
+			sig.LineageID = uint64(ev.PID)
+		}
+		// Many sensor event types don't populate Container/Image/argv
+		// (e.g. tcp_connect from kprobe only has PID + dst). Enrich
+		// from /proc/<pid>/* before identification so heuristics get
+		// the signals they need. The identifier caches per-lineage so
+		// this proc work happens only on first sight per lineage.
+		if sig.CgroupPath == "" || sig.ExePath == "" || sig.ArgvJoined == "" {
+			sig = appident.EnrichFromProc(ev.PID, sig)
+		}
+		a := p.AppIdent.Identify(sig)
+		if !a.Empty() {
+			if ev.Tags == nil {
+				ev.Tags = map[string]string{}
+			}
+			ev.Tags["app_id"] = a.String()
+			ev.Tags["app_identity_source"] = a.Source
+			// app_name is the bare app name (no :vhost suffix). BRP's
+			// matcher compares against ProfileKey.App which is just the
+			// name — using app_id would never match because it carries
+			// the vhost.
+			ev.Tags["app_name"] = a.Name
+			if a.Kind != "" {
+				ev.Tags["app_kind"] = string(a.Kind)
+			}
+			if p.EgressObserver != nil {
+				lid := egressmon.LineageID(ev.CGroupID)
+				if lid == 0 {
+					lid = egressmon.LineageID(ev.PID)
+				}
+				p.EgressObserver.SetAppID(lid, a.String(), string(a.Kind))
+			}
+		}
+	}
+
+}
+
+// learningAllowed remains independent of hourly aggregation so disabling that
+// optional recorder cannot bypass persistent incident admission.
+func (p *Pipeline) learningAllowed(e model.Event) error {
+	if p.RequireAuthenticatedAttribution {
+		if err := model.AssessAttribution(e).CheckLearning(); err != nil {
+			return err
+		}
+	}
+	if p.knownMaliciousIndicator(e) {
+		return fmt.Errorf("known malicious indicator")
+	}
+	if p.LearningGate != nil {
+		if err := p.LearningGate(e); err != nil {
+			return err
+		}
+	}
+	if p.BaselineAgg != nil {
+		return p.BaselineAgg.LearningAllowed(e)
+	}
+	return nil
 }

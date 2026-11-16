@@ -17,10 +17,40 @@ func TestNew_Empty(t *testing.T) {
 	}
 }
 
+func TestDimensionCapabilityRequiresTraceablePositiveClaimsAndSnapshotsDeeply(t *testing.T) {
+	c := New()
+	invalid := DimensionCapability{Observable: CapabilityClaim{State: AssuranceAvailable}}
+	if err := c.SetDimensionCapability(DimensionNetwork, invalid); err == nil {
+		t.Fatal("available claim without source/evidence accepted")
+	}
+	entry := DimensionCapability{
+		Observable:              CapabilityClaim{State: AssuranceAvailable, EvidenceIDs: []string{"evidence-1"}},
+		Attributable:            CapabilityClaim{State: AssurancePartial, EvidenceIDs: []string{"evidence-2"}},
+		Detectable:              CapabilityClaim{State: AssuranceAvailable, EvidenceIDs: []string{"evidence-3"}},
+		DeniableBeforeEffect:    CapabilityClaim{State: AssuranceUnavailable, Reason: "no inline deny"},
+		EffectIndependentlySeen: CapabilityClaim{State: AssuranceUnknown},
+		Source:                  "test.sensor", Blockers: []string{"no inline deny"},
+	}
+	if err := c.SetDimensionCapability(DimensionNetwork, entry); err != nil {
+		t.Fatal(err)
+	}
+	snap := c.Snapshot()
+	snap.Dimensions[DimensionNetwork].Observable.EvidenceIDs[0] = "mutated"
+	snap.Dimensions[DimensionNetwork].Blockers[0] = "mutated"
+	current := c.Snapshot().Dimensions[DimensionNetwork]
+	if current.Observable.EvidenceIDs[0] != "evidence-1" || current.Blockers[0] != "no inline deny" {
+		t.Fatalf("snapshot leaked mutable ledger storage: %+v", current)
+	}
+	if err := c.SetDimensionCapability("arbitrary", entry); err == nil {
+		t.Fatal("unknown dimension accepted")
+	}
+}
+
 func TestMarkers(t *testing.T) {
 	c := New()
 	c.MarkNetbanReady()
 	c.MarkQuarantineReady()
+	c.MarkCgroupIsolationReady()
 	c.MarkRemediateReady()
 	c.MarkSnapshotReady()
 	c.MarkMemscanReady()
@@ -68,6 +98,7 @@ func TestCanExecute_AllPresent(t *testing.T) {
 	c := New()
 	c.MarkSnapshotReady()
 	c.MarkQuarantineReady()
+	c.MarkCgroupIsolationReady()
 	c.MarkNetbanReady()
 	c.MarkWebAuthnReady()
 	// Force kernel-feature flags directly (Discover() would read /proc).
@@ -87,6 +118,7 @@ func TestCanExecute_IsolateHostNeedsTwoBastions(t *testing.T) {
 	c.HasNFTables = true
 	c.HasCgroupV2 = true
 	c.MarkQuarantineReady()
+	c.MarkCgroupIsolationReady()
 	c.MarkSnapshotReady()
 	c.MarkMemscanReady()
 	c.SetBastionCount(1) // only one bastion
@@ -157,5 +189,22 @@ func TestDiscover_DoesNotPanic(t *testing.T) {
 	}
 	if c.GOOS == "" {
 		t.Fatal("GOOS should be populated")
+	}
+}
+
+func TestIsolationRequiresIndependentBackend(t *testing.T) {
+	c := New()
+	c.HasCgroupV2, c.HasNFTables = true, true
+	c.MarkQuarantineReady()
+	plan := &decision.ActionPlan{IsolateCgroup: true}
+	if len(c.CanExecute(plan)) == 0 {
+		t.Fatal("process suspension incorrectly advertises workload isolation")
+	}
+	if c.Snapshot().CgroupIsolationReady {
+		t.Fatal("readiness advertised without backend")
+	}
+	c.MarkCgroupIsolationReady()
+	if len(c.CanExecute(plan)) != 0 || !c.Snapshot().CgroupIsolationReady {
+		t.Fatal("explicit backend readiness not represented")
 	}
 }

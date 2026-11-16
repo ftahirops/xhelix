@@ -2,9 +2,9 @@
 // the XDP drop set.
 //
 // Banning is layered:
-//   1. nftables: blocks at the kernel netfilter layer (always works)
-//   2. XDP drop set: drops at the NIC driver layer (faster, available
-//      when xhelix's eBPF backend is loaded)
+//  1. nftables: blocks at the kernel netfilter layer (always works)
+//  2. XDP drop set: drops at the NIC driver layer (faster, available
+//     when xhelix's eBPF backend is loaded)
 //
 // We add to both when both are available. nftables is idempotent and
 // reversible via TTL; XDP drop set has its own admin path.
@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -40,10 +41,16 @@ type SafetyVeto interface {
 	AllowAlways(ip net.IP) bool
 }
 
+var (
+	ErrBackendUnavailable = errors.New("netban: no enforcement backend is configured")
+	ErrSafetyVetoed       = errors.New("netban: ban vetoed by safety allow-list")
+)
+
 // Banner is the public API.
 type Banner struct {
-	xdp     XDPAdmin
-	useNFT  bool
+	xdp    XDPAdmin
+	useNFT bool
+	nftRun func(context.Context, ...string) ([]byte, error)
 
 	mu      sync.Mutex
 	entries map[string]*entry
@@ -97,17 +104,20 @@ func NewBanner(xdp XDPAdmin, useNFT bool) *Banner {
 // don't exist. Idempotent — safe to call repeatedly.
 //
 // Layout:
-//   table inet xhelix {
-//     set bad_ips_v4 { type ipv4_addr; flags timeout; }
-//     chain input { type filter hook input priority -10;
-//                   ip saddr @bad_ips_v4 drop; }
-//   }
+//
+//	table inet xhelix {
+//	  set bad_ips_v4 { type ipv4_addr; flags timeout; }
+//	  chain input { type filter hook input priority -10;
+//	                ip saddr @bad_ips_v4 drop; }
+//	}
 func (b *Banner) EnsureNFT(ctx context.Context) error {
 	if !b.useNFT {
 		return nil
 	}
-	if _, err := exec.LookPath("nft"); err != nil {
-		return fmt.Errorf("netban: nft not installed: %w", err)
+	if b.nftRun == nil {
+		if _, err := exec.LookPath("nft"); err != nil {
+			return fmt.Errorf("netban: nft not installed: %w", err)
+		}
 	}
 	cmds := [][]string{
 		{"nft", "add", "table", "inet", "xhelix"},
@@ -123,11 +133,43 @@ func (b *Banner) EnsureNFT(ctx context.Context) error {
 			"ip6 saddr @bad_ips_v6 drop"},
 	}
 	for _, c := range cmds {
-		cmd := exec.CommandContext(ctx, c[0], c[1:]...)
-		// nft errors on duplicate-add are fine.
-		_ = cmd.Run()
+		out, err := b.runNFT(ctx, c...)
+		if err != nil && !isNFTDuplicate(out) {
+			return fmt.Errorf("netban: nft %s failed: %w: %s", strings.Join(c[1:], " "), err, strings.TrimSpace(string(out)))
+		}
+	}
+	for _, check := range []struct {
+		args []string
+		want []string
+	}{
+		{[]string{"nft", "list", "set", "inet", "xhelix", "bad_ips_v4"}, []string{"type ipv4_addr", "flags timeout"}},
+		{[]string{"nft", "list", "set", "inet", "xhelix", "bad_ips_v6"}, []string{"type ipv6_addr", "flags timeout"}},
+		{[]string{"nft", "list", "chain", "inet", "xhelix", "input"}, []string{"hook input", "ip saddr @bad_ips_v4 drop", "ip6 saddr @bad_ips_v6 drop"}},
+	} {
+		out, err := b.runNFT(ctx, check.args...)
+		if err != nil {
+			return fmt.Errorf("netban: nft readback %s failed: %w: %s", strings.Join(check.args[1:], " "), err, strings.TrimSpace(string(out)))
+		}
+		normalized := strings.Join(strings.Fields(string(out)), " ")
+		for _, want := range check.want {
+			if !strings.Contains(normalized, want) {
+				return fmt.Errorf("netban: nft readback %s missing %q", strings.Join(check.args[1:], " "), want)
+			}
+		}
 	}
 	return nil
+}
+
+func (b *Banner) runNFT(ctx context.Context, args ...string) ([]byte, error) {
+	if b.nftRun != nil {
+		return b.nftRun(ctx, args...)
+	}
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	return cmd.CombinedOutput()
+}
+
+func isNFTDuplicate(output []byte) bool {
+	return strings.Contains(strings.ToLower(string(output)), "file exists")
 }
 
 // Ban adds ip to both the nftables drop set (with timeout) and the
@@ -136,6 +178,9 @@ func (b *Banner) EnsureNFT(ctx context.Context) error {
 // ttl <= 0 selects 1 hour. nftables enforces the timeout natively;
 // XDP drops persist until Unban or restart.
 func (b *Banner) Ban(ip net.IP, reason string, ttl time.Duration) error {
+	if ip == nil || ip.To16() == nil {
+		return errors.New("netban: invalid IP address")
+	}
 	if ttl <= 0 {
 		ttl = time.Hour
 	}
@@ -147,34 +192,48 @@ func (b *Banner) Ban(ip net.IP, reason string, ttl time.Duration) error {
 	b.mu.Unlock()
 	if sn != nil && sn.AllowAlways(ip) {
 		atomic.AddUint64(&b.vetoedCount, 1)
-		return nil // pretend success; safety net wins
+		return ErrSafetyVetoed
 	}
+	if b.xdp == nil && !b.useNFT {
+		return ErrBackendUnavailable
+	}
+	// Serialize updates so Ban/Unban/Sweep cannot publish stale state while
+	// backend operations are in flight.
 	b.mu.Lock()
-	b.entries[ip.String()] = &entry{
-		ip: ip, reason: reason, addedAt: time.Now(),
-		expires: time.Now().Add(ttl),
-	}
-	b.mu.Unlock()
-
-	var firstErr error
+	defer b.mu.Unlock()
+	var xdpAdded bool
 	if b.xdp != nil {
-		if err := b.xdp.Add(ip); err != nil && firstErr == nil {
-			firstErr = err
+		if err := b.xdp.Add(ip); err != nil {
+			return fmt.Errorf("netban: XDP add failed: %w", err)
 		}
+		xdpAdded = true
 	}
 	if b.useNFT {
-		if err := b.nftAdd(ip, ttl); err != nil && firstErr == nil {
-			firstErr = err
+		if err := b.nftAdd(ip, ttl); err != nil {
+			var rollback []string
+			if xdpAdded {
+				if rerr := b.xdp.Remove(ip); rerr != nil {
+					rollback = append(rollback, "XDP rollback: "+rerr.Error())
+				}
+			}
+			if len(rollback) > 0 {
+				b.entries[ip.String()] = &entry{ip: append(net.IP(nil), ip...), reason: reason, addedAt: time.Now(), expires: time.Now().Add(ttl)}
+				return fmt.Errorf("netban: nft add failed: %w; %s; entry retained for retry", err, strings.Join(rollback, "; "))
+			}
+			return fmt.Errorf("netban: nft add failed: %w", err)
 		}
 	}
-	return firstErr
+	b.entries[ip.String()] = &entry{ip: append(net.IP(nil), ip...), reason: reason, addedAt: time.Now(), expires: time.Now().Add(ttl)}
+	return nil
 }
 
 // Unban removes ip from both sets.
 func (b *Banner) Unban(ip net.IP) error {
+	if ip == nil || ip.To16() == nil {
+		return errors.New("netban: invalid IP address")
+	}
 	b.mu.Lock()
-	delete(b.entries, ip.String())
-	b.mu.Unlock()
+	defer b.mu.Unlock()
 
 	var firstErr error
 	if b.xdp != nil {
@@ -186,6 +245,9 @@ func (b *Banner) Unban(ip net.IP) error {
 		if err := b.nftDel(ip); err != nil && firstErr == nil {
 			firstErr = err
 		}
+	}
+	if firstErr == nil {
+		delete(b.entries, ip.String())
 	}
 	return firstErr
 }
@@ -206,20 +268,14 @@ func (b *Banner) Sweep() {
 	now := time.Now()
 	b.mu.Lock()
 	expired := make([]net.IP, 0)
-	for k, e := range b.entries {
+	for _, e := range b.entries {
 		if now.After(e.expires) {
 			expired = append(expired, e.ip)
-			delete(b.entries, k)
 		}
 	}
 	b.mu.Unlock()
 	for _, ip := range expired {
-		if b.xdp != nil {
-			_ = b.xdp.Remove(ip)
-		}
-		if b.useNFT {
-			_ = b.nftDel(ip)
-		}
+		_ = b.Unban(ip)
 	}
 }
 
@@ -228,10 +284,13 @@ func (b *Banner) nftAdd(ip net.IP, ttl time.Duration) error {
 	if ip.To4() == nil {
 		setName = "bad_ips_v6"
 	}
-	cmd := exec.Command("nft", "add", "element", "inet", "xhelix",
-		setName, fmt.Sprintf("{ %s timeout %ds }", ip.String(), int(ttl.Seconds())))
-	out, err := cmd.CombinedOutput()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	out, err := b.runNFT(ctx, "nft", "add", "element", "inet", "xhelix", setName, fmt.Sprintf("{ %s timeout %ds }", ip.String(), max(1, int(ttl.Seconds()))))
 	if err != nil {
+		if isNFTDuplicate(out) {
+			return nil
+		}
 		return fmt.Errorf("nft add: %w (%s)", err, out)
 	}
 	return nil
@@ -242,21 +301,22 @@ func (b *Banner) nftDel(ip net.IP) error {
 	if ip.To4() == nil {
 		setName = "bad_ips_v6"
 	}
-	cmd := exec.Command("nft", "delete", "element", "inet", "xhelix",
-		setName, fmt.Sprintf("{ %s }", ip.String()))
-	if out, err := cmd.CombinedOutput(); err != nil {
-		// "No such file or directory" on missing element is fine.
-		if len(out) > 0 && string(out) != "" {
-			return errors.New("nft delete: " + string(out))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if out, err := b.runNFT(ctx, "nft", "delete", "element", "inet", "xhelix", setName, fmt.Sprintf("{ %s }", ip.String())); err != nil {
+		lower := strings.ToLower(string(out))
+		if strings.Contains(lower, "no such file or directory") || strings.Contains(lower, "no such element") {
+			return nil
 		}
+		return fmt.Errorf("nft delete: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
 // Stats reports current ban counters.
 type Stats struct {
-	Active        uint64
-	SafetyVetoed  uint64
+	Active       uint64
+	SafetyVetoed uint64
 }
 
 // Stats returns ban counters for the dashboard.

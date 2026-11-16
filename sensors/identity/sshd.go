@@ -22,7 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/model"
@@ -38,11 +38,11 @@ import (
 type SSHTailer struct {
 	Path string
 	Host string
+	open func(string) (*os.File, error) // optional source injection, set before Start
 
-	mu      sync.Mutex
-	out     chan<- model.Event
-	cancel  context.CancelFunc
-	running atomic.Bool
+	mu   sync.Mutex
+	out  chan<- model.Event
+	life lifecycle
 }
 
 // NewSSHTailer returns a tailer for the given path. path == "" picks
@@ -65,44 +65,35 @@ func (s *SSHTailer) Name() string { return "identity.sshd" }
 // Start opens the file, seeks to end, and tails for sshd lines.
 // If Path is unavailable, Start logs and returns nil — degraded.
 func (s *SSHTailer) Start(parent context.Context, out chan<- model.Event) error {
-	if !s.running.CompareAndSwap(false, true) {
-		return errors.New("sshd: already started")
-	}
-	if s.Path == "" {
-		s.running.Store(false)
-		return nil
-	}
-	s.mu.Lock()
-	s.out = out
-	ctx, cancel := context.WithCancel(parent)
-	s.cancel = cancel
-	s.mu.Unlock()
-
-	go s.run(ctx)
-	return nil
+	return s.life.start(parent, "sshd", func(ctx context.Context) (func(), error) {
+		if s.Path == "" {
+			return nil, nil
+		}
+		s.mu.Lock()
+		s.out = out
+		s.mu.Unlock()
+		return func() { s.run(ctx) }, nil
+	})
 }
 
-// Stop implements sensors.Sensor.
+// Stop cancels and joins the tailer, including closure of a blocked reader.
+// A context error leaves the stopping generation available for another join.
 func (s *SSHTailer) Stop(ctx context.Context) error {
-	if !s.running.CompareAndSwap(true, false) {
-		return nil
-	}
-	s.mu.Lock()
-	if s.cancel != nil {
-		s.cancel()
-	}
-	s.mu.Unlock()
-	return nil
+	return s.life.stop(ctx)
 }
 
 // Health implements sensors.Sensor.
 func (s *SSHTailer) Health() sensors.Health {
-	return sensors.Health{Healthy: s.running.Load()}
+	return sensors.Health{Healthy: s.life.running.Load()}
 }
 
 func (s *SSHTailer) run(ctx context.Context) {
+	open := s.open
+	if open == nil {
+		open = func(path string) (*os.File, error) { return os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) }
+	}
 	for ctx.Err() == nil {
-		f, err := os.Open(s.Path)
+		f, err := open(s.Path)
 		if err != nil {
 			select {
 			case <-ctx.Done():
@@ -112,8 +103,7 @@ func (s *SSHTailer) run(ctx context.Context) {
 			continue
 		}
 		_, _ = f.Seek(0, io.SeekEnd)
-		s.tail(ctx, f)
-		_ = f.Close()
+		tailOwnedFile(ctx, f, func() { s.tail(ctx, f) })
 	}
 }
 

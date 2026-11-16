@@ -7,9 +7,9 @@ import (
 	"time"
 )
 
-// RateDetector flags binaries whose hourly event rate has spiked far
-// above their normal level. Pure exponentially-weighted moving
-// average + simple sigma threshold — no ML.
+// RateDetector flags binaries whose hourly event rate spikes above the
+// moving expectation or drifts far above a frozen initial reference.
+// It uses bounded online statistics and no ML.
 //
 // This is the "binary suddenly doing 100× more work than it has all
 // week" detector. Catches:
@@ -20,10 +20,10 @@ import (
 //     loop on errors)
 //   - crypto miner installs (CPU-bound process suddenly very chatty)
 //
-// Why EWMA and not a fixed window: makes the detector adapt to slowly
-// rising legitimate baselines (e.g., gradually growing traffic) without
-// false-firing. Sigma threshold makes it self-tuning — a noisy binary
-// has a high stddev and needs a bigger spike to fire.
+// The EWMA adapts to admitted traffic. A separate reference computed from
+// the initial clean warmup remains frozen, so gradual upward drift can be
+// surfaced even when each individual step stays close to the moving mean.
+// Neither signal expands an approved permission.
 type RateDetector struct {
 	cfg RateConfig
 
@@ -50,26 +50,37 @@ type RateConfig struct {
 }
 
 type rateTrack struct {
-	binary  string
-	count   int     // windows seen
-	mean    float64 // EWMA mean of events-per-window
-	varEW   float64 // EWMA variance proxy
-	last    time.Time
-	allHist []uint64 // bounded history for percentile reporting
+	binary         string
+	count          int     // windows seen
+	mean           float64 // EWMA mean of events-per-window
+	varEW          float64 // EWMA variance proxy
+	referenceCount int     // clean initial windows retained in the frozen reference
+	referenceMean  float64
+	referenceM2    float64
+	referenceReady bool
+	last           time.Time
+	allHist        []uint64 // bounded history of admitted values for percentile reporting
 }
 
 // RateVerdict is what the detector returns when a window crosses the
 // sigma threshold. Reported numbers (current, mean, stddev) help the
 // operator triage.
 type RateVerdict struct {
-	Binary       string    `json:"binary"`
-	Hour         time.Time `json:"hour"`
-	CurrentEvents uint64   `json:"current_events"`
-	BaselineMean float64   `json:"baseline_mean"`
-	BaselineStdDev float64 `json:"baseline_stddev"`
-	SigmaAbove   float64   `json:"sigma_above"`
-	HistoryWindows int     `json:"history_windows"`
-	P95          uint64    `json:"p95,omitempty"`
+	ProfileID           string    `json:"profile_id,omitempty"`
+	Subject             *Subject  `json:"subject,omitempty"`
+	Binary              string    `json:"binary"`
+	Hour                time.Time `json:"hour"`
+	CurrentEvents       uint64    `json:"current_events"`
+	BaselineMean        float64   `json:"baseline_mean"`
+	BaselineStdDev      float64   `json:"baseline_stddev"`
+	SigmaAbove          float64   `json:"sigma_above"`
+	ReferenceMean       float64   `json:"reference_mean,omitempty"`
+	ReferenceStdDev     float64   `json:"reference_stddev,omitempty"`
+	ReferenceSigmaAbove float64   `json:"reference_sigma_above,omitempty"`
+	ReferenceReady      bool      `json:"reference_ready,omitempty"`
+	ReferenceDrift      bool      `json:"reference_drift,omitempty"`
+	HistoryWindows      int       `json:"history_windows"`
+	P95                 uint64    `json:"p95,omitempty"`
 }
 
 // NewRateDetector returns a fresh detector with sane defaults.
@@ -98,25 +109,39 @@ func NewRateDetector(cfg RateConfig) *RateDetector {
 // MinAbsoluteEvents floor is met.
 //
 // Observe must be called once per (binary, hour) tuple.
-func (d *RateDetector) Observe(w *Window) *RateVerdict {
+func (d *RateDetector) Observe(w *Window) *RateVerdict { return d.observe(w, true) }
+
+// ScoreOnly detects against established expectations without updating any
+// statistical state. Incident activity must remain detectable while frozen.
+func (d *RateDetector) ScoreOnly(w *Window) *RateVerdict { return d.observe(w, false) }
+
+func (d *RateDetector) observe(w *Window, learn bool) *RateVerdict {
 	if w == nil || w.Binary == "" {
 		return nil
 	}
+	learn = learn && windowEvidenceEligible(w)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	t, ok := d.tracks[w.Binary]
+	t, ok := d.tracks[ProfileKey(w)]
 	if !ok {
-		t = &rateTrack{
-			binary: w.Binary,
-			mean:   float64(w.Events),
-			last:   w.Hour,
+		if !learn {
+			return nil
 		}
-		d.tracks[w.Binary] = t
+		t = &rateTrack{
+			binary:         w.Binary,
+			mean:           float64(w.Events),
+			referenceCount: 1,
+			referenceMean:  float64(w.Events),
+			last:           w.Hour,
+		}
+		t.referenceReady = d.cfg.MinHistory <= 1
+		d.tracks[ProfileKey(w)] = t
 		t.count = 1
 		t.allHist = append(t.allHist, w.Events)
 		return nil // no baseline yet
 	}
+	priorCount := t.count
 	x := float64(w.Events)
 
 	// CRITICAL: compute sigmas BEFORE folding this observation into
@@ -129,35 +154,71 @@ func (d *RateDetector) Observe(w *Window) *RateVerdict {
 		prevStdDev = 1 // avoid divide-by-zero on flat baselines
 	}
 	sigmas := (x - prevMean) / prevStdDev
-
-	// Now update the EWMA + variance proxy for future observations.
-	residual := x - t.mean
-	t.mean += d.cfg.Alpha * residual
-	t.varEW = (1-d.cfg.Alpha)*(t.varEW + d.cfg.Alpha*residual*residual)
-	t.count++
-	t.last = w.Hour
-	t.allHist = append(t.allHist, w.Events)
-	if len(t.allHist) > 1024 {
-		t.allHist = t.allHist[len(t.allHist)-1024:]
+	refStdDev := 0.0
+	refSigmas := 0.0
+	referenceDrift := false
+	if t.referenceReady {
+		if t.referenceCount > 1 {
+			refStdDev = math.Sqrt(t.referenceM2 / float64(t.referenceCount-1))
+		}
+		if refStdDev < 1 {
+			refStdDev = 1
+		}
+		refSigmas = (x - t.referenceMean) / refStdDev
+		referenceDrift = priorCount >= d.cfg.MinHistory && w.Events >= d.cfg.MinAbsoluteEvents && refSigmas >= d.cfg.SigmaThreshold
 	}
 
-	if t.count <= d.cfg.MinHistory {
+	// Do not train expectations on a volume already judged anomalous.
+	// Repeated spikes must not inflate variance until they appear normal.
+	abnormal := t.count >= d.cfg.MinHistory && w.Events >= d.cfg.MinAbsoluteEvents && sigmas >= d.cfg.SigmaThreshold
+	// Now update the EWMA + variance proxy only for admitted observations.
+	if learn && !abnormal && !referenceDrift {
+		residual := x - t.mean
+		t.mean += d.cfg.Alpha * residual
+		t.varEW = (1 - d.cfg.Alpha) * (t.varEW + d.cfg.Alpha*residual*residual)
+	}
+	if learn {
+		t.count++
+		t.last = w.Hour
+		if !abnormal && !referenceDrift {
+			t.allHist = append(t.allHist, w.Events)
+			if len(t.allHist) > 1024 {
+				t.allHist = t.allHist[len(t.allHist)-1024:]
+			}
+			if !t.referenceReady {
+				t.referenceCount++
+				delta := x - t.referenceMean
+				t.referenceMean += delta / float64(t.referenceCount)
+				t.referenceM2 += delta * (x - t.referenceMean)
+				if t.referenceCount >= d.cfg.MinHistory {
+					t.referenceReady = true
+				}
+			}
+		}
+	}
+	if priorCount < d.cfg.MinHistory {
 		return nil
 	}
 	if w.Events < d.cfg.MinAbsoluteEvents {
 		return nil
 	}
-	if sigmas < d.cfg.SigmaThreshold {
+	if sigmas < d.cfg.SigmaThreshold && !referenceDrift {
 		return nil
 	}
 	v := &RateVerdict{
-		Binary:         w.Binary,
-		Hour:           w.Hour,
-		CurrentEvents:  w.Events,
-		BaselineMean:   prevMean,
-		BaselineStdDev: prevStdDev,
-		SigmaAbove:     sigmas,
-		HistoryWindows: t.count - 1,
+		ProfileID: ProfileKey(w), Subject: cloneSubject(w.Subject),
+		Binary:              w.Binary,
+		Hour:                w.Hour,
+		CurrentEvents:       w.Events,
+		BaselineMean:        prevMean,
+		BaselineStdDev:      prevStdDev,
+		SigmaAbove:          sigmas,
+		ReferenceMean:       t.referenceMean,
+		ReferenceStdDev:     refStdDev,
+		ReferenceSigmaAbove: refSigmas,
+		ReferenceReady:      t.referenceReady,
+		ReferenceDrift:      referenceDrift,
+		HistoryWindows:      priorCount,
 	}
 	v.P95 = percentile(t.allHist, 95)
 	return v

@@ -1,14 +1,16 @@
 package enforce
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"time"
 )
 
 // SignalFn is the abstraction over signal delivery so tests can
-// substitute a fake without touching real pids. Production wires
-// this to syscall.Kill on Linux and a no-op elsewhere.
+// substitute a fake without touching real pids. Real enforcement uses
+// NewSystemQuarantine and kernel process handles instead.
 type SignalFn func(pid int, sig os.Signal) error
 
 // Quarantine pauses pids on rule fire and tracks them so an operator
@@ -20,10 +22,28 @@ type SignalFn func(pid int, sig os.Signal) error
 // QuarantineRecord before Stop is called so the record links to the
 // captured artefacts.
 type Quarantine struct {
-	send SignalFn
+	send        SignalFn
+	openProcess func(uint32) (processHandle, uint64, error)
 
 	mu      sync.Mutex
 	records map[uint32]*QuarantineRecord
+}
+
+// processHandle pins one kernel process identity until Close. Production
+// implementations must never fall back to signaling a numeric PID.
+type processHandle interface {
+	Signal(os.Signal) error
+	Close() error
+}
+
+var errIdentityUnknown = errors.New("enforce: cannot establish process identity")
+
+// NewSystemQuarantine uses kernel process handles for real enforcement.
+// Unsupported kernels or inaccessible process identity fail closed.
+func NewSystemQuarantine() *Quarantine {
+	q := NewQuarantine(nil)
+	q.openProcess = openProcessHandle
+	return q
 }
 
 // QuarantineRecord describes one stopped pid.
@@ -72,10 +92,8 @@ func (q *Quarantine) Stop(pid uint32, comm, image, ruleID string) (*QuarantineRe
 		State:     "stopped",
 	}
 	r.StartTicks, r.StartTicksOK = procStartTicks(pid)
-	if q.send != nil {
-		if err := q.send(int(pid), sigSTOP); err != nil {
-			return nil, err
-		}
+	if err := q.signal(r, sigSTOP); err != nil {
+		return nil, err
 	}
 	q.records[pid] = r
 	return r, nil
@@ -89,13 +107,8 @@ func (q *Quarantine) Resume(pid uint32) error {
 	if !ok {
 		return errNotQuarantined
 	}
-	if err := verifyIdentity(r); err != nil {
+	if err := q.signal(r, sigCONT); err != nil {
 		return err
-	}
-	if q.send != nil {
-		if err := q.send(int(pid), sigCONT); err != nil {
-			return err
-		}
 	}
 	r.ResumedAt = time.Now().UTC()
 	r.State = "resumed"
@@ -110,16 +123,37 @@ func (q *Quarantine) Kill(pid uint32) error {
 	if !ok {
 		return errNotQuarantined
 	}
+	if err := q.signal(r, sigKILL); err != nil {
+		return err
+	}
+	r.KilledAt = time.Now().UTC()
+	r.State = "killed"
+	return nil
+}
+
+func (q *Quarantine) signal(r *QuarantineRecord, sig os.Signal) error {
+	if q.openProcess != nil {
+		if !r.StartTicksOK {
+			return errIdentityUnknown
+		}
+		handle, ticks, err := q.openProcess(r.PID)
+		if err != nil {
+			return fmt.Errorf("enforce: open process %d: %w", r.PID, err)
+		}
+		defer handle.Close()
+		if ticks != r.StartTicks {
+			return errPIDRecycled
+		}
+		return handle.Signal(sig)
+	}
+	// Explicitly injected signal functions retain compatibility for tests and
+	// simulations. The daemon always uses NewSystemQuarantine.
 	if err := verifyIdentity(r); err != nil {
 		return err
 	}
 	if q.send != nil {
-		if err := q.send(int(pid), sigKILL); err != nil {
-			return err
-		}
+		return q.send(int(r.PID), sig)
 	}
-	r.KilledAt = time.Now().UTC()
-	r.State = "killed"
 	return nil
 }
 

@@ -1,0 +1,7 @@
+# Isolated VM API fixture only. No includes, transitions, provider paths or keys.
+profile xhelix_vm_preflight {
+  /bin/busybox ix,
+  /dev/null rw,
+  /proc/** r,
+  /sys/** r,
+}

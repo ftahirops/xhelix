@@ -170,21 +170,20 @@ func (s *Store) Delete(binary string) error {
 }
 
 // StartWatcher begins a periodic re-scan (every 30s). It returns a
-// stop function that the caller can invoke to halt the watcher; the
+// concurrent-safe stop function that cancels and joins the watcher; the
 // watcher also exits when ctx is cancelled. The first reload runs
 // inline so the cache is warm before this returns.
 func (s *Store) StartWatcher(ctx context.Context) func() {
 	_, _ = s.Reload()
 	done := make(chan struct{})
+	joined := make(chan struct{})
+	var once sync.Once
 	stop := func() {
-		select {
-		case <-done:
-			// already closed
-		default:
-			close(done)
-		}
+		once.Do(func() { close(done) })
+		<-joined
 	}
 	go func() {
+		defer close(joined)
 		t := time.NewTicker(30 * time.Second)
 		defer t.Stop()
 		for {

@@ -1,8 +1,8 @@
 package credbroker
 
 import (
-	"path/filepath"
 	"os"
+	"path/filepath"
 	"testing"
 )
 

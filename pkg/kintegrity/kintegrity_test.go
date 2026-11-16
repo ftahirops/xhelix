@@ -3,6 +3,7 @@ package kintegrity
 import (
 	"context"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -12,16 +13,33 @@ func TestHashKallsyms(t *testing.T) {
 	if _, err := os.Stat("/proc/kallsyms"); err != nil {
 		t.Skip("no /proc/kallsyms")
 	}
-	h1, n1, err := hashKallsyms()
+	_, n1, err := hashKallsyms()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if n1 == 0 {
 		t.Error("got 0 symbols")
 	}
-	h2, n2, _ := hashKallsyms()
-	if h1 != h2 || n1 != n2 {
-		t.Error("hash not stable across reads")
+}
+
+func TestSymbolSnapshotHashStableAndDetectsChange(t *testing.T) {
+	h1, n1, err := hashSymbolNames(strings.NewReader("0001 T alpha\n0002 t beta\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2, n2, err := hashSymbolNames(strings.NewReader("ffff t beta\nffff T alpha\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h1 != h2 || n1 != 2 || n2 != 2 {
+		t.Fatal("same symbol set changed with ordering or addresses")
+	}
+	h3, _, err := hashSymbolNames(strings.NewReader("0001 T alpha\n0002 t gamma\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h1 == h3 {
+		t.Fatal("symbol substitution went undetected")
 	}
 }
 
@@ -56,7 +74,7 @@ func TestStartCaptureBaseline(t *testing.T) {
 	var mu sync.Mutex
 	var fires int
 	c := New(Config{
-		Interval: 10 * time.Millisecond,
+		Interval: time.Hour,
 		OnAlert: func(_ string, _ map[string]string) {
 			mu.Lock()
 			fires++
@@ -69,8 +87,9 @@ func TestStartCaptureBaseline(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Stop()
-	time.Sleep(50 * time.Millisecond)
-	// On a stable system there should be no drift.
+	c.Stop()
+	// Baseline capture itself must not emit drift; host changes are allowed
+	// after capture and are tested using deterministic symbol snapshots.
 	mu.Lock()
 	defer mu.Unlock()
 	if fires != 0 {

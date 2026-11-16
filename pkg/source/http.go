@@ -19,15 +19,15 @@ import (
 //
 // Routes (all GET):
 //
-//   /api/v1/source/{id}/graph?window=...&filters=...&max_nodes=...
-//       Returns NDJSON stream: meta, spine nodes, group nodes,
-//       derived edges, end. Each line is one JSON object.
+//	/api/v1/source/{id}/graph?window=...&filters=...&max_nodes=...
+//	    Returns NDJSON stream: meta, spine nodes, group nodes,
+//	    derived edges, end. Each line is one JSON object.
 //
-//   /api/v1/source/{id}/group/{group_id}?limit=...&offset=...
-//       Returns paginated GraphEvents (full leaf detail). NDJSON.
+//	/api/v1/source/{id}/group/{group_id}?limit=...&offset=...
+//	    Returns paginated GraphEvents (full leaf detail). NDJSON.
 //
-//   /api/v1/source/{id}/events/count?window=...
-//       Returns {"count": N, "window": "..."}.
+//	/api/v1/source/{id}/events/count?window=...
+//	    Returns {"count": N, "window": "..."}.
 //
 // The handler is intentionally read-only — no mutations possible from
 // the HTTP surface. Authentication / authorisation is the daemon's
@@ -303,21 +303,21 @@ func (g *graphRouter) handleGroup(w http.ResponseWriter, r *http.Request, anchor
 	}
 	for _, ev := range events {
 		if !emit(map[string]any{
-			"type":             "event",
-			"id":               ev.ID,
-			"time":             timeRFC(ev.Time),
-			"pid":              ev.PID,
-			"parent_pid":       ev.ParentPID,
-			"kind":             string(ev.Kind),
-			"target_path":      ev.TargetPath,
-			"target_host":      ev.TargetHost,
-			"target_port":      ev.TargetPort,
-			"target_socket":    ev.TargetSocket,
-			"target_image":     ev.TargetImage,
-			"comm":             ev.Comm,
-			"uid":              ev.UID,
-			"severity":         string(ev.Severity),
-			"causal_set_hash":  fmt.Sprintf("%016x", ev.CausalSetHash),
+			"type":            "event",
+			"id":              ev.ID,
+			"time":            timeRFC(ev.Time),
+			"pid":             ev.PID,
+			"parent_pid":      ev.ParentPID,
+			"kind":            string(ev.Kind),
+			"target_path":     ev.TargetPath,
+			"target_host":     ev.TargetHost,
+			"target_port":     ev.TargetPort,
+			"target_socket":   ev.TargetSocket,
+			"target_image":    ev.TargetImage,
+			"comm":            ev.Comm,
+			"uid":             ev.UID,
+			"severity":        string(ev.Severity),
+			"causal_set_hash": fmt.Sprintf("%016x", ev.CausalSetHash),
 		}) {
 			return
 		}
@@ -356,9 +356,9 @@ func (g *graphRouter) handleEventCount(w http.ResponseWriter, r *http.Request, a
 
 // parseWindow handles three input forms:
 //
-//   window=5m / 15m / 1h / 6h / 24h / all — relative to now (now-D, now)
-//   from=RFC3339 to=RFC3339              — explicit absolute range
-//   (none)                                — unbounded
+//	window=5m / 15m / 1h / 6h / 24h / all — relative to now (now-D, now)
+//	from=RFC3339 to=RFC3339              — explicit absolute range
+//	(none)                                — unbounded
 //
 // Returned TimeWindow zero-time fields signal "no bound".
 func parseWindow(window, from, to string) (TimeWindow, error) {

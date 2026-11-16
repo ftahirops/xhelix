@@ -120,6 +120,26 @@ remediation: |
   silencing the rule.
 test_id: FIM-02
 ---
+id: at_job_new
+category: incident
+desc: New at/batch job queued (one-shot scheduled execution)
+severity: high
+mitre: [T1053.002]
+match: |
+  event.sensor == "fim" &&
+  (path.startsWith("/var/spool/at/") ||
+   path.startsWith("/var/spool/cron/atjobs/")) &&
+  event.tags["create"] == "true" &&
+  event.tags["pkg_install_window"] != "true" &&
+  (!("package_managed" in event.tags) || event.tags["package_managed"] != "true")
+tags: [persistence]
+remediation: |
+  An at job runs a command once at a scheduled time, then removes itself —
+  quieter than cron and easy to miss. Inspect the spool file's payload and
+  the owning UID; cross-check the ops change log. Legitimate at use is rare
+  on servers, so a create here is high-signal.
+test_id: FIM-02
+---
 id: systemd_unit_new
 category: incident
 desc: New systemd unit installed outside the package manager
@@ -398,7 +418,7 @@ desc: A new .ko file was placed under /lib/modules
 severity: critical
 mitre: [T1547.006]
 match: |
-  event.sensor == "fim" &&
+  event.sensor.startsWith("fim") &&
   (path.startsWith("/lib/modules/") || path.startsWith("/usr/lib/modules/")) &&
   path.endsWith(".ko") &&
   event.tags["create"] == "true" &&
@@ -408,7 +428,31 @@ remediation: |
   Out-of-tree kernel module drop. Capture, hash, check signature.
   Pair with the kernel_module_load rule (which fires when one
   actually loads).
+# sensor.startsWith("fim") matches BOTH the realtime inotify sensor
+# ("fim") and the periodic drift scanner ("fim.drift"). /lib/modules
+# is realistically only covered by the recursive drift scanner; the
+# old "== fim" never matched a real .ko drop (live validation 2026-06-13).
 test_id: FIM-05
+---
+id: modprobe_persistence
+category: incident
+desc: Module-loader config changed (modprobe.d / modules-load.d / etc/modules)
+severity: high
+mitre: [T1547.006]
+match: |
+  event.sensor.startsWith("fim") &&
+  (path.startsWith("/etc/modprobe.d/") ||
+   path.startsWith("/etc/modules-load.d/") ||
+   path == "/etc/modules") &&
+  (event.tags["create"] == "true" || event.tags["write"] == "true") &&
+  (!("package_managed" in event.tags) || event.tags["package_managed"] != "true")
+tags: [persistence, kernel]
+remediation: |
+  An "install"/"options" line in /etc/modprobe.d, or a module named in
+  /etc/modules-load.d or /etc/modules, runs at boot via the module
+  loader — persistence without dropping a .ko. Inspect the added line;
+  a modprobe "install <mod> /path/to/cmd" is arbitrary command exec.
+test_id: FIM-06
 ---
 id: cron_malware_shape
 category: incident

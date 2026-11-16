@@ -1,8 +1,10 @@
 package ipreputation
 
 import (
+	"io"
 	"net"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -11,7 +13,7 @@ type countingDoer struct{ calls int }
 
 func (d *countingDoer) Do(*http.Request) (*http.Response, error) {
 	d.calls++
-	return &http.Response{StatusCode: 200, Body: http.NoBody}, nil
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"data":{"ipAddress":"1.2.3.4","abuseConfidenceScore":90,"totalReports":3}}`))}, nil
 }
 
 // THE SAFETY CONTRACT: disabled checker makes zero network calls.

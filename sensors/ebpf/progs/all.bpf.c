@@ -55,7 +55,12 @@ struct xh_event_hdr {
     __u32 gid;
     __u64 cgroup_id;
     char  comm[XH_TASK_COMM_LEN];
+    /* kind bit 31 explicitly versions this extended header. */
+    __u64 process_start_boot_ns;
+    __u64 event_boot_ns;
 };
+
+_Static_assert(sizeof(struct xh_event_hdr) == 72, "xh_event_hdr v2 layout");
 
 struct xh_proc_spawn {
     struct xh_event_hdr hdr;
@@ -187,6 +192,15 @@ struct {
     __uint(max_entries, 8 * 1024 * 1024);
 } xh_events SEC(".maps");
 
+/* Count attempts and reserve failures at the producer, before userspace can
+   observe a record. Ring-buffer exhaustion does not surface as a Read error. */
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 2);
+    __type(key, __u32);
+    __type(value, __u64);
+} xh_reserve_stats SEC(".maps");
+
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 1);
@@ -242,6 +256,18 @@ struct {
 } xh_procscrape_scratch SEC(".maps");
 
 // ---------------------------------------------------------------- helpers
+
+static __always_inline void *xh_reserve(__u64 size) {
+    __u32 attempted = 0, dropped = 1;
+    __u64 *count = bpf_map_lookup_elem(&xh_reserve_stats, &attempted);
+    if (count) __sync_fetch_and_add(count, 1);
+    void *event = bpf_ringbuf_reserve(&xh_events, size, 0);
+    if (!event) {
+        count = bpf_map_lookup_elem(&xh_reserve_stats, &dropped);
+        if (count) __sync_fetch_and_add(count, 1);
+    }
+    return event;
+}
 
 static __always_inline int xh_is_self(void) {
     __u32 zero = 0;
@@ -302,7 +328,8 @@ static __always_inline __u8 xh_quic_peek(struct msghdr *msg) {
 
 static __always_inline void xh_fill_hdr(struct xh_event_hdr *h, __u32 kind) {
     h->ts_ns = bpf_ktime_get_ns();
-    h->kind  = kind;
+    h->event_boot_ns = bpf_ktime_get_boot_ns();
+    h->kind  = kind | (1U << 31);
     __u64 id = bpf_get_current_pid_tgid();
     h->pid = id >> 32;
     h->tid = (__u32)id;
@@ -312,7 +339,11 @@ static __always_inline void xh_fill_hdr(struct xh_event_hdr *h, __u32 kind) {
     h->cgroup_id = bpf_get_current_cgroup_id();
     bpf_get_current_comm(h->comm, sizeof(h->comm));
     struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    h->process_start_boot_ns = 0;
     if (task) {
+        struct task_struct *leader = BPF_CORE_READ(task, group_leader);
+        if (leader)
+            h->process_start_boot_ns = BPF_CORE_READ(leader, start_boottime);
         struct task_struct *parent = BPF_CORE_READ(task, real_parent);
         if (parent) {
             h->ppid = BPF_CORE_READ(parent, tgid);
@@ -352,7 +383,7 @@ static __always_inline int fd_is_socket(struct task_struct *task, int fd_index) 
 SEC("tp/sched/sched_process_exec")
 int tp_proc_spawn(struct trace_event_raw_sched_process_exec *ctx) {
     if (xh_is_self()) return 0;
-    struct xh_proc_spawn *e = bpf_ringbuf_reserve(&xh_events, sizeof(*e), 0);
+    struct xh_proc_spawn *e = xh_reserve(sizeof(*e));
     if (!e) return 0;
     xh_fill_hdr(&e->hdr, XH_EV_PROC_SPAWN);
 
@@ -384,7 +415,7 @@ int tp_proc_spawn(struct trace_event_raw_sched_process_exec *ctx) {
 SEC("tp/sched/sched_process_exit")
 int tp_proc_exit(struct trace_event_raw_sched_process_template *ctx) {
     if (xh_is_self()) return 0;
-    struct xh_proc_exit_evt *e = bpf_ringbuf_reserve(&xh_events, sizeof(*e), 0);
+    struct xh_proc_exit_evt *e = xh_reserve(sizeof(*e));
     if (!e) return 0;
     xh_fill_hdr(&e->hdr, XH_EV_PROC_EXIT);
     e->exit_code = 0;
@@ -401,7 +432,7 @@ int tp_sys_enter_connect(struct trace_event_raw_sys_enter *ctx) {
     bpf_probe_read_user(&family, sizeof(family), &uaddr->sa_family);
     if (family != 2 && family != 10) return 0;
 
-    struct xh_net_evt *e = bpf_ringbuf_reserve(&xh_events, sizeof(*e), 0);
+    struct xh_net_evt *e = xh_reserve(sizeof(*e));
     if (!e) return 0;
     xh_fill_hdr(&e->hdr, XH_EV_NET_CONNECT);
     e->family = family;
@@ -441,7 +472,7 @@ int kprobe_tcp_connect(struct pt_regs *ctx) {
     BPF_CORE_READ_INTO(&family, sk, __sk_common.skc_family);
     if (family != 2 && family != 10) return 0;
 
-    struct xh_net_evt *e = bpf_ringbuf_reserve(&xh_events, sizeof(*e), 0);
+    struct xh_net_evt *e = xh_reserve(sizeof(*e));
     if (!e) return 0;
     xh_fill_hdr(&e->hdr, XH_EV_NET_CONNECT);
     e->family = family;
@@ -472,7 +503,7 @@ int kprobe_tcp_connect(struct pt_regs *ctx) {
 SEC("tp/syscalls/sys_enter_bind")
 int tp_sys_enter_bind(struct trace_event_raw_sys_enter *ctx) {
     if (xh_is_self()) return 0;
-    struct xh_net_evt *e = bpf_ringbuf_reserve(&xh_events, sizeof(*e), 0);
+    struct xh_net_evt *e = xh_reserve(sizeof(*e));
     if (!e) return 0;
     xh_fill_hdr(&e->hdr, XH_EV_NET_BIND);
     e->family = 0;
@@ -497,7 +528,7 @@ int tp_sys_enter_capset(struct trace_event_raw_sys_enter *ctx) {
     __u32 raw[6] = {0};
     bpf_probe_read_user(raw, sizeof(raw), datap);
 
-    struct xh_capset_evt *e = bpf_ringbuf_reserve(&xh_events, sizeof(*e), 0);
+    struct xh_capset_evt *e = xh_reserve(sizeof(*e));
     if (!e) return 0;
     xh_fill_hdr(&e->hdr, XH_EV_CAP_SET);
     e->effective   = ((__u64)raw[3] << 32) | (__u64)raw[0];
@@ -561,7 +592,7 @@ int up_ssl_read_ret(struct pt_regs *ctx) {
     __u32 cap = (__u32)ret;
     if (cap > XH_SSL_BUF_MAX) cap = XH_SSL_BUF_MAX;
 
-    struct xh_sslread_evt *e = bpf_ringbuf_reserve(&xh_events, sizeof(*e), 0);
+    struct xh_sslread_evt *e = xh_reserve(sizeof(*e));
     if (!e) return 0;
     xh_fill_hdr(&e->hdr, XH_EV_SSL_READ);
     e->buf_len = cap;
@@ -579,7 +610,7 @@ int up_ssl_read_ret(struct pt_regs *ctx) {
 SEC("tp/syscalls/sys_enter_pivot_root")
 int tp_sys_enter_pivot_root(struct trace_event_raw_sys_enter *ctx) {
     if (xh_is_self()) return 0;
-    struct xh_event_hdr *e = bpf_ringbuf_reserve(&xh_events, sizeof(*e), 0);
+    struct xh_event_hdr *e = xh_reserve(sizeof(*e));
     if (!e) return 0;
     xh_fill_hdr(e, XH_EV_PIVOT_ROOT);
     bpf_ringbuf_submit(e, 0);
@@ -594,7 +625,7 @@ SEC("tp/syscalls/sys_enter_unshare")
 int tp_sys_enter_unshare(struct trace_event_raw_sys_enter *ctx) {
     if (xh_is_self()) return 0;
     __u64 flags = (__u64)ctx->args[0];
-    struct xh_unshare_evt *e = bpf_ringbuf_reserve(&xh_events, sizeof(*e), 0);
+    struct xh_unshare_evt *e = xh_reserve(sizeof(*e));
     if (!e) return 0;
     xh_fill_hdr(&e->hdr, XH_EV_UNSHARE);
     e->flags = flags;
@@ -620,7 +651,7 @@ int tp_sys_enter_socket(struct trace_event_raw_sys_enter *ctx) {
         return 0;
     }
 
-    struct xh_rawsock_evt *e = bpf_ringbuf_reserve(&xh_events, sizeof(*e), 0);
+    struct xh_rawsock_evt *e = xh_reserve(sizeof(*e));
     if (!e) return 0;
     xh_fill_hdr(&e->hdr, XH_EV_NET_RAW_SOCK);
     e->family   = family;
@@ -633,7 +664,7 @@ int tp_sys_enter_socket(struct trace_event_raw_sys_enter *ctx) {
 SEC("kprobe/__x64_sys_finit_module")
 int kp_module_load(struct pt_regs *ctx) {
     if (xh_is_self()) return 0;
-    struct xh_event_hdr *e = bpf_ringbuf_reserve(&xh_events, sizeof(*e), 0);
+    struct xh_event_hdr *e = xh_reserve(sizeof(*e));
     if (!e) return 0;
     xh_fill_hdr(e, XH_EV_MOD_LOAD);
     bpf_ringbuf_submit(e, 0);
@@ -643,7 +674,7 @@ int kp_module_load(struct pt_regs *ctx) {
 SEC("kprobe/__x64_sys_init_module")
 int kp_init_module(struct pt_regs *ctx) {
     if (xh_is_self()) return 0;
-    struct xh_event_hdr *e = bpf_ringbuf_reserve(&xh_events, sizeof(*e), 0);
+    struct xh_event_hdr *e = xh_reserve(sizeof(*e));
     if (!e) return 0;
     xh_fill_hdr(e, XH_EV_MOD_LOAD);
     bpf_ringbuf_submit(e, 0);
@@ -653,7 +684,7 @@ int kp_init_module(struct pt_regs *ctx) {
 SEC("kprobe/__x64_sys_bpf")
 int kp_sys_bpf(struct pt_regs *ctx) {
     if (xh_is_self()) return 0;
-    struct xh_bpf_syscall_evt *e = bpf_ringbuf_reserve(&xh_events, sizeof(*e), 0);
+    struct xh_bpf_syscall_evt *e = xh_reserve(sizeof(*e));
     if (!e) return 0;
     xh_fill_hdr(&e->hdr, XH_EV_BPF_SYSCALL);
     // __x64_sys_bpf(const struct pt_regs *regs): on a syscall-wrapper
@@ -670,7 +701,7 @@ int kp_sys_bpf(struct pt_regs *ctx) {
 SEC("kprobe/__x64_sys_ptrace")
 int kp_sys_ptrace(struct pt_regs *ctx) {
     if (xh_is_self()) return 0;
-    struct xh_ptrace_evt *e = bpf_ringbuf_reserve(&xh_events, sizeof(*e), 0);
+    struct xh_ptrace_evt *e = xh_reserve(sizeof(*e));
     if (!e) return 0;
     xh_fill_hdr(&e->hdr, XH_EV_PTRACE);
     // __x64_sys_ptrace(const struct pt_regs *regs): same syscall-wrapper
@@ -689,7 +720,7 @@ int kp_sys_ptrace(struct pt_regs *ctx) {
 SEC("kprobe/do_mount")
 int kp_do_mount(struct pt_regs *ctx) {
     if (xh_is_self()) return 0;
-    struct xh_event_hdr *e = bpf_ringbuf_reserve(&xh_events, sizeof(*e), 0);
+    struct xh_event_hdr *e = xh_reserve(sizeof(*e));
     if (!e) return 0;
     xh_fill_hdr(e, XH_EV_MOUNT);
     bpf_ringbuf_submit(e, 0);
@@ -789,7 +820,7 @@ int tp_sys_enter_openat_procscrape(struct trace_event_raw_sys_enter *ctx) {
     }
     if (!kind) return 0;
 
-    struct xh_proc_scrape_evt *e = bpf_ringbuf_reserve(&xh_events, sizeof(*e), 0);
+    struct xh_proc_scrape_evt *e = xh_reserve(sizeof(*e));
     if (!e) return 0;
     xh_fill_hdr(&e->hdr, XH_EV_PROC_SCRAPE);
     e->target_kind = kind;
@@ -806,7 +837,7 @@ int tp_sys_enter_mprotect(struct trace_event_raw_sys_enter *ctx) {
     if (xh_is_self()) return 0;
     unsigned long prot = (unsigned long)ctx->args[2];
     if (!(prot & 0x4) || !(prot & 0x2)) return 0;
-    struct xh_mprotect_evt *e = bpf_ringbuf_reserve(&xh_events, sizeof(*e), 0);
+    struct xh_mprotect_evt *e = xh_reserve(sizeof(*e));
     if (!e) return 0;
     xh_fill_hdr(&e->hdr, XH_EV_MPROTECT_RWX);
     e->addr = (__u64)ctx->args[0];
@@ -831,7 +862,7 @@ static __always_inline void xh_emit_net_bytes(struct sock *sk,
     if (family != 2 && family != 10) return;
 
     struct xh_net_bytes_evt *e =
-        bpf_ringbuf_reserve(&xh_events, sizeof(*e), 0);
+        xh_reserve(sizeof(*e));
     if (!e) return;
     xh_fill_hdr(&e->hdr, XH_EV_NET_BYTES);
     e->family = family;
@@ -884,7 +915,7 @@ static __always_inline void xh_maybe_capture_db(struct sock *sk,
     __u32 cap = size;
     if (cap > XH_DB_BUF_MAX) cap = XH_DB_BUF_MAX;
 
-    struct xh_dbquery_evt *e = bpf_ringbuf_reserve(&xh_events, sizeof(*e), 0);
+    struct xh_dbquery_evt *e = xh_reserve(sizeof(*e));
     if (!e) return;
     xh_fill_hdr(&e->hdr, XH_EV_DB_QUERY);
     e->dport = dport;
@@ -978,7 +1009,7 @@ int kretprobe_tcp_recvmsg(struct pt_regs *ctx) {
         bpf_map_delete_elem(&xh_fcgi_want_map, &key);
         __u32 cap = (__u32)ret;
         if (cap > XH_FCGI_BUF_MAX) cap = XH_FCGI_BUF_MAX;
-        struct xh_fcgi_evt *e = bpf_ringbuf_reserve(&xh_events, sizeof(*e), 0);
+        struct xh_fcgi_evt *e = xh_reserve(sizeof(*e));
         if (!e) return 0;
         xh_fill_hdr(&e->hdr, XH_EV_FCGI_REQUEST);
         e->buf_len = cap;

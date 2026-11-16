@@ -38,7 +38,7 @@ func IsLOLBin(comm string) bool {
 // LOLBin tracks per-parent-image profiles of which LOLBins are
 // invoked, with frequency.
 type LOLBin struct {
-	WarmupDays uint  // default 7
+	WarmupDays uint // default 7
 	startedAt  time.Time
 
 	mu       sync.RWMutex

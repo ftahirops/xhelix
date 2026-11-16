@@ -27,6 +27,9 @@ type Sensor struct {
 	interval   time.Duration
 
 	mu       sync.Mutex
+	statusMu sync.Mutex
+	workers  sync.WaitGroup
+	shutdown *shutdownResult
 	out      chan<- model.Event
 	cancel   context.CancelFunc
 	running  atomic.Bool
@@ -37,7 +40,15 @@ type Sensor struct {
 	// inotifyArmed records how many paths the real-time watcher
 	// successfully bound to. Surfaces via Health() so operators
 	// can confirm inotify isn't silently disabled.
-	inotifyArmed int
+	inotifyArmed  int
+	inotifyReason string
+}
+
+// Each run owns its result, so a concurrent restart cannot replace the
+// completion or error observed by callers stopping the previous run.
+type shutdownResult struct {
+	done chan struct{}
+	err  error
 }
 
 // NewSensor creates a FIM sensor.
@@ -59,6 +70,8 @@ func (s *Sensor) Name() string { return "fim" }
 // Start opens the baseline database, builds it if empty, and starts
 // the periodic verify loop.
 func (s *Sensor) Start(parent context.Context, out chan<- model.Event) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if !s.running.CompareAndSwap(false, true) {
 		return fmt.Errorf("fim: already started")
 	}
@@ -73,6 +86,11 @@ func (s *Sensor) Start(parent context.Context, out chan<- model.Event) error {
 	ctx, cancel := context.WithCancel(parent)
 	s.cancel = cancel
 	s.out = out
+	shutdown := &shutdownResult{done: make(chan struct{})}
+	s.shutdown = shutdown
+	s.statusMu.Lock()
+	s.inotifyArmed = 0
+	s.statusMu.Unlock()
 
 	// Mark sensor healthy IMMEDIATELY so the daemon's systemd notify
 	// fires fast. Baseline build runs in background — walking
@@ -80,15 +98,20 @@ func (s *Sensor) Start(parent context.Context, out chan<- model.Event) error {
 	// rest of the daemon (sensors, pipeline, web UI) should not wait.
 	// Events arriving before the baseline is built will simply not
 	// be matched against it (acceptable — we'd rather start than block).
-	s.reason = "baseline build in background"
-	s.healthy.Store(true)
+	s.setStatus(true, "baseline build in background")
+	built := make(chan struct{})
+	s.workers.Add(1)
 	go func() {
+		defer s.workers.Done()
+		defer close(built)
 		count, err := b.Build(ctx, s.watchPaths)
+		if ctx.Err() != nil {
+			return
+		}
 		if err != nil {
-			s.reason = fmt.Sprintf("build failed: %v", err)
-			s.healthy.Store(false)
+			s.setStatus(false, fmt.Sprintf("build failed: %v", err))
 		} else {
-			s.reason = fmt.Sprintf("baseline %d entries", count)
+			s.setStatus(true, fmt.Sprintf("baseline %d entries", count))
 		}
 	}()
 
@@ -97,32 +120,70 @@ func (s *Sensor) Start(parent context.Context, out chan<- model.Event) error {
 	// is unavailable (rare; CONFIG_INOTIFY_USER is on in every
 	// stock kernel).
 	if armed, err := s.startInotify(ctx); err != nil {
-		s.reason = s.reason + "; inotify off: " + err.Error()
+		s.statusMu.Lock()
+		s.inotifyReason = "; inotify off: " + err.Error()
+		s.statusMu.Unlock()
 	} else {
+		s.statusMu.Lock()
 		s.inotifyArmed = armed
+		s.inotifyReason = ""
+		s.statusMu.Unlock()
 	}
 
-	go s.loop(ctx)
+	s.workers.Add(1)
+	go func() {
+		defer s.workers.Done()
+		select {
+		case <-ctx.Done():
+			return
+		case <-built:
+		}
+		s.loop(ctx)
+	}()
+	// One shutdown owner joins every producer before releasing the database.
+	// It also handles parent cancellation when Stop isn't called explicitly.
+	go func() {
+		<-ctx.Done()
+		s.workers.Wait()
+		shutdown.err = b.Close()
+		s.mu.Lock()
+		s.setStatus(false, "stopped")
+		s.running.Store(false)
+		close(shutdown.done)
+		s.mu.Unlock()
+	}()
 	return nil
 }
 
 // Stop halts the verify loop and closes the baseline database.
 func (s *Sensor) Stop(ctx context.Context) error {
-	if !s.running.CompareAndSwap(true, false) {
+	s.mu.Lock()
+	if s.shutdown == nil {
+		s.mu.Unlock()
 		return nil
 	}
-	if s.cancel != nil {
-		s.cancel()
+	s.cancel()
+	shutdown := s.shutdown
+	s.mu.Unlock()
+	// A stopped sensor remains idempotent even with an expired caller context.
+	select {
+	case <-shutdown.done:
+		return shutdown.err
+	default:
 	}
-	if s.baseline != nil {
-		_ = s.baseline.Close()
+	select {
+	case <-shutdown.done:
+		return shutdown.err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	return nil
 }
 
 // Health implements sensors.Sensor.
 func (s *Sensor) Health() sensors.Health {
-	r := s.reason
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	r := s.reason + s.inotifyReason
 	if s.inotifyArmed > 0 {
 		r = fmt.Sprintf("%s; inotify=%d paths", r, s.inotifyArmed)
 	}
@@ -130,6 +191,13 @@ func (s *Sensor) Health() sensors.Health {
 		Healthy: s.healthy.Load(),
 		Reason:  r,
 	}
+}
+
+func (s *Sensor) setStatus(healthy bool, reason string) {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	s.reason = reason
+	s.healthy.Store(healthy)
 }
 
 func (s *Sensor) loop(ctx context.Context) {
@@ -152,13 +220,13 @@ func (s *Sensor) verify(ctx context.Context) {
 	}
 	drifts, err := s.baseline.Verify(ctx, s.watchPaths)
 	if err != nil {
-		s.reason = fmt.Sprintf("verify error: %v", err)
-		s.healthy.Store(false)
+		if ctx.Err() == nil {
+			s.setStatus(false, fmt.Sprintf("verify error: %v", err))
+		}
 		return
 	}
 
-	s.healthy.Store(true)
-	s.reason = fmt.Sprintf("verify ok, %d drifts", len(drifts))
+	s.setStatus(true, fmt.Sprintf("verify ok, %d drifts", len(drifts)))
 
 	for _, d := range drifts {
 		ev := model.NewEvent("fim.drift", model.SeverityHigh)
@@ -172,7 +240,7 @@ func (s *Sensor) verify(ctx context.Context) {
 		// checks event.tags["write"] / ["create"] was dormant on
 		// the periodic path. Reason-string mapping:
 		switch d.Reason {
-		case "missing":
+		case "missing", "removed":
 			ev.Tags["delete"] = "true"
 		case "new":
 			ev.Tags["create"] = "true"

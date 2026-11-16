@@ -4,12 +4,10 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"net"
 	"os"
 	"path/filepath"
 	"sync"
-	"sync/atomic"
 
 	"github.com/xhelix/xhelix/pkg/model"
 	"github.com/xhelix/xhelix/sensors"
@@ -25,11 +23,9 @@ type PAMBridge struct {
 	SocketPath string
 	Host       string
 
-	mu      sync.Mutex
-	out     chan<- model.Event
-	ln      net.Listener
-	cancel  context.CancelFunc
-	running atomic.Bool
+	mu   sync.Mutex
+	out  chan<- model.Event
+	life lifecycle
 }
 
 // NewPAMBridge constructs a bridge bound to socketPath.
@@ -42,70 +38,93 @@ func (b *PAMBridge) Name() string { return "identity.pam" }
 
 // Start creates the socket directory and starts the accept loop.
 func (b *PAMBridge) Start(parent context.Context, out chan<- model.Event) error {
-	if !b.running.CompareAndSwap(false, true) {
-		return errors.New("pam: already started")
-	}
-	if b.SocketPath == "" {
-		b.SocketPath = "/run/xhelix/pam.sock"
-	}
-	if err := os.MkdirAll(filepath.Dir(b.SocketPath), 0o750); err != nil {
-		b.running.Store(false)
-		return err
-	}
-	_ = os.Remove(b.SocketPath)
-
-	ln, err := net.Listen("unix", b.SocketPath)
-	if err != nil {
-		b.running.Store(false)
-		return err
-	}
-	if err := os.Chmod(b.SocketPath, 0o660); err != nil {
-		_ = ln.Close()
-		b.running.Store(false)
-		return err
-	}
-
-	b.mu.Lock()
-	b.out = out
-	b.ln = ln
-	ctx, cancel := context.WithCancel(parent)
-	b.cancel = cancel
-	b.mu.Unlock()
-
-	go b.accept(ctx)
-	return nil
+	return b.life.start(parent, "pam", func(ctx context.Context) (func(), error) {
+		path := b.SocketPath
+		if path == "" {
+			path = "/run/xhelix/pam.sock"
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			return nil, err
+		}
+		// Refuse existing paths rather than unlinking another live listener.
+		ln, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+		if err != nil {
+			return nil, err
+		}
+		ln.SetUnlinkOnClose(false)
+		owned, err := os.Lstat(path)
+		if err != nil {
+			_ = ln.Close()
+			return nil, err
+		}
+		remove := func() {
+			if current, err := os.Lstat(path); err == nil && os.SameFile(current, owned) {
+				_ = os.Remove(path)
+			}
+		}
+		if err := os.Chmod(path, 0o660); err != nil {
+			_ = ln.Close()
+			remove()
+			return nil, err
+		}
+		b.mu.Lock()
+		b.out = out
+		b.mu.Unlock()
+		return func() { defer remove(); b.accept(ctx, ln) }, nil
+	})
 }
 
-// Stop closes the listener and removes the socket file.
+// Stop closes the listener and accepted clients, joins all readers, and
+// removes the owned socket path. A context error means cleanup is still pending.
 func (b *PAMBridge) Stop(ctx context.Context) error {
-	if !b.running.CompareAndSwap(true, false) {
-		return nil
-	}
-	b.mu.Lock()
-	if b.cancel != nil {
-		b.cancel()
-	}
-	if b.ln != nil {
-		_ = b.ln.Close()
-		b.ln = nil
-	}
-	b.mu.Unlock()
-	_ = os.Remove(b.SocketPath)
-	return nil
+	return b.life.stop(ctx)
 }
 
 // Health implements sensors.Sensor.
 func (b *PAMBridge) Health() sensors.Health {
-	return sensors.Health{Healthy: b.running.Load()}
+	return sensors.Health{Healthy: b.life.running.Load()}
 }
 
-func (b *PAMBridge) accept(ctx context.Context) {
+func (b *PAMBridge) accept(ctx context.Context, ln net.Listener) {
+	var mu sync.Mutex
+	var readers sync.WaitGroup
+	conns := make(map[net.Conn]struct{})
+	closeAll := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		_ = ln.Close()
+		for c := range conns {
+			_ = c.Close()
+		}
+	}
+	closed := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() { closeAll(); close(closed) })
+	defer func() {
+		closeAll()
+		if !stop() {
+			<-closed
+		}
+		readers.Wait()
+	}()
 	for ctx.Err() == nil {
-		c, err := b.ln.Accept()
+		c, err := ln.Accept()
 		if err != nil {
 			return
 		}
-		go b.handle(ctx, c)
+		mu.Lock()
+		if ctx.Err() != nil {
+			mu.Unlock()
+			_ = c.Close()
+			return
+		}
+		conns[c] = struct{}{}
+		readers.Add(1)
+		mu.Unlock()
+		go func() {
+			defer readers.Done()
+			defer func() { mu.Lock(); delete(conns, c); mu.Unlock() }()
+			b.handle(ctx, c)
+		}()
 	}
 }
 

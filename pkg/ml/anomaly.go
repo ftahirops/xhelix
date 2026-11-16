@@ -1,9 +1,6 @@
-// Package ml implements lightweight anomaly detection for xhelix.
-//
-// Phase 7 introduces statistical baselining and simple ML models
-// (isolation forest, one-class SVM) for detecting novel attacks
-// without signatures. The initial implementation uses pure-Go
-// statistical methods with no external dependencies.
+// Package ml provides a bounded statistical event-volume detector. It is a
+// supporting signal; executable identity and event volume do not establish
+// that an application's actions are authorized.
 package ml
 
 import (
@@ -14,114 +11,138 @@ import (
 	"github.com/xhelix/xhelix/pkg/model"
 )
 
-// AnomalyDetector tracks per-process behavioral baselines and flags
-// deviations.
+// AnomalyDetector compares the current hour's event count with completed
+// hourly buckets. Profiles are keyed by process name and uid, not application
+// or request identity. A full history is required before scoring.
 type AnomalyDetector struct {
 	windowSize int
 	threshold  float64
-
-	mu       sync.RWMutex
-	profiles map[profileKey]*profile
+	mu         sync.RWMutex
+	profiles   map[profileKey]*profile
+	now        func() time.Time
+	lastSweep  time.Time
 }
 
 type profileKey struct {
 	comm string
 	uid  uint32
 }
-
 type profile struct {
-	comm         string
-	uid          uint32
-	eventCounts  []int
-	networkConns []int
-	fileAccesses []int
-	lastUpdate   time.Time
+	eventCounts []int // bounded completed-hour counts
+	hour        time.Time
+	current     int
+	excluded    bool
 }
 
-// NewDetector creates an anomaly detector.
 func NewDetector(windowSize int, threshold float64) *AnomalyDetector {
-	if windowSize == 0 {
-		windowSize = 24 // 1-hour windows over a day
+	if windowSize < 2 {
+		windowSize = 24
 	}
-	if threshold == 0 {
-		threshold = 3.0 // 3 sigma
+	if windowSize > 1024 {
+		windowSize = 1024
 	}
-	return &AnomalyDetector{
-		windowSize: windowSize,
-		threshold:  threshold,
-		profiles:   map[profileKey]*profile{},
+	if threshold <= 0 || math.IsNaN(threshold) || math.IsInf(threshold, 0) {
+		threshold = 3
 	}
+	return &AnomalyDetector{windowSize: windowSize, threshold: threshold, profiles: map[profileKey]*profile{}, now: time.Now}
 }
 
-// Observe ingests an event and updates the baseline. Returns true if
-// the event is anomalous.
+// Observe scores against prior hours, before admitting the current bucket.
+// Local time controls buckets so untrusted event timestamps cannot train or
+// advance the model. Quiet hours are represented explicitly on the next event.
 func (d *AnomalyDetector) Observe(ev model.Event) bool {
-	key := profileKey{comm: ev.Comm, uid: ev.UID}
-
+	// Adapter lifecycle reports use the application-scoped hourly detector,
+	// whose learning gate requires completed executions. Counting them as
+	// process events would mix module/tenant scopes and train partial requests.
+	if ev.Sensor == "runtime.adapter" || ev.Execution != nil && ev.Execution.Authenticated {
+		return false
+	}
 	d.mu.Lock()
-	p, ok := d.profiles[key]
-	if !ok {
-		p = &profile{comm: ev.Comm, uid: ev.UID}
+	defer d.mu.Unlock()
+	now := d.now().UTC().Truncate(time.Hour)
+	// Bound idle profile retention. Do not retain event histories forever.
+	if now.After(d.lastSweep) {
+		for key, p := range d.profiles {
+			if now.Sub(p.hour) > time.Duration(d.windowSize+1)*time.Hour {
+				delete(d.profiles, key)
+			}
+		}
+		d.lastSweep = now
+	}
+	key := profileKey{comm: ev.Comm, uid: ev.UID}
+	p := d.profiles[key]
+	if p == nil {
+		if len(d.profiles) >= 4096 {
+			var oldestKey profileKey
+			var oldest time.Time
+			for k, candidate := range d.profiles {
+				if oldest.IsZero() || candidate.hour.Before(oldest) {
+					oldestKey, oldest = k, candidate.hour
+				}
+			}
+			delete(d.profiles, oldestKey)
+		}
+		p = &profile{hour: now}
 		d.profiles[key] = p
 	}
-	// Update counters
-	p.eventCounts = append(p.eventCounts, 1)
-	if ev.Sensor == "ebpf.net" {
-		p.networkConns = append(p.networkConns, 1)
+	if now.After(p.hour) {
+		gap := int(now.Sub(p.hour) / time.Hour)
+		if gap > d.windowSize {
+			gap = d.windowSize
+		}
+		if !p.excluded {
+			p.eventCounts = append(p.eventCounts, p.current)
+		}
+		if !p.excluded {
+			for i := 1; i < gap; i++ {
+				p.eventCounts = append(p.eventCounts, 0)
+			}
+		}
+		if len(p.eventCounts) > d.windowSize {
+			p.eventCounts = append([]int(nil), p.eventCounts[len(p.eventCounts)-d.windowSize:]...)
+		}
+		p.hour, p.current, p.excluded = now, 0, false
 	}
-	if ev.Sensor == "ebpf.file" {
-		p.fileAccesses = append(p.fileAccesses, 1)
-	}
-	p.lastUpdate = time.Now()
-	d.mu.Unlock()
-
-	// Need a minimum number of observations before we can detect anomalies
-	if len(p.eventCounts) < d.windowSize {
-		return false
-	}
-
-	// Simple z-score on event rate
-	mean, stddev := meanStddev(p.eventCounts)
-	if stddev == 0 {
-		return false
-	}
-	last := float64(p.eventCounts[len(p.eventCounts)-1])
-	zscore := math.Abs(last-mean) / stddev
-	return zscore > d.threshold
+	p.current++
+	abnormal := d.zscore(p) > d.threshold
+	p.excluded = p.excluded || abnormal || ev.Tags["learning_exclusion"] != ""
+	return abnormal
 }
 
-// Score returns an anomaly score (0–100) for the given process.
-func (d *AnomalyDetector) Score(comm string, uid uint32) float64 {
-	d.mu.RLock()
-	p, ok := d.profiles[profileKey{comm: comm, uid: uid}]
-	d.mu.RUnlock()
-	if !ok || len(p.eventCounts) < d.windowSize {
+func (d *AnomalyDetector) zscore(p *profile) float64 {
+	if p == nil || len(p.eventCounts) < d.windowSize {
 		return 0
 	}
 	mean, stddev := meanStddev(p.eventCounts)
-	if stddev == 0 {
+	if stddev < 1 {
+		stddev = 1
+	}
+	// A partial current bucket cannot establish an anomalous rate decrease.
+	return math.Max(0, (float64(p.current)-mean)/stddev)
+}
+
+// Score returns a supporting score from 0 to 100 for the current bucket.
+func (d *AnomalyDetector) Score(comm string, uid uint32) float64 {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	p := d.profiles[profileKey{comm: comm, uid: uid}]
+	if p == nil || !d.now().UTC().Truncate(time.Hour).Equal(p.hour) {
 		return 0
 	}
-	last := float64(p.eventCounts[len(p.eventCounts)-1])
-	zscore := math.Abs(last-mean) / stddev
-	score := math.Min(zscore/d.threshold*50, 100)
-	return score
+	return math.Min(d.zscore(p)/d.threshold*50, 100)
 }
 
 func meanStddev(vals []int) (mean, stddev float64) {
 	if len(vals) == 0 {
 		return 0, 0
 	}
-	var sum float64
 	for _, v := range vals {
-		sum += float64(v)
+		mean += float64(v)
 	}
-	mean = sum / float64(len(vals))
-	var sqDiff float64
+	mean /= float64(len(vals))
 	for _, v := range vals {
 		diff := float64(v) - mean
-		sqDiff += diff * diff
+		stddev += diff * diff
 	}
-	stddev = math.Sqrt(sqDiff / float64(len(vals)))
-	return mean, stddev
+	return mean, math.Sqrt(stddev / float64(len(vals)))
 }

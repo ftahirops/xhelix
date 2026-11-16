@@ -4,6 +4,9 @@ set -e
 # Create state and log directories owned by root.
 mkdir -p /var/lib/xhelix /var/log/xhelix /run/xhelix
 chmod 0750 /var/lib/xhelix /var/log/xhelix /run/xhelix
+# Publicly traversable telemetry-only endpoint; UIDs, signatures and scope are checked.
+mkdir -p /run/xhelix-runtime
+chmod 0755 /run/xhelix-runtime
 
 # Reload systemd on install/upgrade.
 if command -v systemctl >/dev/null 2>&1; then
