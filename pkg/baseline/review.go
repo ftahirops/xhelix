@@ -6,25 +6,71 @@ import (
 	"strings"
 )
 
+const (
+	minSuccessfulWorkflowExecutions = 3
+	minSuccessfulWorkflowWindows    = 2
+)
+
+func validateWorkflowList(workflows []string) error {
+	if len(workflows) == 0 || len(workflows) > 128 {
+		return fmt.Errorf("between 1 and 128 reviewed workflow profile IDs are required")
+	}
+	seen := make(map[string]struct{}, len(workflows))
+	for _, workflow := range workflows {
+		if strings.TrimSpace(workflow) == "" || len(workflow) > 4096 || strings.ContainsAny(workflow, "\x00\r\n") {
+			return fmt.Errorf("invalid reviewed workflow name")
+		}
+		if _, exists := seen[workflow]; exists {
+			return fmt.Errorf("duplicate reviewed workflow name")
+		}
+		seen[workflow] = struct{}{}
+	}
+	return nil
+}
+
+func (s *Scorer) validateMeasuredWorkflowsLocked(review Review, workflows []string) error {
+	if err := validateWorkflowList(workflows); err != nil {
+		return err
+	}
+	if !s.cfg.RequireAuthenticatedIdentity {
+		return nil
+	}
+	for _, workflow := range workflows {
+		m := review.WorkflowMeasurements[workflow]
+		if m.SuccessfulExecutions < minSuccessfulWorkflowExecutions || m.SuccessfulWindows < minSuccessfulWorkflowWindows {
+			return fmt.Errorf("workflow profile %q lacks measured support: need at least %d successful executions across %d clean windows; observed %d executions across %d windows", workflow, minSuccessfulWorkflowExecutions, minSuccessfulWorkflowWindows, m.SuccessfulExecutions, m.SuccessfulWindows)
+		}
+	}
+	return nil
+}
+
 // Review is a detached candidate snapshot. Readiness only establishes minimum
 // observation support, not clean training or complete business-workflow coverage.
 type Review struct {
-	EvidenceHash      string                    `json:"evidence_hash,omitempty"`
-	ProposalRevision  uint64                    `json:"proposal_revision"`
-	AdmittedProposals []string                  `json:"admitted_proposals,omitempty"`
-	IncidentRevision  uint64                    `json:"incident_revision"`
-	Changes           []PermissionChange        `json:"changes,omitempty"`
-	Target            string                    `json:"target"`
-	RequiresSignature bool                      `json:"requires_signature"`
-	Hash              string                    `json:"hash"`
-	Revision          uint64                    `json:"revision"`
-	ApprovedHash      string                    `json:"approved_hash,omitempty"`
-	ApprovalBlocked   bool                      `json:"approval_blocked"`
-	CapacityBlocked   bool                      `json:"capacity_blocked"`
-	FleetRareBlocked  bool                      `json:"fleet_rare_blocked"`
-	Ready             bool                      `json:"ready"`
-	Blockers          []string                  `json:"blockers"`
-	Binaries          map[string]ApprovedBinary `json:"binaries"`
+	EvidenceHash         string                         `json:"evidence_hash,omitempty"`
+	ProposalRevision     uint64                         `json:"proposal_revision"`
+	AdmittedProposals    []string                       `json:"admitted_proposals,omitempty"`
+	IncidentRevision     uint64                         `json:"incident_revision"`
+	Changes              []PermissionChange             `json:"changes,omitempty"`
+	Target               string                         `json:"target"`
+	RequiresSignature    bool                           `json:"requires_signature"`
+	Hash                 string                         `json:"hash"`
+	Revision             uint64                         `json:"revision"`
+	ApprovedHash         string                         `json:"approved_hash,omitempty"`
+	ApprovalBlocked      bool                           `json:"approval_blocked"`
+	CapacityBlocked      bool                           `json:"capacity_blocked"`
+	FleetRareBlocked     bool                           `json:"fleet_rare_blocked"`
+	Ready                bool                           `json:"ready"`
+	Blockers             []string                       `json:"blockers"`
+	Binaries             map[string]ApprovedBinary      `json:"binaries"`
+	WorkflowMeasurements map[string]WorkflowMeasurement `json:"workflow_measurements,omitempty"`
+}
+
+type WorkflowMeasurement struct {
+	Binary               string   `json:"binary"`
+	Subject              *Subject `json:"subject,omitempty"`
+	SuccessfulExecutions uint64   `json:"successful_executions"`
+	SuccessfulWindows    uint64   `json:"successful_windows"`
 }
 
 func copySet(in map[string]struct{}) map[string]struct{} {
@@ -36,7 +82,7 @@ func copySet(in map[string]struct{}) map[string]struct{} {
 }
 
 func (s *Scorer) reviewLocked() Review {
-	r := Review{ProposalRevision: s.proposals.Revision, AdmittedProposals: append([]string(nil), s.approvedProposals...), IncidentRevision: s.incidents.Revision, Target: s.cfg.ApprovalTarget, RequiresSignature: s.cfg.RequireSignedApprovals, Revision: s.approvedRevision, ApprovedHash: s.approvedHash, ApprovalBlocked: s.approvalBlocked, CapacityBlocked: s.capacityBlocked, FleetRareBlocked: s.fleetRareBlocked, Binaries: map[string]ApprovedBinary{}, Blockers: []string{}}
+	r := Review{ProposalRevision: s.proposals.Revision, AdmittedProposals: append([]string(nil), s.approvedProposals...), IncidentRevision: s.incidents.Revision, Target: s.cfg.ApprovalTarget, RequiresSignature: s.cfg.RequireSignedApprovals, Revision: s.approvedRevision, ApprovedHash: s.approvedHash, ApprovalBlocked: s.approvalBlocked, CapacityBlocked: s.capacityBlocked, FleetRareBlocked: s.fleetRareBlocked, Binaries: map[string]ApprovedBinary{}, WorkflowMeasurements: map[string]WorkflowMeasurement{}, Blockers: []string{}}
 	if stamp, err := s.currentEvidenceHash(); err != nil {
 		r.Blockers = append(r.Blockers, "required evidence unavailable")
 	} else {
@@ -62,7 +108,13 @@ func (s *Scorer) reviewLocked() Review {
 		if s.cfg.RequireAuthenticatedIdentity && !AuthenticatedSubject(b.subject) {
 			r.Blockers = append(r.Blockers, "authenticated workload intent required: "+key)
 		}
-		r.Binaries[key] = ApprovedBinary{ObservedSHAs: copySet(b.artifactSHAs), Binary: b.binary, Subject: cloneSubject(b.subject), FirstSeen: b.firstSeen, LastSeen: b.lastSeen, Endpoints: copySet(b.endpoints), Children: copySet(b.children), FileWrites: copySet(b.fileWrites), Syscalls: copySet(b.syscalls), TotalEvents: b.totalEvents, TotalWindows: b.totalWindows}
+		r.Binaries[key] = ApprovedBinary{ObservedSHAs: copySet(b.artifactSHAs), Binary: b.binary, Subject: cloneSubject(b.subject), FirstSeen: b.firstSeen, LastSeen: b.lastSeen, Endpoints: copySet(b.endpoints), Children: copySet(b.children), FileWrites: copySet(b.fileWrites), Syscalls: copySet(b.syscalls), TotalEvents: b.totalEvents, TotalWindows: b.totalWindows, SuccessfulWorkflowExecutions: b.successfulWorkflowExecutions, SuccessfulWorkflowWindows: b.successfulWorkflowWindows}
+		if b.subject != nil && b.subject.Workflow != "" {
+			if b.totalWindows < 0 || b.successfulWorkflowExecutions > b.totalEvents || b.successfulWorkflowWindows > uint64(b.totalWindows) {
+				r.Blockers = append(r.Blockers, "workflow coverage exceeds profile evidence: "+key)
+			}
+			r.WorkflowMeasurements[key] = WorkflowMeasurement{Binary: b.binary, Subject: cloneSubject(b.subject), SuccessfulExecutions: b.successfulWorkflowExecutions, SuccessfulWindows: b.successfulWorkflowWindows}
+		}
 		if b.incomplete {
 			r.Blockers = append(r.Blockers, "incomplete historical evidence: "+key)
 		}
@@ -118,13 +170,8 @@ func (s *Scorer) SealReviewed(actor, reason, expectedHash string, workflows []st
 	if strings.TrimSpace(actor) == "" || strings.TrimSpace(reason) == "" || expectedHash == "" {
 		return fmt.Errorf("actor, reason and reviewed hash are required")
 	}
-	if len(workflows) == 0 {
-		return fmt.Errorf("explicit reviewed workflow coverage is required")
-	}
-	for _, workflow := range workflows {
-		if strings.TrimSpace(workflow) == "" {
-			return fmt.Errorf("empty workflow coverage")
-		}
+	if err := validateWorkflowList(workflows); err != nil {
+		return err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -134,6 +181,12 @@ func (s *Scorer) SealReviewed(actor, reason, expectedHash string, workflows []st
 	review := s.reviewLocked()
 	if !review.Ready {
 		return fmt.Errorf("candidate not ready: %s", strings.Join(review.Blockers, "; "))
+	}
+	if err := s.validateMeasuredWorkflowsLocked(review, workflows); err != nil {
+		return err
+	}
+	if err := s.validateMeasuredWorkflowsLocked(review, workflows); err != nil {
+		return err
 	}
 	if review.Hash != expectedHash {
 		return fmt.Errorf("candidate changed since review; review again")

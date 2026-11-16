@@ -49,13 +49,11 @@ func SignAuthorization(a Authorization, key ed25519.PrivateKey) (Authorization, 
 }
 
 func (a Authorization) validate(at time.Time) error {
-	if a.Version != 1 || a.Target == "" || a.Hash == "" || strings.TrimSpace(a.Signer) == "" || strings.TrimSpace(a.Reason) == "" || len(a.Workflows) == 0 {
+	if a.Version != 1 || a.Target == "" || a.Hash == "" || strings.TrimSpace(a.Signer) == "" || strings.TrimSpace(a.Reason) == "" {
 		return fmt.Errorf("incomplete approval authorization")
 	}
-	for _, workflow := range a.Workflows {
-		if strings.TrimSpace(workflow) == "" {
-			return fmt.Errorf("empty reviewed workflow")
-		}
+	if err := validateWorkflowList(a.Workflows); err != nil {
+		return err
 	}
 	if err := validateProposalIDs(a.ProposalIDs); err != nil {
 		return err
@@ -123,6 +121,9 @@ func (s *Scorer) SealAuthorized(a Authorization) error {
 	}
 	if review.Hash != a.Hash {
 		return fmt.Errorf("candidate changed since signed review")
+	}
+	if err := s.validateMeasuredWorkflowsLocked(review, a.Workflows); err != nil {
+		return err
 	}
 	oldWorkflows, oldAuthorization := s.approvedWorkflows, s.authorization
 	s.approvedWorkflows = append([]string(nil), a.Workflows...)

@@ -1,6 +1,8 @@
 package baseline
 
 import (
+	"crypto/ed25519"
+	"crypto/rand"
 	"os"
 	"path/filepath"
 	"testing"
@@ -14,6 +16,96 @@ func reviewedScorer(t *testing.T) *Scorer {
 	s.Score(&Window{Binary: "app", Hour: now.Add(-2 * time.Hour), Endpoints: map[string]uint64{"approved": 1}}, now)
 	s.Score(&Window{Binary: "app", Hour: now}, now)
 	return s
+}
+
+func measuredWorkflowSubject() *Subject {
+	return &Subject{AuthenticatedIntent: true, Organization: "org", Tenant: "tenant", Application: "shop", Version: "sha256:release", Generation: 7, Role: "web", IdentitySource: "signed_intent", Fidelity: "adapter_reported", AttributionConfidence: "reported_context", Module: "orders", Workflow: "GET /orders"}
+}
+
+func TestSignedSealRequiresMeasuredSuccessfulWorkflowWindowsAndPersistsThem(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Hour)
+	cfg := ScorerConfig{BaselineDir: t.TempDir(), WarmupHours: 1, HysteresisN: 1, RequireAuthenticatedIdentity: true, RequireSignedApprovals: true, ApprovalTarget: "machine:test", ApprovalKeys: map[string]ed25519.PublicKey{"operator": pub}}
+	s := NewScorer(cfg)
+	for _, at := range []time.Time{now.Add(-3 * time.Hour), now.Add(-time.Hour)} {
+		s.Score(&Window{Binary: "runtime-adapter:orders", Subject: measuredWorkflowSubject(), Hour: at, Events: 2, Endpoints: map[string]uint64{"tcp://db:5432": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: 2}}, now)
+	}
+	review := s.Review()
+	workflowID := ProfileKey(&Window{Binary: "runtime-adapter:orders", Subject: measuredWorkflowSubject()})
+	measurement := review.WorkflowMeasurements[workflowID]
+	if measurement.SuccessfulExecutions != 4 || measurement.SuccessfulWindows != 2 {
+		t.Fatalf("review workflow measurement=%+v", measurement)
+	}
+	if !review.Ready {
+		t.Fatalf("candidate not ready: %v", review.Blockers)
+	}
+	makeAuthorization := func(workflows []string) Authorization {
+		t.Helper()
+		issued := time.Now().UTC()
+		a, err := SignAuthorization(Authorization{Target: review.Target, Hash: review.Hash, Signer: "operator", Reason: "reviewed workflow evidence", Workflows: workflows, IssuedAt: issued, ExpiresAt: issued.Add(time.Minute)}, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	if err := s.SealAuthorized(makeAuthorization([]string{"startup"})); err == nil {
+		t.Fatal("unobserved workflow label was accepted")
+	}
+	if err := s.SealAuthorized(makeAuthorization([]string{workflowID})); err != nil {
+		t.Fatal(err)
+	}
+	restarted := NewScorer(cfg)
+	if _, err := restarted.LoadBaseline(now); err != nil {
+		t.Fatal(err)
+	}
+	got := restarted.Review().WorkflowMeasurements[workflowID]
+	if got.SuccessfulExecutions != 4 || got.SuccessfulWindows != 2 {
+		t.Fatalf("persisted workflow measurement=%+v", got)
+	}
+}
+
+func TestWorkflowMeasurementExcludesRejectedWindowsAndRequiresMinimumSupport(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	s := NewScorer(ScorerConfig{BaselineDir: t.TempDir(), WarmupHours: 1, RequireAuthenticatedIdentity: true})
+	subject := measuredWorkflowSubject()
+	workflowID := ProfileKey(&Window{Binary: "runtime-adapter:orders", Subject: subject})
+	s.Score(&Window{Binary: "runtime-adapter:orders", Subject: subject, Hour: now.Add(-3 * time.Hour), Events: 3, Endpoints: map[string]uint64{"tcp://db:5432": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: 3, Rejected: true}}, now)
+	s.Score(&Window{Binary: "runtime-adapter:orders", Subject: subject, Hour: now.Add(-time.Hour), Events: 1, Endpoints: map[string]uint64{"tcp://db:5432": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: 1}}, now)
+	if m := s.Review().WorkflowMeasurements[workflowID]; m.SuccessfulExecutions != 1 || m.SuccessfulWindows != 1 {
+		t.Fatalf("rejected window contributed coverage: %+v", m)
+	}
+	if err := s.SealReviewed("operator", "review", s.Review().Hash, []string{workflowID}); err == nil {
+		t.Fatal("one execution in one window satisfied measured coverage")
+	}
+	s.Score(&Window{Binary: "runtime-adapter:orders", Subject: subject, Hour: now, Events: 2, Endpoints: map[string]uint64{"tcp://db:5432": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: 2}}, now)
+	if err := s.SealReviewed("operator", "review", s.Review().Hash, []string{workflowID}); err != nil {
+		t.Fatalf("three clean executions in two windows rejected: %v", err)
+	}
+}
+
+func TestMeasuredWorkflowSupportDoesNotPoolAcrossVersions(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	s := NewScorer(ScorerConfig{BaselineDir: t.TempDir(), WarmupHours: 1, RequireAuthenticatedIdentity: true})
+	for _, version := range []string{"sha256:release-a", "sha256:release-b"} {
+		subject := measuredWorkflowSubject()
+		subject.Version = version
+		w := &Window{Binary: "runtime-adapter:orders", Subject: subject, Hour: now.Add(-2 * time.Hour), Events: 2, Endpoints: map[string]uint64{"tcp://db:5432": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: 2}}
+		s.Score(w, now)
+	}
+	review := s.Review()
+	if len(review.WorkflowMeasurements) != 2 {
+		t.Fatalf("distinct versions collapsed into %d workflow profiles", len(review.WorkflowMeasurements))
+	}
+	ids := make([]string, 0, 2)
+	for id := range review.WorkflowMeasurements {
+		ids = append(ids, id)
+	}
+	if err := s.SealReviewed("operator", "review", review.Hash, ids); err == nil {
+		t.Fatal("one clean window per version pooled to satisfy workflow coverage")
+	}
 }
 
 func TestReviewedSealRejectsStaleCandidateAndMissingCoverage(t *testing.T) {

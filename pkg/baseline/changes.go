@@ -118,7 +118,7 @@ func (s *Scorer) commitReviewLocked(r Review, actor, reason string) error {
 	s.approvedProposals = append([]string(nil), r.AdmittedProposals...)
 	next := make(map[string]*binaryBaseline, len(r.Binaries))
 	for key, b := range r.Binaries {
-		next[key] = &binaryBaseline{artifactSHAs: copySet(b.ObservedSHAs), binary: b.Binary, subject: cloneSubject(b.Subject), firstSeen: b.FirstSeen, lastSeen: b.LastSeen, endpoints: b.Endpoints, children: b.Children, fileWrites: b.FileWrites, syscalls: b.Syscalls, totalEvents: b.TotalEvents, totalWindows: b.TotalWindows}
+		next[key] = &binaryBaseline{artifactSHAs: copySet(b.ObservedSHAs), binary: b.Binary, subject: cloneSubject(b.Subject), firstSeen: b.FirstSeen, lastSeen: b.LastSeen, endpoints: b.Endpoints, children: b.Children, fileWrites: b.FileWrites, syscalls: b.Syscalls, totalEvents: b.TotalEvents, totalWindows: b.TotalWindows, successfulWorkflowExecutions: b.SuccessfulWorkflowExecutions, successfulWorkflowWindows: b.SuccessfulWorkflowWindows}
 	}
 	stateEntries, err := scorerStateEntries(next, s.cfg)
 	if err != nil {

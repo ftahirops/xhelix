@@ -17,6 +17,27 @@ type RuntimeCoverage struct {
 	Completed uint64 `json:"completed"`
 	Rejected  bool   `json:"rejected"`
 }
+
+// addWorkflowMeasurement retains only clean authenticated execution counts.
+// Workflow labels are adapter assertions; they remain scoped to the full
+// Subject profile and do not establish that the application catalog is
+// complete.
+func addWorkflowMeasurement(b *binaryBaseline, w *Window) {
+	if b == nil || w == nil || w.Subject == nil || strings.TrimSpace(w.Subject.Workflow) == "" || w.RuntimeCoverage == nil {
+		return
+	}
+	c := w.RuntimeCoverage
+	if c.Version != 1 || c.Pending != 0 || c.Rejected || c.Completed == 0 {
+		return
+	}
+	if ^uint64(0)-b.successfulWorkflowExecutions < c.Completed || b.successfulWorkflowWindows == ^uint64(0) {
+		b.incomplete = true
+		return
+	}
+	b.successfulWorkflowExecutions += c.Completed
+	b.successfulWorkflowWindows++
+}
+
 type runtimeExecution struct {
 	profile string
 	last    time.Time

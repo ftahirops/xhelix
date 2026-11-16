@@ -10,7 +10,7 @@ import (
 const (
 	scorerEntriesResource = "baseline.scorer.entries"
 	scorerEntriesLimit    = uint64(maxScorerMaxProfiles*2 + maxScorerMaxStateEntries + maxScorerMaxRepeatEntries + maxScorerMaxFleetRareEntries)
-	profileBaseBytes      = int64(320)
+	profileBaseBytes      = int64(336)
 	stateEntryBaseBytes   = int64(80)
 )
 

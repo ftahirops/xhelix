@@ -127,7 +127,7 @@ func newBehaviorCmd() *cobra.Command {
 	}}
 	seal.Flags().StringVar(&hash, "review-hash", "", "hash returned by behavior review")
 	seal.Flags().StringVar(&reason, "reason", "", "approval rationale")
-	seal.Flags().StringSliceVar(&workflows, "workflow", nil, "workflows explicitly exercised and reviewed (repeat or comma separate)")
+	seal.Flags().StringSliceVar(&workflows, "workflow", nil, "exact profile IDs from review.workflow_measurements, each exercised and reviewed (repeat or comma separate)")
 	_ = seal.MarkFlagRequired("review-hash")
 	_ = seal.MarkFlagRequired("reason")
 	_ = seal.MarkFlagRequired("workflow")

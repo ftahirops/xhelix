@@ -34,17 +34,19 @@ type ApprovedProfile struct {
 }
 
 type ApprovedBinary struct {
-	ObservedSHAs map[string]struct{} `json:"observed_shas,omitempty"`
-	Binary       string              `json:"binary,omitempty"`
-	Subject      *Subject            `json:"subject,omitempty"`
-	FirstSeen    time.Time           `json:"first_seen"`
-	LastSeen     time.Time           `json:"last_seen"`
-	Endpoints    map[string]struct{} `json:"endpoints"`
-	Children     map[string]struct{} `json:"children"`
-	FileWrites   map[string]struct{} `json:"file_writes"`
-	Syscalls     map[string]struct{} `json:"syscalls"`
-	TotalEvents  uint64              `json:"total_events"`
-	TotalWindows int                 `json:"total_windows"`
+	ObservedSHAs                 map[string]struct{} `json:"observed_shas,omitempty"`
+	Binary                       string              `json:"binary,omitempty"`
+	Subject                      *Subject            `json:"subject,omitempty"`
+	FirstSeen                    time.Time           `json:"first_seen"`
+	LastSeen                     time.Time           `json:"last_seen"`
+	Endpoints                    map[string]struct{} `json:"endpoints"`
+	Children                     map[string]struct{} `json:"children"`
+	FileWrites                   map[string]struct{} `json:"file_writes"`
+	Syscalls                     map[string]struct{} `json:"syscalls"`
+	TotalEvents                  uint64              `json:"total_events"`
+	TotalWindows                 int                 `json:"total_windows"`
+	SuccessfulWorkflowExecutions uint64              `json:"successful_workflow_executions,omitempty"`
+	SuccessfulWorkflowWindows    uint64              `json:"successful_workflow_windows,omitempty"`
 }
 
 func profileHash(p ApprovedProfile) (string, error) {
@@ -72,6 +74,9 @@ func (s *Scorer) SealApproved(actor, reason string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.cfg.RequireAuthenticatedIdentity {
+		return fmt.Errorf("authenticated workloads require signed measured-workflow approval")
+	}
 	if s.cfg.RequireSignedApprovals {
 		return fmt.Errorf("signed approval required")
 	}
@@ -127,7 +132,7 @@ func (s *Scorer) saveApprovedLocked(actor, reason string) error {
 		if b.incomplete {
 			return fmt.Errorf("incomplete artifact evidence prevents approval")
 		}
-		p.Binaries[key] = ApprovedBinary{ObservedSHAs: copySet(b.artifactSHAs), Binary: b.binary, Subject: cloneSubject(b.subject), FirstSeen: b.firstSeen, LastSeen: b.lastSeen, Endpoints: b.endpoints, Children: b.children, FileWrites: b.fileWrites, Syscalls: b.syscalls, TotalEvents: b.totalEvents, TotalWindows: b.totalWindows}
+		p.Binaries[key] = ApprovedBinary{ObservedSHAs: copySet(b.artifactSHAs), Binary: b.binary, Subject: cloneSubject(b.subject), FirstSeen: b.firstSeen, LastSeen: b.lastSeen, Endpoints: b.endpoints, Children: b.children, FileWrites: b.fileWrites, Syscalls: b.syscalls, TotalEvents: b.totalEvents, TotalWindows: b.totalWindows, SuccessfulWorkflowExecutions: b.successfulWorkflowExecutions, SuccessfulWorkflowWindows: b.successfulWorkflowWindows}
 	}
 	for _, b := range p.Binaries {
 		if err := s.binaryNegativeAllowed(b); err != nil {
@@ -272,7 +277,10 @@ func (s *Scorer) loadApprovedLocked() (bool, error) {
 		if ProfileKey(&Window{Binary: binary, Subject: b.Subject}) != key {
 			return false, fmt.Errorf("profile subject/key mismatch")
 		}
-		fresh[key] = &binaryBaseline{artifactSHAs: copySet(b.ObservedSHAs), binary: binary, subject: cloneSubject(b.Subject), firstSeen: b.FirstSeen, lastSeen: b.LastSeen, endpoints: b.Endpoints, children: b.Children, fileWrites: b.FileWrites, syscalls: b.Syscalls, totalEvents: b.TotalEvents, totalWindows: b.TotalWindows}
+		if b.TotalWindows < 0 || b.SuccessfulWorkflowExecutions > b.TotalEvents || b.SuccessfulWorkflowWindows > uint64(b.TotalWindows) {
+			return false, fmt.Errorf("approved workflow measurements exceed their profile evidence")
+		}
+		fresh[key] = &binaryBaseline{artifactSHAs: copySet(b.ObservedSHAs), binary: binary, subject: cloneSubject(b.Subject), firstSeen: b.FirstSeen, lastSeen: b.LastSeen, endpoints: b.Endpoints, children: b.Children, fileWrites: b.FileWrites, syscalls: b.Syscalls, totalEvents: b.TotalEvents, totalWindows: b.TotalWindows, successfulWorkflowExecutions: b.SuccessfulWorkflowExecutions, successfulWorkflowWindows: b.SuccessfulWorkflowWindows}
 	}
 	stateEntries, err := scorerStateEntries(fresh, s.cfg)
 	if err != nil {

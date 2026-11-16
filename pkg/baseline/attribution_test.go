@@ -92,15 +92,8 @@ func TestQualifiedProcessScopeCanBuildReviewedCandidate(t *testing.T) {
 	if !r.Ready {
 		t.Fatal("qualified process candidate blocked", r.Blockers)
 	}
-	if err := s.SealReviewed("root", "reviewed process scope", r.Hash, []string{"startup"}); err != nil {
-		t.Fatal(err)
-	}
-	restored := NewScorer(s.cfg)
-	if _, err := restored.LoadBaseline(now); err != nil {
-		t.Fatal(err)
-	}
-	if !restored.Review().Ready {
-		t.Fatal(restored.Review().Blockers)
+	if err := s.SealReviewed("root", "reviewed process scope", r.Hash, []string{"startup"}); err == nil {
+		t.Fatal("process-only observations were allowed to attest measured runtime workflow coverage")
 	}
 }
 

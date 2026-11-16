@@ -137,18 +137,20 @@ const (
 
 // binaryBaseline holds the learned "union of seen features" per binary.
 type binaryBaseline struct {
-	artifactSHAs map[string]struct{}
-	binary       string
-	firstSeen    time.Time // earliest window hour observed
-	lastSeen     time.Time
-	endpoints    map[string]struct{}
-	children     map[string]struct{}
-	fileWrites   map[string]struct{}
-	syscalls     map[string]struct{}
-	totalEvents  uint64
-	totalWindows int
-	incomplete   bool
-	subject      *Subject
+	artifactSHAs                 map[string]struct{}
+	binary                       string
+	firstSeen                    time.Time // earliest window hour observed
+	lastSeen                     time.Time
+	endpoints                    map[string]struct{}
+	children                     map[string]struct{}
+	fileWrites                   map[string]struct{}
+	syscalls                     map[string]struct{}
+	totalEvents                  uint64
+	totalWindows                 int
+	successfulWorkflowExecutions uint64
+	successfulWorkflowWindows    uint64
+	incomplete                   bool
+	subject                      *Subject
 }
 
 // Verdict is one anomaly report.
@@ -539,6 +541,7 @@ func (s *Scorer) loadFileInto(path string, into map[string]*binaryBaseline, meta
 			}
 			b.totalWindows++
 			b.totalEvents += w.Events
+			addWorkflowMeasurement(b, &w)
 		})
 		if err != nil {
 			return err
@@ -721,6 +724,7 @@ func (s *Scorer) Score(w *Window, now time.Time) *Verdict {
 		}
 		b.totalWindows++
 		b.totalEvents += w.Events
+		addWorkflowMeasurement(b, w)
 
 	}
 	// Re-count classes after hysteresis filtering.
@@ -914,6 +918,7 @@ func (s *Scorer) absorbNewBinaryLocked(w *Window) {
 	s.retainArtifactHashesLocked(b, w.RelatedSHAs)
 	b.totalWindows = 1
 	b.totalEvents = w.Events
+	addWorkflowMeasurement(b, w)
 }
 
 // absorbIntoLocked folds every key of w into b. Caller must hold
@@ -928,6 +933,7 @@ func (s *Scorer) absorbIntoLocked(b *binaryBaseline, w *Window) {
 	}
 	b.totalWindows++
 	b.totalEvents += w.Events
+	addWorkflowMeasurement(b, w)
 	for k := range scoringEndpoints(w) {
 		s.addScorerFeatureLocked(b, b.endpoints, k)
 	}
