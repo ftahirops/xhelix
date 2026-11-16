@@ -281,11 +281,15 @@ func (s *Scorer) loadApprovedLocked() (bool, error) {
 	if p.Revision < s.approvedRevision || (p.Revision == s.approvedRevision && p.Hash != s.approvedHash && s.approvedHash != "") {
 		return false, fmt.Errorf("approval rollback or conflicting revision")
 	}
+	if err := s.replaceScorerInventoryLocked(fresh, map[string]map[string]int{}, s.fleetRare); err != nil {
+		return false, fmt.Errorf("approved scorer state exceeds shared inventory: %w", err)
+	}
 	s.approvedWorkflows = append([]string(nil), p.Workflows...)
 	s.authorization = p.Authorization
 	s.baselines, s.approvedRevision, s.approvedHash = fresh, p.Revision, p.Hash
 	s.stateEntries = stateEntries
-	s.resetRepeatsLocked()
+	s.repeats = map[string]map[string]int{}
+	s.repeatEntries = 0
 	s.approvedProposals = append([]string(nil), p.AdmittedProposals...)
 	return true, nil
 }

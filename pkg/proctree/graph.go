@@ -25,18 +25,23 @@ import (
 // attacker's source into the target's CausalSet so PrimarySource
 // becomes Ambiguous.
 type Node struct {
-	PID       uint32
-	PPID      uint32
-	Comm      string
-	Image     string
-	UID       uint32
-	StartNs   uint64
-	Argv      []string
-	CGroupID  uint64
-	Container string
-	Children  map[uint32]struct{}
-	FirstSeen time.Time
-	LastEvent time.Time
+	PID              uint32
+	PPID             uint32
+	Identity         ProcessIdentity
+	Comm             string
+	Image            string
+	UID              uint32
+	StartNs          uint64
+	Argv             []string
+	CGroupID         uint64
+	Container        string
+	Children         map[ProcessIdentity]struct{}
+	Parent           ProcessIdentity
+	HasParent        bool
+	LineageUncertain bool
+	Workload         *model.WorkloadContext // direct authenticated scope only; never inherited
+	FirstSeen        time.Time
+	LastEvent        time.Time
 
 	// PrimarySource is the authoritative anchor for this process when
 	// CausalSet has exactly one member. When CausalSet.Ambiguous() is
@@ -50,11 +55,36 @@ type Node struct {
 	CausalSet source.CausalSet
 }
 
+// ProcessIdentity prevents PID reuse and namespace changes from aliasing a
+// prior graph node. PIDNamespaceID is optional until the sensor reports it;
+// a zero namespace means that namespace equivalence is unknown.
+type ProcessIdentity struct {
+	BootID         string
+	PID            uint32
+	StartBootNS    uint64
+	PIDNamespaceID uint64
+}
+
+func (id ProcessIdentity) Valid() bool {
+	return id.PID != 0 && id.BootID != "" && id.StartBootNS != 0
+}
+
+// IdentityFromEvent returns only identity established at the kernel sensor
+// boundary. PID/comm/tag values never create a process generation.
+func IdentityFromEvent(ev model.Event) (ProcessIdentity, bool) {
+	k := ev.KernelIdentity
+	if ev.PID == 0 || k == nil || !k.Observed || k.BootID == "" || k.StartBootNS == 0 || k.EventBootNS < k.StartBootNS {
+		return ProcessIdentity{}, false
+	}
+	return ProcessIdentity{BootID: k.BootID, PID: ev.PID, StartBootNS: k.StartBootNS, PIDNamespaceID: k.PIDNamespaceID}, true
+}
+
 // Graph is the live view of all known pids.
 type Graph struct {
-	mu    sync.RWMutex
-	nodes map[uint32]*Node
-	cap   int
+	mu     sync.RWMutex
+	nodes  map[ProcessIdentity]*Node
+	active map[uint32]ProcessIdentity
+	cap    int
 }
 
 // New returns a Graph with the given soft cap. cap <= 0 selects
@@ -63,7 +93,7 @@ func New(cap int) *Graph {
 	if cap <= 0 {
 		cap = 50_000
 	}
-	return &Graph{nodes: make(map[uint32]*Node, 1024), cap: cap}
+	return &Graph{nodes: make(map[ProcessIdentity]*Node, 1024), active: make(map[uint32]ProcessIdentity, 1024), cap: cap}
 }
 
 // OnSpawn records a new process.
@@ -75,28 +105,67 @@ func New(cap int) *Graph {
 // source lineage spec. Identity events that DO carry an explicit
 // SourceAnchorID (e.g. the sshd login that spawns the shell) override
 // inheritance by populating n.PrimarySource before calling OnSpawn.
-func (g *Graph) OnSpawn(n Node) {
+func (g *Graph) OnSpawn(n Node) bool {
+	if n.Identity.PID == 0 {
+		n.Identity.PID = n.PID
+	}
+	if n.Identity.PID != n.PID {
+		return false
+	}
+	key := n.Identity
 	now := time.Now()
 	if n.FirstSeen.IsZero() {
 		n.FirstSeen = now
 	}
 	n.LastEvent = now
 	if n.Children == nil {
-		n.Children = make(map[uint32]struct{})
+		n.Children = make(map[ProcessIdentity]struct{})
 	}
 
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	if parent, ok := g.nodes[n.PPID]; ok {
-		parent.Children[n.PID] = struct{}{}
-		// Inherit only if the spawn event didn't already attribute the
-		// child explicitly.
-		if n.PrimarySource == 0 && parent.PrimarySource != 0 {
-			n.PrimarySource = parent.PrimarySource
+	if previous, ok := g.active[n.PID]; ok && previous != key {
+		if !key.Valid() && previous.Valid() {
+			return false // incomplete telemetry cannot replace a trusted generation
 		}
-		if n.CausalSet.IsEmpty() && !parent.CausalSet.IsEmpty() {
-			n.CausalSet.Merge(parent.CausalSet)
+		g.retireLocked(previous, true)
+	}
+	if old := g.nodes[key]; old != nil {
+		// Duplicate bootstrap/exec records for one exact lifetime refresh the
+		// node without discarding accumulated causal state or children.
+		if n.FirstSeen.IsZero() {
+			n.FirstSeen = old.FirstSeen
+		}
+		if n.PrimarySource == 0 {
+			n.PrimarySource = old.PrimarySource
+		}
+		if n.CausalSet.IsEmpty() {
+			n.CausalSet = old.CausalSet
+		}
+		if len(n.Children) == 0 {
+			n.Children = old.Children
+		}
+		if n.Workload == nil {
+			n.Workload = old.Workload
+		}
+	}
+	parentKey, hasParent := g.active[n.PPID]
+	if parent, ok := g.nodes[parentKey]; ok && n.PPID != n.PID {
+		// Inherit only if the spawn event didn't already attribute the
+		// child explicitly, and the event identities do not contradict the
+		// parent relation. Workload identity is deliberately never inherited:
+		// signed manifests bind exact process references.
+		compatible := processScopeCompatible(parent, &n, hasParent)
+		if compatible {
+			n.Parent, n.HasParent = parentKey, true
+			parent.Children[key] = struct{}{}
+			if n.PrimarySource == 0 && parent.PrimarySource != 0 {
+				n.PrimarySource = parent.PrimarySource
+			}
+			if n.CausalSet.IsEmpty() && !parent.CausalSet.IsEmpty() {
+				n.CausalSet.Merge(parent.CausalSet)
+			}
 		}
 	}
 	// Invariant: if PrimarySource is set, CausalSet must contain it.
@@ -105,11 +174,13 @@ func (g *Graph) OnSpawn(n Node) {
 	if n.PrimarySource != 0 {
 		n.CausalSet.Add(n.PrimarySource)
 	}
-	g.nodes[n.PID] = &n
+	g.nodes[key] = &n
+	g.active[n.PID] = key
 
 	if len(g.nodes) > g.cap {
 		g.evictLocked()
 	}
+	return true
 }
 
 // AttributeSource records that the given anchor contributed to pid's
@@ -131,8 +202,9 @@ func (g *Graph) AttributeSource(pid uint32, id lineage.LineageID) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	n, ok := g.nodes[pid]
-	if !ok {
+	key, ok := g.active[pid]
+	n := g.nodes[key]
+	if !ok || n == nil || n.Identity.Valid() {
 		return
 	}
 	if n.PrimarySource == 0 {
@@ -147,6 +219,28 @@ func (g *Graph) AttributeSource(pid uint32, id lineage.LineageID) {
 	n.LastEvent = time.Now()
 }
 
+// AttributeSourceProcess mutates provenance only when the event's observed
+// process generation and cgroup still match the active graph node.
+func (g *Graph) AttributeSourceProcess(id ProcessIdentity, cgroupID uint64, anchor lineage.LineageID) bool {
+	if anchor == 0 || !id.Valid() {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	n, ok := g.nodes[g.active[id.PID]]
+	if !ok || n == nil || n.Identity != id || cgroupID == 0 || n.CGroupID != cgroupID {
+		return false
+	}
+	if n.LineageUncertain {
+		n.CausalSet = source.CausalSet{}
+		n.LineageUncertain = false
+	}
+	n.PrimarySource = anchor
+	n.CausalSet.Add(anchor)
+	n.LastEvent = time.Now()
+	return true
+}
+
 // MergeCausalSet absorbs all anchors in cs into pid's CausalSet. Used
 // for file-read taint inheritance (reader absorbs writer's full set).
 // Returns true if any new id was added. No-op if pid not in graph.
@@ -156,8 +250,22 @@ func (g *Graph) MergeCausalSet(pid uint32, cs source.CausalSet) bool {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	n, ok := g.nodes[pid]
-	if !ok {
+	key, ok := g.active[pid]
+	n := g.nodes[key]
+	if !ok || n == nil || n.Identity.Valid() {
+		return false
+	}
+	return n.CausalSet.Merge(cs)
+}
+
+func (g *Graph) MergeCausalSetProcess(id ProcessIdentity, cgroupID uint64, cs source.CausalSet) bool {
+	if cs.IsEmpty() || !id.Valid() {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	n, ok := g.nodes[g.active[id.PID]]
+	if !ok || n == nil || n.Identity != id || cgroupID == 0 || n.CGroupID != cgroupID {
 		return false
 	}
 	return n.CausalSet.Merge(cs)
@@ -169,11 +277,56 @@ func (g *Graph) MergeCausalSet(pid uint32, cs source.CausalSet) bool {
 func (g *Graph) SourceOf(pid uint32) (lineage.LineageID, source.CausalSet) {
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	n, ok := g.nodes[pid]
-	if !ok {
+	key, ok := g.active[pid]
+	n := g.nodes[key]
+	if !ok || n == nil || n.Identity.Valid() || n.LineageUncertain {
 		return 0, source.CausalSet{}
 	}
 	return n.PrimarySource, source.NewCausalSet(n.CausalSet.Slice()...)
+}
+
+func (g *Graph) SourceOfProcess(id ProcessIdentity, cgroupID uint64) (lineage.LineageID, source.CausalSet) {
+	if !id.Valid() {
+		return 0, source.CausalSet{}
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	n, ok := g.nodes[g.active[id.PID]]
+	if !ok || n == nil || n.Identity != id || cgroupID == 0 || n.CGroupID != cgroupID || n.LineageUncertain {
+		return 0, source.CausalSet{}
+	}
+	return n.PrimarySource, source.NewCausalSet(n.CausalSet.Slice()...)
+}
+
+// BindWorkload stores a direct authenticated binding on its exact process
+// generation. It does not propagate the signed scope to children.
+func (g *Graph) BindWorkload(id ProcessIdentity, cgroupID uint64, workload *model.WorkloadContext) bool {
+	if !id.Valid() || cgroupID == 0 || workload == nil || !workload.Authenticated {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	n, ok := g.nodes[g.active[id.PID]]
+	if !ok || n == nil || n.Identity != id || n.CGroupID != cgroupID {
+		return false
+	}
+	copyWorkload := *workload
+	n.Workload = &copyWorkload
+	return true
+}
+
+func (g *Graph) WorkloadOfProcess(id ProcessIdentity, cgroupID uint64) (*model.WorkloadContext, bool) {
+	if !id.Valid() || cgroupID == 0 {
+		return nil, false
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	n, ok := g.nodes[g.active[id.PID]]
+	if !ok || n == nil || n.Identity != id || n.CGroupID != cgroupID || n.Workload == nil || !n.Workload.Authenticated {
+		return nil, false
+	}
+	copyWorkload := *n.Workload
+	return &copyWorkload, true
 }
 
 // OnExit removes a pid; its children are reparented to PID 1 (true
@@ -181,23 +334,28 @@ func (g *Graph) SourceOf(pid uint32) (lineage.LineageID, source.CausalSet) {
 func (g *Graph) OnExit(pid uint32) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-
-	n, ok := g.nodes[pid]
+	key, ok := g.active[pid]
 	if !ok {
 		return
 	}
-	if init, ok := g.nodes[1]; ok {
-		for c := range n.Children {
-			if cn, ok := g.nodes[c]; ok {
-				cn.PPID = 1
-				init.Children[c] = struct{}{}
-			}
-		}
+	if n := g.nodes[key]; n == nil || n.Identity.Valid() {
+		return
 	}
-	delete(g.nodes, pid)
-	if parent, ok := g.nodes[n.PPID]; ok {
-		delete(parent.Children, pid)
+	g.retireLocked(key, false)
+}
+
+func (g *Graph) OnExitProcess(id ProcessIdentity, cgroupID uint64) bool {
+	if !id.Valid() || cgroupID == 0 {
+		return false
 	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	n, ok := g.nodes[g.active[id.PID]]
+	if !ok || n == nil || n.Identity != id || n.CGroupID != cgroupID {
+		return false
+	}
+	g.retireLocked(id, false)
+	return true
 }
 
 // Touch updates LastEvent for pid (called on every event for that
@@ -205,10 +363,27 @@ func (g *Graph) OnExit(pid uint32) {
 func (g *Graph) Touch(pid uint32) {
 	now := time.Now()
 	g.mu.Lock()
-	if n, ok := g.nodes[pid]; ok {
-		n.LastEvent = now
+	if key, ok := g.active[pid]; ok {
+		n := g.nodes[key]
+		if n != nil && !n.Identity.Valid() {
+			n.LastEvent = now
+		}
 	}
 	g.mu.Unlock()
+}
+
+func (g *Graph) TouchProcess(id ProcessIdentity, cgroupID uint64) bool {
+	if !id.Valid() || cgroupID == 0 {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	n, ok := g.nodes[g.active[id.PID]]
+	if !ok || n == nil || n.Identity != id || n.CGroupID != cgroupID {
+		return false
+	}
+	n.LastEvent = time.Now()
+	return true
 }
 
 // Ancestors returns the chain from pid upward to PID 1, inclusive.
@@ -221,7 +396,10 @@ func (g *Graph) Ancestors(pid uint32, depth int) []model.ProcNode {
 	defer g.mu.RUnlock()
 
 	out := make([]model.ProcNode, 0, 4)
-	cur := pid
+	cur, ok := g.active[pid]
+	if !ok {
+		return out
+	}
 	for i := 0; i < depth; i++ {
 		n, ok := g.nodes[cur]
 		if !ok {
@@ -236,10 +414,10 @@ func (g *Graph) Ancestors(pid uint32, depth int) []model.ProcNode {
 			Image:       n.Image,
 			FirstAction: n.FirstSeen,
 		})
-		if n.PPID == 0 || n.PPID == cur {
+		if !n.HasParent || n.Parent == cur {
 			break
 		}
-		cur = n.PPID
+		cur = n.Parent
 	}
 	return out
 }
@@ -266,28 +444,118 @@ func (g *Graph) evictLocked() {
 		return
 	}
 	type leaf struct {
-		pid uint32
-		ts  time.Time
+		id ProcessIdentity
+		ts time.Time
 	}
 	leaves := make([]leaf, 0, len(g.nodes)/4)
-	for pid, n := range g.nodes {
+	for id, n := range g.nodes {
 		if len(n.Children) == 0 {
-			leaves = append(leaves, leaf{pid: pid, ts: n.LastEvent})
+			leaves = append(leaves, leaf{id: id, ts: n.LastEvent})
 		}
 	}
 	sort.Slice(leaves, func(i, j int) bool { return leaves[i].ts.Before(leaves[j].ts) })
 
 	for _, l := range leaves {
-		n := g.nodes[l.pid]
+		n := g.nodes[l.id]
 		if n == nil {
 			continue
 		}
-		if parent, ok := g.nodes[n.PPID]; ok {
-			delete(parent.Children, l.pid)
+		if n.HasParent {
+			if parent := g.nodes[n.Parent]; parent != nil {
+				delete(parent.Children, l.id)
+			}
 		}
-		delete(g.nodes, l.pid)
+		delete(g.nodes, l.id)
+		if g.active[l.id.PID] == l.id {
+			delete(g.active, l.id.PID)
+		}
 		if len(g.nodes) <= target {
 			return
+		}
+	}
+}
+
+func processScopeCompatible(parent, child *Node, hasParent bool) bool {
+	if !hasParent || parent == nil || child == nil {
+		return false
+	}
+	parentKnown, childKnown := parent.Identity.Valid(), child.Identity.Valid()
+	if !parentKnown && !childKnown {
+		return true
+	}
+	if !parentKnown || !childKnown {
+		return false
+	}
+	if parent.Identity.BootID != child.Identity.BootID || parent.Identity.StartBootNS > child.Identity.StartBootNS || parent.CGroupID == 0 || child.CGroupID == 0 || parent.CGroupID != child.CGroupID {
+		return false
+	}
+	if parent.Identity.PIDNamespaceID == 0 || child.Identity.PIDNamespaceID == 0 || parent.Identity.PIDNamespaceID != child.Identity.PIDNamespaceID {
+		return false
+	}
+	return true
+}
+
+func (g *Graph) retireLocked(id ProcessIdentity, reused bool) {
+	n := g.nodes[id]
+	if n == nil {
+		return
+	}
+	if n.HasParent {
+		if parent := g.nodes[n.Parent]; parent != nil {
+			delete(parent.Children, id)
+		}
+	}
+	var initKey ProcessIdentity
+	initExists := false
+	if initKey, initExists = g.active[1]; initExists && initKey == id {
+		initExists = false
+	}
+	for childKey := range n.Children {
+		child := g.nodes[childKey]
+		if child == nil || child.Parent != id {
+			continue
+		}
+		child.LineageUncertain = true
+		if initExists && childKey != initKey {
+			child.Parent, child.HasParent = initKey, true
+			if init := g.nodes[initKey]; init != nil {
+				init.Children[childKey] = struct{}{}
+			}
+		} else {
+			child.Parent, child.HasParent = ProcessIdentity{}, false
+		}
+	}
+	delete(g.nodes, id)
+	if g.active[id.PID] == id {
+		delete(g.active, id.PID)
+	}
+	if reused {
+		// Descendants learned provenance through this parent edge. Retiring a
+		// reused PID invalidates that chain until fresh direct evidence arrives.
+		g.markDescendantsUncertainLocked(n.Children)
+	}
+}
+
+func (g *Graph) markDescendantsUncertainLocked(children map[ProcessIdentity]struct{}) {
+	seen := map[ProcessIdentity]struct{}{}
+	queue := make([]ProcessIdentity, 0, len(children))
+	for key := range children {
+		queue = append(queue, key)
+	}
+	for len(queue) > 0 {
+		key := queue[0]
+		queue = queue[1:]
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		n := g.nodes[key]
+		if n == nil {
+			continue
+		}
+		n.LineageUncertain = true
+		for child := range n.Children {
+			queue = append(queue, child)
 		}
 	}
 }

@@ -519,6 +519,288 @@ func TestDisarm_AppArmorAndDropInReloadFailureRestoresBothArtifacts(t *testing.T
 	}
 }
 
+func TestDisarmUnits_RecoversInterruptedDropInAndAppArmorRemoval(t *testing.T) {
+	systemdDir, aaDir := t.TempDir(), t.TempDir()
+	dropinPath := filepath.Join(systemdDir, "nginx.service.d", DropInName("gone"))
+	profilePath := filepath.Join(aaDir, "xhelix.nginx")
+	dropin := []byte("[Service]\nAppArmorProfile=xhelix.nginx\n")
+	profile := []byte("prior AppArmor policy\n")
+	if err := os.MkdirAll(filepath.Dir(dropinPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dropinPath, dropin, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(profilePath, profile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var loads, unloads, reloads int
+	a := &Armorer{
+		SystemdDir: systemdDir, ApparmorDir: aaDir,
+		Runner: func(args ...string) error {
+			if len(args) == 1 && args[0] == "daemon-reload" {
+				reloads++
+			}
+			return nil
+		},
+		AppArmorLoad: func(path string) error {
+			loads++
+			got, err := os.ReadFile(path)
+			if err != nil || string(got) != string(profile) {
+				return fmt.Errorf("recovery loaded wrong profile: %q err=%v", got, err)
+			}
+			return nil
+		},
+		AppArmorUnload: func(string) error { unloads++; return nil },
+	}
+	dropSnapshot, _ := snapshotDropIn(dropinPath)
+	aaSnapshot, _ := snapshotDropIn(profilePath)
+	dropEntry, err := a.makeRecoveryEntry("systemd", dropinPath, dropSnapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aaEntry, err := a.makeRecoveryEntry("apparmor", profilePath, aaSnapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.writeRecoveryJournalEntries([]recoveryEntry{dropEntry, aaEntry}); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeManagedFile(dropinPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeManagedFile(profilePath); err != nil {
+		t.Fatal(err)
+	}
+	removed, err := a.DisarmUnits("gone", []string{"nginx.service"})
+	if err != nil || removed != 1 {
+		t.Fatalf("cleanup after interrupted removal failed: removed=%d err=%v", removed, err)
+	}
+	if loads != 1 || unloads != 1 || reloads != 2 {
+		t.Fatalf("expected recovery then committed cleanup; loads=%d unloads=%d reloads=%d", loads, unloads, reloads)
+	}
+	for _, path := range []string{dropinPath, profilePath, a.journalPath()} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("orphan cleanup left %s: %v", path, err)
+		}
+	}
+}
+
+func TestRestartAndVerify_RestartFailureLeavesJournaledPolicyRemovalCommitted(t *testing.T) {
+	systemdDir, aaDir := t.TempDir(), t.TempDir()
+	dropinPath := filepath.Join(systemdDir, "broken.service.d", DropInName("app"))
+	profilePath := filepath.Join(aaDir, "xhelix.nginx")
+	if err := os.MkdirAll(filepath.Dir(dropinPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dropinPath, []byte("[Service]\nAppArmorProfile=xhelix.nginx\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(profilePath, []byte("armed profile"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var unloads int
+	a := &Armorer{
+		SystemdDir: systemdDir, ApparmorDir: aaDir, SettleDelay: 0, SettleTries: 1,
+		Runner: func(args ...string) error {
+			switch args[0] {
+			case "is-active":
+				return errors_New("inactive")
+			case "restart":
+				return errors_New("injected restart failure")
+			default:
+				return nil
+			}
+		},
+		AppArmorUnload: func(string) error { unloads++; return nil },
+	}
+	_, err := a.RestartAndVerify("app", []string{"broken.service"})
+	if err == nil || !strings.Contains(err.Error(), "restart broken.service") {
+		t.Fatalf("restart failure was not returned: %v", err)
+	}
+	if unloads != 1 {
+		t.Fatalf("associated AppArmor profile was not unloaded, calls=%d", unloads)
+	}
+	for _, path := range []string{dropinPath, profilePath, a.journalPath()} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("policy rollback left %s: %v", path, err)
+		}
+	}
+}
+
+func TestRestartAndVerify_DaemonReloadFailureRestoresPolicyAndReportsRollbackFailure(t *testing.T) {
+	systemdDir, aaDir := t.TempDir(), t.TempDir()
+	dropinPath := filepath.Join(systemdDir, "broken.service.d", DropInName("app"))
+	profilePath := filepath.Join(aaDir, "xhelix.nginx")
+	priorDropIn := []byte("[Service]\nAppArmorProfile=xhelix.nginx\n")
+	priorProfile := []byte("armed profile\n")
+	if err := os.MkdirAll(filepath.Dir(dropinPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dropinPath, priorDropIn, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(profilePath, priorProfile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var reloads, loads int
+	a := &Armorer{
+		SystemdDir: systemdDir, ApparmorDir: aaDir, SettleDelay: 0, SettleTries: 1,
+		Runner: func(args ...string) error {
+			switch args[0] {
+			case "is-active":
+				return errors_New("inactive")
+			case "daemon-reload":
+				reloads++
+				if reloads == 1 {
+					return errors_New("injected reload failure")
+				}
+			case "reset-failed", "restart":
+				t.Fatalf("service recovery ran after policy rollback failed: %v", args)
+			}
+			return nil
+		},
+		AppArmorUnload: func(string) error { return nil },
+		AppArmorLoad: func(path string) error {
+			loads++
+			got, err := os.ReadFile(path)
+			if err != nil || string(got) != string(priorProfile) {
+				return fmt.Errorf("wrong restored profile: %q err=%v", got, err)
+			}
+			return nil
+		},
+	}
+	rolled, err := a.RestartAndVerify("app", []string{"broken.service"})
+	if err != nil || len(rolled) != 1 || !strings.Contains(rolled[0].Reason, "auto-rollback failed") {
+		t.Fatalf("failed rollback was not surfaced: rolled=%+v err=%v", rolled, err)
+	}
+	gotDropIn, dropErr := os.ReadFile(dropinPath)
+	gotProfile, profileErr := os.ReadFile(profilePath)
+	if dropErr != nil || profileErr != nil || string(gotDropIn) != string(priorDropIn) || string(gotProfile) != string(priorProfile) {
+		t.Fatalf("failed reload did not restore policy: dropin=%q profile=%q errs=%v/%v", gotDropIn, gotProfile, dropErr, profileErr)
+	}
+	if reloads != 2 || loads != 1 {
+		t.Fatalf("unexpected restore calls: reloads=%d profile loads=%d", reloads, loads)
+	}
+}
+
+func TestDisarmUnits_DaemonReloadFailureRestoresPriorPolicy(t *testing.T) {
+	systemdDir := t.TempDir()
+	dropinPath := filepath.Join(systemdDir, "worker.service.d", DropInName("old"))
+	prior := []byte("[Service]\nSystemCallFilter=~ptrace\n")
+	if err := os.MkdirAll(filepath.Dir(dropinPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dropinPath, prior, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var reloads int
+	a := &Armorer{SystemdDir: systemdDir, Runner: func(args ...string) error {
+		if args[0] == "daemon-reload" {
+			reloads++
+			if reloads == 1 {
+				return errors_New("injected reload failure")
+			}
+		}
+		return nil
+	}}
+	if _, err := a.DisarmUnits("old", []string{"worker.service"}); err == nil {
+		t.Fatal("injected daemon-reload failure was ignored")
+	}
+	got, err := os.ReadFile(dropinPath)
+	info, statErr := os.Stat(dropinPath)
+	if err != nil || statErr != nil || string(got) != string(prior) || info.Mode().Perm() != 0o600 {
+		t.Fatalf("prior policy not restored: bytes=%q info=%v read=%v stat=%v", got, info, err, statErr)
+	}
+	if reloads != 2 {
+		t.Fatalf("expected failed apply reload plus recovery reload, got %d", reloads)
+	}
+}
+
+func TestDisarmUnits_PreservesAppArmorProfileSharedByOtherManagedDropIn(t *testing.T) {
+	systemdDir, aaDir := t.TempDir(), t.TempDir()
+	profilePath := filepath.Join(aaDir, "xhelix.nginx")
+	if err := os.WriteFile(profilePath, []byte("shared profile"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	firstDropIn := filepath.Join(systemdDir, "nginx.service.d", DropInName("first"))
+	otherDropIn := filepath.Join(systemdDir, "nginx.service.d", DropInName("other"))
+	if err := os.MkdirAll(filepath.Dir(firstDropIn), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{firstDropIn, otherDropIn} {
+		if err := os.WriteFile(path, []byte("[Service]\nAppArmorProfile=xhelix.nginx\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var unloads int
+	a := &Armorer{
+		SystemdDir: systemdDir, ApparmorDir: aaDir,
+		Runner:         func(...string) error { return nil },
+		AppArmorUnload: func(string) error { unloads++; return nil },
+	}
+	removed, err := a.DisarmUnits("first", []string{"nginx.service"})
+	if err != nil || removed != 1 {
+		t.Fatalf("disarm failed: removed=%d err=%v", removed, err)
+	}
+	if unloads != 0 {
+		t.Fatalf("shared profile was unloaded %d times", unloads)
+	}
+	if _, err := os.Stat(profilePath); err != nil {
+		t.Fatalf("profile used by another managed drop-in was removed: %v", err)
+	}
+	if _, err := os.Stat(otherDropIn); err != nil {
+		t.Fatalf("other contract drop-in was removed: %v", err)
+	}
+	if _, err := os.Stat(firstDropIn); !os.IsNotExist(err) {
+		t.Fatalf("target drop-in remains: %v", err)
+	}
+}
+
+func TestDisarm_PreservesAppArmorProfileSharedByOtherManagedDropIn(t *testing.T) {
+	systemdDir, aaDir := t.TempDir(), t.TempDir()
+	profilePath := filepath.Join(aaDir, "xhelix.nginx")
+	profile := []byte("shared profile")
+	if err := os.WriteFile(profilePath, profile, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	firstDropIn := filepath.Join(systemdDir, "nginx.service.d", DropInName("first"))
+	otherDropIn := filepath.Join(systemdDir, "nginx.service.d", DropInName("other"))
+	if err := os.MkdirAll(filepath.Dir(firstDropIn), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{firstDropIn, otherDropIn} {
+		if err := os.WriteFile(path, []byte("[Service]\nAppArmorProfile=xhelix.nginx\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var unloads int
+	a := &Armorer{
+		SystemdDir: systemdDir, ApparmorDir: aaDir, Apparmor: true,
+		Runner:         func(...string) error { return nil },
+		AppArmorUnload: func(string) error { unloads++; return nil },
+	}
+	_, err := a.Disarm("first", []ServiceSpec{{
+		Unit: "nginx.service", AppArmor: &apparmor.Profile{Name: "xhelix.nginx"},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unloads != 0 {
+		t.Fatalf("shared profile was unloaded %d times", unloads)
+	}
+	got, err := os.ReadFile(profilePath)
+	if err != nil || string(got) != string(profile) {
+		t.Fatalf("profile used by another managed drop-in was removed: %q err=%v", got, err)
+	}
+	if _, err := os.Stat(otherDropIn); err != nil {
+		t.Fatalf("other contract drop-in was removed: %v", err)
+	}
+	if _, err := os.Stat(firstDropIn); !os.IsNotExist(err) {
+		t.Fatalf("target drop-in remains: %v", err)
+	}
+}
+
 // TestRestartAndVerify_RollsBackBrickedService proves auto-rollback fires
 // when a service does not become active after arming.
 func TestRestartAndVerify_RollsBackBrickedService(t *testing.T) {
@@ -530,6 +812,7 @@ func TestRestartAndVerify_RollsBackBrickedService(t *testing.T) {
 	_ = os.WriteFile(dropin, []byte("[Service]\nSystemCallFilter=~bpf\n"), 0o644)
 
 	var calls []string
+	activeChecks := 0
 	a := &Armorer{
 		SystemdDir: dir, Apparmor: false, SettleDelay: 0, SettleTries: 1,
 		Runner: func(args ...string) error {
@@ -540,7 +823,10 @@ func TestRestartAndVerify_RollsBackBrickedService(t *testing.T) {
 			calls = append(calls, joined)
 			// is-active on broken.service → non-zero (inactive).
 			if args[0] == "is-active" {
-				return errors_New("inactive")
+				activeChecks++
+				if activeChecks == 1 {
+					return errors_New("inactive")
+				}
 			}
 			return nil
 		},

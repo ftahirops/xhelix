@@ -26,6 +26,25 @@ func profileStateEntries(b *binaryBaseline) int {
 
 func (s *Scorer) deleteProfileLocked(key string) {
 	if b := s.baselines[key]; b != nil {
+		bytes := scorerProfileCost(key, b)
+		entries := int64(1)
+		for _, set := range []map[string]struct{}{b.artifactSHAs, b.endpoints, b.children, b.fileWrites, b.syscalls} {
+			for value := range set {
+				bytes += stateEntryBaseBytes + int64(len(value))
+				entries++
+			}
+		}
+		if repeats := s.repeats[key]; repeats != nil {
+			for repeatKey := range repeats {
+				bytes += stateEntryBaseBytes + int64(len(key)+len(repeatKey))
+				entries++
+			}
+		}
+		if err := s.adjustScorerInventoryLocked(-bytes, -entries); err != nil {
+			s.evidenceBlocked = true
+			s.capacityBlocked = true
+			return
+		}
 		s.stateEntries -= profileStateEntries(b)
 		if s.stateEntries < 0 {
 			s.stateEntries = 0
@@ -54,8 +73,23 @@ func (s *Scorer) addScorerFeatureLocked(b *binaryBaseline, dst map[string]struct
 		s.capacityBlocked = true
 		return false
 	}
+	if err := s.adjustScorerInventoryLocked(stateEntryBaseBytes+int64(len(value)), 1); err != nil {
+		b.incomplete = true
+		s.evidenceBlocked = true
+		s.capacityBlocked = true
+		return false
+	}
 	dst[value] = struct{}{}
 	s.stateEntries++
+	return true
+}
+
+func (s *Scorer) admitProfileLocked(key string, b *binaryBaseline) bool {
+	if err := s.adjustScorerInventoryLocked(scorerProfileCost(key, b), 1); err != nil {
+		s.evidenceBlocked = true
+		s.capacityBlocked = true
+		return false
+	}
 	return true
 }
 

@@ -4,10 +4,11 @@ package model
 // from PID/comm or copied from trace headers. StartBootNS identifies the TGID
 // leader's lifetime in the current boot, including suspend time.
 type KernelIdentity struct {
-	Observed    bool   `json:"-"` // trusted sensor boundary; a JSON field/tag cannot establish this
-	EventBootNS uint64 `json:"event_boot_ns"`
-	BootID      string `json:"boot_id"`
-	StartBootNS uint64 `json:"process_start_boot_ns"`
+	Observed       bool   `json:"-"` // trusted sensor boundary; a JSON field/tag cannot establish this
+	EventBootNS    uint64 `json:"event_boot_ns"`
+	BootID         string `json:"boot_id"`
+	StartBootNS    uint64 `json:"process_start_boot_ns"`
+	PIDNamespaceID uint64 `json:"pid_namespace_id,omitempty"` // zero means namespace relation is unknown
 }
 
 // WorkloadContext records authenticated deployment intent. It does not attest

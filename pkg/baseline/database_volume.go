@@ -47,9 +47,9 @@ type databaseVolumeTrack struct {
 	Samples     int
 	Mean, M2    float64
 	LastHour    time.Time
-	// LastFastAlertWindow is the most recent durable 15-minute operation-level
-	// alert bucket. It suppresses a duplicate alert after the outbox item has
-	// been acknowledged, without changing the hourly statistical reference.
+	// LastFastAlertWindow is the timestamp of the most recent durable
+	// operation-level alert. It anchors a 15-minute cooldown after the outbox
+	// item has been acknowledged, without changing the hourly reference.
 	LastFastAlertWindow time.Time `json:"last_fast_alert_window,omitempty"`
 	Buckets             []databaseBucket
 }
@@ -354,7 +354,7 @@ func (d *DatabaseVolumeDetector) validateState(s databaseVolumeState) error {
 		}
 	}
 	for key, t := range s.Tracks {
-		if t == nil || !qualifiedDatabaseSubject(t.Subject) || !validDatabaseResource(t.Resource) || t.ResourceKey != t.Resource.ResourceKey() || t.Binary == "" || len(t.Binary) > 8192 || len(t.ProfileID) > 16384 || len(t.ResourceKey) > 4096 || t.ProfileID != ProfileKey(&Window{Binary: t.Binary, Subject: t.Subject}) || key != databaseTrackKey(t.ProfileID, t.ResourceKey, t.Metric) || t.Samples < 1 || t.Samples > d.cfg.WarmupHours || t.Mean < 0 || t.M2 < 0 || math.IsNaN(t.Mean) || math.IsNaN(t.M2) || math.IsInf(t.Mean, 0) || math.IsInf(t.M2, 0) || len(t.Buckets) == 0 || len(t.Buckets) > d.cfg.RollingHours || t.LastHour.IsZero() || !t.LastHour.Equal(t.LastHour.Truncate(time.Hour)) || (!t.LastFastAlertWindow.IsZero() && !t.LastFastAlertWindow.Equal(t.LastFastAlertWindow.Truncate(databaseFastSpan))) {
+		if t == nil || !qualifiedDatabaseSubject(t.Subject) || !validDatabaseResource(t.Resource) || t.ResourceKey != t.Resource.ResourceKey() || t.Binary == "" || len(t.Binary) > 8192 || len(t.ProfileID) > 16384 || len(t.ResourceKey) > 4096 || t.ProfileID != ProfileKey(&Window{Binary: t.Binary, Subject: t.Subject}) || key != databaseTrackKey(t.ProfileID, t.ResourceKey, t.Metric) || t.Samples < 1 || t.Samples > d.cfg.WarmupHours || t.Mean < 0 || t.M2 < 0 || math.IsNaN(t.Mean) || math.IsNaN(t.M2) || math.IsInf(t.Mean, 0) || math.IsInf(t.M2, 0) || len(t.Buckets) == 0 || len(t.Buckets) > d.cfg.RollingHours || t.LastHour.IsZero() || !t.LastHour.Equal(t.LastHour.Truncate(time.Hour)) {
 			return fmt.Errorf("invalid database-volume profile")
 		}
 		if t.Metric != "rows" && t.Metric != "bytes" {

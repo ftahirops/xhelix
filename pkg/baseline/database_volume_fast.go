@@ -181,13 +181,18 @@ func (d *DatabaseVolumeDetector) ObserveRuntimeOperation(ev model.Event, now tim
 			if warmup {
 				continue
 			}
-			windowStart := at.Truncate(databaseFastSpan)
-			if modelTrack.LastFastAlertWindow.Equal(windowStart) {
+			// Suppress repeat alerts by elapsed event time, not aligned wall
+			// clock buckets. Adjacent rolling windows overlap, so a bucket
+			// boundary could otherwise emit duplicate alerts seconds apart.
+			if !modelTrack.LastFastAlertWindow.IsZero() && at.Before(modelTrack.LastFastAlertWindow.Add(databaseFastSpan)) {
 				continue
 			}
+			windowStart := at.Truncate(databaseFastSpan)
 			verdicts = append(verdicts, DatabaseVolumeVerdict{ProfileID: profile, Binary: binary, Subject: cloneSubject(subject), Resource: resource, Metric: metric, Hour: at.Truncate(time.Hour), ObservedAt: at, WindowStart: windowStart, Granularity: "rolling_15m", Observed: float64(observed), Expected: expected, SigmaAbove: z, Hours: 1, Samples: modelTrack.Samples, LowerBound: anyLower})
 			updatedModel := *modelTrack
-			updatedModel.LastFastAlertWindow = windowStart
+			// Persist the actual alert timestamp as the cooldown anchor. The
+			// legacy field name is retained for checkpoint compatibility.
+			updatedModel.LastFastAlertWindow = at
 			trackUpdates[key] = &updatedModel
 		}
 	}

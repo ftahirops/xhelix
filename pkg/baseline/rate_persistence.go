@@ -111,9 +111,20 @@ func OpenRateDetector(cfg RateConfig) (*RateDetector, error) {
 	d.persistenceUnlock = unlock
 	d.persistenceRegistry = map[string]struct{}{}
 	d.persistenceSizes = map[string]int{}
+	if d.inventoryErr != nil {
+		unlock()
+		return nil, fmt.Errorf("rate detector shared inventory unavailable: %w", d.inventoryErr)
+	}
 	if err := d.loadRateCheckpoints(); err != nil {
 		unlock()
 		return nil, err
+	}
+	d.mu.Lock()
+	accountErr := d.accountRestoredRateTracks()
+	d.mu.Unlock()
+	if accountErr != nil {
+		unlock()
+		return nil, accountErr
 	}
 	return d, nil
 }

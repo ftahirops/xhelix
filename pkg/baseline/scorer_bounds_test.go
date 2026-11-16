@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/xhelix/xhelix/pkg/budget"
 )
 
 func TestScorerProfileCapacityBlocksNewLearningAndReview(t *testing.T) {
@@ -147,5 +149,68 @@ func TestHistoryCapacityFailurePreservesExistingBaseline(t *testing.T) {
 	}
 	if len(s.baselines) != 1 || s.baselines["prior"] != prior || s.stateEntries != 1 {
 		t.Fatal("failed history rebuild replaced trusted in-memory state")
+	}
+}
+
+func TestScorerInventoryTracksBaselineFleetRepeatAndProfileDeletion(t *testing.T) {
+	inv := budget.NewInventory(8)
+	s := NewScorer(ScorerConfig{Inventory: inv, WarmupHours: 1, HysteresisN: 2})
+	now := time.Now().UTC().Truncate(time.Hour)
+	if v := s.Score(&Window{Binary: "app", Hour: now, Events: 1, Endpoints: map[string]uint64{"tcp://192.0.2.1:443": 1}}, now); v != nil {
+		t.Fatalf("initial observation unexpectedly scored: %+v", v)
+	}
+	if v := s.Score(&Window{Binary: "app", Hour: now.Add(time.Hour), Events: 1, Endpoints: map[string]uint64{"tcp://198.51.100.2:443": 1}}, now.Add(time.Hour)); v != nil {
+		t.Fatalf("warmup observation unexpectedly scored: %+v", v)
+	}
+	if err := s.SetFleetRare("app", []string{"tcp://203.0.113.1:443"}); err != nil {
+		t.Fatal(err)
+	}
+	assertScorerInventoryMatchesState(t, s, inv)
+
+	s.mu.Lock()
+	s.deleteProfileLocked("app")
+	s.mu.Unlock()
+	assertScorerInventoryMatchesState(t, s, inv)
+	if len(s.baselines) != 0 || len(s.fleetRare) != 1 {
+		t.Fatalf("profile deletion disturbed independent fleet state: profiles=%d fleet=%d", len(s.baselines), len(s.fleetRare))
+	}
+}
+
+func TestScorerInventoryHonorsExistingStricterAggregateCeiling(t *testing.T) {
+	inv := budget.NewInventory(8)
+	if err := inv.RegisterCeiling(budget.EngineEstimatedBytesResource, "bytes", 256); err != nil {
+		t.Fatal(err)
+	}
+	s := NewScorer(ScorerConfig{Inventory: inv})
+	rows := inv.Snapshot()
+	for _, row := range rows {
+		if row.Name == budget.EngineEstimatedBytesResource && row.Limit != 256 {
+			t.Fatalf("scorer widened existing aggregate cap: %+v", row)
+		}
+	}
+	now := time.Now().UTC().Truncate(time.Hour)
+	v := s.Score(&Window{Binary: "app", Hour: now, Events: 1}, now)
+	if v == nil || !v.ReferenceUnavailable || !v.EvidenceIncomplete || !v.LearningFrozen {
+		t.Fatalf("aggregate-cap admission loss did not fail closed: %+v", v)
+	}
+	if len(s.baselines) != 0 || s.inventoryErr == nil {
+		t.Fatal("over-budget profile was retained or scorer did not latch inventory fault")
+	}
+}
+
+func assertScorerInventoryMatchesState(t *testing.T, s *Scorer, inv *budget.Inventory) {
+	t.Helper()
+	wantBytes, wantEntries := scorerStateUsage(s.baselines, s.repeats, s.fleetRare)
+	for _, row := range inv.Snapshot() {
+		switch row.Name {
+		case budget.EngineEstimatedBytesResource:
+			if row.Used != uint64(wantBytes) || s.inventoryBytes != wantBytes {
+				t.Fatalf("scorer byte charge mismatch: row=%+v local=%d want=%d", row, s.inventoryBytes, wantBytes)
+			}
+		case scorerEntriesResource:
+			if row.Used != wantEntries || s.inventoryEntries != wantEntries {
+				t.Fatalf("scorer entry charge mismatch: row=%+v local=%d want=%d", row, s.inventoryEntries, wantEntries)
+			}
+		}
 	}
 }

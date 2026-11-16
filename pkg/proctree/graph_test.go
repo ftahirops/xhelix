@@ -1,11 +1,123 @@
 package proctree
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 
 	"github.com/xhelix/xhelix/pkg/lineage"
+	"github.com/xhelix/xhelix/pkg/model"
 	"github.com/xhelix/xhelix/pkg/source"
 )
+
+func generation(boot string, pid uint32, start, ns uint64) ProcessIdentity {
+	return ProcessIdentity{BootID: boot, PID: pid, StartBootNS: start, PIDNamespaceID: ns}
+}
+
+func TestGraphGenerationReuseAndScopeUncertainty(t *testing.T) {
+	g := New(0)
+	old := generation("boot", 41, 100, 7)
+	newer := generation("boot", 41, 300, 7)
+	if !g.OnSpawn(Node{PID: 41, Identity: old, CGroupID: 9, PrimarySource: 12}) {
+		t.Fatal("old spawn rejected")
+	}
+	if !g.OnSpawn(Node{PID: 42, PPID: 41, Identity: generation("boot", 42, 200, 7), CGroupID: 9}) {
+		t.Fatal("child spawn rejected")
+	}
+	if !g.OnSpawn(Node{PID: 41, Identity: newer, CGroupID: 9}) {
+		t.Fatal("reused spawn rejected")
+	}
+	if primary, _ := g.SourceOfProcess(newer, 9); primary != 0 {
+		t.Fatalf("reused process inherited stale source %d", primary)
+	}
+	if g.OnExitProcess(old, 9) {
+		t.Fatal("stale exit retired current generation")
+	}
+	if !g.TouchProcess(newer, 9) {
+		t.Fatal("current generation was lost")
+	}
+	if primary, _ := g.SourceOfProcess(generation("boot", 42, 200, 7), 9); primary != 0 {
+		t.Fatalf("descendant kept source after parent PID reuse: %d", primary)
+	}
+
+	unknownNS := New(0)
+	parent := generation("boot", 50, 100, 0)
+	child := generation("boot", 51, 200, 0)
+	unknownNS.OnSpawn(Node{PID: 50, Identity: parent, CGroupID: 3, PrimarySource: 88})
+	unknownNS.OnSpawn(Node{PID: 51, PPID: 50, Identity: child, CGroupID: 3})
+	if primary, _ := unknownNS.SourceOfProcess(child, 3); primary != 0 {
+		t.Fatalf("unknown PID namespace inherited source %d", primary)
+	}
+	if ancestors := unknownNS.Ancestors(51, 4); len(ancestors) != 1 {
+		t.Fatalf("unknown PID namespace fabricated parent ancestry: %+v", ancestors)
+	}
+
+	knownNS := New(0)
+	parent = generation("boot", 60, 100, 11)
+	child = generation("boot", 61, 200, 11)
+	knownNS.OnSpawn(Node{PID: 60, Identity: parent, CGroupID: 3, PrimarySource: 88})
+	knownNS.OnSpawn(Node{PID: 61, PPID: 60, Identity: child, CGroupID: 3})
+	if primary, _ := knownNS.SourceOfProcess(child, 3); primary != 88 {
+		t.Fatalf("matching trusted namespace should inherit source, got %d", primary)
+	}
+}
+
+func TestIdentityFromEventRequiresObservedKernelGeneration(t *testing.T) {
+	ev := model.Event{PID: 8, KernelIdentity: &model.KernelIdentity{Observed: true, BootID: "boot", StartBootNS: 20, EventBootNS: 30}}
+	id, ok := IdentityFromEvent(ev)
+	if !ok || id.PID != ev.PID || id.PIDNamespaceID != 0 {
+		t.Fatalf("valid observed identity = %+v, %v", id, ok)
+	}
+	ev.KernelIdentity.Observed = false
+	if _, ok := IdentityFromEvent(ev); ok {
+		t.Fatal("caller supplied non-observed identity was trusted")
+	}
+}
+
+func TestGraphWorkloadBindingIsExactGenerationOnly(t *testing.T) {
+	g := New(0)
+	parent := generation("boot", 70, 100, 5)
+	child := generation("boot", 71, 200, 5)
+	workload := &model.WorkloadContext{Authenticated: true}
+	g.OnSpawn(Node{PID: 70, Identity: parent, CGroupID: 4})
+	g.OnSpawn(Node{PID: 71, PPID: 70, Identity: child, CGroupID: 4})
+	if !g.BindWorkload(parent, 4, workload) {
+		t.Fatal("exact workload bind rejected")
+	}
+	if _, ok := g.WorkloadOfProcess(child, 4); ok {
+		t.Fatal("authenticated workload inherited by child")
+	}
+	if _, ok := g.WorkloadOfProcess(parent, 99); ok {
+		t.Fatal("workload returned for mismatched cgroup")
+	}
+	reused := generation("boot", 70, 300, 5)
+	g.OnSpawn(Node{PID: 70, Identity: reused, CGroupID: 4})
+	if _, ok := g.WorkloadOfProcess(reused, 4); ok {
+		t.Fatal("workload survived PID reuse")
+	}
+}
+
+func TestGraphGenerationOperationsRace(t *testing.T) {
+	g := New(0)
+	const workers, iterations = 8, 200
+	var wg sync.WaitGroup
+	for worker := 0; worker < workers; worker++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 1; i <= iterations; i++ {
+				pid := uint32(100 + worker)
+				id := generation("boot", pid, uint64(i*workers+worker+1), 2)
+				g.OnSpawn(Node{PID: pid, Identity: id, CGroupID: uint64(worker + 1), Comm: fmt.Sprint(worker)})
+				g.TouchProcess(id, uint64(worker+1))
+				g.AttributeSourceProcess(id, uint64(worker+1), lineage.LineageID(i))
+				g.SourceOfProcess(id, uint64(worker+1))
+				g.OnExitProcess(id, uint64(worker+1))
+			}
+		}(worker)
+	}
+	wg.Wait()
+}
 
 func TestGraphAncestors(t *testing.T) {
 	g := New(0)

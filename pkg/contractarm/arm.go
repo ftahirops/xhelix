@@ -680,6 +680,10 @@ func (a *Armorer) Disarm(app string, svcs []ServiceSpec) (ArmResult, error) {
 	if err := a.recoverLocked(); err != nil {
 		return res, fmt.Errorf("contractarm: recover interrupted transaction before disarm: %w", err)
 	}
+	excludedDropIns := make(map[string]struct{}, len(svcs))
+	for _, svc := range svcs {
+		excludedDropIns[filepath.Join(a.dropInDir(svc.Unit), DropInName(app))] = struct{}{}
+	}
 	for _, svc := range svcs {
 		st := ServiceStatus{Unit: svc.Unit}
 		path := filepath.Join(a.dropInDir(svc.Unit), DropInName(app))
@@ -701,6 +705,14 @@ func (a *Armorer) Disarm(app string, svcs []ServiceSpec) (ArmResult, error) {
 			aaPath := filepath.Join(a.apparmorDir(), svc.AppArmor.Name)
 			if _, err := a.recoveryTarget("apparmor", svc.AppArmor.Name); err != nil {
 				return rollback(fmt.Errorf("contractarm: unsafe AppArmor profile path: %w", err))
+			}
+			referenced, err := a.appArmorProfileReferencedOutside(svc.AppArmor.Name, excludedDropIns)
+			if err != nil {
+				return rollback(fmt.Errorf("contractarm: check shared AppArmor profile references: %w", err))
+			}
+			if referenced {
+				res.Services = append(res.Services, st)
+				continue
 			}
 			if snapshot, err := snapshotDropIn(aaPath); err != nil {
 				return rollback(fmt.Errorf("contractarm: inspect AppArmor profile before disarm: %w", err))
@@ -756,21 +768,194 @@ func (a *Armorer) Restart(units []string) error {
 func (a *Armorer) DisarmUnits(app string, units []string) (int, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	removed := 0
-	for _, u := range units {
-		path := filepath.Join(a.dropInDir(u), DropInName(app))
-		if err := os.Remove(path); err == nil {
-			removed++
-		} else if !os.IsNotExist(err) {
-			return removed, fmt.Errorf("contractarm: remove %s: %w", path, err)
-		}
+	return a.removeManagedUnitsLocked(app, units)
+}
+
+// removeManagedUnitsLocked removes managed drop-ins and any generated
+// AppArmor profile they reference as one journaled transaction. The caller
+// holds a.mu. A failure restores all pre-images; an interrupted operation is
+// recovered before the next mutating call.
+func (a *Armorer) removeManagedUnitsLocked(app string, units []string) (int, error) {
+	if err := a.recoverLocked(); err != nil {
+		return 0, fmt.Errorf("contractarm: recover interrupted transaction before removal: %w", err)
 	}
-	if removed > 0 {
-		if err := a.Runner("daemon-reload"); err != nil {
-			return removed, fmt.Errorf("contractarm: daemon-reload: %w", err)
+	var entries []recoveryEntry
+	seen := make(map[string]struct{})
+	record := func(root, path string, snapshot dropInSnapshot) error {
+		key := root + "\x00" + path
+		if _, ok := seen[key]; ok {
+			return nil
 		}
+		entry, err := a.makeRecoveryEntry(root, path, snapshot)
+		if err != nil {
+			return err
+		}
+		entries = append(entries, entry)
+		if err := a.writeRecoveryJournalEntries(entries); err != nil {
+			entries = entries[:len(entries)-1]
+			return err
+		}
+		seen[key] = struct{}{}
+		return nil
+	}
+	rollback := func(cause error) (int, error) {
+		if err := a.recoverLocked(); err != nil {
+			return 0, fmt.Errorf("%w (rollback incomplete: %v)", cause, err)
+		}
+		return 0, cause
+	}
+	removed := 0
+	excluded := make(map[string]struct{}, len(units))
+	handledProfiles := make(map[string]struct{})
+	for _, unit := range units {
+		excluded[filepath.Join(a.dropInDir(unit), DropInName(app))] = struct{}{}
+	}
+	for _, unit := range units {
+		path := filepath.Join(a.dropInDir(unit), DropInName(app))
+		snapshot, err := snapshotDropIn(path)
+		if err != nil {
+			return rollback(fmt.Errorf("contractarm: inspect managed drop-in: %w", err))
+		}
+		if !snapshot.exists {
+			continue
+		}
+		profileName, err := appArmorProfileFromDropIn(snapshot.data)
+		if err != nil {
+			return rollback(fmt.Errorf("contractarm: inspect AppArmor directive: %w", err))
+		}
+		if profileName != "" {
+			if _, done := handledProfiles[profileName]; done {
+				profileName = ""
+			}
+		}
+		if profileName != "" {
+			referenced, err := a.appArmorProfileReferencedOutside(profileName, excluded)
+			if err != nil {
+				return rollback(fmt.Errorf("contractarm: check shared AppArmor profile references: %w", err))
+			}
+			if referenced {
+				handledProfiles[profileName] = struct{}{}
+				if err := record("systemd", path, snapshot); err != nil {
+					return rollback(fmt.Errorf("contractarm: journal managed drop-in: %w", err))
+				}
+				if err := removeManagedFile(path); err != nil {
+					return rollback(fmt.Errorf("contractarm: remove managed drop-in: %w", err))
+				}
+				removed++
+				continue
+			}
+		}
+		if err := record("systemd", path, snapshot); err != nil {
+			return rollback(fmt.Errorf("contractarm: journal managed drop-in: %w", err))
+		}
+		if profileName != "" {
+			profilePath := filepath.Join(a.apparmorDir(), profileName)
+			if _, err := a.recoveryTarget("apparmor", profileName); err != nil {
+				return rollback(fmt.Errorf("contractarm: unsafe referenced AppArmor profile: %w", err))
+			}
+			profileSnapshot, err := snapshotDropIn(profilePath)
+			if err != nil {
+				return rollback(fmt.Errorf("contractarm: inspect referenced AppArmor profile: %w", err))
+			}
+			if !profileSnapshot.exists {
+				return rollback(fmt.Errorf("contractarm: referenced AppArmor profile is missing; refusing ambiguous cleanup"))
+			}
+			if err := record("apparmor", profilePath, profileSnapshot); err != nil {
+				return rollback(fmt.Errorf("contractarm: journal AppArmor profile: %w", err))
+			}
+			if err := a.unloadAppArmor(profilePath); err != nil {
+				return rollback(fmt.Errorf("contractarm: unload AppArmor profile: %w", err))
+			}
+			if err := removeManagedFile(profilePath); err != nil {
+				return rollback(fmt.Errorf("contractarm: remove AppArmor profile: %w", err))
+			}
+			handledProfiles[profileName] = struct{}{}
+		}
+		if err := removeManagedFile(path); err != nil {
+			return rollback(fmt.Errorf("contractarm: remove managed drop-in: %w", err))
+		}
+		removed++
+	}
+	if removed == 0 {
+		return 0, nil
+	}
+	if err := a.Runner("daemon-reload"); err != nil {
+		return rollback(fmt.Errorf("contractarm: daemon-reload after removal: %w", err))
+	}
+	if err := a.clearRecoveryJournal(); err != nil {
+		return removed, fmt.Errorf("contractarm: removal committed but recovery journal remains: %w", err)
 	}
 	return removed, nil
+}
+
+func appArmorProfileFromDropIn(raw []byte) (string, error) {
+	profile := ""
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "AppArmorProfile=") {
+			continue
+		}
+		if profile != "" {
+			return "", fmt.Errorf("multiple AppArmorProfile directives")
+		}
+		profile = strings.TrimSpace(strings.TrimPrefix(line, "AppArmorProfile="))
+		if !validAppArmorName(profile) {
+			return "", fmt.Errorf("invalid generated AppArmor profile name")
+		}
+	}
+	return profile, nil
+}
+
+func (a *Armorer) appArmorProfileReferencedOutside(profile string, excluded map[string]struct{}) (bool, error) {
+	units, err := os.ReadDir(a.systemdDir())
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, unitDir := range units {
+		if !unitDir.IsDir() || !strings.HasSuffix(unitDir.Name(), ".service.d") {
+			continue
+		}
+		dirPath := filepath.Join(a.systemdDir(), unitDir.Name())
+		dirInfo, err := os.Lstat(dirPath)
+		if err != nil || !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 {
+			return false, fmt.Errorf("unsafe managed drop-in directory %s", dirPath)
+		}
+		files, err := os.ReadDir(dirPath)
+		if err != nil {
+			return false, err
+		}
+		for _, file := range files {
+			if _, ok := appFromDropIn(file.Name()); !ok {
+				continue
+			}
+			path := filepath.Join(dirPath, file.Name())
+			if _, ok := excluded[path]; ok {
+				continue
+			}
+			info, err := os.Lstat(path)
+			if err != nil {
+				return false, err
+			}
+			if !info.Mode().IsRegular() {
+				return false, fmt.Errorf("managed drop-in is not a regular file: %s", path)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return false, err
+			}
+			name, err := appArmorProfileFromDropIn(data)
+			if err != nil {
+				return false, fmt.Errorf("inspect managed drop-in %s: %w", path, err)
+			}
+			if name == profile {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
 }
 
 // RolledBack names a unit whose arm was auto-reverted after it failed to
@@ -802,12 +987,15 @@ func (a *Armorer) RestartAndVerify(app string, units []string) ([]RolledBack, er
 			continue
 		}
 		// Bricked by the armed policy — revert this unit and restore it.
-		if err := a.disarmUnit(app, u); err != nil {
+		removed, err := a.removeManagedUnitsLocked(app, []string{u})
+		if err != nil || removed == 0 {
+			if err == nil {
+				err = fmt.Errorf("managed drop-in disappeared during auto-rollback")
+			}
 			rolled = append(rolled, RolledBack{Unit: u,
 				Reason: "failed to start after arm AND auto-rollback failed: " + err.Error()})
 			continue
 		}
-		_ = a.Runner("daemon-reload")
 		// Recovery MUST use reset-failed + restart, NOT try-restart:
 		// after a brick the unit is in the FAILED state, and try-restart
 		// is a no-op on a non-active unit — it would leave the service
@@ -815,8 +1003,19 @@ func (a *Armorer) RestartAndVerify(app string, units []string) ([]RolledBack, er
 		// failed state (and any start-limit) so restart reliably brings it
 		// back unconstrained. Found by live validation: try-restart left a
 		// bricked unit dead even though the dangerous drop-in was removed.
-		_ = a.Runner("reset-failed", "--", safeUnit(u))
-		_ = a.Runner("restart", "--", safeUnit(u))
+		if err := a.Runner("reset-failed", "--", safeUnit(u)); err != nil {
+			rolled = append(rolled, RolledBack{Unit: u, Reason: "policy removed but reset-failed failed: " + err.Error()})
+			return rolled, fmt.Errorf("contractarm: reset-failed %s after policy rollback: %w", u, err)
+		}
+		if err := a.Runner("restart", "--", safeUnit(u)); err != nil {
+			rolled = append(rolled, RolledBack{Unit: u, Reason: "policy removed but unconstrained restart failed: " + err.Error()})
+			return rolled, fmt.Errorf("contractarm: restart %s unconstrained after policy rollback: %w", u, err)
+		}
+		if !a.isActive(u) {
+			reason := "policy removed but unit did not become active after unconstrained restart"
+			rolled = append(rolled, RolledBack{Unit: u, Reason: reason})
+			return rolled, fmt.Errorf("contractarm: %s: %s", u, reason)
+		}
 		rolled = append(rolled, RolledBack{Unit: u,
 			Reason: "failed to become active after arm; drop-in removed and unit restored unconstrained"})
 	}
@@ -852,15 +1051,6 @@ func (a *Armorer) napOnce() {
 		return
 	}
 	time.Sleep(a.SettleDelay)
-}
-
-// disarmUnit removes the xhelix drop-in for one (app, unit) pair.
-func (a *Armorer) disarmUnit(app, unit string) error {
-	path := filepath.Join(a.dropInDir(unit), DropInName(app))
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	return nil
 }
 
 // ScanArmed walks SystemdDir for xhelix-managed drop-ins and returns a

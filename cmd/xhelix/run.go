@@ -1237,6 +1237,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				negativeAdmission, negativeRevision = intelligenceGate.NegativeAdmission, intelligenceGate.NegativeRevision
 			}
 			learningControl = baseline.NewScorer(baseline.ScorerConfig{
+				Inventory:         foundation.EngineResources,
 				NegativeAdmission: negativeAdmission,
 				NegativeRevision:  negativeRevision,
 				ExternalHealth: func() error {
@@ -1276,6 +1277,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 					alpha = 0.1
 				}
 				baselineRate, err = baseline.OpenRateDetector(baseline.RateConfig{
+					Inventory:         foundation.EngineResources,
 					Alpha:             alpha,
 					SigmaThreshold:    float64(cfg.Baseline.Scoring.RateSigmaThreshold),
 					MinHistory:        cfg.Baseline.Scoring.RateMinHistory,

@@ -1,6 +1,55 @@
 package pipeline
 
-import "github.com/xhelix/xhelix/pkg/model"
+import (
+	"github.com/xhelix/xhelix/pkg/lineage"
+	"github.com/xhelix/xhelix/pkg/model"
+	"github.com/xhelix/xhelix/pkg/proctree"
+	"github.com/xhelix/xhelix/pkg/source"
+)
+
+func processIdentity(e model.Event) (proctree.ProcessIdentity, bool) {
+	return proctree.IdentityFromEvent(e)
+}
+
+func (p *Pipeline) sourceOfProcessEvent(e model.Event) (lineage.LineageID, source.CausalSet) {
+	if p == nil || p.ProcTree == nil {
+		return 0, source.CausalSet{}
+	}
+	if id, ok := processIdentity(e); ok && e.CGroupID != 0 {
+		return p.ProcTree.SourceOfProcess(id, e.CGroupID)
+	}
+	return p.ProcTree.SourceOf(e.PID)
+}
+
+func (p *Pipeline) attributeProcessEvent(e model.Event, anchor lineage.LineageID) bool {
+	if p == nil || p.ProcTree == nil {
+		return false
+	}
+	if id, ok := processIdentity(e); ok && e.CGroupID != 0 {
+		return p.ProcTree.AttributeSourceProcess(id, e.CGroupID, anchor)
+	}
+	p.ProcTree.AttributeSource(e.PID, anchor)
+	return false
+}
+
+func (p *Pipeline) mergeProcessEvent(e model.Event, set source.CausalSet) bool {
+	if p == nil || p.ProcTree == nil {
+		return false
+	}
+	if id, ok := processIdentity(e); ok && e.CGroupID != 0 {
+		return p.ProcTree.MergeCausalSetProcess(id, e.CGroupID, set)
+	}
+	return p.ProcTree.MergeCausalSet(e.PID, set)
+}
+
+func (p *Pipeline) bindEventWorkload(e model.Event) {
+	if p == nil || p.ProcTree == nil || e.Workload == nil || !e.Workload.Authenticated || e.CGroupID == 0 {
+		return
+	}
+	if id, ok := processIdentity(e); ok {
+		p.ProcTree.BindWorkload(id, e.CGroupID, e.Workload)
+	}
+}
 
 func (p *Pipeline) stampAttribution(e *model.Event) {
 	if e.Tags == nil {

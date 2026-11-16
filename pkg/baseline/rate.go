@@ -1,10 +1,13 @@
 package baseline
 
 import (
+	"fmt"
 	"math"
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/xhelix/xhelix/pkg/budget"
 )
 
 // RateDetector flags binaries whose hourly event rate spikes away from the
@@ -50,10 +53,17 @@ type RateDetector struct {
 	persistenceBytes         int
 	persistenceRegistryCount int
 	persistenceRegistryHash  string
+	inventory                *budget.Inventory
+	inventoryBytes           int64
+	inventoryProfiles        uint64
+	inventoryErr             error
 }
 
 // RateConfig tunes the detector.
 type RateConfig struct {
+	// Inventory optionally accounts retained expectation profiles against
+	// shared process-wide budgets. Nil preserves standalone behavior.
+	Inventory *budget.Inventory
 	// Alpha is the EWMA smoothing factor for the mean and variance.
 	// 0.1 = "remember roughly the last 10 windows". Default 0.1.
 	Alpha float64
@@ -180,10 +190,15 @@ func newRateDetector(cfg RateConfig) *RateDetector {
 	} else if cfg.MaxProfiles > 8192 {
 		cfg.MaxProfiles = 8192
 	}
-	return &RateDetector{
-		cfg:    cfg,
-		tracks: map[string]*rateTrack{},
+	d := &RateDetector{
+		cfg:       cfg,
+		tracks:    map[string]*rateTrack{},
+		inventory: cfg.Inventory,
 	}
+	if err := d.initRateInventory(); err != nil {
+		d.inventoryErr = err
+	}
+	return d
 }
 
 // Observe folds a clean window's event count into the EWMA. Returns a
@@ -217,6 +232,9 @@ func (d *RateDetector) observe(w *Window, learn bool) *RateVerdict {
 	learn = learn && windowEvidenceEligible(w)
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.inventoryErr != nil {
+		learn = false
+	}
 	if d.persistenceBlocked != nil || d.persistenceClosed {
 		learn = false
 	}
@@ -239,12 +257,19 @@ func (d *RateDetector) observe(w *Window, learn bool) *RateVerdict {
 		}
 		t.referenceReady = d.cfg.MinHistory <= 1
 		t.seasonal[seasonalSlot(w.Hour)] = seasonalRate{count: 1, mean: float64(w.Events)}
+		if err := d.adjustRateInventoryLocked(rateTrackInventoryBytes(profileKey, t), 1); err != nil {
+			d.droppedProfiles++
+			return nil
+		}
 		d.tracks[ProfileKey(w)] = t
 		t.count = 1
 		t.allHist = append(t.allHist, w.Events)
 		if learn && d.persistencePath != "" {
 			if err := d.persistMutationLocked(profileKey, true); err != nil {
 				delete(d.tracks, profileKey)
+				if releaseErr := d.adjustRateInventoryLocked(-rateTrackInventoryBytes(profileKey, t), -1); releaseErr != nil {
+					d.inventoryErr = fmt.Errorf("rate profile rollback accounting failed: %w", releaseErr)
+				}
 				d.blockPersistenceLocked(err)
 			}
 		}
@@ -401,12 +426,13 @@ type RateDetectorStats struct {
 	PersistenceBlocked  bool
 	PersistenceErrors   uint64
 	PersistenceRevision uint64
+	SharedBudgetBlocked bool
 }
 
 func (d *RateDetector) Stats() RateDetectorStats {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	out := RateDetectorStats{Binaries: len(d.tracks), StaleWindows: d.staleWindows, DroppedProfiles: d.droppedProfiles, RejectedWindows: d.rejectedWindows, PersistenceBlocked: d.persistenceBlocked != nil, PersistenceErrors: d.persistenceErrors, PersistenceRevision: d.persistenceRevision}
+	out := RateDetectorStats{Binaries: len(d.tracks), StaleWindows: d.staleWindows, DroppedProfiles: d.droppedProfiles, RejectedWindows: d.rejectedWindows, PersistenceBlocked: d.persistenceBlocked != nil, PersistenceErrors: d.persistenceErrors, PersistenceRevision: d.persistenceRevision, SharedBudgetBlocked: d.inventoryErr != nil}
 	for _, t := range d.tracks {
 		if t.count >= d.cfg.MinHistory {
 			out.Warmed++

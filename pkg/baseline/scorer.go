@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/xhelix/xhelix/pkg/budget"
 )
 
 // Scorer compares incoming Windows against a learned union-baseline
@@ -70,10 +72,17 @@ type Scorer struct {
 	stateEntries     int // features retained across all profiles
 	repeatEntries    int
 	capacityRevision uint64
+	inventory        *budget.Inventory
+	inventoryBytes   int64
+	inventoryEntries uint64
+	inventoryErr     error
 }
 
 // ScorerConfig tunes the scorer.
 type ScorerConfig struct {
+	// Inventory optionally accounts retained scorer state against shared
+	// process-wide budgets. Nil preserves standalone behavior.
+	Inventory                    *budget.Inventory
 	NegativeAdmission            func(AdmissionIndicators) error
 	NegativeRevision             func() (uint64, error)
 	ExternalHealth               func() error
@@ -193,9 +202,19 @@ func (s *Scorer) SetFleetRare(binary string, rareEndpoints []string) error {
 		}
 	}
 	old := s.fleetRare[binary]
+	next := make(map[string]map[string]struct{}, len(s.fleetRare)+1)
+	for name, values := range s.fleetRare {
+		if name != binary {
+			next[name] = values
+		}
+	}
 	if len(set) == 0 {
 		if old != nil {
-			delete(s.fleetRare, binary)
+			if err := s.replaceScorerInventoryLocked(s.baselines, s.repeats, next); err != nil {
+				s.fleetRareBlocked = true
+				return err
+			}
+			s.fleetRare = next
 			s.fleetRareEntries -= len(old)
 		}
 		return nil
@@ -211,7 +230,12 @@ func (s *Scorer) SetFleetRare(binary string, rareEndpoints []string) error {
 	if s.fleetRare == nil {
 		s.fleetRare = map[string]map[string]struct{}{}
 	}
-	s.fleetRare[binary] = set
+	next[binary] = set
+	if err := s.replaceScorerInventoryLocked(s.baselines, s.repeats, next); err != nil {
+		s.fleetRareBlocked = true
+		return err
+	}
+	s.fleetRare = next
 	s.fleetRareEntries = s.fleetRareEntries - len(old) + len(set)
 	return nil
 }
@@ -275,6 +299,12 @@ func NewScorer(cfg ScorerConfig) *Scorer {
 		baselines: map[string]*binaryBaseline{},
 		repeats:   map[string]map[string]int{},
 	}
+	s.inventory = cfg.Inventory
+	if err := s.initScorerInventory(); err != nil {
+		s.inventoryErr = err
+		s.evidenceBlocked = true
+		s.capacityBlocked = true
+	}
 	_ = s.ensureIncidentsLocked() // invalid state is retained as a learning/promotion blocker
 	_ = s.loadProposalsLocked()
 	return s
@@ -298,6 +328,10 @@ func (s *Scorer) LoadBaseline(now time.Time) (int, error) {
 	}
 	// Once explicitly approved, retention/rebuilds must never relearn trust.
 	s.mu.Lock()
+	if s.inventoryErr != nil {
+		s.mu.Unlock()
+		return 0, fmt.Errorf("scorer shared inventory unavailable: %w", s.inventoryErr)
+	}
 	if err := s.loadIncidentsLocked(); err != nil {
 		s.mu.Unlock()
 		return 0, err
@@ -380,9 +414,14 @@ func (s *Scorer) LoadBaseline(now time.Time) (int, error) {
 		s.mu.Unlock()
 		return 0, fmt.Errorf("baseline state exceeds configured capacity: %w", err)
 	}
+	if err := s.replaceScorerInventoryLocked(fresh, map[string]map[string]int{}, s.fleetRare); err != nil {
+		s.mu.Unlock()
+		return 0, fmt.Errorf("baseline shared inventory admission: %w", err)
+	}
 	s.baselines = fresh
 	s.stateEntries = stateEntries
-	s.resetRepeatsLocked()
+	s.repeats = map[string]map[string]int{}
+	s.repeatEntries = 0
 	s.mu.Unlock()
 	return len(fresh), nil
 }
@@ -578,6 +617,9 @@ func (s *Scorer) Score(w *Window, now time.Time) *Verdict {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.inventoryErr != nil {
+		return &Verdict{EvidenceIncomplete: true, LearningFrozen: true, ReferenceUnavailable: true, Binary: w.Binary, Hour: w.Hour, Subject: cloneSubject(w.Subject)}
+	}
 	if !s.subjectLearningAllowed(w.Subject) {
 		return &Verdict{AttributionUnknown: true, LearningFrozen: true, EvidenceIncomplete: true, Binary: w.Binary, Hour: w.Hour}
 	}
@@ -617,6 +659,9 @@ func (s *Scorer) Score(w *Window, now time.Time) *Verdict {
 			return &Verdict{EvidenceIncomplete: true, LearningFrozen: true, ReferenceUnavailable: true, ProfileID: profileKey, Subject: cloneSubject(w.Subject), Binary: w.Binary, Hour: w.Hour}
 		}
 		s.absorbNewBinaryLocked(w)
+		if s.inventoryErr != nil {
+			return &Verdict{EvidenceIncomplete: true, LearningFrozen: true, ReferenceUnavailable: true, ProfileID: profileKey, Subject: cloneSubject(w.Subject), Binary: w.Binary, Hour: w.Hour}
+		}
 		return nil
 	}
 
@@ -625,6 +670,9 @@ func (s *Scorer) Score(w *Window, now time.Time) *Verdict {
 	if !frozen && s.approvedRevision == 0 && !s.approvalBlocked && hoursSeen < float64(s.cfg.WarmupHours) {
 		// Update baseline so warmup actually accrues.
 		s.absorbIntoLocked(b, w)
+		if s.inventoryErr != nil {
+			return &Verdict{EvidenceIncomplete: true, LearningFrozen: true, ReferenceUnavailable: true, ProfileID: profileKey, Subject: cloneSubject(w.Subject), Binary: w.Binary, Hour: w.Hour}
+		}
 		return nil
 	}
 
@@ -763,13 +811,21 @@ func (s *Scorer) MarkBenign(binary, featureClass, value string) error {
 	}
 	switch featureClass {
 	case "endpoint":
-		s.addScorerFeatureLocked(b, b.endpoints, value)
+		if !s.addScorerFeatureLocked(b, b.endpoints, value) {
+			return fmt.Errorf("endpoint admission blocked by scorer capacity or shared inventory")
+		}
 	case "child":
-		s.addScorerFeatureLocked(b, b.children, value)
+		if !s.addScorerFeatureLocked(b, b.children, value) {
+			return fmt.Errorf("child admission blocked by scorer capacity or shared inventory")
+		}
 	case "file_write":
-		s.addScorerFeatureLocked(b, b.fileWrites, value)
+		if !s.addScorerFeatureLocked(b, b.fileWrites, value) {
+			return fmt.Errorf("file-write admission blocked by scorer capacity or shared inventory")
+		}
 	case "syscall":
-		s.addScorerFeatureLocked(b, b.syscalls, value)
+		if !s.addScorerFeatureLocked(b, b.syscalls, value) {
+			return fmt.Errorf("syscall admission blocked by scorer capacity or shared inventory")
+		}
 	default:
 		return fmt.Errorf("unknown feature class %q", featureClass)
 	}
@@ -834,6 +890,9 @@ func (s *Scorer) absorbNewBinaryLocked(w *Window) {
 	}
 	if len(ProfileKey(w)) > s.cfg.MaxStateKeyBytes {
 		s.evidenceBlocked = true
+		return
+	}
+	if !s.admitProfileLocked(ProfileKey(w), b) {
 		return
 	}
 	s.baselines[ProfileKey(w)] = b
@@ -905,6 +964,12 @@ func (s *Scorer) applyHysteresisLocked(binary, class string, candidates []string
 				s.capacityRevision++
 				return nil
 			}
+			if err := s.adjustScorerInventoryLocked(stateEntryBaseBytes+int64(len(binary)+len(key)), 1); err != nil {
+				s.evidenceBlocked = true
+				s.capacityBlocked = true
+				s.capacityRevision++
+				return nil
+			}
 			s.repeatEntries++
 		}
 		rep[key]++
@@ -916,6 +981,12 @@ func (s *Scorer) applyHysteresisLocked(binary, class string, candidates []string
 	for key := range rep {
 		if _, ok := seen[key]; !ok {
 			if strings.HasPrefix(key, class+"|") {
+				if err := s.adjustScorerInventoryLocked(-(stateEntryBaseBytes + int64(len(binary)+len(key))), -1); err != nil {
+					s.evidenceBlocked = true
+					s.capacityBlocked = true
+					s.capacityRevision++
+					return nil
+				}
 				delete(rep, key)
 				s.repeatEntries--
 			}
@@ -925,6 +996,21 @@ func (s *Scorer) applyHysteresisLocked(binary, class string, candidates []string
 }
 
 func (s *Scorer) resetRepeatsLocked() {
+	var bytes int64
+	var entries int64
+	for binary, values := range s.repeats {
+		for key := range values {
+			bytes += stateEntryBaseBytes + int64(len(binary)+len(key))
+			entries++
+		}
+	}
+	if bytes > 0 || entries > 0 {
+		if err := s.adjustScorerInventoryLocked(-bytes, -entries); err != nil {
+			s.evidenceBlocked = true
+			s.capacityBlocked = true
+			return
+		}
+	}
 	s.repeats = map[string]map[string]int{}
 	s.repeatEntries = 0
 }

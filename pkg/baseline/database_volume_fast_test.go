@@ -92,6 +92,29 @@ func TestDatabaseFastPathPersistsWindowDedupeAcrossRestart(t *testing.T) {
 	}
 }
 
+func TestDatabaseFastPathSuppressesOverlappingWindowAlertsByElapsedTime(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	cfg := DatabaseVolumeConfig{Path: filepath.Join(t.TempDir(), "volume.json"), WarmupHours: 4, Sigma: 3, MinRows: 50}
+	d := volumeDetector(t, cfg)
+	trainDatabaseVolume(t, d, now)
+	firstAt := now.Add(4*time.Hour + 14*time.Minute)
+	if verdicts, err := d.ObserveRuntimeOperation(fastDBEvent(firstAt, 1, 60), firstAt); err != nil || len(verdicts) != 1 {
+		t.Fatalf("first fast verdict: %d %v", len(verdicts), err)
+	}
+	// This crosses an aligned 15-minute boundary only two minutes after the
+	// first alert. The rolling window overlaps heavily, so it must be quiet.
+	boundaryAt := firstAt.Add(2 * time.Minute)
+	if verdicts, err := d.ObserveRuntimeOperation(fastDBEvent(boundaryAt, 2, 80), boundaryAt); err != nil || len(verdicts) != 0 {
+		t.Fatalf("overlapping-window duplicate escaped cooldown: %d %v", len(verdicts), err)
+	}
+	// Once a full rolling-span cooldown has elapsed, a still-abnormal window
+	// can alert again.
+	realertAt := firstAt.Add(databaseFastSpan + time.Second)
+	if verdicts, err := d.ObserveRuntimeOperation(fastDBEvent(realertAt, 3, 80), realertAt); err != nil || len(verdicts) != 1 {
+		t.Fatalf("alert did not resume after cooldown: %d %v", len(verdicts), err)
+	}
+}
+
 func TestDatabaseFastPathAccumulatorAndReplaySurviveRestart(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Hour)
 	cfg := DatabaseVolumeConfig{Path: filepath.Join(t.TempDir(), "volume.json"), WarmupHours: 4, Sigma: 3, MinRows: 50}

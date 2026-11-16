@@ -512,6 +512,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 			delete(ev.Tags, "workload_identity_verified")
 		}
 	}
+	p.bindEventWorkload(ev)
 
 	// Phase TLS-L2: opt-in plaintext capture. Extracted to a named,
 	// unit-tested method as the first step of the P-RF.8 incremental
@@ -824,9 +825,9 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 			ev.PID != 0 {
 			if path := ev.Tags["path"]; path != "" {
 				if prov, ok := p.FileTaint.Lookup(path); ok {
-					p.ProcTree.MergeCausalSet(ev.PID, prov.Set)
+					p.mergeProcessEvent(ev, prov.Set)
 					if prov.LastWriterPrimary != 0 {
-						p.ProcTree.AttributeSource(ev.PID, prov.LastWriterPrimary)
+						p.attributeProcessEvent(ev, prov.LastWriterPrimary)
 					}
 					// Stamp the writer hint on the event so downstream
 					// rules + sinks can correlate without a second
@@ -908,7 +909,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 		ev.PID != 0 && ev.Tags != nil &&
 		(ev.Tags["write"] == "true" || ev.Tags["create"] == "true") {
 		if path := ev.Tags["path"]; path != "" {
-			primary, cs := p.ProcTree.SourceOf(ev.PID)
+			primary, cs := p.sourceOfProcessEvent(ev)
 			if primary != 0 || !cs.IsEmpty() {
 				if err := p.FileTaint.RecordWriteChecked(path, primary, cs, ev.Time); err != nil {
 					p.markFileTaintLoss(&ev, err.Error())
@@ -945,7 +946,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 			// the new anchor to the live process so subsequent events
 			// inherit via proctree. T02 — propagation.
 			if ev.PID != 0 && p.ProcTree != nil {
-				p.ProcTree.AttributeSource(ev.PID, lineage.LineageID(id))
+				p.attributeProcessEvent(ev, lineage.LineageID(id))
 			}
 		}
 	}
@@ -981,7 +982,11 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 		switch ev.Sensor {
 		case "ebpf.spawn", "ebpf.proc":
 			if ev.Sensor == "ebpf.proc" && ev.Tags["kind"] != "" && ev.Tags["kind"] != "proc_spawn" {
-				p.ProcTree.Touch(ev.PID)
+				if processID, ok := processIdentity(ev); ok && ev.CGroupID != 0 {
+					p.ProcTree.TouchProcess(processID, ev.CGroupID)
+				} else {
+					p.ProcTree.Touch(ev.PID)
+				}
 				break
 			}
 			// If the spawn event carries an explicit source_anchor_id
@@ -994,16 +999,25 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 					explicitSource = lineage.LineageID(n)
 				}
 			}
-			p.ProcTree.OnSpawn(proctree.Node{
+			processID, identityKnown := processIdentity(ev)
+			node := proctree.Node{
 				PID:           ev.PID,
 				PPID:          ev.ParentPID,
+				Identity:      processID,
 				Comm:          ev.Comm,
 				Image:         ev.Tags["image"],
 				UID:           ev.UID,
 				CGroupID:      ev.CGroupID,
 				Container:     ev.Container,
 				PrimarySource: explicitSource,
-			})
+			}
+			if !identityKnown {
+				node.Identity.PID = ev.PID
+			}
+			if ev.Workload != nil && ev.Workload.Authenticated {
+				node.Workload = ev.Workload
+			}
+			p.ProcTree.OnSpawn(node)
 			p.populateHotGraph(ev, explicitSource)
 			p.PkgLifecycle.TagSpawn(ev.PID, ev.ParentPID)
 			// Root Emitters "B": give processes under a systemd service unit a
@@ -1013,18 +1027,22 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 			// too early to attribute a spawn's own PID). Mint one anchor per
 			// unit (cached), reuse it for every later spawn in the same unit so
 			// the whole unit subtree inherits the root via proctree.
-			p.attributeSystemdRoot(ctx, ev.PID)
+			p.attributeSystemdRoot(ctx, ev)
 			// Container slice: a process inside a container payload cgroup gets
 			// a RootContainer anchor keyed by container id. Runs after systemd
 			// attribution because a real *.service always wins; only genuinely
 			// containerised processes (no host service unit) fall through to
 			// here. This is what makes Dockerised WordPress learnable/lockable.
-			p.attributeContainerRoot(ctx, ev.PID)
+			p.attributeContainerRoot(ctx, ev)
 		case "ebpf.exit":
 			if ev.TID != 0 && ev.TID != ev.PID {
 				break
 			} // a worker-thread exit does not retire its TGID
-			p.ProcTree.OnExit(ev.PID)
+			if processID, ok := processIdentity(ev); ok && ev.CGroupID != 0 {
+				p.ProcTree.OnExitProcess(processID, ev.CGroupID)
+			} else {
+				p.ProcTree.OnExit(ev.PID)
+			}
 			if p.HotGraph != nil && p.ProcKeys != nil && ev.PID != 0 {
 				// Cache-only lookup — the process is gone, so don't read
 				// /proc. It was cached at spawn; a miss just means we never
@@ -1038,7 +1056,11 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 				p.CGroupClassifier.Forget(ev.PID)
 			}
 		default:
-			p.ProcTree.Touch(ev.PID)
+			if processID, ok := processIdentity(ev); ok && ev.CGroupID != 0 {
+				p.ProcTree.TouchProcess(processID, ev.CGroupID)
+			} else {
+				p.ProcTree.Touch(ev.PID)
+			}
 		}
 	}
 
@@ -1356,7 +1378,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 		// conflicted" — a hard signal of compromise.
 		if p.ProcTree != nil {
 			if targetPID := parseUint32(ev.Tags["ptrace_target_pid"]); targetPID != 0 {
-				attackerPrimary, attackerSet := p.ProcTree.SourceOf(ev.PID)
+				attackerPrimary, attackerSet := p.sourceOfProcessEvent(ev)
 				if attackerPrimary != 0 {
 					p.ProcTree.AttributeSource(targetPID, attackerPrimary)
 				}
@@ -1376,7 +1398,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	// rules can branch on its presence.
 	if p.ProcTree != nil && ev.Sensor == "ebpf.net" &&
 		ev.Tags["kind"] == "net_connect" && ev.PID != 0 {
-		primary, cs := p.ProcTree.SourceOf(ev.PID)
+		primary, cs := p.sourceOfProcessEvent(ev)
 		if primary != 0 {
 			if ev.Tags == nil {
 				ev.Tags = map[string]string{}
@@ -2122,7 +2144,7 @@ func (p *Pipeline) stampWorkflowChain(ev *model.Event) {
 		RecordWindowOpen: p.RecordWindow.Open(),
 	}
 	if p.ProcTree != nil && ev.PID != 0 {
-		if rootID, causalSet := p.ProcTree.SourceOf(ev.PID); rootID != 0 {
+		if rootID, causalSet := p.sourceOfProcessEvent(*ev); rootID != 0 {
 			if causalSet.Ambiguous() {
 				in.Ambiguous = true
 			}
@@ -2178,7 +2200,8 @@ func (p *Pipeline) stampWorkflowChain(ev *model.Event) {
 // so the unit's processes + descendants get a non-admin causal root and their
 // workflows become learnable. Must be called AFTER ProcTree.OnSpawn(pid) so
 // AttributeSource lands on a graphed node. Nil-safe. Root Emitters "B".
-func (p *Pipeline) attributeSystemdRoot(ctx context.Context, pid uint32) {
+func (p *Pipeline) attributeSystemdRoot(ctx context.Context, ev model.Event) {
+	pid := ev.PID
 	if p.SystemdRoots == nil || p.CGroupClassifier == nil ||
 		p.SourceMinter == nil || p.ProcTree == nil || pid == 0 {
 		return
@@ -2201,7 +2224,7 @@ func (p *Pipeline) attributeSystemdRoot(ctx context.Context, pid uint32) {
 		id = newID
 		p.SystemdRoots.Put(info.Unit, id)
 	}
-	p.ProcTree.AttributeSource(pid, id)
+	p.attributeProcessEvent(ev, id)
 }
 
 // burstAllowlistedChild reports whether a spawned child's comm is a well-known,
@@ -2348,14 +2371,15 @@ func destServiceName(dstPort, dstSocket, sni string) string {
 // AFTER ProcTree.OnSpawn(pid) so AttributeSource lands on a graphed node, and
 // AFTER attributeSystemdRoot so a real host service unit takes precedence.
 // Nil-safe. Root Emitters "D".
-func (p *Pipeline) attributeContainerRoot(ctx context.Context, pid uint32) {
+func (p *Pipeline) attributeContainerRoot(ctx context.Context, ev model.Event) {
+	pid := ev.PID
 	if p.ContainerRoots == nil || p.CGroupClassifier == nil ||
 		p.SourceMinter == nil || p.ProcTree == nil || pid == 0 {
 		return
 	}
 	// Don't overwrite an already-attributed root (e.g. a systemd service that
 	// itself runs in a container, or a prior anchor on this lineage).
-	if existing, _ := p.ProcTree.SourceOf(pid); existing != 0 {
+	if existing, _ := p.sourceOfProcessEvent(ev); existing != 0 {
 		return
 	}
 	info := p.CGroupClassifier.Classify(pid)
@@ -2375,7 +2399,7 @@ func (p *Pipeline) attributeContainerRoot(ctx context.Context, pid uint32) {
 		id = newID
 		p.ContainerRoots.Put(info.ContainerID, id)
 	}
-	p.ProcTree.AttributeSource(pid, id)
+	p.attributeProcessEvent(ev, id)
 }
 
 // attributeWebRoot mints (once per vhost, cached) and attributes a RootWeb
@@ -2414,7 +2438,7 @@ func (p *Pipeline) attributeWebRoot(ctx context.Context, ev *model.Event) {
 		id = newID
 		p.WebRoots.Put(host, id)
 	}
-	p.ProcTree.AttributeSource(ev.PID, id)
+	p.attributeProcessEvent(*ev, id)
 }
 
 // attributeFcgiRoot mints a per-request web root from a FastCGI request
@@ -2444,7 +2468,7 @@ func (p *Pipeline) attributeFcgiRoot(ctx context.Context, ev *model.Event) {
 	if !minted || id == 0 {
 		return
 	}
-	p.ProcTree.AttributeSource(ev.PID, id)
+	p.attributeProcessEvent(*ev, id)
 }
 
 // recordGraphEvent translates a model.Event into a source.GraphEvent

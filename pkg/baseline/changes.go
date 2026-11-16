@@ -125,15 +125,24 @@ func (s *Scorer) commitReviewLocked(r Review, actor, reason string) error {
 		s.approvedProposals = oldProposals
 		return fmt.Errorf("candidate scorer state exceeds capacity: %w", err)
 	}
+	oldRepeats := s.repeats
+	if err := s.replaceScorerInventoryLocked(next, map[string]map[string]int{}, s.fleetRare); err != nil {
+		s.approvedProposals = oldProposals
+		return fmt.Errorf("candidate scorer state exceeds shared inventory: %w", err)
+	}
 	s.baselines = next
 	s.stateEntries = stateEntries
 	if err := s.saveApprovedLocked(actor, reason); err != nil {
+		if restoreErr := s.replaceScorerInventoryLocked(old, oldRepeats, s.fleetRare); restoreErr != nil {
+			s.inventoryErr = fmt.Errorf("restore scorer inventory after rejected review: %w", restoreErr)
+		}
 		s.baselines = old
 		s.stateEntries = oldStateEntries
 		s.approvedProposals = oldProposals
 		return err
 	}
-	s.resetRepeatsLocked()
+	s.repeats = map[string]map[string]int{}
+	s.repeatEntries = 0
 	return nil
 }
 
