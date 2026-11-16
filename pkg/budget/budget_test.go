@@ -244,3 +244,60 @@ func BenchmarkTracker_Add_Hot(b *testing.B) {
 		tr.Add(t0, "hot-key", 1)
 	}
 }
+
+func TestInventoryBoundsRegistrationAndFailsClosedAtomically(t *testing.T) {
+	i := NewInventory(2)
+	if err := i.Register("queue.events", "events", 4); err != nil {
+		t.Fatal(err)
+	}
+	if err := i.Register("another", "items", 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := i.Register("third", "items", 1); err == nil {
+		t.Fatal("registration above inventory cap succeeded")
+	}
+	if err := i.Acquire(map[string]uint64{"queue.events": 3}); err != nil {
+		t.Fatal(err)
+	}
+	if err := i.Acquire(map[string]uint64{"queue.events": 2, "missing": 1}); err == nil {
+		t.Fatal("oversized or unknown reservation succeeded")
+	}
+	s := i.Snapshot()
+	var queue ResourceSnapshot
+	for _, r := range s {
+		if r.Name == "queue.events" {
+			queue = r
+		}
+	}
+	if len(s) != 2 || queue.Used != 3 || queue.Rejected == 0 {
+		t.Fatalf("failed multi-resource reservation partially committed: %+v", s)
+	}
+	if h := i.Health(); h.Healthy || h.Rejected == 0 {
+		t.Fatalf("failed admission not surfaced in health: %+v", h)
+	}
+}
+
+func TestInventoryAdjustAndReleaseAccountingFault(t *testing.T) {
+	i := NewInventory(2)
+	if err := i.Register("cache.bytes", "bytes", 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := i.Register("cache.items", "items", 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := i.Acquire(map[string]uint64{"cache.bytes": 60, "cache.items": 2}); err != nil {
+		t.Fatal(err)
+	}
+	if err := i.Adjust(map[string]uint64{"cache.bytes": 60}, map[string]uint64{"cache.bytes": 110}); err == nil {
+		t.Fatal("over-cap replace was accepted")
+	}
+	if got := i.Snapshot()[0].Used; got != 60 {
+		t.Fatalf("failed adjust changed accounting: used=%d, want 60", got)
+	}
+	if err := i.Release("cache.items", 3); err == nil {
+		t.Fatal("release underflow was accepted")
+	}
+	if h := i.Health(); h.Healthy || h.AccountingFault == 0 {
+		t.Fatalf("accounting underflow not surfaced: %+v", h)
+	}
+}

@@ -66,3 +66,44 @@ durability, independent administration, or audit completeness.
 
 The chain-v1 on-disk format and signed message remain unchanged. The mirror
 manifest uses a separate protocol version 2.
+
+## Optional standalone receiver package
+
+`pkg/chainmirror/receiver` provides a reference receiver implementation. It is
+separate from the Xhelix daemon and must run under an independently managed
+account, host, certificate authority, and storage/backup policy to provide a
+useful second trust domain. The package itself does not create that separation
+or deploy a service.
+
+At startup, provision an explicit pin for each host containing its logical
+host ID, SHA-256 fingerprint of its mTLS client certificate, pinned Ed25519
+public key, and the expected starting sequence and chain hash. For a new chain,
+the anchor is sequence `0` with a 32-byte zero hash. To begin mirroring an
+existing chain, provision the exact sequence and tail hash that the independent
+operator verified out of band. The receiver rejects an unknown certificate,
+host-header mismatch, key change, invalid host signature, non-contiguous
+sequence, predecessor mismatch, and conflicting retry. A valid exact retry is
+answered with the original receipt.
+
+Each accepted manifest is appended to a per-host journal, flushed with `fsync`
+before its receipt is returned. Restart replays and verifies the entire journal;
+corruption or an incomplete final record fails closed. The private store is
+single-writer locked. Default global storage is capped at 1 GiB and can be
+configured up to 10 GiB; a global 262,144-record cap and 32 in-flight append
+requests bound memory independently of disk usage. Request bodies are capped at
+64 KiB. Root ancestors are checked for symlinks and unsafe writable components.
+`/healthz` exposes degraded state and aggregate byte/host counts without
+disclosing key material. The receiver rejects gaps instead of acknowledging
+them with a warning. At a configured byte or record ceiling it rejects new
+manifests and retains existing evidence; an operator must provision larger
+capacity or a separately verified retention/anchor migration.
+
+This remains a software reference receiver, not proof of an independently
+administered service or immutable storage. The manifest does not carry event
+bodies, so the receiver cannot recompute the host's chain hash. An administrator
+who controls the receiver process, signing pins, and journal can still rewrite
+its own records. Production use requires independent key custody, hardened
+remote storage with rollback protection, monitored backups, authenticated
+deployment, and a separate verifier that periodically reconciles remote
+commitments against host-side signed batches. No receiving service has been
+started or deployed by this repository change.

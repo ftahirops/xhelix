@@ -1,9 +1,12 @@
 package source
 
 import (
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/budget"
 	"github.com/xhelix/xhelix/pkg/lineage"
 )
 
@@ -49,11 +52,36 @@ type FileProvenance struct {
 //
 // Safe for concurrent use.
 type FileTaint struct {
-	mu    sync.RWMutex
-	paths map[string]*FileProvenance
-	order []string // FIFO insertion order, oldest first
-	cap   int
-	ttl   time.Duration
+	mu              sync.RWMutex
+	paths           map[string]*FileProvenance
+	order           []string // FIFO insertion order, oldest first
+	cap             int
+	ttl             time.Duration
+	budget          *budget.Inventory
+	evictions       uint64
+	rejectedWrites  uint64
+	accountingFault bool
+	loss            atomic.Bool
+}
+
+const (
+	MaxFileTaintCap          = 8192
+	MaxFileTaintPathBytes    = 4096
+	fileTaintEntryOverhead   = 256 // conservative allowance, not a measured heap size
+	fileTaintResourceEntries = "source.filetaint.entries"
+	fileTaintResourceBytes   = "source.filetaint.accounted_bytes"
+)
+
+// FileTaintStats exposes admitted state, estimated memory charge and any
+// provenance coverage loss. The byte charge is a conservative accounting
+// estimate, not a direct Go heap measurement.
+type FileTaintStats struct {
+	TrackedPaths   int                       `json:"tracked_paths"`
+	MaxPaths       int                       `json:"max_paths"`
+	Evictions      uint64                    `json:"evictions"`
+	RejectedWrites uint64                    `json:"rejected_writes"`
+	Inventory      []budget.ResourceSnapshot `json:"inventory"`
+	Health         budget.InventoryHealth    `json:"health"`
 }
 
 // DefaultFileTaintCap is the default per-tracker path budget. Tuned for
@@ -74,14 +102,22 @@ func NewFileTaint(cap int, ttl time.Duration) *FileTaint {
 	if cap <= 0 {
 		cap = DefaultFileTaintCap
 	}
+	if cap > MaxFileTaintCap {
+		cap = MaxFileTaintCap
+	}
 	if ttl <= 0 {
 		ttl = DefaultFileTaintTTL
 	}
+	inv := budget.NewInventory(2)
+	perEntry := uint64(MaxFileTaintPathBytes + CausalSetCap*8 + fileTaintEntryOverhead)
+	_ = inv.Register(fileTaintResourceEntries, "entries", uint64(cap))
+	_ = inv.Register(fileTaintResourceBytes, "estimated_bytes", uint64(cap)*perEntry)
 	return &FileTaint{
-		paths: make(map[string]*FileProvenance, 256),
-		order: make([]string, 0, 256),
-		cap:   cap,
-		ttl:   ttl,
+		paths:  make(map[string]*FileProvenance, 256),
+		order:  make([]string, 0, 256),
+		cap:    cap,
+		ttl:    ttl,
+		budget: inv,
 	}
 }
 
@@ -90,11 +126,25 @@ func NewFileTaint(cap int, ttl time.Duration) *FileTaint {
 // A primary of 0 with an empty set is treated as "no useful provenance"
 // and the call is a no-op.
 func (f *FileTaint) RecordWrite(path string, primary lineage.LineageID, set CausalSet, t time.Time) {
+	_ = f.RecordWriteChecked(path, primary, set, t)
+}
+
+// RecordWriteChecked admits a bounded file provenance entry. Callers can
+// distinguish resource exhaustion from a successful update; unknown lookups
+// after a rejection must be treated as incomplete attribution.
+func (f *FileTaint) RecordWriteChecked(path string, primary lineage.LineageID, set CausalSet, t time.Time) error {
 	if path == "" {
-		return
+		return nil
 	}
 	if primary == 0 && set.IsEmpty() {
-		return
+		return nil
+	}
+	if len(path) > MaxFileTaintPathBytes {
+		f.mu.Lock()
+		f.rejectedWrites++
+		f.loss.Store(true)
+		f.mu.Unlock()
+		return fmt.Errorf("file taint path exceeds %d bytes", MaxFileTaintPathBytes)
 	}
 	if t.IsZero() {
 		t = time.Now().UTC()
@@ -111,18 +161,48 @@ func (f *FileTaint) RecordWrite(path string, primary lineage.LineageID, set Caus
 
 	// Replace-in-place if known: keep ordering position the same so
 	// FIFO eviction reflects first-seen, not last-seen.
-	if _, ok := f.paths[path]; ok {
+	newCharge := fileTaintCharge(path, rec.Set)
+	if old, ok := f.paths[path]; ok {
+		if err := f.budget.Replace(fileTaintResourceBytes, fileTaintCharge(path, old.Set), newCharge); err != nil {
+			f.rejectedWrites++
+			f.accountingFault = true
+			f.loss.Store(true)
+			return err
+		}
 		f.paths[path] = rec
-		return
+		return nil
 	}
 	// New entry: evict from head if at cap.
 	for len(f.paths) >= f.cap && len(f.order) > 0 {
 		head := f.order[0]
+		if old := f.paths[head]; old != nil {
+			if err := f.budget.Adjust(map[string]uint64{
+				fileTaintResourceEntries: 1,
+				fileTaintResourceBytes:   fileTaintCharge(head, old.Set),
+			}, nil); err != nil {
+				f.rejectedWrites++
+				f.accountingFault = true
+				f.loss.Store(true)
+				return err
+			}
+		}
 		f.order = f.order[1:]
 		delete(f.paths, head)
+		f.evictions++
+		f.loss.Store(true)
+	}
+	if err := f.budget.Acquire(map[string]uint64{fileTaintResourceEntries: 1, fileTaintResourceBytes: newCharge}); err != nil {
+		f.rejectedWrites++
+		f.loss.Store(true)
+		return err
 	}
 	f.paths[path] = rec
 	f.order = append(f.order, path)
+	return nil
+}
+
+func fileTaintCharge(path string, set CausalSet) uint64 {
+	return uint64(fileTaintEntryOverhead + len(path) + set.Len()*8)
 }
 
 // Lookup returns the provenance for path. Returns (zero, false) if path
@@ -152,6 +232,27 @@ func (f *FileTaint) Size() int {
 	return len(f.paths)
 }
 
+// Stats returns current accounting and makes FIFO/size loss visible as
+// degraded attribution health.
+func (f *FileTaint) Stats() FileTaintStats {
+	f.mu.RLock()
+	tracked, maxPaths := len(f.paths), f.cap
+	evictions, rejected, fault := f.evictions, f.rejectedWrites, f.accountingFault
+	f.mu.RUnlock()
+	h := f.budget.Health()
+	if evictions > 0 || rejected > 0 || fault {
+		h.Healthy = false
+	}
+	return FileTaintStats{TrackedPaths: tracked, MaxPaths: maxPaths, Evictions: evictions, RejectedWrites: rejected, Inventory: f.budget.Snapshot(), Health: h}
+}
+
+// HasLoss reports whether this tracker has ever evicted or rejected lineage
+// evidence, or encountered an accounting fault. It is a cheap sticky signal
+// for the event pipeline to prevent incomplete history from looking complete.
+func (f *FileTaint) HasLoss() bool {
+	return f == nil || f.loss.Load()
+}
+
 // SweepOlderThan removes entries with RecordedAt < cutoff. Returns the
 // number removed. Caller drives the cadence (typically once per hour).
 func (f *FileTaint) SweepOlderThan(cutoff time.Time) int {
@@ -165,6 +266,14 @@ func (f *FileTaint) SweepOlderThan(cutoff time.Time) int {
 			continue
 		}
 		if rec.RecordedAt.Before(cutoff) {
+			if err := f.budget.Adjust(map[string]uint64{
+				fileTaintResourceEntries: 1,
+				fileTaintResourceBytes:   fileTaintCharge(p, rec.Set),
+			}, nil); err != nil {
+				f.accountingFault = true
+				f.loss.Store(true)
+				continue
+			}
 			delete(f.paths, p)
 			removed++
 			continue

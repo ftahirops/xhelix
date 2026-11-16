@@ -489,6 +489,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	delete(ev.Tags, "baseline_known")
 	delete(ev.Tags, "baseline_observing")
 	delete(ev.Tags, "request_context_verified") // raw tags cannot authenticate runtime requests
+	p.markPersistentFileTaintLoss(&ev)
 
 	if ev.Execution != nil && ev.Execution.Authenticated && p.Workloads != nil {
 		if err := p.Workloads.RevalidateReportedEvent(&ev); err != nil {
@@ -903,7 +904,11 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 		if path := ev.Tags["path"]; path != "" {
 			primary, cs := p.ProcTree.SourceOf(ev.PID)
 			if primary != 0 || !cs.IsEmpty() {
-				p.FileTaint.RecordWrite(path, primary, cs, ev.Time)
+				if err := p.FileTaint.RecordWriteChecked(path, primary, cs, ev.Time); err != nil {
+					p.markFileTaintLoss(&ev, err.Error())
+				} else if p.FileTaint.HasLoss() {
+					p.markPersistentFileTaintLoss(&ev)
+				}
 			}
 		}
 	}

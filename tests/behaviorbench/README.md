@@ -100,8 +100,24 @@ pipeline, kernel enforcement, or the full event aggregation path.
 go test -race -count=1 ./tests/behaviorbench
 go test -run '^$' -bench BenchmarkEvaluateSyntheticTrace ./tests/behaviorbench
 go test -run '^$' -bench BenchmarkXhelixScorerDetectKnownPeer -benchmem ./tests/behaviorbench
+go test -run '^$' -bench '^BenchmarkPipelineNetConnect$' -benchmem -benchtime=3s ./pkg/pipeline
 go test -v -count=1 ./pkg/ml -run '^TestHeldOutVolumeComparisonProductionMLAgainstFixedThreshold$'
 ```
+
+`BenchmarkPipelineNetConnect` drives a synthetic nginx process and outbound
+connection through the real `pkg/pipeline.Pipeline.Handle` path. It includes
+process-generation executable digest binding, egress-policy lookup, baseline
+observation admission, and CEL rule evaluation. It reports Go's `ns/op`,
+`B/op`, and `allocs/op`, plus event throughput, latency percentiles, and the
+baseline manager's admitted-state bytes versus its configured cap. Latency
+sampling is deterministic, spread across the run, and capped at 8,192 samples.
+Baseline-state bytes are conservative admission accounting, **not** process
+heap or total resident memory. These in-process measurements omit kernel
+collection, production sensors, durable alert/event sinks, authenticated
+signed-workload registry lookup, database/secret operations, and actual kernel
+enforcement. Do not treat one host/run as a release budget or efficacy claim.
+Repeat on supported hardware and workloads with the complete daemon, and report
+variance and false-block outcomes before using values as acceptance thresholds.
 
 The last test runs a paired comparative replay: the production statistical
 event-volume detector, through its `Observe` API and a deterministic test-only

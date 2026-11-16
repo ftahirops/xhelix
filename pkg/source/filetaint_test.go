@@ -83,6 +83,46 @@ func TestFileTaint_FIFOEvictionAtCap(t *testing.T) {
 	if _, ok := ft.Lookup("/d"); !ok {
 		t.Error("/d should be present (newest)")
 	}
+	if stats := ft.Stats(); stats.Evictions != 1 || stats.Health.Healthy {
+		t.Fatalf("eviction/loss should be visible in health: %+v", stats)
+	}
+}
+
+func TestFileTaintRejectsOversizedPathAndReportsLoss(t *testing.T) {
+	ft := NewFileTaint(2, time.Hour)
+	path := "/" + string(make([]byte, MaxFileTaintPathBytes))
+	if err := ft.RecordWriteChecked(path, 1, NewCausalSet(1), time.Now()); err == nil {
+		t.Fatal("oversized path was recorded")
+	}
+	stats := ft.Stats()
+	if stats.TrackedPaths != 0 || stats.RejectedWrites != 1 || stats.Health.Healthy {
+		t.Fatalf("oversized path loss not visible: %+v", stats)
+	}
+}
+
+func TestFileTaintAccountingReleasedOnSweep(t *testing.T) {
+	ft := NewFileTaint(2, time.Hour)
+	old := time.Now().Add(-2 * time.Hour)
+	ft.RecordWrite("/old", 1, NewCausalSet(1, 2), old)
+	before := ft.Stats()
+	if before.TrackedPaths != 1 || before.Health.Registered != 2 {
+		t.Fatalf("unexpected initial stats: %+v", before)
+	}
+	if n := ft.SweepOlderThan(time.Now().Add(-time.Hour)); n != 1 {
+		t.Fatalf("swept %d entries, want 1", n)
+	}
+	for _, r := range ft.Stats().Inventory {
+		if r.Used != 0 {
+			t.Fatalf("resource accounting not released after sweep: %+v", r)
+		}
+	}
+}
+
+func TestFileTaintHardCapsConstructor(t *testing.T) {
+	ft := NewFileTaint(MaxFileTaintCap+1, time.Hour)
+	if ft.Stats().MaxPaths != MaxFileTaintCap {
+		t.Fatalf("constructor cap not bounded: %+v", ft.Stats())
+	}
 }
 
 func TestFileTaint_TTLExpiryOnLookup(t *testing.T) {

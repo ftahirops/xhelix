@@ -283,6 +283,43 @@ func TestSourceAttribution_FileMediatedTaint(t *testing.T) {
 	}
 }
 
+func TestSourceAttribution_FileTaintAdmissionLossBlocksLearningAndSurfacesHealth(t *testing.T) {
+	ctx := context.Background()
+	pt := proctree.New(0)
+	pt.OnSpawn(proctree.Node{PID: 300, PPID: 1, Comm: "worker"})
+	pt.AttributeSource(300, 77)
+	ft := source.NewFileTaint(1, 0)
+	p := &Pipeline{ProcTree: pt, FileTaint: ft}
+
+	write := func(path string) model.Event {
+		ev := model.NewEvent("fim", model.SeverityInfo)
+		ev.PID = 300
+		ev.Tags = map[string]string{"path": path, "write": "true"}
+		p.Handle(ctx, ev)
+		return ev
+	}
+	first := write("/tmp/first")
+	if first.Tags["file_taint_history_state"] == "incomplete" {
+		t.Fatalf("clean initial admission was marked incomplete: %+v", first.Tags)
+	}
+	second := write("/tmp/second") // Forces FIFO eviction at the one-entry cap.
+	if second.Tags["file_taint_history_state"] != "incomplete" ||
+		second.Tags["causal_attribution_complete"] != "false" ||
+		second.Tags["learnable"] != "false" || second.Tags["learning_exclusion"] == "" {
+		t.Fatalf("eviction was not surfaced and excluded from learning: %+v", second.Tags)
+	}
+	if health := p.AttributionHealth(); health.Healthy || health.FileTaint.Evictions != 1 {
+		t.Fatalf("pipeline attribution health did not report loss: %+v", health)
+	}
+
+	next := model.NewEvent("ebpf.net", model.SeverityInfo)
+	next.PID = 300
+	p.Handle(ctx, next)
+	if next.Tags["file_taint_history_state"] != "incomplete" || next.Tags["learnable"] != "false" || next.Tags["learning_exclusion"] == "" {
+		t.Fatalf("later event hid previously lost file provenance: %+v", next.Tags)
+	}
+}
+
 // TestSourceAttribution_NetConnectStamping (T02 commit 4): outbound
 // connects from an attributed PID must carry source_anchor_id +
 // source_set_hash tags so downstream detectors and the hub can
