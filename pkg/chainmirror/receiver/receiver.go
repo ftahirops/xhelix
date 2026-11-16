@@ -95,6 +95,7 @@ type Receiver struct {
 	closed          bool
 	healthErr       error
 	capacityReached bool
+	syncDir         func(string) error
 }
 
 func New(cfg Config) (*Receiver, error) {
@@ -158,7 +159,7 @@ func New(cfg Config) (*Receiver, error) {
 		_ = lf.Close()
 		return nil, fmt.Errorf("receiver store already has an owner: %w", err)
 	}
-	r := &Receiver{root: root, maxBytes: cfg.MaxBytes, maxHosts: cfg.MaxHosts, maxRecords: cfg.MaxRecords, appendSlots: make(chan struct{}, cfg.MaxInFlight), hosts: map[string]*hostState{}, byCert: map[string]*hostState{}, lock: lf}
+	r := &Receiver{root: root, maxBytes: cfg.MaxBytes, maxHosts: cfg.MaxHosts, maxRecords: cfg.MaxRecords, appendSlots: make(chan struct{}, cfg.MaxInFlight), hosts: map[string]*hostState{}, byCert: map[string]*hostState{}, lock: lf, syncDir: syncDirectory}
 	cleanup := func(e error) (*Receiver, error) { _ = r.Close(); return nil, e }
 	for _, p := range cfg.Pins {
 		if err := validatePin(p); err != nil {
@@ -396,16 +397,22 @@ func (r *Receiver) handleAppend(w http.ResponseWriter, req *http.Request) {
 func (r *Receiver) appendDurable(h *hostState, line []byte) error {
 	if h.log == nil {
 		path := filepath.Join(r.root, hostDirectory(h.pin.HostID), "manifest.log")
+		hostDir := filepath.Dir(path)
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			return err
 		}
-		dirInfo, err := os.Lstat(filepath.Dir(path))
+		dirInfo, err := os.Lstat(hostDir)
 		if err != nil {
 			return err
 		}
 		dirOwner, ok := dirInfo.Sys().(*syscall.Stat_t)
 		if !ok || !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 || dirOwner.Uid != uint32(os.Geteuid()) || dirInfo.Mode().Perm()&0077 != 0 {
 			return errors.New("unsafe receiver host directory")
+		}
+		// Persist the host-directory entry in RootDir before creating the log.
+		// Syncing hostDir alone cannot make this parent entry durable.
+		if err := r.syncDir(r.root); err != nil {
+			return fmt.Errorf("sync receiver root before journal creation: %w", err)
 		}
 		fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_WRONLY|syscall.O_APPEND|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
 		if err != nil {
@@ -426,19 +433,9 @@ func (r *Receiver) appendDurable(h *hostState, line []byte) error {
 			_ = f.Close()
 			return err
 		}
-		d, e := os.Open(filepath.Dir(path))
-		if e != nil {
+		if err = r.syncDir(hostDir); err != nil {
 			_ = f.Close()
-			return e
-		}
-		err = d.Sync()
-		closeDirErr := d.Close()
-		if err != nil || closeDirErr != nil {
-			_ = f.Close()
-			if err != nil {
-				return err
-			}
-			return closeDirErr
+			return fmt.Errorf("sync receiver host directory after journal creation: %w", err)
 		}
 		h.log = f
 	}
@@ -450,6 +447,19 @@ func (r *Receiver) appendDurable(h *hostState, line []byte) error {
 		err = h.log.Sync()
 	}
 	return err
+}
+
+func syncDirectory(path string) error {
+	d, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 func (r *Receiver) loadHost(h *hostState) error {

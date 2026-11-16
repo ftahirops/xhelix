@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
@@ -382,6 +383,59 @@ func TestReceiverRecordCountCapIsHardAndNeverEvictsHistory(t *testing.T) {
 	// response cannot make the sender lose its durable receipt state.
 	if code, _ := post(t, c, s, m1, f.client); code != http.StatusOK {
 		t.Fatalf("duplicate retry at capacity status=%d", code)
+	}
+}
+
+func TestFirstAppendPersistsRootAndHostDirectoryEntriesBeforeReceipt(t *testing.T) {
+	f := newFixture(t)
+	r, s, c := f.open(t, 1<<20)
+	defer r.Close()
+	defer s.Close()
+	hostDir := filepath.Join(f.root, hostDirectory("host-a"))
+	var synced []string
+	r.syncDir = func(path string) error {
+		synced = append(synced, path)
+		return syncDirectory(path)
+	}
+	code, _ := post(t, c, s, manifest(f, 1, zeroHash()), f.client)
+	if code != http.StatusOK {
+		t.Fatalf("first append status=%d", code)
+	}
+	if len(synced) != 2 || synced[0] != f.root || synced[1] != hostDir {
+		t.Fatalf("directory durability order=%q; want root then host dir", synced)
+	}
+}
+
+func TestDirectorySyncFailurePreventsReceipt(t *testing.T) {
+	for _, failPath := range []string{"root", "host"} {
+		t.Run(failPath, func(t *testing.T) {
+			f := newFixture(t)
+			r, s, c := f.open(t, 1<<20)
+			defer r.Close()
+			defer s.Close()
+			hostDir := filepath.Join(f.root, hostDirectory("host-a"))
+			r.syncDir = func(path string) error {
+				if (failPath == "root" && path == f.root) || (failPath == "host" && path == hostDir) {
+					return errors.New("injected directory sync failure")
+				}
+				return syncDirectory(path)
+			}
+			code, _ := post(t, c, s, manifest(f, 1, zeroHash()), f.client)
+			if code != http.StatusServiceUnavailable {
+				t.Fatalf("append got status=%d, wanted no receipt/503", code)
+			}
+			if _, err := r.Health(); err == nil {
+				t.Fatal("sync failure did not mark receiver degraded")
+			}
+			journal := filepath.Join(hostDir, "manifest.log")
+			data, err := os.ReadFile(journal)
+			if failPath == "root" && !os.IsNotExist(err) {
+				t.Fatalf("root sync failure created journal unexpectedly: bytes=%d err=%v", len(data), err)
+			}
+			if failPath == "host" && (err != nil || len(data) != 0) {
+				t.Fatalf("host sync failure accepted a record: bytes=%d err=%v", len(data), err)
+			}
+		})
 	}
 }
 
