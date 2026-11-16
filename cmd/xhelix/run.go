@@ -39,6 +39,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/brp"
 	brpphase "github.com/xhelix/xhelix/pkg/brp/phase"
 	"github.com/xhelix/xhelix/pkg/brp/writerattr"
+	"github.com/xhelix/xhelix/pkg/budget"
 	"github.com/xhelix/xhelix/pkg/burstdet"
 	"github.com/xhelix/xhelix/pkg/canonical"
 	"github.com/xhelix/xhelix/pkg/catalog"
@@ -1236,8 +1237,18 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				negativeAdmission, negativeRevision = intelligenceGate.NegativeAdmission, intelligenceGate.NegativeRevision
 			}
 			learningControl = baseline.NewScorer(baseline.ScorerConfig{
-				NegativeAdmission:            negativeAdmission,
-				NegativeRevision:             negativeRevision,
+				NegativeAdmission: negativeAdmission,
+				NegativeRevision:  negativeRevision,
+				ExternalHealth: func() error {
+					if foundation.EngineResources == nil {
+						return fmt.Errorf("shared resource inventory unavailable")
+					}
+					if foundation.EngineResources.Healthy() {
+						return nil
+					}
+					health := foundation.EngineResources.Health()
+					return fmt.Errorf("shared resource inventory degraded: rejected=%d accounting_faults=%d", health.Rejected, health.AccountingFault)
+				},
 				EvidenceStamp:                intelligenceGate.Stamp,
 				RequiredEvidencePolicy:       intelligenceGate.PolicyHash(),
 				RequireAuthenticatedIdentity: true,
@@ -3021,7 +3032,11 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// Image cache
 	var imgCache *imagecache.Cache
 	if cfg.Sensors.EBPF.Enabled {
-		imgCache, _ = imagecache.Open(filepath.Join(cfg.Agent.StateDir, "images.db"))
+		var cacheErr error
+		imgCache, cacheErr = imagecache.OpenWithInventory(filepath.Join(cfg.Agent.StateDir, "images.db"), foundation.EngineResources)
+		if cacheErr != nil {
+			log.Error("image cache unavailable; executable attribution will fail closed", "err", cacheErr)
+		}
 		if imgCache != nil {
 			defer func() { stopBackground(); _ = imgCache.Close() }()
 		}
@@ -3122,7 +3137,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 							} else if rel, relErr := filepath.Rel(stateRoot, chainRoot); relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 								outboxErr = errors.New("chain mirror outbox must reside under the configured private agent state directory")
 							} else {
-								outbox, outboxErr = chainmirror.OpenOutbox(filepath.Join(chainRoot, "mirror-outbox"), privKey, maxEntries, maxBytes)
+								outbox, outboxErr = chainmirror.OpenOutboxWithInventory(filepath.Join(chainRoot, "mirror-outbox"), privKey, maxEntries, maxBytes, foundation.EngineResources)
 							}
 							if outboxErr == nil {
 								outboxErr = chainMirrorPusher.EnableOutbox(outbox)
@@ -3535,7 +3550,12 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		if dedupe != nil {
 			dedupeHealth = dedupe.StateStats()
 		}
-		return map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "sources": lossMonitor.Snapshot(), "alerts": bus.Stats(), "alert_dedupe": dedupeHealth, "rate_detector": rateDetectorHealth(baselineRate), "baseline_scorer": scorerTelemetryHealth(baselineScorer)}, nil
+		var resourceHealth budget.InventoryHealth
+		var resources []budget.ResourceSnapshot
+		if foundation.EngineResources != nil {
+			resources, resourceHealth = foundation.EngineResources.SnapshotWithHealth()
+		}
+		return map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "sources": lossMonitor.Snapshot(), "alerts": bus.Stats(), "alert_dedupe": dedupeHealth, "rate_detector": rateDetectorHealth(baselineRate), "baseline_scorer": scorerTelemetryHealth(baselineScorer), "resource_budget_health": resourceHealth, "resource_budgets": resources}, nil
 	})
 	registerDurableAlertsAPI(apiSrv, durableAlerts)
 	registerNativeReleaseAPI(apiSrv, nativeRelease)
@@ -3617,6 +3637,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			localapi.OptionWorldConnectForAllowlistedPeers(),
 			localapi.OptionMaxConnections(8),
 			localapi.OptionIOTimeout(5*time.Second),
+			localapi.OptionMaxFrameSize(maxXGenStackIncidentFrame),
 		)
 		registerXGenStackIncidentBridge(xgenStackIncidentSrv, learningControl, bridgeTarget)
 		if err := xgenStackIncidentSrv.Start(ctx); err != nil {

@@ -6,13 +6,18 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 const (
 	DefaultMaxInventoryResources = 256
 	MaxInventoryNameBytes        = 128
 	MaxInventoryUnitBytes        = 32
+	EngineEstimatedBytesResource = "engine.state.estimated_bytes"
+	DefaultEngineEstimatedBytes  = 128 * 1024 * 1024
 )
+
+var ErrCapacityExceeded = errors.New("resource budget capacity exceeded")
 
 // Inventory is a bounded registry for component resource budgets. Components
 // register finite limits once and reserve/release units as state is admitted
@@ -25,6 +30,7 @@ type Inventory struct {
 	resources map[string]*resourceBudget
 	faults    uint64
 	rejected  uint64
+	healthy   atomic.Bool
 }
 
 type resourceBudget struct {
@@ -62,7 +68,9 @@ func NewInventory(maxResources int) *Inventory {
 	if maxResources > DefaultMaxInventoryResources {
 		maxResources = DefaultMaxInventoryResources
 	}
-	return &Inventory{max: maxResources, resources: make(map[string]*resourceBudget, maxResources)}
+	i := &Inventory{max: maxResources, resources: make(map[string]*resourceBudget, maxResources)}
+	i.healthy.Store(true)
+	return i
 }
 
 func validInventoryName(s string, max int) bool {
@@ -73,6 +81,9 @@ func validInventoryName(s string, max int) bool {
 // with identical metadata is idempotent; changing a live budget is rejected.
 func (i *Inventory) Register(name, unit string, limit uint64) error {
 	if i == nil || !validInventoryName(name, MaxInventoryNameBytes) || !validInventoryName(unit, MaxInventoryUnitBytes) || limit == 0 {
+		if i != nil {
+			i.healthy.Store(false)
+		}
 		return errors.New("invalid resource budget registration")
 	}
 	i.mu.Lock()
@@ -81,12 +92,42 @@ func (i *Inventory) Register(name, unit string, limit uint64) error {
 		if existing.unit == unit && existing.limit == limit {
 			return nil
 		}
+		i.healthy.Store(false)
 		return errors.New("resource budget already registered with different limit")
 	}
 	if len(i.resources) >= i.max {
+		i.healthy.Store(false)
 		return errors.New("resource budget inventory capacity exceeded")
 	}
 	i.resources[name] = &resourceBudget{name: name, unit: unit, limit: limit}
+	return nil
+}
+
+// RegisterCeiling registers an upper bound for a shared resource. An existing
+// registration with the same unit and a stricter limit is accepted; a looser
+// limit or a different unit is rejected. This lets daemon components share a
+// conservatively lowered aggregate cap without silently widening it.
+func (i *Inventory) RegisterCeiling(name, unit string, max uint64) error {
+	if i == nil || !validInventoryName(name, MaxInventoryNameBytes) || !validInventoryName(unit, MaxInventoryUnitBytes) || max == 0 {
+		if i != nil {
+			i.healthy.Store(false)
+		}
+		return errors.New("invalid resource budget ceiling")
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if existing := i.resources[name]; existing != nil {
+		if existing.unit == unit && existing.limit <= max {
+			return nil
+		}
+		i.healthy.Store(false)
+		return fmt.Errorf("resource %q has unit/limit %q/%d, exceeds requested ceiling %q/%d", name, existing.unit, existing.limit, unit, max)
+	}
+	if len(i.resources) >= i.max {
+		i.healthy.Store(false)
+		return errors.New("resource budget inventory capacity exceeded")
+	}
+	i.resources[name] = &resourceBudget{name: name, unit: unit, limit: max}
 	return nil
 }
 
@@ -95,12 +136,16 @@ func (i *Inventory) Register(name, unit string, limit uint64) error {
 // rejected admission for each identifiable resource.
 func (i *Inventory) Acquire(amounts map[string]uint64) error {
 	if i == nil || len(amounts) == 0 {
+		if i != nil {
+			i.healthy.Store(false)
+		}
 		return errors.New("resource inventory unavailable")
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if len(amounts) > i.max {
 		i.rejected++
+		i.healthy.Store(false)
 		return errors.New("resource reservation exceeds inventory bound")
 	}
 	var failed error
@@ -108,6 +153,7 @@ func (i *Inventory) Acquire(amounts map[string]uint64) error {
 		r := i.resources[name]
 		if r == nil {
 			i.rejected++
+			i.healthy.Store(false)
 			if failed == nil {
 				failed = fmt.Errorf("resource %q is not registered", name)
 			}
@@ -115,8 +161,9 @@ func (i *Inventory) Acquire(amounts map[string]uint64) error {
 		}
 		if n == 0 || r.used > r.limit || n > r.limit-r.used {
 			r.rejected++
+			i.healthy.Store(false)
 			if failed == nil {
-				failed = fmt.Errorf("resource %q capacity exceeded", name)
+				failed = fmt.Errorf("%w: %q", ErrCapacityExceeded, name)
 			}
 		}
 	}
@@ -144,16 +191,19 @@ func (i *Inventory) Replace(name string, oldAmount, newAmount uint64) error {
 	defer i.mu.Unlock()
 	r := i.resources[name]
 	if r == nil {
+		i.healthy.Store(false)
 		return fmt.Errorf("resource %q is not registered", name)
 	}
 	if oldAmount > r.used {
 		r.accountingFault = true
 		i.faults++
+		i.healthy.Store(false)
 		return fmt.Errorf("resource %q accounting underflow", name)
 	}
 	base := r.used - oldAmount
 	if newAmount == 0 || newAmount > r.limit-base {
 		r.rejected++
+		i.healthy.Store(false)
 		return fmt.Errorf("resource %q replacement exceeds capacity", name)
 	}
 	r.used = base + newAmount
@@ -169,6 +219,9 @@ func (i *Inventory) Replace(name string, oldAmount, newAmount uint64) error {
 // its registered limit.
 func (i *Inventory) Adjust(oldAmounts, newAmounts map[string]uint64) error {
 	if i == nil || len(oldAmounts)+len(newAmounts) == 0 || len(oldAmounts)+len(newAmounts) > 2*i.max {
+		if i != nil {
+			i.healthy.Store(false)
+		}
 		return errors.New("invalid resource adjustment")
 	}
 	i.mu.Lock()
@@ -177,11 +230,13 @@ func (i *Inventory) Adjust(oldAmounts, newAmounts map[string]uint64) error {
 	for name, old := range oldAmounts {
 		r := i.resources[name]
 		if r == nil {
+			i.healthy.Store(false)
 			return fmt.Errorf("resource %q is not registered", name)
 		}
 		if old > r.used {
 			r.accountingFault = true
 			i.faults++
+			i.healthy.Store(false)
 			return fmt.Errorf("resource %q accounting underflow", name)
 		}
 		final[name] = r.used - old
@@ -189,6 +244,7 @@ func (i *Inventory) Adjust(oldAmounts, newAmounts map[string]uint64) error {
 	for name, next := range newAmounts {
 		r := i.resources[name]
 		if r == nil {
+			i.healthy.Store(false)
 			return fmt.Errorf("resource %q is not registered", name)
 		}
 		base, ok := final[name]
@@ -197,7 +253,8 @@ func (i *Inventory) Adjust(oldAmounts, newAmounts map[string]uint64) error {
 		}
 		if next == 0 || base > r.limit || next > r.limit-base {
 			r.rejected++
-			return fmt.Errorf("resource %q replacement exceeds capacity", name)
+			i.healthy.Store(false)
+			return fmt.Errorf("%w: %q replacement", ErrCapacityExceeded, name)
 		}
 		final[name] = base + next
 	}
@@ -221,11 +278,13 @@ func (i *Inventory) Release(name string, amount uint64) error {
 	defer i.mu.Unlock()
 	r := i.resources[name]
 	if r == nil {
+		i.healthy.Store(false)
 		return fmt.Errorf("resource %q is not registered", name)
 	}
 	if amount == 0 || amount > r.used {
 		r.accountingFault = true
 		i.faults++
+		i.healthy.Store(false)
 		return fmt.Errorf("resource %q accounting underflow", name)
 	}
 	r.used -= amount
@@ -233,31 +292,39 @@ func (i *Inventory) Release(name string, amount uint64) error {
 }
 
 func (i *Inventory) Snapshot() []ResourceSnapshot {
+	rows, _ := i.SnapshotWithHealth()
+	return rows
+}
+
+// SnapshotWithHealth returns a coherent resource and health view under one
+// inventory lock, so operators never compare counters from different moments.
+func (i *Inventory) SnapshotWithHealth() ([]ResourceSnapshot, InventoryHealth) {
 	if i == nil {
-		return nil
+		return nil, InventoryHealth{Healthy: false}
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	out := make([]ResourceSnapshot, 0, len(i.resources))
+	h := InventoryHealth{Healthy: i.healthy.Load() && i.rejected == 0 && i.faults == 0, Registered: len(i.resources), Rejected: i.rejected, AccountingFault: i.faults}
 	for _, r := range i.resources {
 		out = append(out, ResourceSnapshot{Name: r.name, Unit: r.unit, Limit: r.limit, Used: r.used, HighWater: r.highWater, Rejected: r.rejected, AccountingFault: r.accountingFault})
-	}
-	sort.Slice(out, func(a, b int) bool { return out[a].Name < out[b].Name })
-	return out
-}
-
-func (i *Inventory) Health() InventoryHealth {
-	if i == nil {
-		return InventoryHealth{Healthy: false}
-	}
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	h := InventoryHealth{Healthy: true, Registered: len(i.resources), AccountingFault: i.faults, Rejected: i.rejected}
-	for _, r := range i.resources {
 		h.Rejected += r.rejected
 		if r.accountingFault || r.rejected != 0 || r.used > r.limit {
 			h.Healthy = false
 		}
 	}
+	sort.Slice(out, func(a, b int) bool { return out[a].Name < out[b].Name })
+	return out, h
+}
+
+func (i *Inventory) Health() InventoryHealth {
+	_, h := i.SnapshotWithHealth()
 	return h
+}
+
+// Healthy is the cheap sticky health check for hot admission paths. Once a
+// reservation is rejected or accounting fails, health remains degraded until
+// the inventory is replaced by a fresh instance and reconciled.
+func (i *Inventory) Healthy() bool {
+	return i != nil && i.healthy.Load()
 }

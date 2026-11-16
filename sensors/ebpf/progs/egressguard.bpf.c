@@ -28,6 +28,8 @@ struct egress_deny_value {
 	__u64 expires_at_ns;
 };
 
+#define EGRESS_ANCESTOR_SCAN 64
+
 _Static_assert(sizeof(struct egress_deny_key) == 48, "egress deny key ABI must be 48 bytes");
 _Static_assert(sizeof(struct egress_deny_value) == 8, "egress deny value ABI must be 8 bytes");
 
@@ -40,18 +42,21 @@ struct {
 
 static __always_inline int egress_allowed(struct egress_deny_key *key)
 {
-	struct egress_deny_value *value = bpf_map_lookup_elem(&xh_egress_denies, key);
-	if (!value) {
-		return 1;
+	struct egress_deny_key candidate = *key;
+	__u64 now = bpf_ktime_get_ns();
+	for (int level = 0; level < EGRESS_ANCESTOR_SCAN; level++) {
+		__u64 cgroup_id = bpf_get_current_ancestor_cgroup_id(level);
+		if (!cgroup_id)
+			return 1;
+		candidate.cgroup_id = cgroup_id;
+		struct egress_deny_value *value = bpf_map_lookup_elem(&xh_egress_denies, &candidate);
+		if (value && value->expires_at_ns > now)
+			return 0;
+		/* Expired matches allow at this scope, but an ancestor may still
+		 * contain a live deny. Userspace owns expiry pruning. */
 	}
-
-	if (value->expires_at_ns <= bpf_ktime_get_ns()) {
-		/* Leave deletion to userspace: deleting here can race with a refresh
-		 * of this key and remove the refreshed entry. */
-		return 1;
-	}
-
-	return 0;
+	/* A hierarchy deeper than our bounded scan is not safe to allow. */
+	return bpf_get_current_ancestor_cgroup_id(EGRESS_ANCESTOR_SCAN) ? 0 : 1;
 }
 
 SEC("cgroup/connect4")

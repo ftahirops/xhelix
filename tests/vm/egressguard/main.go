@@ -190,8 +190,10 @@ func main() {
 	}
 
 	root, child := "/sys/fs/cgroup/xhelix-egressguard", "/sys/fs/cgroup/xhelix-egressguard/protected"
+	nested := filepath.Join(child, "nested")
 	must(os.Mkdir(root, 0755))
 	must(os.Mkdir(child, 0755))
+	must(os.Mkdir(nested, 0755))
 	var st unix.Stat_t
 	must(unix.Stat(child, &st))
 	if st.Ino == 0 {
@@ -263,6 +265,29 @@ func main() {
 		expectAllowedUDP("udp6", "::1", allowUDP6Port, allowedUDP6)
 		fmt.Println("EGRESSGUARD_IPV6_UDP=PASS")
 	}
+
+	// Move into a descendant after installing policy only on the parent. The
+	// inherited cgroup hooks must match ancestor IDs or a writable child group
+	// would bypass the parent-scoped deny map key.
+	must(os.WriteFile(filepath.Join(nested, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0200))
+	nestedCgroup, err := os.ReadFile("/proc/self/cgroup")
+	must(err)
+	if !strings.Contains(strings.TrimSpace(string(nestedCgroup)), "/xhelix-egressguard/protected/nested") {
+		panic("fixture process did not enter the nested child cgroup")
+	}
+	expectDenied("tcp4", "127.0.0.1", denyTCPPort)
+	expectDenied("udp4", "127.0.0.1", denyUDPPort)
+	expectAllowedTCP("tcp4", "127.0.0.1", allowTCPPort)
+	expectAllowedUDP("udp4", "127.0.0.1", allowUDPPort, allowedUDP)
+	if tcp6Err == nil {
+		expectDenied("tcp6", "::1", denyTCP6Port)
+		expectAllowedTCP("tcp6", "::1", allowTCP6Port)
+	}
+	if udp6Err == nil {
+		expectDenied("udp6", "::1", denyUDP6Port)
+		expectAllowedUDP("udp6", "::1", allowUDP6Port, allowedUDP6)
+	}
+	fmt.Println("EGRESSGUARD_DESCENDANT_SCOPE=PASS")
 
 	// Remove each live deny and verify exact key absence. Effective hook IDs must
 	// remain ours until the final key, then all four hooks must be detached.

@@ -48,6 +48,11 @@ func (s *Scorer) reviewLocked() Review {
 	if s.incidentErr != nil {
 		r.Blockers = append(r.Blockers, s.incidentErr.Error())
 	}
+	if s.cfg.ExternalHealth != nil {
+		if err := s.cfg.ExternalHealth(); err != nil {
+			r.Blockers = append(r.Blockers, "external resource health degraded: "+err.Error())
+		}
+	}
 	for _, incident := range s.incidents.Records {
 		if incident.ReleasedAt.IsZero() {
 			r.Blockers = append(r.Blockers, "active learning incident: "+incident.ID)

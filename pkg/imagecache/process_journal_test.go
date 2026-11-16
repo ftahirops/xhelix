@@ -2,8 +2,11 @@ package imagecache
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/xhelix/xhelix/pkg/budget"
 )
 
 func journalImage(path, ch string) *Image {
@@ -145,6 +148,80 @@ func TestProcessJournalCapacityRejectsWithoutPartialAdmission(t *testing.T) {
 	if _, ok := c.ProcessExecutableAt(id, 4); !ok {
 		t.Fatal("capacity failure discarded prior valid binding")
 	}
+}
+
+func TestProcessJournalChargesSharedInventoryAndReleasesOnExit(t *testing.T) {
+	inv := budget.NewInventory(8)
+	path := filepath.Join(t.TempDir(), "images.db")
+	id := ProcessIdentity{BootID: "boot-budget", PID: 52, StartBootNS: 100, CGroupID: 9}
+	c, err := openForBootWithInventory(path, id.BootID, inv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.BindProcessExecutable(id, 200, journalImage("/usr/bin/xhelix-worker", "b")); err != nil {
+		t.Fatal(err)
+	}
+	rows := inventoryByName(inv.Snapshot())
+	if rows[processJournalRowsResource].Used != 1 || rows[processJournalBytesResource].Used == 0 || rows[budget.EngineEstimatedBytesResource].Used == 0 {
+		t.Fatalf("process journal was not charged to component and shared budgets: %+v", rows)
+	}
+	if err := c.ForgetProcessExecutable(id); err != nil {
+		t.Fatal(err)
+	}
+	rows = inventoryByName(inv.Snapshot())
+	if rows[processJournalRowsResource].Used != 0 || rows[processJournalBytesResource].Used != 0 || rows[budget.EngineEstimatedBytesResource].Used != 0 {
+		t.Fatalf("process exit did not release durable budget reservation: %+v", rows)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestProcessJournalSharedBudgetRejectsBeforeDurableAdmission(t *testing.T) {
+	inv := budget.NewInventory(8)
+	if err := inv.Register(budget.EngineEstimatedBytesResource, "estimated_bytes", budget.DefaultEngineEstimatedBytes); err != nil {
+		t.Fatal(err)
+	}
+	reserved := uint64(budget.DefaultEngineEstimatedBytes - 1)
+	if err := inv.Acquire(map[string]uint64{budget.EngineEstimatedBytesResource: reserved}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "images.db")
+	id := ProcessIdentity{BootID: "boot-budget", PID: 53, StartBootNS: 100, CGroupID: 9}
+	c, err := openForBootWithInventory(path, id.BootID, inv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.BindProcessExecutable(id, 200, journalImage("/usr/bin/xhelix-worker", "c")); err == nil {
+		t.Fatal("shared estimated-state exhaustion admitted process identity")
+	}
+	if _, ok := c.ProcessExecutableAt(id, 250); ok {
+		t.Fatal("failed shared-budget admission became attributable")
+	}
+	rows := inventoryByName(inv.Snapshot())
+	if rows[budget.EngineEstimatedBytesResource].Used != reserved || rows[processJournalRowsResource].Used != 0 {
+		t.Fatalf("failed admission changed reservations: %+v", rows)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	check, err := openForBoot(path, id.BootID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer check.Close()
+	if _, ok := check.ProcessExecutableAt(id, 250); ok {
+		t.Fatal("failed shared-budget admission was persisted despite rejection")
+	}
+}
+
+func inventoryByName(rows []budget.ResourceSnapshot) map[string]budget.ResourceSnapshot {
+	out := make(map[string]budget.ResourceSnapshot, len(rows))
+	for _, row := range rows {
+		out[row.Name] = row
+	}
+	return out
 }
 
 func TestProcessJournalByteCapRejectsWithoutPartialAdmission(t *testing.T) {

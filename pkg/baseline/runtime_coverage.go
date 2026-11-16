@@ -1,9 +1,11 @@
 package baseline
 
 import (
-	"github.com/xhelix/xhelix/pkg/model"
+	"fmt"
 	"strings"
 	"time"
+
+	"github.com/xhelix/xhelix/pkg/model"
 )
 
 // RuntimeCoverage qualifies consistency of instrumented lifecycle reports,
@@ -163,6 +165,11 @@ func (a *Aggregator) abortRuntimeEvent(e model.Event) {
 // EventLearningAllowed checks retained incident intervals over the complete
 // admitted runtime execution, not just the instant of its latest report.
 func (s *Scorer) EventLearningAllowed(e model.Event) error {
+	if s.cfg.ExternalHealth != nil {
+		if err := s.cfg.ExternalHealth(); err != nil {
+			return fmt.Errorf("external resource health degraded: %w", err)
+		}
+	}
 	if e.Execution != nil && e.Execution.Authenticated {
 		return s.LearningIntervalAllowed(SubjectFromEvent(e), e.Execution.StartedAt, e.Time.Add(time.Nanosecond))
 	}

@@ -3,9 +3,32 @@ package baseline
 import (
 	"fmt"
 	"github.com/xhelix/xhelix/pkg/model"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestExternalResourceHealthBlocksLearningAndReview(t *testing.T) {
+	healthy := true
+	s := NewScorer(ScorerConfig{ExternalHealth: func() error {
+		if !healthy {
+			return fmt.Errorf("shared inventory capacity rejected")
+		}
+		return nil
+	}})
+	e := model.Event{Image: "nginx", Time: time.Now().UTC()}
+	if err := s.EventLearningAllowed(e); err != nil {
+		t.Fatalf("healthy external budget blocked learning: %v", err)
+	}
+	healthy = false
+	if err := s.EventLearningAllowed(e); err == nil || !strings.Contains(err.Error(), "resource health degraded") {
+		t.Fatalf("degraded external budget did not block event learning: %v", err)
+	}
+	review := s.Review()
+	if review.Ready || !strings.Contains(strings.Join(review.Blockers, " "), "external resource health degraded") {
+		t.Fatalf("degraded external budget did not block review/sealing: %+v", review)
+	}
+}
 
 func coverageEvent(stage, id string, at time.Time) model.Event {
 	return model.Event{Image: "runtime-adapter:orders-go", Sensor: "runtime.adapter", Time: at,

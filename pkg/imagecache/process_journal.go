@@ -12,12 +12,16 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+
+	"github.com/xhelix/xhelix/pkg/budget"
 )
 
 const (
-	processJournalVersion  = 1
-	maxProcessJournalRows  = 65536
-	maxProcessJournalBytes = 16 * 1024 * 1024
+	processJournalVersion       = 1
+	maxProcessJournalRows       = 65536
+	maxProcessJournalBytes      = 16 * 1024 * 1024
+	processJournalRowsResource  = "imagecache.process_journal.rows"
+	processJournalBytesResource = "imagecache.process_journal.estimated_bytes"
 )
 
 var errProcessJournalCapacity = errors.New("imagecache: process journal capacity exceeded")
@@ -214,7 +218,50 @@ func (c *Cache) initProcessJournal() error {
 		}
 		c.processImages[id] = h
 	}
-	return tx.Commit()
+	undoBudget, err := c.adjustProcessJournalBudget(count, byteCount)
+	if err != nil {
+		return fmt.Errorf("reserve process journal inventory: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		if rollbackErr := undoBudget(); rollbackErr != nil {
+			return fmt.Errorf("commit process journal and rollback inventory: commit: %v; rollback: %w", err, rollbackErr)
+		}
+		return err
+	}
+	c.processBudgetRows, c.processBudgetBytes = count, byteCount
+	return nil
+}
+
+func journalBudgetAmounts(rows, bytes int) map[string]uint64 {
+	amounts := make(map[string]uint64, 3)
+	if rows > 0 {
+		amounts[processJournalRowsResource] = uint64(rows)
+	}
+	if bytes > 0 {
+		amounts[processJournalBytesResource] = uint64(bytes)
+		// Account both the durable row and its decoded process-history copy
+		// in the aggregate resident-state estimate.
+		amounts[budget.EngineEstimatedBytesResource] = uint64(bytes) * 2
+	}
+	return amounts
+}
+
+// adjustProcessJournalBudget reserves this cache's new durable journal totals
+// against both its component limit and the shared engine estimate. It returns
+// a compensation closure for a later failed SQLite commit.
+func (c *Cache) adjustProcessJournalBudget(rows, bytes int) (func() error, error) {
+	if c.resourceInventory == nil || rows < 0 || bytes < 0 {
+		return nil, errors.New("process journal inventory unavailable or invalid")
+	}
+	oldAmounts := journalBudgetAmounts(c.processBudgetRows, c.processBudgetBytes)
+	newAmounts := journalBudgetAmounts(rows, bytes)
+	if len(oldAmounts) == 0 && len(newAmounts) == 0 {
+		return func() error { return nil }, nil
+	}
+	if err := c.resourceInventory.Adjust(oldAmounts, newAmounts); err != nil {
+		return nil, err
+	}
+	return func() error { return c.resourceInventory.Adjust(newAmounts, oldAmounts) }, nil
 }
 
 func positiveUint32(n int64) (uint32, error) {
@@ -301,7 +348,18 @@ func (c *Cache) persistProcessExecutable(id ProcessIdentity, execBootNS uint64, 
 	if count > c.processJournalMaxRows || byteCount > c.processJournalMaxBytes {
 		return errProcessJournalCapacity
 	}
-	return tx.Commit()
+	undoBudget, err := c.adjustProcessJournalBudget(count, byteCount)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		if rollbackErr := undoBudget(); rollbackErr != nil {
+			return fmt.Errorf("commit process journal and rollback inventory: commit: %v; rollback: %w", err, rollbackErr)
+		}
+		return err
+	}
+	c.processBudgetRows, c.processBudgetBytes = count, byteCount
+	return nil
 }
 
 func (c *Cache) deleteProcessJournalIdentity(id ProcessIdentity) error {
@@ -319,5 +377,20 @@ func (c *Cache) deleteProcessJournalIdentity(id ProcessIdentity) error {
 	if _, err := tx.Exec(`DELETE FROM process_journal WHERE boot_id=? AND pid=? AND start_ns=? AND cgroup_id=?`, id.BootID, id.PID, strconv.FormatUint(id.StartBootNS, 10), strconv.FormatUint(id.CGroupID, 10)); err != nil {
 		return err
 	}
-	return tx.Commit()
+	var count, byteCount int
+	if err := tx.QueryRow(`SELECT COUNT(*), COALESCE(SUM(length(boot_id)+length(start_ns)+length(cgroup_id)+length(exec_ns)+length(path)+length(sha256)+length(checksum)+160),0) FROM process_journal`).Scan(&count, &byteCount); err != nil {
+		return err
+	}
+	undoBudget, err := c.adjustProcessJournalBudget(count, byteCount)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		if rollbackErr := undoBudget(); rollbackErr != nil {
+			return fmt.Errorf("commit process journal delete and rollback inventory: commit: %v; rollback: %w", err, rollbackErr)
+		}
+		return err
+	}
+	c.processBudgetRows, c.processBudgetBytes = count, byteCount
+	return nil
 }

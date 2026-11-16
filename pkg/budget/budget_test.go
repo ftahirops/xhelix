@@ -394,3 +394,22 @@ func TestInventoryAdjustAndReleaseAccountingFault(t *testing.T) {
 		t.Fatalf("accounting underflow not surfaced: %+v", h)
 	}
 }
+
+func TestInventoryCeilingAcceptsStricterCapWithoutWidening(t *testing.T) {
+	i := NewInventory(2)
+	if err := i.Register("engine.bytes", "bytes", 64); err != nil {
+		t.Fatal(err)
+	}
+	if err := i.RegisterCeiling("engine.bytes", "bytes", 128); err != nil {
+		t.Fatal(err)
+	}
+	if !i.Healthy() {
+		t.Fatal("a stricter existing shared cap should remain healthy")
+	}
+	if err := i.RegisterCeiling("engine.bytes", "bytes", 32); err == nil {
+		t.Fatal("ceiling accepted an existing looser registration")
+	}
+	if i.Healthy() {
+		t.Fatal("failed ceiling validation was not sticky")
+	}
+}

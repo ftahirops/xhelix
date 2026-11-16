@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/xhelix/xhelix/pkg/budget"
 )
 
 // ProcessIdentity binds an executable observation to one PID lifetime in one
@@ -69,18 +71,18 @@ func (c *Cache) BindProcessExecutable(id ProcessIdentity, execBootNS uint64, ima
 		return errors.New("imagecache: process journal unavailable")
 	}
 	c.pruneProcessBindingsLocked(execBootNS)
+	history := c.processImages[id]
+	if history == nil && len(c.processImages) >= maxProcessIdentityBindings {
+		return fmt.Errorf("imagecache: process identity capacity %d reached", maxProcessIdentityBindings)
+	}
 	if err := c.persistProcessExecutable(id, execBootNS, image); err != nil {
-		if !errors.Is(err, errProcessJournalCapacity) {
+		if !errors.Is(err, errProcessJournalCapacity) && !errors.Is(err, budget.ErrCapacityExceeded) {
 			c.processJournalFailed = true
 			c.processImages = make(map[ProcessIdentity]*processImageHistory)
 		}
 		return fmt.Errorf("imagecache: durable process executable binding failed: %w", err)
 	}
-	history := c.processImages[id]
 	if history == nil {
-		if len(c.processImages) >= maxProcessIdentityBindings {
-			return fmt.Errorf("imagecache: process identity capacity %d reached", maxProcessIdentityBindings)
-		}
 		history = &processImageHistory{}
 		c.processImages[id] = history
 	}

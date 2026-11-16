@@ -76,6 +76,7 @@ type Scorer struct {
 type ScorerConfig struct {
 	NegativeAdmission            func(AdmissionIndicators) error
 	NegativeRevision             func() (uint64, error)
+	ExternalHealth               func() error
 	RequiredEvidencePolicy       string
 	EvidenceStamp                func() (string, error)
 	RequireAuthenticatedIdentity bool

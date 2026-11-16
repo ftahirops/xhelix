@@ -54,52 +54,60 @@ type databaseVolumeTrack struct {
 	Buckets             []databaseBucket
 }
 type databaseVolumeState struct {
-	Version     int
-	Calibration databaseCalibration
-	Revision    uint64
-	Tracks      map[string]*databaseVolumeTrack
-	Digest      string
-	Pending     map[string]DatabaseVolumeVerdict `json:",omitempty"`
+	Version       int
+	Calibration   databaseCalibration
+	Revision      uint64
+	Tracks        map[string]*databaseVolumeTrack
+	Digest        string
+	Pending       map[string]DatabaseVolumeVerdict `json:",omitempty"`
+	FastTracks    map[string]*databaseFastTrack    `json:"fast_tracks,omitempty"`
+	FastSeen      map[string]time.Time             `json:"fast_seen,omitempty"`
+	FastNotBefore time.Time                        `json:"fast_not_before,omitempty"`
+	FastSequence  uint64                           `json:"fast_sequence,omitempty"`
 }
 type DatabaseVolumeDetector struct {
-	mu               sync.Mutex
-	cfg              DatabaseVolumeConfig
-	state            databaseVolumeState
-	unlock           func()
-	blocked          error
-	dropped          uint64
-	closed           bool
-	stateBytes       int
-	initialized      bool
-	checkpointWriter func(string, []byte) error
-	fastTracks       map[string]*databaseFastTrack
-	fastSeen         map[string]time.Time
-	fastSeenOrder    []databaseFastSeen
-	fastSeenHead     int
-	fastDropped      uint64
-	fastRejected     uint64
-	fastDuplicates   uint64
-	fastDegraded     bool
+	mu                   sync.Mutex
+	cfg                  DatabaseVolumeConfig
+	state                databaseVolumeState
+	unlock               func()
+	blocked              error
+	dropped              uint64
+	closed               bool
+	stateBytes           int
+	initialized          bool
+	checkpointWriter     func(string, []byte) error
+	fastJournalWriter    func(string, []byte, int) (bool, error)
+	fastJournalReset     func(string) error
+	fastTracks           map[string]*databaseFastTrack
+	fastObservationCount int
+	fastSequence         uint64
+	fastSeen             map[string]time.Time
+	fastSeenOrder        []databaseFastSeen
+	fastSeenHead         int
+	fastDropped          uint64
+	fastRejected         uint64
+	fastDuplicates       uint64
+	fastDegraded         bool
 }
 
 const (
-	databaseFastBucket  = 5 * time.Minute
-	databaseFastSpan    = 15 * time.Minute
-	databaseFastSlots   = 3
-	databaseFastSeenCap = 65536
+	databaseFastSpan           = 15 * time.Minute
+	databaseFastRetention      = 2 * databaseFastSpan
+	databaseFastSeenCap        = 65536
+	databaseFastObservationCap = 262144
 )
 
-type databaseFastSlot struct {
-	Start      time.Time
-	Rows       uint64
-	Bytes      uint64
-	LowerRows  bool
-	LowerBytes bool
+type databaseFastObservation struct {
+	TrackKey string
+	Metric   string
+	At       time.Time
+	Value    uint64
+	Lower    bool
 }
 
 type databaseFastTrack struct {
-	Buckets   [databaseFastSlots]databaseFastSlot
-	LastEvent time.Time
+	Observations []databaseFastObservation
+	LastEvent    time.Time
 }
 
 type databaseFastSeen struct {
@@ -161,7 +169,7 @@ func OpenDatabaseVolumeDetector(cfg DatabaseVolumeConfig) (*DatabaseVolumeDetect
 	if cfg.WarmupHours > 168 || cfg.RollingHours > 168 || cfg.MaxProfiles > 8192 || cfg.MaxBytes > 64<<20 || cfg.Sigma <= 0 || math.IsNaN(cfg.Sigma) || math.IsInf(cfg.Sigma, 0) {
 		return nil, fmt.Errorf("invalid database-volume configuration")
 	}
-	d := &DatabaseVolumeDetector{cfg: cfg, state: databaseVolumeState{Version: 2, Calibration: databaseCalibration{cfg.WarmupHours, cfg.RollingHours, cfg.Sigma, cfg.MinRows, cfg.MinBytes}, Tracks: map[string]*databaseVolumeTrack{}}, fastTracks: map[string]*databaseFastTrack{}, fastSeen: map[string]time.Time{}}
+	d := &DatabaseVolumeDetector{cfg: cfg, state: databaseVolumeState{Version: 3, Calibration: databaseCalibration{cfg.WarmupHours, cfg.RollingHours, cfg.Sigma, cfg.MinRows, cfg.MinBytes}, Tracks: map[string]*databaseVolumeTrack{}, FastTracks: map[string]*databaseFastTrack{}, FastSeen: map[string]time.Time{}}, fastTracks: map[string]*databaseFastTrack{}, fastSeen: map[string]time.Time{}}
 	d.stateBytes = 1024
 	if cfg.Path == "" {
 		return d, nil
@@ -192,6 +200,14 @@ func OpenDatabaseVolumeDetector(cfg DatabaseVolumeConfig) (*DatabaseVolumeDetect
 			unlock()
 			return nil, fmt.Errorf("initialized database-volume checkpoint missing")
 		}
+		journal, journalErr := readDatabaseFastJournal(cfg.Path + ".fastlog")
+		if journalErr != nil || len(journal) != 0 {
+			unlock()
+			if journalErr != nil {
+				return nil, journalErr
+			}
+			return nil, fmt.Errorf("fast journal exists without base checkpoint")
+		}
 		return d, nil
 	}
 	if err != nil {
@@ -214,6 +230,40 @@ func OpenDatabaseVolumeDetector(cfg DatabaseVolumeConfig) (*DatabaseVolumeDetect
 		unlock()
 		return nil, err
 	}
+	if loaded.Version < 3 {
+		if loaded.Revision == ^uint64(0) {
+			unlock()
+			return nil, fmt.Errorf("database-volume revision exhausted during fast-state migration")
+		}
+		loaded.Version = 3
+		loaded.FastTracks = map[string]*databaseFastTrack{}
+		loaded.FastSeen = map[string]time.Time{}
+		// Pre-v3 checkpoints did not retain operation-level buckets or replay
+		// identities. Suppress fast verdicts for one complete window after the
+		// upgrade so reports replayed from the prior daemon cannot retrigger.
+		loaded.FastNotBefore = time.Now().UTC().Add(databaseFastSpan)
+		loaded.Revision++
+		loaded.Digest = databaseStateDigest(loaded)
+		migrated, marshalErr := json.Marshal(loaded)
+		if marshalErr != nil || len(migrated) > cfg.MaxBytes {
+			unlock()
+			if marshalErr != nil {
+				return nil, marshalErr
+			}
+			return nil, fmt.Errorf("database-volume fast-state migration exceeds byte budget")
+		}
+		if err := replaceDurable(cfg.Path, migrated); err != nil {
+			unlock()
+			return nil, err
+		}
+		raw = migrated
+	}
+	if loaded.FastTracks == nil {
+		loaded.FastTracks = map[string]*databaseFastTrack{}
+	}
+	if loaded.FastSeen == nil {
+		loaded.FastSeen = map[string]time.Time{}
+	}
 	if !d.initialized {
 		if err := replaceDurable(cfg.Path+".initialized", []byte(databaseVolumeMarker)); err != nil {
 			unlock()
@@ -223,11 +273,38 @@ func OpenDatabaseVolumeDetector(cfg DatabaseVolumeConfig) (*DatabaseVolumeDetect
 	}
 	d.state = loaded
 	d.stateBytes = len(raw)
+	d.fastTracks = cloneFastTracks(loaded.FastTracks)
+	d.fastObservationCount = countFastObservations(d.fastTracks)
+	d.fastSequence = loaded.FastSequence
+	d.fastSeen = cloneFastSeen(loaded.FastSeen)
+	for id, at := range d.fastSeen {
+		d.fastSeenOrder = append(d.fastSeenOrder, databaseFastSeen{ID: id, At: at})
+	}
+	sort.Slice(d.fastSeenOrder, func(i, j int) bool { return d.fastSeenOrder[i].At.Before(d.fastSeenOrder[j].At) })
+	if err := d.replayFastJournalLocked(time.Now().UTC()); err != nil {
+		unlock()
+		return nil, err
+	}
 	return d, nil
 }
 func databaseStateDigest(state databaseVolumeState) string {
 	state.Digest = ""
-	raw, _ := json.Marshal(state)
+	var raw []byte
+	if state.Version < 3 {
+		// Preserve the original checkpoint wire shape so v1/v2 digests remain
+		// verifiable before their conservative fast-state migration.
+		legacy := struct {
+			Version     int
+			Calibration databaseCalibration
+			Revision    uint64
+			Tracks      map[string]*databaseVolumeTrack
+			Digest      string
+			Pending     map[string]DatabaseVolumeVerdict `json:",omitempty"`
+		}{state.Version, state.Calibration, state.Revision, state.Tracks, "", state.Pending}
+		raw, _ = json.Marshal(legacy)
+	} else {
+		raw, _ = json.Marshal(state)
+	}
 	h := sha256.Sum256(append([]byte("xhelix.database-volume.state.v1\x00"), raw...))
 	return hex.EncodeToString(h[:])
 }
@@ -248,8 +325,33 @@ func validDatabaseResource(r model.DatabaseMeasurement) bool {
 	return r.RowsKind == "" || r.RowsKind == "consumed" || r.RowsKind == "affected"
 }
 func (d *DatabaseVolumeDetector) validateState(s databaseVolumeState) error {
-	if (s.Version != 1 && s.Version != 2) || (s.Version == 1 && len(s.Pending) != 0) || len(s.Pending) > 4096 || s.Calibration != d.state.Calibration || s.Revision == 0 || s.Digest != databaseStateDigest(s) || s.Tracks == nil || len(s.Tracks) > d.cfg.MaxProfiles {
+	if (s.Version != 1 && s.Version != 2 && s.Version != 3) || (s.Version == 1 && len(s.Pending) != 0) || len(s.Pending) > 4096 || s.Calibration != d.state.Calibration || s.Revision == 0 || s.Digest != databaseStateDigest(s) || s.Tracks == nil || len(s.Tracks) > d.cfg.MaxProfiles {
 		return fmt.Errorf("invalid database-volume checkpoint")
+	}
+	if s.Version >= 3 {
+		if len(s.FastTracks) > d.cfg.MaxProfiles || len(s.FastSeen) > databaseFastSeenCap || !validFastNotBefore(s.FastNotBefore) {
+			return fmt.Errorf("invalid database-volume fast checkpoint")
+		}
+		observationCount := 0
+		for key, fast := range s.FastTracks {
+			if key == "" || len(key) > 128 || fast == nil || fast.LastEvent.IsZero() || len(fast.Observations) > databaseFastObservationCap || s.Tracks[key] == nil {
+				return fmt.Errorf("invalid database-volume fast profile")
+			}
+			observationCount += len(fast.Observations)
+			for _, observation := range fast.Observations {
+				if observation.At.IsZero() || observation.At.After(fast.LastEvent) || observation.TrackKey != key || observation.Metric != s.Tracks[key].Metric || observation.Metric != "rows" && observation.Metric != "bytes" {
+					return fmt.Errorf("invalid database-volume fast observation")
+				}
+			}
+		}
+		if observationCount > databaseFastObservationCap {
+			return fmt.Errorf("database-volume fast observation cap exceeded")
+		}
+		for id, at := range s.FastSeen {
+			if len(id) != 64 || at.IsZero() || !validFastOperationID(id) {
+				return fmt.Errorf("invalid database-volume fast replay checkpoint")
+			}
+		}
 	}
 	for key, t := range s.Tracks {
 		if t == nil || !qualifiedDatabaseSubject(t.Subject) || !validDatabaseResource(t.Resource) || t.ResourceKey != t.Resource.ResourceKey() || t.Binary == "" || len(t.Binary) > 8192 || len(t.ProfileID) > 16384 || len(t.ResourceKey) > 4096 || t.ProfileID != ProfileKey(&Window{Binary: t.Binary, Subject: t.Subject}) || key != databaseTrackKey(t.ProfileID, t.ResourceKey, t.Metric) || t.Samples < 1 || t.Samples > d.cfg.WarmupHours || t.Mean < 0 || t.M2 < 0 || math.IsNaN(t.Mean) || math.IsNaN(t.M2) || math.IsInf(t.Mean, 0) || math.IsInf(t.M2, 0) || len(t.Buckets) == 0 || len(t.Buckets) > d.cfg.RollingHours || t.LastHour.IsZero() || !t.LastHour.Equal(t.LastHour.Truncate(time.Hour)) || (!t.LastFastAlertWindow.IsZero() && !t.LastFastAlertWindow.Equal(t.LastFastAlertWindow.Truncate(databaseFastSpan))) {
@@ -294,7 +396,10 @@ func (d *DatabaseVolumeDetector) Observe(w *Window, allowLearning bool) ([]Datab
 	}
 	canLearn := allowLearning && windowEvidenceEligible(w) && d.blocked == nil
 	next := d.state
-	next.Version = 2
+	next.Version = 3
+	next.FastSequence = d.fastSequence
+	next.FastTracks = cloneFastTracks(d.fastTracks)
+	next.FastSeen = cloneFastSeen(d.fastSeen)
 	next.Pending = make(map[string]DatabaseVolumeVerdict, len(d.state.Pending))
 	for id, v := range d.state.Pending {
 		next.Pending[id] = v
@@ -519,6 +624,12 @@ func (d *DatabaseVolumeDetector) Observe(w *Window, allowLearning bool) ([]Datab
 	}
 	d.state = next
 	d.stateBytes = len(raw)
+	if d.cfg.Path != "" {
+		if err := d.resetFastJournalLocked(); err != nil {
+			d.blocked = err
+			return verdicts, err
+		}
+	}
 	return verdicts, nil
 }
 func (d *DatabaseVolumeDetector) Stats() DatabaseVolumeStats {

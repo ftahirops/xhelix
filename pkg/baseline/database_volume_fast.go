@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -14,9 +15,10 @@ import (
 
 // ObserveRuntimeOperation scores authenticated terminal database-operation
 // reports against an already established hourly model. It maintains a bounded
-// process-local 15-minute accumulator, but never trains or alters the hourly
-// mean, variance, or history. Any verdict and its repeat-suppression marker are
-// committed to the durable detector checkpoint before the verdict is returned.
+// durable exact-timestamp 15-minute accumulator, but never trains or alters the
+// hourly mean, variance, or history. Each accepted operation is fsynced in the
+// bounded replay journal; a verdict and its suppression marker are checkpointed
+// before the verdict is returned.
 //
 // The 15-minute expectation is one quarter of the hourly total. This is a
 // coarse rate assumption, not a query-size distribution; callers must keep the
@@ -74,7 +76,9 @@ func (d *DatabaseVolumeDetector) ObserveRuntimeOperation(ev model.Event, now tim
 	if d.blocked != nil {
 		return nil, d.blocked
 	}
+	warmup := now.Before(d.state.FastNotBefore)
 	d.pruneFastSeenLocked(now)
+	pruneFastTracksLocked(d, now)
 	if _, duplicate := d.fastSeen[operationID]; duplicate {
 		d.fastDuplicates++
 		return nil, nil
@@ -98,6 +102,7 @@ func (d *DatabaseVolumeDetector) ObserveRuntimeOperation(ev model.Event, now tim
 
 	verdicts := make([]DatabaseVolumeVerdict, 0, 4)
 	trackUpdates := map[string]*databaseVolumeTrack{}
+	operationObservations := make([]databaseFastObservation, 0, 4)
 	fastUpdates := map[string]*databaseFastTrack{}
 	for _, resource := range resources {
 		resourceKey := resource.ResourceKey()
@@ -122,59 +127,37 @@ func (d *DatabaseVolumeDetector) ObserveRuntimeOperation(ev model.Event, now tim
 			if !modelTrack.LastHour.IsZero() && !at.Truncate(time.Hour).After(modelTrack.LastHour) {
 				continue // a late operation cannot revise a finalized hourly sample
 			}
-			fast := d.fastTracks[key]
+			fast := fastUpdates[key]
+			if fast == nil {
+				fast = d.fastTracks[key]
+			}
 			if fast == nil {
 				fast = &databaseFastTrack{}
 			}
-			copyFast := *fast
-			bucketStart := at.Truncate(databaseFastBucket)
-			idx := (bucketStart.Unix() / int64(databaseFastBucket/time.Second)) % databaseFastSlots
-			if idx < 0 {
-				idx += databaseFastSlots
+			copyFast := &databaseFastTrack{Observations: append([]databaseFastObservation(nil), fast.Observations...), LastEvent: fast.LastEvent}
+			copyFast.Observations = append(copyFast.Observations, databaseFastObservation{TrackKey: key, Metric: metric, At: at, Value: value, Lower: lower})
+			operationObservations = append(operationObservations, copyFast.Observations[len(copyFast.Observations)-1])
+			if copyFast.LastEvent.Before(at) {
+				copyFast.LastEvent = at
 			}
-			bucket := &copyFast.Buckets[idx]
-			if !bucket.Start.Equal(bucketStart) {
-				*bucket = databaseFastSlot{Start: bucketStart}
-			}
-			if metric == "rows" {
-				if math.MaxUint64-bucket.Rows < value {
-					d.fastRejected++
-					d.fastDegraded = true
-					return nil, fmt.Errorf("database fast row counter overflow")
-				}
-				bucket.Rows += value
-				bucket.LowerRows = bucket.LowerRows || lower
-			} else {
-				if math.MaxUint64-bucket.Bytes < value {
-					d.fastRejected++
-					d.fastDegraded = true
-					return nil, fmt.Errorf("database fast byte counter overflow")
-				}
-				bucket.Bytes += value
-				bucket.LowerBytes = bucket.LowerBytes || lower
-			}
-			copyFast.LastEvent = at
-			fastUpdates[key] = &copyFast
+			fastUpdates[key] = copyFast
 
 			var observed uint64
 			anyLower := false
+			// Exact event times define the closed interval [at-15m, at]. This
+			// avoids partial-bucket ambiguity at the rolling cutoff.
 			cutoff := at.Add(-databaseFastSpan)
-			for _, recent := range copyFast.Buckets {
-				if recent.Start.IsZero() || recent.Start.Before(cutoff) || recent.Start.After(at) {
+			for _, recent := range copyFast.Observations {
+				if recent.At.Before(cutoff) || recent.At.After(at) {
 					continue
 				}
-				part := recent.Rows
-				anyLower = anyLower || recent.LowerRows
-				if metric == "bytes" {
-					part = recent.Bytes
-					anyLower = anyLower || recent.LowerBytes
-				}
-				if math.MaxUint64-observed < part {
+				if math.MaxUint64-observed < recent.Value {
 					d.fastRejected++
 					d.fastDegraded = true
 					return nil, fmt.Errorf("database fast rolling counter overflow")
 				}
-				observed += part
+				observed += recent.Value
+				anyLower = anyLower || recent.Lower
 			}
 			if observed < floor {
 				continue
@@ -195,6 +178,9 @@ func (d *DatabaseVolumeDetector) ObserveRuntimeOperation(ev model.Event, now tim
 			if z < d.cfg.Sigma || float64(observed) <= expected {
 				continue
 			}
+			if warmup {
+				continue
+			}
 			windowStart := at.Truncate(databaseFastSpan)
 			if modelTrack.LastFastAlertWindow.Equal(windowStart) {
 				continue
@@ -206,27 +192,31 @@ func (d *DatabaseVolumeDetector) ObserveRuntimeOperation(ev model.Event, now tim
 		}
 	}
 	// Mark the authenticated report after all resource and counter validation.
-	// This process-local replay cache bounds duplicate contribution; durable
-	// alert dedup is separately bound by the checkpointed model window marker.
-	newFast := 0
-	for key := range fastUpdates {
+	// The operation deltas and replay key are durable before memory admission.
+	newProfiles, addedObservations := 0, 0
+	for key, fast := range fastUpdates {
+		oldCount := 0
 		if d.fastTracks[key] == nil {
-			newFast++
+			newProfiles++
+		} else {
+			oldCount = len(d.fastTracks[key].Observations)
 		}
+		addedObservations += len(fast.Observations) - oldCount
 	}
-	if len(d.fastTracks)+newFast > d.cfg.MaxProfiles {
+	if len(d.fastTracks)+newProfiles > d.cfg.MaxProfiles || d.fastObservationCount+addedObservations > databaseFastObservationCap {
 		d.fastDropped++
 		d.fastDegraded = true
-		return nil, fmt.Errorf("database fast profile capacity exhausted")
+		return nil, fmt.Errorf("database fast persisted state capacity exhausted")
 	}
-	if len(verdicts) > 0 {
-		if err := d.persistFastVerdictsLocked(verdicts, trackUpdates); err != nil {
-			return nil, err
-		}
-		// Only expose a decision after its atomic outbox/model-marker commit.
+	if err := d.persistFastVerdictsLocked(verdicts, trackUpdates, fastUpdates, operationID, now, at, operationObservations); err != nil {
+		return nil, err
 	}
 	for key, fast := range fastUpdates {
+		if old := d.fastTracks[key]; old != nil {
+			d.fastObservationCount -= len(old.Observations)
+		}
 		d.fastTracks[key] = fast
+		d.fastObservationCount += len(fast.Observations)
 	}
 	d.fastSeen[operationID] = now.UTC()
 	d.fastSeenOrder = append(d.fastSeenOrder, databaseFastSeen{ID: operationID, At: now.UTC()})
@@ -240,7 +230,7 @@ func fastOperationID(session string, sequence uint64, reportHash string) string 
 }
 
 func (d *DatabaseVolumeDetector) pruneFastSeenLocked(now time.Time) {
-	cutoff := now.Add(-databaseFastSpan)
+	cutoff := now.Add(-databaseFastRetention)
 	for d.fastSeenHead < len(d.fastSeenOrder) {
 		old := d.fastSeenOrder[d.fastSeenHead]
 		if !old.At.Before(cutoff) {
@@ -257,13 +247,126 @@ func (d *DatabaseVolumeDetector) pruneFastSeenLocked(now time.Time) {
 	}
 }
 
-func (d *DatabaseVolumeDetector) persistFastVerdictsLocked(verdicts []DatabaseVolumeVerdict, updates map[string]*databaseVolumeTrack) error {
+func pruneFastTracksLocked(d *DatabaseVolumeDetector, now time.Time) {
+	cutoff := now.Add(-databaseFastRetention)
+	for key, fast := range d.fastTracks {
+		kept := fast.Observations[:0]
+		for _, observation := range fast.Observations {
+			if !observation.At.Before(cutoff) {
+				kept = append(kept, observation)
+			}
+		}
+		d.fastObservationCount -= len(fast.Observations) - len(kept)
+		fast.Observations = kept
+		if len(kept) == 0 {
+			delete(d.fastTracks, key)
+		}
+	}
+}
+
+func countFastObservations(tracks map[string]*databaseFastTrack) int {
+	n := 0
+	for _, track := range tracks {
+		if track != nil {
+			n += len(track.Observations)
+		}
+	}
+	return n
+}
+
+func cloneFastTracks(in map[string]*databaseFastTrack) map[string]*databaseFastTrack {
+	out := make(map[string]*databaseFastTrack, len(in))
+	for key, track := range in {
+		if track == nil {
+			continue
+		}
+		out[key] = &databaseFastTrack{LastEvent: track.LastEvent, Observations: append([]databaseFastObservation(nil), track.Observations...)}
+	}
+	return out
+}
+
+func cloneFastSeen(in map[string]time.Time) map[string]time.Time {
+	out := make(map[string]time.Time, len(in))
+	for id, at := range in {
+		out[id] = at
+	}
+	return out
+}
+
+func validFastOperationID(id string) bool {
+	if len(id) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(id)
+	return err == nil
+}
+
+func validFastNotBefore(at time.Time) bool {
+	return at.IsZero() || at.Unix() > 0 && at.Year() < 10000
+}
+
+func (d *DatabaseVolumeDetector) persistFastVerdictsLocked(verdicts []DatabaseVolumeVerdict, updates map[string]*databaseVolumeTrack, fastUpdates map[string]*databaseFastTrack, operationID string, now, eventAt time.Time, observations []databaseFastObservation) error {
 	if d.cfg.Path == "" {
 		d.blocked = fmt.Errorf("database-volume fast verdict requires durable checkpoint storage")
 		return d.blocked
 	}
+	if d.fastSequence == ^uint64(0) {
+		d.blocked = fmt.Errorf("database-volume fast journal sequence exhausted")
+		return d.blocked
+	}
+	sequence := d.fastSequence + 1
+	if len(verdicts) != 0 || !d.initialized || d.state.Revision == 0 {
+		next, err := d.fastCheckpointCandidate(verdicts, updates, fastUpdates, operationID, now, sequence)
+		if err != nil {
+			return err
+		}
+		return d.commitFastCheckpointLocked(next)
+	}
+	record := databaseFastJournalRecord{Sequence: sequence, OperationID: operationID, At: now.UTC(), EventAt: eventAt.UTC(), Observations: observations}
+	if len(marshalFastJournalRecord(record)) > databaseFastRecordBytes {
+		d.blocked = fmt.Errorf("database-volume fast journal record exceeds byte cap")
+		return d.blocked
+	}
+	appended, err := d.appendFastJournalLocked(record)
+	if errors.Is(err, errDatabaseFastJournalFull) {
+		next, candidateErr := d.fastCheckpointCandidate(verdicts, updates, fastUpdates, operationID, now, sequence)
+		if candidateErr != nil {
+			return candidateErr
+		}
+		if err := d.commitFastCheckpointLocked(next); err != nil {
+			return err
+		}
+		return nil
+	}
+	if err != nil {
+		d.blocked = err
+		return err
+	}
+	if !appended {
+		d.blocked = fmt.Errorf("database-volume fast journal append was not committed")
+		return d.blocked
+	}
+	// The append is the durable commit point. Later full model/outbox
+	// checkpoints fold the current in-memory fast state into the JSON snapshot.
+	d.fastSequence = sequence
+	return nil
+}
+
+func (d *DatabaseVolumeDetector) fastCheckpointCandidate(verdicts []DatabaseVolumeVerdict, updates map[string]*databaseVolumeTrack, fastUpdates map[string]*databaseFastTrack, operationID string, now time.Time, sequence uint64) (databaseVolumeState, error) {
 	next := d.state
-	next.Version = 2
+	next.Version = 3
+	next.FastSequence = sequence
+	next.FastTracks = cloneFastTracks(d.fastTracks)
+	for key, fast := range fastUpdates {
+		next.FastTracks[key] = fast
+	}
+	next.FastSeen = cloneFastSeen(d.fastSeen)
+	for id, seenAt := range next.FastSeen {
+		if seenAt.Before(now.Add(-databaseFastRetention)) {
+			delete(next.FastSeen, id)
+		}
+	}
+	next.FastSeen[operationID] = now.UTC()
 	next.Pending = make(map[string]DatabaseVolumeVerdict, len(d.state.Pending)+len(verdicts))
 	for id, v := range d.state.Pending {
 		next.Pending[id] = v
@@ -272,10 +375,8 @@ func (d *DatabaseVolumeDetector) persistFastVerdictsLocked(verdicts []DatabaseVo
 	for key, track := range d.state.Tracks {
 		next.Tracks[key] = track
 	}
-	changed := false
 	for key, track := range updates {
 		next.Tracks[key] = track
-		changed = true
 	}
 	for _, verdict := range verdicts {
 		id := verdict.DeliveryID()
@@ -284,14 +385,14 @@ func (d *DatabaseVolumeDetector) persistFastVerdictsLocked(verdicts []DatabaseVo
 		}
 		if len(next.Pending) >= 4096 {
 			d.blocked = fmt.Errorf("database-volume alert outbox full")
-			return d.blocked
+			return databaseVolumeState{}, d.blocked
 		}
 		next.Pending[id] = cloneDatabaseVerdict(verdict)
-		changed = true
 	}
-	if !changed {
-		return nil
-	}
+	return next, nil
+}
+
+func (d *DatabaseVolumeDetector) commitFastCheckpointLocked(next databaseVolumeState) error {
 	if next.Revision == ^uint64(0) {
 		d.blocked = fmt.Errorf("database-volume revision exhausted")
 		return d.blocked
@@ -300,20 +401,31 @@ func (d *DatabaseVolumeDetector) persistFastVerdictsLocked(verdicts []DatabaseVo
 	next.Digest = databaseStateDigest(next)
 	raw, err := json.Marshal(next)
 	if err == nil && len(raw) > d.cfg.MaxBytes {
-		err = fmt.Errorf("database-volume fast decision checkpoint exceeds byte budget")
+		err = fmt.Errorf("database-volume fast checkpoint exceeds byte budget")
 	}
-	if err == nil && d.cfg.Path != "" {
+	if err == nil {
 		writer := d.checkpointWriter
 		if writer == nil {
 			writer = replaceDurable
 		}
 		err = writer(d.cfg.Path, raw)
 	}
+	if err == nil && !d.initialized {
+		err = replaceDurable(d.cfg.Path+".initialized", []byte(databaseVolumeMarker))
+		if err == nil {
+			d.initialized = true
+		}
+	}
 	if err != nil {
 		d.blocked = err
 		return err
 	}
 	d.state = next
+	d.fastSequence = next.FastSequence
 	d.stateBytes = len(raw)
+	if err := d.resetFastJournalLocked(); err != nil {
+		d.blocked = err
+		return err
+	}
 	return nil
 }

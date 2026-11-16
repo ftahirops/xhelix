@@ -1,12 +1,16 @@
 package contractarm
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/xhelix/xhelix/pkg/prevent/apparmor"
 )
 
 // TestDropInDir_JailsUnitTraversal proves a malicious unit name cannot
@@ -286,6 +290,232 @@ func TestArmAndRecoverSerializeConcurrentTransactions(t *testing.T) {
 	close(errCh)
 	for err := range errCh {
 		t.Error(err)
+	}
+}
+
+func TestArm_AppArmorLoadFailureRestoresExactPriorArtifactAndMode(t *testing.T) {
+	aaDir := t.TempDir()
+	systemdDir := t.TempDir()
+	profilePath := filepath.Join(aaDir, "xhelix.nginx")
+	prior := []byte("profile xhelix.nginx { # reviewed prior policy\n}\n")
+	if err := os.WriteFile(profilePath, prior, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var loads int
+	a := &Armorer{
+		SystemdDir: systemdDir, ApparmorDir: aaDir, Apparmor: true, Now: fixedNow,
+		Runner: func(...string) error { return nil },
+		AppArmorLoad: func(path string) error {
+			loads++
+			if loads == 1 {
+				return errors_New("injected parser failure")
+			}
+			return nil
+		},
+		AppArmorUnload: func(string) error { return nil },
+	}
+	_, err := a.Arm("app", "locked", []ServiceSpec{{
+		Unit: "nginx.service", AppArmor: &apparmor.Profile{Name: "xhelix.nginx", Body: "profile xhelix.nginx { # new\n}\n"},
+	}})
+	if err == nil || !strings.Contains(err.Error(), "AppArmor activation failed") {
+		t.Fatalf("expected activation failure: %v", err)
+	}
+	got, err := os.ReadFile(profilePath)
+	if err != nil || string(got) != string(prior) {
+		t.Fatalf("prior AppArmor file not restored: got=%q err=%v", got, err)
+	}
+	info, err := os.Stat(profilePath)
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("prior AppArmor mode not restored: info=%v err=%v", info, err)
+	}
+	if loads != 2 {
+		t.Fatalf("expected failed new load plus prior reload, got %d loads", loads)
+	}
+	if _, err := os.Stat(filepath.Join(systemdDir, "nginx.service.d", DropInName("app"))); !os.IsNotExist(err) {
+		t.Fatalf("drop-in remained after failed AppArmor transaction: %v", err)
+	}
+	if _, err := os.Lstat(a.journalPath()); !os.IsNotExist(err) {
+		t.Fatalf("successful rollback should clear journal, err=%v", err)
+	}
+}
+
+func TestRecover_RestoresInterruptedAppArmorArtifactAndMode(t *testing.T) {
+	aaDir, systemdDir := t.TempDir(), t.TempDir()
+	path := filepath.Join(aaDir, "xhelix.nginx")
+	prior := []byte("prior profile\n")
+	if err := os.WriteFile(path, prior, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	a := &Armorer{
+		SystemdDir: systemdDir, ApparmorDir: aaDir,
+		Runner: func(...string) error { return nil },
+		AppArmorLoad: func(gotPath string) error {
+			got, err := os.ReadFile(gotPath)
+			if err != nil || string(got) != string(prior) {
+				return fmt.Errorf("loaded wrong restored profile: %q err=%v", got, err)
+			}
+			return nil
+		},
+	}
+	snapshot, err := snapshotDropIn(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, err := a.makeRecoveryEntry("apparmor", path, snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry.Applied = true
+	if err := a.writeRecoveryJournalEntries([]recoveryEntry{entry}); err != nil {
+		t.Fatal(err)
+	}
+	if err := atomicWrite(path, []byte("interrupted replacement"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	info, statErr := os.Stat(path)
+	if err != nil || statErr != nil || string(got) != string(prior) || info.Mode().Perm() != 0o640 {
+		t.Fatalf("interrupted AppArmor artifact not restored exactly: bytes=%q info=%v read=%v stat=%v", got, info, err, statErr)
+	}
+}
+
+func TestRecover_AppArmorRestoreFailureKeepsJournalAndBlocksRearm(t *testing.T) {
+	aaDir, systemdDir := t.TempDir(), t.TempDir()
+	path := filepath.Join(aaDir, "xhelix.nginx")
+	if err := os.WriteFile(path, []byte("new profile"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a := &Armorer{
+		SystemdDir: systemdDir, ApparmorDir: aaDir,
+		Runner:         func(...string) error { return nil },
+		AppArmorUnload: func(string) error { return errors_New("injected unload failure") },
+	}
+	entry, err := a.makeRecoveryEntry("apparmor", path, dropInSnapshot{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry.Applied = true
+	if err := a.writeRecoveryJournalEntries([]recoveryEntry{entry}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Recover(); err == nil {
+		t.Fatal("failed AppArmor restore reported success")
+	}
+	if _, err := os.Stat(a.journalPath()); err != nil {
+		t.Fatalf("failed restore must retain journal: %v", err)
+	}
+	if _, err := a.Arm("app", "locked", []ServiceSpec{{Unit: "other.service", SeccompDirective: "SystemCallFilter=~bpf"}}); err == nil {
+		t.Fatal("re-arm proceeded despite unresolved AppArmor recovery")
+	}
+	if _, err := os.Stat(filepath.Join(systemdDir, "other.service.d", DropInName("app"))); !os.IsNotExist(err) {
+		t.Fatalf("re-arm mutated drop-in before recovery: %v", err)
+	}
+}
+
+func TestRecover_AmbiguousMissingActivatedAppArmorFileFailsClosed(t *testing.T) {
+	aaDir, systemdDir := t.TempDir(), t.TempDir()
+	a := &Armorer{SystemdDir: systemdDir, ApparmorDir: aaDir, Runner: func(...string) error { return nil }}
+	entry, err := a.makeRecoveryEntry("apparmor", filepath.Join(aaDir, "xhelix.nginx"), dropInSnapshot{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry.Applied = true
+	if err := a.writeRecoveryJournalEntries([]recoveryEntry{entry}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Recover(); err == nil {
+		t.Fatal("missing file after recorded activation was treated as safely absent")
+	}
+	if _, err := os.Stat(a.journalPath()); err != nil {
+		t.Fatalf("ambiguous recovery must preserve journal: %v", err)
+	}
+}
+
+func TestRecover_RejectsUnsafeAppArmorJournalPathWithoutMutation(t *testing.T) {
+	aaDir, systemdDir := t.TempDir(), t.TempDir()
+	outside := filepath.Join(t.TempDir(), "outside")
+	prior := []byte("must remain unchanged")
+	if err := os.WriteFile(outside, prior, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a := &Armorer{SystemdDir: systemdDir, ApparmorDir: aaDir, Runner: func(...string) error {
+		t.Fatal("unsafe journal reached systemd reload")
+		return nil
+	}}
+	raw, err := json.Marshal(recoveryJournal{Version: 2, Entries: []recoveryEntry{{
+		Root: "apparmor", Path: "../outside", Exists: false, Data: []byte{},
+	}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(a.journalPath(), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Recover(); err == nil {
+		t.Fatal("AppArmor traversal journal accepted")
+	}
+	got, err := os.ReadFile(outside)
+	if err != nil || string(got) != string(prior) {
+		t.Fatalf("unsafe recovery changed outside file: %q err=%v", got, err)
+	}
+	if _, err := os.Stat(a.journalPath()); err != nil {
+		t.Fatalf("failed recovery must preserve journal: %v", err)
+	}
+}
+
+func TestDisarm_AppArmorAndDropInReloadFailureRestoresBothArtifacts(t *testing.T) {
+	aaDir, systemdDir := t.TempDir(), t.TempDir()
+	profilePath := filepath.Join(aaDir, "xhelix.nginx")
+	priorProfile := []byte("profile xhelix.nginx { # prior\n}\n")
+	if err := os.WriteFile(profilePath, priorProfile, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dropinPath := filepath.Join(systemdDir, "nginx.service.d", DropInName("app"))
+	priorDropIn := []byte("[Service]\nAppArmorProfile=xhelix.nginx\n")
+	if err := os.MkdirAll(filepath.Dir(dropinPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dropinPath, priorDropIn, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	var reloads int
+	a := &Armorer{
+		SystemdDir: systemdDir, ApparmorDir: aaDir, Apparmor: true,
+		Runner: func(args ...string) error {
+			if len(args) == 1 && args[0] == "daemon-reload" {
+				reloads++
+				if reloads == 1 {
+					return errors_New("injected reload failure")
+				}
+			}
+			return nil
+		},
+		AppArmorUnload: func(string) error { return nil },
+		AppArmorLoad: func(path string) error {
+			got, err := os.ReadFile(path)
+			if err != nil || string(got) != string(priorProfile) {
+				return fmt.Errorf("wrong restored profile: %q err=%v", got, err)
+			}
+			return nil
+		},
+	}
+	_, err := a.Disarm("app", []ServiceSpec{{Unit: "nginx.service", AppArmor: &apparmor.Profile{Name: "xhelix.nginx"}}})
+	if err == nil {
+		t.Fatal("injected daemon-reload failure was ignored")
+	}
+	gotProfile, err := os.ReadFile(profilePath)
+	if err != nil || string(gotProfile) != string(priorProfile) {
+		t.Fatalf("AppArmor artifact not restored: %q err=%v", gotProfile, err)
+	}
+	gotDropIn, err := os.ReadFile(dropinPath)
+	if err != nil || string(gotDropIn) != string(priorDropIn) {
+		t.Fatalf("systemd artifact not restored: %q err=%v", gotDropIn, err)
+	}
+	if reloads != 2 {
+		t.Fatalf("expected failed reload and recovery reload, got %d", reloads)
 	}
 }
 

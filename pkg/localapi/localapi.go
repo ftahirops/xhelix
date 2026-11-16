@@ -45,6 +45,7 @@ type Server struct {
 	allowWorldConnect    bool
 	socketMode           os.FileMode
 	maxConnections       int
+	maxFrameSize         int
 	ioTimeout            time.Duration
 	mu                   sync.RWMutex
 	handlers             map[string]Handler
@@ -110,6 +111,13 @@ func OptionIOTimeout(timeout time.Duration) Option {
 	return func(s *Server) { s.ioTimeout = timeout }
 }
 
+// OptionMaxFrameSize bounds one inbound JSON frame. Zero preserves the
+// historical 16 MiB limit. Smaller per-server limits are useful for narrow
+// protocols that accept only small unary requests.
+func OptionMaxFrameSize(max int) Option {
+	return func(s *Server) { s.maxFrameSize = max }
+}
+
 // NewServer returns a Server bound to path. Must be Start()ed
 // before it accepts connections.
 func NewServer(path string, opts ...Option) *Server {
@@ -171,6 +179,9 @@ func (s *Server) Start(ctx context.Context) error {
 	}
 	if s.ioTimeout < 0 || s.ioTimeout > time.Minute {
 		return errors.New("localapi: I/O timeout must be between 0 and one minute")
+	}
+	if s.maxFrameSize < 0 || s.maxFrameSize > 16<<20 {
+		return errors.New("localapi: frame limit must be between 0 and 16 MiB")
 	}
 	// Never unlink an existing path, even a seemingly stale socket: probing
 	// and then removing it can race another server binding that path.
@@ -350,7 +361,11 @@ func (s *Server) handleConn(r *serverRun, conn net.Conn) {
 		defer close(requests)
 		for {
 			var req frame
-			if err := readFrame(conn, &req); err != nil {
+			maxFrameSize := s.maxFrameSize
+			if maxFrameSize == 0 {
+				maxFrameSize = 16 << 20
+			}
+			if err := readFrameLimit(conn, &req, uint32(maxFrameSize)); err != nil {
 				return
 			}
 			select {
@@ -476,12 +491,16 @@ func (s *Server) dispatch(ctx context.Context, r *serverRun, conn net.Conn, req 
 // ── wire helpers ──────────────────────────────────────────────
 
 func readFrame(r io.Reader, f *frame) error {
+	return readFrameLimit(r, f, 16<<20)
+}
+
+func readFrameLimit(r io.Reader, f *frame, maxSize uint32) error {
 	var lenBuf [4]byte
 	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
 		return err
 	}
 	n := binary.BigEndian.Uint32(lenBuf[:])
-	if n > 16<<20 {
+	if n > maxSize {
 		return errors.New("localapi: frame too large")
 	}
 	buf := make([]byte, n)

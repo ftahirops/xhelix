@@ -1,7 +1,9 @@
 package baseline
 
 import (
+	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -87,6 +89,163 @@ func TestDatabaseFastPathPersistsWindowDedupeAcrossRestart(t *testing.T) {
 	// generate another alert after the first one was acknowledged.
 	if repeated, err := reopened.ObserveRuntimeOperation(fastDBEvent(at.Add(time.Minute), 2, 80), at.Add(time.Minute)); err != nil || len(repeated) != 0 {
 		t.Fatalf("same-window alert repeated: %d %v", len(repeated), err)
+	}
+}
+
+func TestDatabaseFastPathAccumulatorAndReplaySurviveRestart(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	cfg := DatabaseVolumeConfig{Path: filepath.Join(t.TempDir(), "volume.json"), WarmupHours: 4, Sigma: 3, MinRows: 50}
+	d := volumeDetector(t, cfg)
+	trainDatabaseVolume(t, d, now)
+	at := now.Add(4*time.Hour + time.Minute)
+	first := fastDBEvent(at, 1, 30)
+	if verdicts, err := d.ObserveRuntimeOperation(first, at); err != nil || len(verdicts) != 0 {
+		t.Fatalf("initial sub-threshold observation: %d %v", len(verdicts), err)
+	}
+	if len(d.fastSeen) != 1 || countFastObservations(d.fastTracks) != 1 {
+		t.Fatal("fast accumulator/replay identity was not checkpointed")
+	}
+	if info, err := os.Stat(cfg.Path + ".fastlog"); err != nil || info.Size() == 0 {
+		t.Fatal("fast operation journal was not durably appended", err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened := volumeDetector(t, cfg)
+	if replay, err := reopened.ObserveRuntimeOperation(first, at); err != nil || len(replay) != 0 {
+		t.Fatalf("replayed operation after restart: %d %v", len(replay), err)
+	}
+	secondAt := at.Add(time.Minute)
+	verdicts, err := reopened.ObserveRuntimeOperation(fastDBEvent(secondAt, 2, 30), secondAt)
+	if err != nil || len(verdicts) != 1 || verdicts[0].Observed != 60 {
+		t.Fatalf("restart lost or double-counted rolling observations: %+v %v", verdicts, err)
+	}
+}
+
+func TestDatabaseFastPathUsesExactRollingCutoffAcrossRestart(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	cfg := DatabaseVolumeConfig{Path: filepath.Join(t.TempDir(), "volume.json"), WarmupHours: 4, Sigma: 3, MinRows: 50}
+	d := volumeDetector(t, cfg)
+	trainDatabaseVolume(t, d, now)
+	firstAt := now.Add(4*time.Hour + time.Minute)
+	first := fastDBEvent(firstAt, 1, 40)
+	if verdicts, err := d.ObserveRuntimeOperation(first, firstAt); err != nil || len(verdicts) != 0 {
+		t.Fatalf("initial sub-threshold observation: %d %v", len(verdicts), err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened := volumeDetector(t, cfg)
+	secondAt := firstAt.Add(15 * time.Minute)
+	verdicts, err := reopened.ObserveRuntimeOperation(fastDBEvent(secondAt, 2, 60), secondAt)
+	if err != nil || len(verdicts) != 1 || verdicts[0].Observed != 100 {
+		t.Fatalf("event exactly at rolling cutoff was lost or bucketed ambiguously: %+v %v", verdicts, err)
+	}
+}
+
+func TestDatabaseVolumeV2MigrationWarmsFastWindowFailClosed(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Hour).Add(-4 * time.Hour)
+	cfg := DatabaseVolumeConfig{Path: filepath.Join(t.TempDir(), "volume.json"), WarmupHours: 4, Sigma: 3, MinRows: 50}
+	d := volumeDetector(t, cfg)
+	trainDatabaseVolume(t, d, base)
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	legacy := d.state
+	legacy.Version = 2
+	legacy.FastTracks = nil
+	legacy.FastSeen = nil
+	legacy.FastNotBefore = time.Time{}
+	legacy.Digest = databaseStateDigest(legacy)
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfg.Path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	migrated := volumeDetector(t, cfg)
+	if migrated.state.Version != 3 || !migrated.state.FastNotBefore.After(time.Now().UTC()) {
+		t.Fatalf("legacy checkpoint did not establish a conservative fast warmup: %+v", migrated.state)
+	}
+	at := time.Now().UTC()
+	if verdicts, err := migrated.ObserveRuntimeOperation(fastDBEvent(at, 1, 5000), at); err != nil || len(verdicts) != 0 || len(migrated.fastSeen) != 1 {
+		t.Fatalf("migration warmup exposed a verdict or failed to collect fresh coverage: %+v %v", verdicts, err)
+	}
+}
+
+func TestDatabaseFastJournalAppendFailureBlocksWithoutAdmission(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	cfg := DatabaseVolumeConfig{Path: filepath.Join(t.TempDir(), "volume.json"), WarmupHours: 4, Sigma: 3, MinRows: 50}
+	d := volumeDetector(t, cfg)
+	trainDatabaseVolume(t, d, now)
+	d.fastJournalWriter = func(string, []byte, int) (bool, error) { return false, errors.New("simulated append failure") }
+	at := now.Add(4*time.Hour + time.Minute)
+	e := fastDBEvent(at, 1, 10)
+	if verdicts, err := d.ObserveRuntimeOperation(e, at); err == nil || len(verdicts) != 0 {
+		t.Fatalf("failed journal append was accepted: %+v %v", verdicts, err)
+	}
+	if len(d.fastSeen) != 0 || countFastObservations(d.fastTracks) != 0 || !d.Stats().Blocked {
+		t.Fatal("failed journal append changed authoritative fast state")
+	}
+}
+
+func TestDatabaseFastJournalCapacityCompactsWithCurrentOperation(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	cfg := DatabaseVolumeConfig{Path: filepath.Join(t.TempDir(), "volume.json"), WarmupHours: 4, Sigma: 3, MinRows: 50}
+	d := volumeDetector(t, cfg)
+	trainDatabaseVolume(t, d, now)
+	d.fastJournalWriter = func(string, []byte, int) (bool, error) { return false, errDatabaseFastJournalFull }
+	at := now.Add(4*time.Hour + time.Minute)
+	e := fastDBEvent(at, 1, 10)
+	if verdicts, err := d.ObserveRuntimeOperation(e, at); err != nil || len(verdicts) != 0 {
+		t.Fatalf("full-journal compaction rejected operation: %+v %v", verdicts, err)
+	}
+	id := fastOperationID(e.Execution.Session, e.Execution.Sequence, e.Execution.ReportHash)
+	if d.state.FastSequence != 1 || d.state.FastSeen[id].IsZero() || len(d.fastSeen) != 1 {
+		t.Fatal("compaction checkpoint omitted the current operation")
+	}
+	info, err := os.Stat(cfg.Path + ".fastlog")
+	if err != nil || info.Size() != 0 {
+		t.Fatalf("fast journal was not compacted: %v %v", info, err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := volumeDetector(t, cfg)
+	if replay, err := reopened.ObserveRuntimeOperation(e, at); err != nil || len(replay) != 0 || reopened.Stats().FastDuplicates != 1 {
+		t.Fatalf("compacted operation replayed: %+v %v", replay, err)
+	}
+}
+
+func TestDatabaseFastJournalTornTailFailsClosed(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	cfg := DatabaseVolumeConfig{Path: filepath.Join(t.TempDir(), "volume.json"), WarmupHours: 4, Sigma: 3, MinRows: 50}
+	d := volumeDetector(t, cfg)
+	trainDatabaseVolume(t, d, now)
+	at := now.Add(4*time.Hour + time.Minute)
+	if verdicts, err := d.ObserveRuntimeOperation(fastDBEvent(at, 1, 10), at); err != nil || len(verdicts) != 0 {
+		t.Fatalf("journal seed operation: %+v %v", verdicts, err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(cfg.Path+".fastlog", os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write([]byte("{truncated")); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if opened, err := OpenDatabaseVolumeDetector(cfg); err == nil {
+		opened.Close()
+		t.Fatal("torn fast journal tail was silently accepted")
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/budget"
 	"github.com/xhelix/xhelix/pkg/lineage"
 )
 
@@ -105,7 +106,7 @@ func TestFileTaintAccountingReleasedOnSweep(t *testing.T) {
 	old := time.Now().Add(-2 * time.Hour)
 	ft.RecordWrite("/old", 1, NewCausalSet(1, 2), old)
 	before := ft.Stats()
-	if before.TrackedPaths != 1 || before.Health.Registered != 2 {
+	if before.TrackedPaths != 1 || before.Health.Registered != 3 {
 		t.Fatalf("unexpected initial stats: %+v", before)
 	}
 	if n := ft.SweepOlderThan(time.Now().Add(-time.Hour)); n != 1 {
@@ -115,6 +116,32 @@ func TestFileTaintAccountingReleasedOnSweep(t *testing.T) {
 		if r.Used != 0 {
 			t.Fatalf("resource accounting not released after sweep: %+v", r)
 		}
+	}
+}
+
+func TestFileTaintUsesSharedEngineStateBudget(t *testing.T) {
+	inv := budget.NewInventory(8)
+	if err := inv.Register(budget.EngineEstimatedBytesResource, "estimated_bytes", 400); err != nil {
+		t.Fatal(err)
+	}
+	ft := NewFileTaintWithInventory(10, time.Hour, inv)
+	if err := ft.RecordWriteChecked("/a", 1, NewCausalSet(1), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := ft.RecordWriteChecked("/b", 2, NewCausalSet(2), time.Now()); err == nil {
+		t.Fatal("shared aggregate state budget did not reject second component entry")
+	}
+	if ft.Size() != 1 || !ft.HasLoss() {
+		t.Fatalf("aggregate rejection corrupted admitted tracker state or hid loss: size=%d loss=%v", ft.Size(), ft.HasLoss())
+	}
+	var shared budget.ResourceSnapshot
+	for _, row := range inv.Snapshot() {
+		if row.Name == budget.EngineEstimatedBytesResource {
+			shared = row
+		}
+	}
+	if shared.Used == 0 || shared.Used > shared.Limit || shared.Rejected == 0 {
+		t.Fatalf("shared budget did not report bounded usage/rejection: %+v", shared)
 	}
 }
 

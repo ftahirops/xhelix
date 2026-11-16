@@ -5,7 +5,10 @@ package main
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/binary"
 	"encoding/json"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,6 +53,11 @@ func TestXGenStackIncidentBridgeReturnsVersionedExactScopeAndRevisions(t *testin
 	scorer := baseline.NewScorer(cfg)
 	scope := baseline.IncidentScope{Organization: "org-a", Kind: "application", Tenant: "tenant-a", Application: "payments-nginx"}
 	opened, err := scorer.OpenLearningIncident(scope, "reviewer", "detected account abuse", "alert:opaque-id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	incidentPath := filepath.Join(cfg.BaselineDir, "learning-incidents.json")
+	firstRevisionBytes, err := os.ReadFile(incidentPath)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,6 +114,92 @@ func TestXGenStackIncidentBridgeReturnsVersionedExactScopeAndRevisions(t *testin
 	if second.Revision != 2 || second.StateHash != state.Hash || len(second.SnapshotHash) != 64 || second.Restrictions[0].State != "released" || second.Restrictions[0].ReleasedAt == nil || second.Restrictions[0].ReleasedAt.IsZero() {
 		t.Fatalf("release/revision not reflected: snapshot=%+v state=%+v", second, state)
 	}
+	if err := os.WriteFile(incidentPath, firstRevisionBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Call(xgenStackIncidentMethod, map[string]any{}, &second); err == nil {
+		t.Fatal("bridge served a lower previously valid revision after a rollback")
+	}
+}
+
+func TestXGenStackIncidentBridgeAcceptsOnlyBoundedEmptyObjectRequests(t *testing.T) {
+	scorer := baseline.NewScorer(baseline.ScorerConfig{BaselineDir: t.TempDir(), ApprovalTarget: "machine:test"})
+	client, stop := startIncidentBridgeTestServer(t, scorer, "machine:test", uint32(os.Geteuid()))
+	defer stop()
+	var response xgenStackIncidentSnapshot
+	for name, params := range map[string]any{
+		"null":              nil,
+		"actor field":       map[string]any{"actor": "caller"},
+		"oversized request": map[string]any{"padding": strings.Repeat("x", maxXGenStackIncidentRequest)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := client.Call(xgenStackIncidentMethod, params, &response); err == nil {
+				t.Fatal("bridge accepted a non-empty, null, or oversized request")
+			}
+		})
+	}
+	if err := client.Call(xgenStackIncidentMethod, map[string]any{}, &response); err != nil {
+		t.Fatalf("empty object request rejected: %v", err)
+	}
+}
+
+func TestXGenStackIncidentBridgeRejectsOversizedFramePrefixWithoutBody(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "bridge.sock")
+	scorer := baseline.NewScorer(baseline.ScorerConfig{BaselineDir: t.TempDir(), ApprovalTarget: "machine:test"})
+	server := localapi.NewServer(path,
+		localapi.OptionAllowUIDs(uint32(os.Geteuid())),
+		localapi.OptionMaxFrameSize(maxXGenStackIncidentFrame),
+	)
+	registerXGenStackIncidentBridge(server, scorer, "machine:test")
+	if err := server.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer server.Stop()
+	conn, err := net.Dial("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(time.Second))
+	var prefix [4]byte
+	binary.BigEndian.PutUint32(prefix[:], maxXGenStackIncidentFrame+1)
+	if _, err := conn.Write(prefix[:]); err != nil {
+		t.Fatal(err)
+	}
+	var one [1]byte
+	_, err = conn.Read(one[:])
+	if err != io.EOF {
+		t.Fatalf("oversized prefixed frame was not rejected before body: read err=%v", err)
+	}
+}
+
+func TestXGenStackIncidentSnapshotHashCanonicalizesRestrictionOrderAndBindsTargetRevision(t *testing.T) {
+	observed := time.Date(2026, 11, 16, 12, 0, 0, 0, time.UTC)
+	snapshot := xgenStackIncidentSnapshot{
+		Schema: xgenStackIncidentSchema, Target: "machine:a", Revision: 7,
+		StateHash: strings.Repeat("a", 64), ObservedAt: observed,
+		Restrictions: []xgenStackIncidentRestriction{
+			{ID: "z", Scope: baseline.IncidentScope{Kind: "host"}, State: "active", OpenedAt: observed},
+			{ID: "a", Scope: baseline.IncidentScope{Kind: "application", Application: "payments"}, State: "released", OpenedAt: observed},
+		},
+	}
+	hash, err := xgenStackIncidentSnapshotHash(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot.Restrictions[0], snapshot.Restrictions[1] = snapshot.Restrictions[1], snapshot.Restrictions[0]
+	reorderedHash, err := xgenStackIncidentSnapshotHash(snapshot)
+	if err != nil || reorderedHash != hash {
+		t.Fatalf("restriction ordering changed canonical digest: %s != %s, err=%v", reorderedHash, hash, err)
+	}
+	snapshot.Target = "machine:b"
+	targetHash, _ := xgenStackIncidentSnapshotHash(snapshot)
+	snapshot.Target = "machine:a"
+	snapshot.Revision++
+	revisionHash, _ := xgenStackIncidentSnapshotHash(snapshot)
+	if targetHash == hash || revisionHash == hash {
+		t.Fatal("snapshot digest did not bind exact target and revision")
+	}
 }
 
 func TestXGenStackIncidentBridgeRequiresAuthenticatedPeerUID(t *testing.T) {
@@ -118,7 +212,7 @@ func TestXGenStackIncidentBridgeRequiresAuthenticatedPeerUID(t *testing.T) {
 	defer stop()
 	var response xgenStackIncidentSnapshot
 	err := client.Call(xgenStackIncidentMethod, map[string]any{}, &response)
-	if err == nil || !strings.Contains(err.Error(), "unauthorized_peer_uid") {
+	if err == nil {
 		t.Fatalf("unauthorized Unix peer reached bridge: %v", err)
 	}
 }

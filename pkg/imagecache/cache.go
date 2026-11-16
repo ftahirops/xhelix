@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/budget"
 	_ "modernc.org/sqlite"
 )
 
@@ -51,6 +52,9 @@ type Cache struct {
 	processJournalFailed   bool
 	processJournalMaxRows  int
 	processJournalMaxBytes int
+	resourceInventory      *budget.Inventory
+	processBudgetRows      int
+	processBudgetBytes     int
 	db                     *sql.DB
 }
 
@@ -83,17 +87,40 @@ func (c *Cache) putMemLocked(key string, img *Image) {
 //
 // path == ":memory:" works for tests.
 func Open(path string) (*Cache, error) {
+	return OpenWithInventory(path, nil)
+}
+
+// OpenWithInventory opens the cache and charges its durable process-identity
+// journal against a shared conservative resource inventory. Other components
+// may use the same inventory to enforce a combined estimated-state cap.
+func OpenWithInventory(path string, inventory *budget.Inventory) (*Cache, error) {
+	if inventory == nil {
+		inventory = budget.NewInventory(8)
+	}
+	if err := registerProcessJournalBudgets(inventory); err != nil {
+		return nil, err
+	}
 	if path == ":memory:" {
-		return openForBoot(path, "")
+		return openForBootWithInventory(path, "", inventory)
 	}
 	bootID, err := readBootID()
 	if err != nil {
 		return nil, fmt.Errorf("open imagecache: current boot identity unavailable: %w", err)
 	}
-	return openForBoot(path, bootID)
+	return openForBootWithInventory(path, bootID, inventory)
 }
 
 func openForBoot(path, bootID string) (*Cache, error) {
+	return openForBootWithInventory(path, bootID, nil)
+}
+
+func openForBootWithInventory(path, bootID string, inventory *budget.Inventory) (*Cache, error) {
+	if inventory == nil {
+		inventory = budget.NewInventory(8)
+	}
+	if err := registerProcessJournalBudgets(inventory); err != nil {
+		return nil, err
+	}
 	if path != ":memory:" {
 		if !validBootID(bootID) {
 			return nil, errors.New("open imagecache: valid current boot identity required")
@@ -151,7 +178,7 @@ func openForBoot(path, bootID string) (*Cache, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("bound legacy image cache records: %w", err)
 	}
-	c := &Cache{db: db, mem: make(map[string]*Image, 256), processImages: make(map[ProcessIdentity]*processImageHistory), processBootID: bootID, processJournal: path != ":memory:", processJournalMaxRows: maxProcessJournalRows, processJournalMaxBytes: maxProcessJournalBytes}
+	c := &Cache{db: db, mem: make(map[string]*Image, 256), processImages: make(map[ProcessIdentity]*processImageHistory), processBootID: bootID, processJournal: path != ":memory:", processJournalMaxRows: maxProcessJournalRows, processJournalMaxBytes: maxProcessJournalBytes, resourceInventory: inventory}
 	if c.processJournal {
 		if err := c.initProcessJournal(); err != nil {
 			_ = db.Close()
@@ -173,6 +200,28 @@ func openForBoot(path, bootID string) (*Cache, error) {
 		}
 	}
 	return c, nil
+}
+
+func registerProcessJournalBudgets(inventory *budget.Inventory) error {
+	for _, registration := range []struct {
+		name, unit string
+		limit      uint64
+	}{
+		{budget.EngineEstimatedBytesResource, "estimated_bytes", budget.DefaultEngineEstimatedBytes},
+		{processJournalRowsResource, "rows", maxProcessJournalRows},
+		{processJournalBytesResource, "estimated_bytes", maxProcessJournalBytes},
+	} {
+		var err error
+		if registration.name == budget.EngineEstimatedBytesResource {
+			err = inventory.RegisterCeiling(registration.name, registration.unit, registration.limit)
+		} else {
+			err = inventory.Register(registration.name, registration.unit, registration.limit)
+		}
+		if err != nil {
+			return fmt.Errorf("open imagecache: register %s: %w", registration.name, err)
+		}
+	}
+	return nil
 }
 
 // Close releases the database handle.

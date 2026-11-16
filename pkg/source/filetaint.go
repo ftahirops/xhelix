@@ -99,6 +99,15 @@ const DefaultFileTaintTTL = 24 * time.Hour
 // NewFileTaint returns a FileTaint tracker. cap <= 0 selects
 // DefaultFileTaintCap; ttl <= 0 selects DefaultFileTaintTTL.
 func NewFileTaint(cap int, ttl time.Duration) *FileTaint {
+	inv := budget.NewInventory(4)
+	_ = inv.RegisterCeiling(budget.EngineEstimatedBytesResource, "estimated_bytes", budget.DefaultEngineEstimatedBytes)
+	return NewFileTaintWithInventory(cap, ttl, inv)
+}
+
+// NewFileTaintWithInventory places file-taint state under the daemon's shared
+// estimated-state budget. The shared inventory can also account for other
+// explicitly integrated components; this does not claim to meter all heap use.
+func NewFileTaintWithInventory(cap int, ttl time.Duration, inv *budget.Inventory) *FileTaint {
 	if cap <= 0 {
 		cap = DefaultFileTaintCap
 	}
@@ -108,7 +117,10 @@ func NewFileTaint(cap int, ttl time.Duration) *FileTaint {
 	if ttl <= 0 {
 		ttl = DefaultFileTaintTTL
 	}
-	inv := budget.NewInventory(2)
+	if inv == nil {
+		inv = budget.NewInventory(4)
+	}
+	_ = inv.RegisterCeiling(budget.EngineEstimatedBytesResource, "estimated_bytes", budget.DefaultEngineEstimatedBytes)
 	perEntry := uint64(MaxFileTaintPathBytes + CausalSetCap*8 + fileTaintEntryOverhead)
 	_ = inv.Register(fileTaintResourceEntries, "entries", uint64(cap))
 	_ = inv.Register(fileTaintResourceBytes, "estimated_bytes", uint64(cap)*perEntry)
@@ -163,7 +175,8 @@ func (f *FileTaint) RecordWriteChecked(path string, primary lineage.LineageID, s
 	// FIFO eviction reflects first-seen, not last-seen.
 	newCharge := fileTaintCharge(path, rec.Set)
 	if old, ok := f.paths[path]; ok {
-		if err := f.budget.Replace(fileTaintResourceBytes, fileTaintCharge(path, old.Set), newCharge); err != nil {
+		oldCharge := fileTaintCharge(path, old.Set)
+		if err := f.budget.Adjust(map[string]uint64{fileTaintResourceBytes: oldCharge, budget.EngineEstimatedBytesResource: oldCharge}, map[string]uint64{fileTaintResourceBytes: newCharge, budget.EngineEstimatedBytesResource: newCharge}); err != nil {
 			f.rejectedWrites++
 			f.accountingFault = true
 			f.loss.Store(true)
@@ -177,8 +190,9 @@ func (f *FileTaint) RecordWriteChecked(path string, primary lineage.LineageID, s
 		head := f.order[0]
 		if old := f.paths[head]; old != nil {
 			if err := f.budget.Adjust(map[string]uint64{
-				fileTaintResourceEntries: 1,
-				fileTaintResourceBytes:   fileTaintCharge(head, old.Set),
+				fileTaintResourceEntries:            1,
+				fileTaintResourceBytes:              fileTaintCharge(head, old.Set),
+				budget.EngineEstimatedBytesResource: fileTaintCharge(head, old.Set),
 			}, nil); err != nil {
 				f.rejectedWrites++
 				f.accountingFault = true
@@ -191,7 +205,7 @@ func (f *FileTaint) RecordWriteChecked(path string, primary lineage.LineageID, s
 		f.evictions++
 		f.loss.Store(true)
 	}
-	if err := f.budget.Acquire(map[string]uint64{fileTaintResourceEntries: 1, fileTaintResourceBytes: newCharge}); err != nil {
+	if err := f.budget.Acquire(map[string]uint64{fileTaintResourceEntries: 1, fileTaintResourceBytes: newCharge, budget.EngineEstimatedBytesResource: newCharge}); err != nil {
 		f.rejectedWrites++
 		f.loss.Store(true)
 		return err
@@ -239,18 +253,18 @@ func (f *FileTaint) Stats() FileTaintStats {
 	tracked, maxPaths := len(f.paths), f.cap
 	evictions, rejected, fault := f.evictions, f.rejectedWrites, f.accountingFault
 	f.mu.RUnlock()
-	h := f.budget.Health()
+	inventory, h := f.budget.SnapshotWithHealth()
 	if evictions > 0 || rejected > 0 || fault {
 		h.Healthy = false
 	}
-	return FileTaintStats{TrackedPaths: tracked, MaxPaths: maxPaths, Evictions: evictions, RejectedWrites: rejected, Inventory: f.budget.Snapshot(), Health: h}
+	return FileTaintStats{TrackedPaths: tracked, MaxPaths: maxPaths, Evictions: evictions, RejectedWrites: rejected, Inventory: inventory, Health: h}
 }
 
 // HasLoss reports whether this tracker has ever evicted or rejected lineage
 // evidence, or encountered an accounting fault. It is a cheap sticky signal
 // for the event pipeline to prevent incomplete history from looking complete.
 func (f *FileTaint) HasLoss() bool {
-	return f == nil || f.loss.Load()
+	return f == nil || f.loss.Load() || f.budget == nil || !f.budget.Healthy()
 }
 
 // SweepOlderThan removes entries with RecordedAt < cutoff. Returns the
@@ -267,8 +281,9 @@ func (f *FileTaint) SweepOlderThan(cutoff time.Time) int {
 		}
 		if rec.RecordedAt.Before(cutoff) {
 			if err := f.budget.Adjust(map[string]uint64{
-				fileTaintResourceEntries: 1,
-				fileTaintResourceBytes:   fileTaintCharge(p, rec.Set),
+				fileTaintResourceEntries:            1,
+				fileTaintResourceBytes:              fileTaintCharge(p, rec.Set),
+				budget.EngineEstimatedBytesResource: fileTaintCharge(p, rec.Set),
 			}, nil); err != nil {
 				f.accountingFault = true
 				f.loss.Store(true)

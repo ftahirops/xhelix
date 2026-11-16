@@ -17,10 +17,14 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+
+	"github.com/xhelix/xhelix/pkg/budget"
 )
 
 const outboxDomain = "xhelix-chainmirror-outbox-v1\x00"
 const ackStorageReserve = 1024 // leave room to durably tombstone a pending manifest before deleting it
+const outboxInventoryRecordsResource = "chainmirror.outbox.records"
+const outboxInventoryMaxRecords = 1<<16 + 1 // pending/ack bound plus one checkpoint
 
 type signedDiskRecord struct {
 	Kind      string          `json:"kind"`
@@ -49,6 +53,11 @@ type Outbox struct {
 	checkpoint           uint64
 	checkpointHash       string
 	totalBytes           int64
+	checkpointPersisted  bool
+	inventory            *budget.Inventory
+	inventoryBytes       int64
+	inventoryRecords     uint64
+	inventoryFault       error
 	warningGaps          uint64
 }
 type checkpointPayload struct {
@@ -58,6 +67,103 @@ type checkpointPayload struct {
 }
 
 func OpenOutbox(dir string, priv ed25519.PrivateKey, maxRecords, maxBytes int) (*Outbox, error) {
+	return openOutbox(dir, priv, maxRecords, maxBytes)
+}
+
+// OpenOutboxWithInventory restores the durable outbox and accounts its
+// pending, acknowledgement, and checkpoint bytes plus persisted record count
+// in the shared inventory. The global byte charge uses the engine resource;
+// the component-local record resource bounds chainmirror's durable objects.
+func OpenOutboxWithInventory(dir string, priv ed25519.PrivateKey, maxRecords, maxBytes int, inventory *budget.Inventory) (*Outbox, error) {
+	if inventory == nil {
+		return nil, errors.New("chain mirror outbox inventory unavailable")
+	}
+	o, err := openOutbox(dir, priv, maxRecords, maxBytes)
+	if err != nil {
+		return nil, err
+	}
+	if err := ensureOutboxInventoryResource(inventory, budget.EngineEstimatedBytesResource, "estimated_bytes", budget.DefaultEngineEstimatedBytes); err != nil {
+		return nil, err
+	}
+	if err := ensureOutboxInventoryResource(inventory, outboxInventoryRecordsResource, "records", outboxInventoryMaxRecords); err != nil {
+		return nil, err
+	}
+	o.inventory = inventory
+	o.inventoryBytes = o.totalBytes
+	o.inventoryRecords = o.persistedRecordCount()
+	if amounts := outboxInventoryAmounts(o.inventoryBytes, o.inventoryRecords); len(amounts) > 0 {
+		if err := inventory.Acquire(amounts); err != nil {
+			return nil, fmt.Errorf("account restored chain mirror outbox: %w", err)
+		}
+	}
+	return o, nil
+}
+
+func outboxInventoryAmounts(bytes int64, records uint64) map[string]uint64 {
+	amounts := make(map[string]uint64, 2)
+	if bytes > 0 {
+		amounts[budget.EngineEstimatedBytesResource] = uint64(bytes)
+	}
+	if records > 0 {
+		amounts[outboxInventoryRecordsResource] = records
+	}
+	return amounts
+}
+
+func (o *Outbox) persistedRecordCount() uint64 {
+	n := uint64(len(o.pending) + len(o.acks))
+	if o.checkpointPersisted {
+		n++
+	}
+	return n
+}
+
+// setInventory atomically replaces this outbox's reservation. Any accounting
+// error becomes sticky so future mutations fail closed.
+func (o *Outbox) setInventory(bytes int64, records uint64) error {
+	if bytes < 0 {
+		err := errors.New("negative chain mirror outbox inventory size")
+		o.inventoryFault = err
+		return err
+	}
+	if o.inventory == nil {
+		return nil
+	}
+	oldAmounts := outboxInventoryAmounts(o.inventoryBytes, o.inventoryRecords)
+	newAmounts := outboxInventoryAmounts(bytes, records)
+	if len(oldAmounts)+len(newAmounts) == 0 {
+		return nil
+	}
+	if err := o.inventory.Adjust(oldAmounts, newAmounts); err != nil {
+		return fmt.Errorf("chain mirror outbox inventory adjustment failed: %w", err)
+	}
+	o.inventoryBytes, o.inventoryRecords = bytes, records
+	return nil
+}
+
+func (o *Outbox) checkInventory() error {
+	if o.inventoryFault != nil {
+		return fmt.Errorf("chain mirror outbox inventory is fail-closed: %w", o.inventoryFault)
+	}
+	return nil
+}
+
+func (o *Outbox) compensateInventory(bytes int64, records uint64) error {
+	if err := o.setInventory(bytes, records); err != nil {
+		o.inventoryFault = fmt.Errorf("chain mirror outbox inventory compensation failed: %w", err)
+		return o.inventoryFault
+	}
+	return nil
+}
+
+func ensureOutboxInventoryResource(inventory *budget.Inventory, name, unit string, limit uint64) error {
+	if err := inventory.RegisterCeiling(name, unit, limit); err != nil {
+		return fmt.Errorf("register chain mirror inventory resource %q: %w", name, err)
+	}
+	return nil
+}
+
+func openOutbox(dir string, priv ed25519.PrivateKey, maxRecords, maxBytes int) (*Outbox, error) {
 	if len(priv) != ed25519.PrivateKeySize || maxRecords < 1 || maxRecords > 1<<16 || maxBytes < 1024 || maxBytes > 256<<20 {
 		return nil, errors.New("invalid chain mirror outbox key or limits")
 	}
@@ -164,6 +270,7 @@ func OpenOutbox(dir string, priv ed25519.PrivateKey, maxRecords, maxBytes int) (
 			o.checkpoint = cp.Sequence
 			o.checkpointHash = cp.Hash
 			o.warningGaps = cp.WarningGaps
+			o.checkpointPersisted = true
 		case "pending":
 			var m Manifest
 			if er = json.Unmarshal(r.Payload, &m); er != nil || !validManifest(m) || m.Sequence != r.Sequence || !bytesEqualKey(m.PubKeyHex, pub) {
@@ -280,6 +387,9 @@ func (o *Outbox) path(kind string, seq uint64) string {
 	return filepath.Join(o.dir, fmt.Sprintf("%s-%020d.json", kind, seq))
 }
 func (o *Outbox) write(kind string, seq uint64, value any) ([]byte, error) {
+	if err := o.checkInventory(); err != nil {
+		return nil, err
+	}
 	payload, err := json.Marshal(value)
 	if err != nil {
 		return nil, err
@@ -291,22 +401,48 @@ func (o *Outbox) write(kind string, seq uint64, value any) ([]byte, error) {
 	}{kind, seq, payload})
 	sig := ed25519.Sign(o.priv, append([]byte(outboxDomain), unsigned...))
 	record, _ := json.Marshal(signedDiskRecord{kind, seq, payload, hex.EncodeToString(sig)})
+	target := o.path(kind, seq)
+	oldData, oldExists := []byte(nil), false
 	oldSize := int64(0)
-	if st, statErr := os.Lstat(o.path(kind, seq)); statErr == nil {
+	if st, statErr := os.Lstat(target); statErr == nil {
 		if !st.Mode().IsRegular() || st.Mode()&os.ModeSymlink != 0 {
 			return nil, errors.New("unsafe existing outbox target")
 		}
 		oldSize = st.Size()
+		oldData, statErr = os.ReadFile(target)
+		if statErr != nil {
+			return nil, statErr
+		}
+		oldExists = true
 	} else if !os.IsNotExist(statErr) {
 		return nil, statErr
 	}
 	if o.totalBytes-oldSize+int64(len(record)) > int64(o.maxBytes) {
 		return nil, errors.New("chain mirror durable outbox byte capacity exceeded")
 	}
+	oldRecords := o.persistedRecordCount()
+	newRecords := oldRecords
+	if !oldExists {
+		newRecords++
+	}
+	newBytes := o.totalBytes - oldSize + int64(len(record))
+	if err := o.setInventory(newBytes, newRecords); err != nil {
+		return nil, err
+	}
+	rollback := func(cause error) error {
+		if restoreErr := restoreOutboxTarget(target, oldData, oldExists, o.dir); restoreErr != nil {
+			o.inventoryFault = fmt.Errorf("durable outbox rollback failed after %v: %w", cause, restoreErr)
+			return fmt.Errorf("%v; %w", cause, o.inventoryFault)
+		}
+		if compErr := o.compensateInventory(o.totalBytes, oldRecords); compErr != nil {
+			return fmt.Errorf("%v; %w", cause, compErr)
+		}
+		return cause
+	}
 	tmp := o.path(kind, seq) + ".tmp"
 	fd, err := syscall.Open(tmp, syscall.O_CREAT|syscall.O_EXCL|syscall.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
 	if err != nil {
-		return nil, err
+		return nil, rollback(err)
 	}
 	f := os.NewFile(uintptr(fd), tmp)
 	if _, err = f.Write(record); err == nil {
@@ -318,20 +454,93 @@ func (o *Outbox) write(kind string, seq uint64, value any) ([]byte, error) {
 	}
 	if err != nil {
 		_ = os.Remove(tmp)
-		return nil, err
+		return nil, rollback(err)
 	}
-	if err = os.Rename(tmp, o.path(kind, seq)); err != nil {
-		return nil, err
+	if err = os.Rename(tmp, target); err != nil {
+		return nil, rollback(err)
 	}
-	d, err := os.Open(o.dir)
+	err = syncOutboxDir(o.dir)
 	if err == nil {
-		err = d.Sync()
-		_ = d.Close()
-	}
-	if err == nil {
-		o.totalBytes = o.totalBytes - oldSize + int64(len(record))
+		o.totalBytes = newBytes
+		if kind == "checkpoint" {
+			o.checkpointPersisted = true
+		}
+	} else {
+		err = rollback(err)
 	}
 	return record, err
+}
+
+func restoreOutboxTarget(path string, data []byte, existed bool, dir string) error {
+	if !existed {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return syncOutboxDir(dir)
+	}
+	tmp := path + ".rollback"
+	fd, err := syscall.Open(tmp, syscall.O_CREAT|syscall.O_EXCL|syscall.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0600)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(fd), tmp)
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
+	closeErr := f.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return syncOutboxDir(dir)
+}
+
+func (o *Outbox) removeRecord(kind string, seq uint64) error {
+	if err := o.checkInventory(); err != nil {
+		return err
+	}
+	path := o.path(kind, seq)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			o.inventoryFault = fmt.Errorf("durable outbox record disappeared before removal: %s", filepath.Base(path))
+			return o.inventoryFault
+		}
+		return err
+	}
+	if err := os.Remove(path); err != nil {
+		return err
+	}
+	if err := syncOutboxDir(o.dir); err != nil {
+		if restoreErr := restoreOutboxTarget(path, data, true, o.dir); restoreErr != nil {
+			o.inventoryFault = fmt.Errorf("durable outbox delete rollback failed: %w", restoreErr)
+			return fmt.Errorf("sync deleted outbox record: %v; %w", err, o.inventoryFault)
+		}
+		return err
+	}
+	newBytes := o.totalBytes - int64(len(data))
+	newRecords := o.persistedRecordCount() - 1
+	if err := o.setInventory(newBytes, newRecords); err != nil {
+		o.inventoryFault = fmt.Errorf("outbox inventory release failed: %w", err)
+		if restoreErr := restoreOutboxTarget(path, data, true, o.dir); restoreErr != nil {
+			o.inventoryFault = fmt.Errorf("outbox inventory release and delete rollback failed: %v; %w", err, restoreErr)
+			return o.inventoryFault
+		}
+		return o.inventoryFault
+	}
+	o.totalBytes = newBytes
+	if kind == "checkpoint" {
+		o.checkpointPersisted = false
+	}
+	return nil
 }
 
 // Put persists a manifest before it may be sent. Exact duplicate insertion is
@@ -342,6 +551,9 @@ func (o *Outbox) Put(m Manifest) error {
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if err := o.checkInventory(); err != nil {
+		return err
+	}
 	if m.Sequence < o.checkpoint {
 		return nil
 	}
@@ -391,6 +603,9 @@ func (o *Outbox) Ack(m Manifest, r Receipt) error {
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
+	if err := o.checkInventory(); err != nil {
+		return err
+	}
 	if m.Sequence < o.checkpoint {
 		return nil
 	}
@@ -420,17 +635,15 @@ func (o *Outbox) Ack(m Manifest, r Receipt) error {
 	}
 	o.acks[m.Sequence] = a
 	if _, ok := o.pending[m.Sequence]; ok {
+		pendingSize := 0
 		if fi, statErr := os.Stat(o.path("pending", m.Sequence)); statErr == nil {
-			o.bytes -= int(fi.Size())
-			o.totalBytes -= fi.Size()
+			pendingSize = int(fi.Size())
 		}
-		if err := os.Remove(o.path("pending", m.Sequence)); err != nil && !os.IsNotExist(err) {
+		if err := o.removeRecord("pending", m.Sequence); err != nil {
 			return err
 		}
+		o.bytes -= pendingSize
 		delete(o.pending, m.Sequence)
-		if err := syncOutboxDir(o.dir); err != nil {
-			return err
-		}
 	}
 	for {
 		next := o.checkpoint + 1
@@ -444,13 +657,7 @@ func (o *Outbox) Ack(m Manifest, r Receipt) error {
 		}
 		o.checkpoint, o.checkpointHash = next, ack.ManifestHash
 		o.warningGaps = cp.WarningGaps
-		if fi, err := os.Stat(o.path("ack", next)); err == nil {
-			o.totalBytes -= fi.Size()
-		}
-		if err := os.Remove(o.path("ack", next)); err != nil && !os.IsNotExist(err) {
-			return err
-		}
-		if err := syncOutboxDir(o.dir); err != nil {
+		if err := o.removeRecord("ack", next); err != nil {
 			return err
 		}
 		delete(o.acks, next)

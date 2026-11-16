@@ -96,11 +96,15 @@ type foundationContext struct {
 	StartedAt   time.Time
 	SelfProcKey canonical.ProcKey
 
-	EAC       *eac.Controller
-	Minter    *lineage.Minter
-	Origins   *lineage.Store
-	Classes   *lineage.ClassRegistry
-	ProcCache *canonical.ProcKeyCache
+	EAC *eac.Controller
+	// EngineResources is the shared conservative state budget inventory passed
+	// to components that have explicit reservations. It is not a heap meter and
+	// does not imply unintegrated components are covered.
+	EngineResources *budget.Inventory
+	Minter          *lineage.Minter
+	Origins         *lineage.Store
+	Classes         *lineage.ClassRegistry
+	ProcCache       *canonical.ProcKeyCache
 
 	// SourceStore is the SQLite-backed v2 SourceAnchor store. Nil if
 	// the parent directory is not writable — the daemon still runs but
@@ -224,10 +228,11 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 	}
 
 	fc := &foundationContext{
-		background:  lifecycle.NewGroup(ctx),
-		cancel:      cancel,
-		StartedAt:   time.Now(),
-		SelfProcKey: self,
+		background:      lifecycle.NewGroup(ctx),
+		cancel:          cancel,
+		StartedAt:       time.Now(),
+		SelfProcKey:     self,
+		EngineResources: budget.NewInventory(64),
 		EAC: eac.New(eac.Config{
 			ReorderWindow: 100 * time.Millisecond,
 			InQueueSize:   8192,
@@ -404,7 +409,7 @@ func newFoundationContext(parent context.Context, stateDir string) (*foundationC
 
 	// File-mediated taint tracker (in-memory only). Always constructed.
 	// T02 commit 3.
-	fc.FileTaint = source.NewFileTaint(0, 0) // 0 → defaults (4096 paths, 24h TTL)
+	fc.FileTaint = source.NewFileTaintWithInventory(0, 0, fc.EngineResources) // 0 → defaults (4096 paths, 24h TTL)
 	fc.background.Go("sweep-file-taint", fc.sweepFileTaint)
 
 	// BRP runtime substrate (T05/T06). Trust root loaded from
@@ -1228,20 +1233,22 @@ func (fc *foundationContext) sweepSourceAnchors(ctx context.Context) {
 // healthSnapshot is the shape returned by health.snapshot. Stable
 // JSON contract — fields added with omitempty, removed never.
 type healthSnapshot struct {
-	Version     string                 `json:"version"`
-	StartedAt   string                 `json:"started_at"`
-	UptimeSecs  int64                  `json:"uptime_secs"`
-	Self        healthSelfBlock        `json:"self"`
-	EAC         healthEACBlock         `json:"eac"`
-	ProcCache   healthProcCacheBlock   `json:"proc_cache"`
-	HotGraph    healthHotGraphBlock    `json:"hot_graph"`
-	ColdStore   healthColdStoreBlock   `json:"cold_store"`
-	Evidence    healthEvidenceBlock    `json:"evidence"`
-	ReqContract healthReqContractBlock `json:"req_contract"`
-	Nonces      healthNonceBlock       `json:"nonces"`
-	Lineage     healthLineageBlock     `json:"lineage"`
-	DLCF        healthDLCFBlock        `json:"dlcf"`
-	Runtime     healthRuntimeBlock     `json:"runtime"`
+	Version              string                    `json:"version"`
+	StartedAt            string                    `json:"started_at"`
+	UptimeSecs           int64                     `json:"uptime_secs"`
+	Self                 healthSelfBlock           `json:"self"`
+	EAC                  healthEACBlock            `json:"eac"`
+	ProcCache            healthProcCacheBlock      `json:"proc_cache"`
+	HotGraph             healthHotGraphBlock       `json:"hot_graph"`
+	ColdStore            healthColdStoreBlock      `json:"cold_store"`
+	Evidence             healthEvidenceBlock       `json:"evidence"`
+	ReqContract          healthReqContractBlock    `json:"req_contract"`
+	Nonces               healthNonceBlock          `json:"nonces"`
+	Lineage              healthLineageBlock        `json:"lineage"`
+	DLCF                 healthDLCFBlock           `json:"dlcf"`
+	Runtime              healthRuntimeBlock        `json:"runtime"`
+	ResourceBudgetHealth budget.InventoryHealth    `json:"resource_budget_health"`
+	ResourceBudgets      []budget.ResourceSnapshot `json:"resource_budgets"`
 }
 
 type healthDLCFBlock struct {
@@ -2083,6 +2090,11 @@ func (fc *foundationContext) snapshot() healthSnapshot {
 	var mem runtime.MemStats
 	runtime.ReadMemStats(&mem)
 	stats := fc.EAC.Stats()
+	var resourceHealth budget.InventoryHealth
+	var resourceSnapshots []budget.ResourceSnapshot
+	if fc.EngineResources != nil {
+		resourceSnapshots, resourceHealth = fc.EngineResources.SnapshotWithHealth()
+	}
 	return healthSnapshot{
 		Version:    "0.0.11-dev",
 		StartedAt:  fc.StartedAt.UTC().Format(time.RFC3339),
@@ -2110,7 +2122,9 @@ func (fc *foundationContext) snapshot() healthSnapshot {
 			TaintedLineages:   fc.Origins.TaintedCount(),
 			RegisteredClasses: fc.Classes.Names(),
 		},
-		DLCF: fc.dlcfBlock(),
+		DLCF:                 fc.dlcfBlock(),
+		ResourceBudgetHealth: resourceHealth,
+		ResourceBudgets:      resourceSnapshots,
 		Runtime: healthRuntimeBlock{
 			NumGoroutine: runtime.NumGoroutine(),
 			MemAllocMB:   mem.Alloc / 1024 / 1024,

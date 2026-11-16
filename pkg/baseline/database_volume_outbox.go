@@ -140,7 +140,10 @@ func (d *DatabaseVolumeDetector) AcknowledgeAlerts(ids []string) error {
 		return fmt.Errorf("database-volume revision exhausted")
 	}
 	next := d.state
-	next.Version = 2
+	next.Version = 3
+	next.FastSequence = d.fastSequence
+	next.FastTracks = cloneFastTracks(d.fastTracks)
+	next.FastSeen = cloneFastSeen(d.fastSeen)
 	next.Revision++
 	next.Pending = make(map[string]DatabaseVolumeVerdict, len(d.state.Pending)-len(remove))
 	for key, v := range d.state.Pending {
@@ -166,5 +169,11 @@ func (d *DatabaseVolumeDetector) AcknowledgeAlerts(ids []string) error {
 	}
 	d.state = next
 	d.stateBytes = len(raw)
+	if d.cfg.Path != "" {
+		if err := d.resetFastJournalLocked(); err != nil {
+			d.blocked = err
+			return err
+		}
+	}
 	return nil
 }

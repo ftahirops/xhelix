@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/xhelix/xhelix/pkg/budget"
 )
 
 func outboxFixture(t *testing.T, seq uint64) (Manifest, ed25519.PrivateKey) {
@@ -152,6 +154,127 @@ func TestDurableOutboxEnforcesCapacityAndPrivateDirectory(t *testing.T) {
 	}
 	if _, err = OpenOutbox(wide, priv, 2, 4096); err == nil {
 		t.Fatal("world-writable outbox directory accepted")
+	}
+}
+
+func TestDurableOutboxInventoryRestoreAndMutations(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "outbox")
+	m, priv := outboxFixture(t, 1)
+	inventory := budget.NewInventory(8)
+	o, err := OpenOutboxWithInventory(dir, priv, 4, 1<<20, inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.Put(m); err != nil {
+		t.Fatal(err)
+	}
+	assertOutboxInventory(t, inventory, 1, fileSize(t, filepath.Join(dir, "pending-00000000000000000001.json")))
+	r := Receipt{Sequence: 1, TailHashHex: m.HashHex, StoredAt: time.Now().UTC()}
+	if err := o.Ack(m, r); err != nil {
+		t.Fatal(err)
+	}
+	cpPath := filepath.Join(dir, "checkpoint.json")
+	assertOutboxInventory(t, inventory, 1, fileSize(t, cpPath))
+
+	restoredInventory := budget.NewInventory(8)
+	if _, err := OpenOutboxWithInventory(dir, priv, 4, 1<<20, restoredInventory); err != nil {
+		t.Fatal(err)
+	}
+	assertOutboxInventory(t, restoredInventory, 1, fileSize(t, cpPath))
+}
+
+func TestDurableOutboxInventoryAdmissionAndFailedWriteCompensation(t *testing.T) {
+	t.Run("capacity", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "outbox")
+		m, priv := outboxFixture(t, 1)
+		inventory := budget.NewInventory(8)
+		if err := inventory.Register(budget.EngineEstimatedBytesResource, "estimated_bytes", 128); err != nil {
+			t.Fatal(err)
+		}
+		o, err := OpenOutboxWithInventory(dir, priv, 4, 1<<20, inventory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := o.Put(m); err == nil {
+			t.Fatal("over-budget durable record was admitted")
+		}
+		if _, err := os.Stat(filepath.Join(dir, "pending-00000000000000000001.json")); !os.IsNotExist(err) {
+			t.Fatalf("capacity failure persisted a record: %v", err)
+		}
+		assertOutboxInventory(t, inventory, 0, 0)
+	})
+
+	t.Run("write failure rolls back reservation", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "outbox")
+		m, priv := outboxFixture(t, 1)
+		inventory := budget.NewInventory(8)
+		o, err := OpenOutboxWithInventory(dir, priv, 4, 1<<20, inventory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tmp := filepath.Join(dir, "pending-00000000000000000001.json.tmp")
+		if err := os.WriteFile(tmp, []byte("occupied"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := o.Put(m); err == nil {
+			t.Fatal("write unexpectedly succeeded over an existing temporary file")
+		}
+		assertOutboxInventory(t, inventory, 0, 0)
+		if err := o.checkInventory(); err != nil {
+			t.Fatalf("successful compensation made inventory fail-closed: %v", err)
+		}
+	})
+}
+
+func TestDurableOutboxInventoryCompensationFailureIsSticky(t *testing.T) {
+	m, priv := outboxFixture(t, 1)
+	inventory := budget.NewInventory(8)
+	o, err := OpenOutboxWithInventory(filepath.Join(t.TempDir(), "outbox"), priv, 4, 1<<20, inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := o.setInventory(10, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := inventory.Release(budget.EngineEstimatedBytesResource, 10); err != nil {
+		t.Fatal(err)
+	}
+	if err := inventory.Release(outboxInventoryRecordsResource, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := o.compensateInventory(0, 0); err == nil {
+		t.Fatal("broken compensation unexpectedly succeeded")
+	}
+	if err := o.checkInventory(); err == nil {
+		t.Fatal("inventory compensation failure was not sticky")
+	}
+	if err := o.Put(m); err == nil {
+		t.Fatal("mutation proceeded after sticky inventory failure")
+	}
+}
+
+func fileSize(t *testing.T, path string) int64 {
+	t.Helper()
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fi.Size()
+}
+
+func assertOutboxInventory(t *testing.T, inventory *budget.Inventory, records uint64, bytes int64) {
+	t.Helper()
+	for _, resource := range inventory.Snapshot() {
+		switch resource.Name {
+		case outboxInventoryRecordsResource:
+			if resource.Used != records {
+				t.Fatalf("record accounting used=%d want=%d", resource.Used, records)
+			}
+		case budget.EngineEstimatedBytesResource:
+			if resource.Used != uint64(bytes) {
+				t.Fatalf("byte accounting used=%d want=%d", resource.Used, bytes)
+			}
+		}
 	}
 }
 

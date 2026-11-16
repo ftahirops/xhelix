@@ -45,6 +45,8 @@ const (
 	xgenStackIncidentSchema     = "xhelix.behavior.incidents.v1"
 	maxXGenStackIncidentPayload = 1 << 20
 	maxXGenStackIncidentRecords = 1024
+	maxXGenStackIncidentRequest = 64
+	maxXGenStackIncidentFrame   = 4 << 10
 )
 
 type xgenStackIncidentRestriction struct {
@@ -69,6 +71,10 @@ type xgenStackIncidentSnapshot struct {
 }
 
 func xgenStackIncidentSnapshotHash(snapshot xgenStackIncidentSnapshot) (string, error) {
+	// Canonicalize record order here as well as at projection time so callers
+	// verifying independently constructed snapshots get the same digest.
+	restrictions := append([]xgenStackIncidentRestriction(nil), snapshot.Restrictions...)
+	sort.Slice(restrictions, func(i, j int) bool { return restrictions[i].ID < restrictions[j].ID })
 	canonical, err := json.Marshal(struct {
 		Domain       string                         `json:"domain"`
 		Schema       string                         `json:"schema"`
@@ -77,7 +83,7 @@ func xgenStackIncidentSnapshotHash(snapshot xgenStackIncidentSnapshot) (string, 
 		StateHash    string                         `json:"state_hash"`
 		ObservedAt   time.Time                      `json:"observed_at"`
 		Restrictions []xgenStackIncidentRestriction `json:"restrictions"`
-	}{"xhelix.xgenstack.incident-snapshot.v1", snapshot.Schema, snapshot.Target, snapshot.Revision, snapshot.StateHash, snapshot.ObservedAt, snapshot.Restrictions})
+	}{"xhelix.xgenstack.incident-snapshot.v1", snapshot.Schema, snapshot.Target, snapshot.Revision, snapshot.StateHash, snapshot.ObservedAt, restrictions})
 	if err != nil {
 		return "", err
 	}
@@ -93,8 +99,7 @@ func registerXGenStackIncidentBridge(server *localapi.Server, scorer *baseline.S
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		var req struct{}
-		if err := decodeBehaviorRequest(raw, &req); err != nil {
+		if err := validateXGenStackIncidentRequest(raw); err != nil {
 			return nil, err
 		}
 		if strings.TrimSpace(target) == "" || len(target) > 1024 {
@@ -167,4 +172,19 @@ func registerXGenStackIncidentBridge(server *localapi.Server, scorer *baseline.S
 		}
 		return snapshot, nil
 	})
+}
+
+// The bridge has exactly one query and no caller-controlled inputs. Keep its
+// request grammar deliberately smaller than the generic local API grammar:
+// only an empty JSON object is valid (not null, arrays, unknown fields, or
+// arbitrarily large whitespace/payloads).
+func validateXGenStackIncidentRequest(raw json.RawMessage) error {
+	if len(raw) == 0 || len(raw) > maxXGenStackIncidentRequest {
+		return errors.New("xgenstack incident bridge: invalid request size")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil || len(fields) != 0 {
+		return errors.New("xgenstack incident bridge: request must be an empty object")
+	}
+	return nil
 }
