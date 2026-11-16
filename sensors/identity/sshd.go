@@ -26,6 +26,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/boundedline"
 	"github.com/xhelix/xhelix/pkg/model"
 	"github.com/xhelix/xhelix/sensors"
 )
@@ -124,7 +125,7 @@ func (s *SSHTailer) tail(ctx context.Context, f *os.File) {
 	var pending []byte
 	discarding := false
 	for ctx.Err() == nil {
-		line, complete, nextDiscarding, oversized, err := readSSHLogRecord(r, pending, discarding, maxSSHLogRecordBytes)
+		line, complete, nextDiscarding, oversized, err := boundedline.Read(r, pending, discarding, maxSSHLogRecordBytes)
 		if oversized {
 			s.dropped.Add(1)
 		}
@@ -149,37 +150,6 @@ func (s *SSHTailer) tail(ctx context.Context, f *os.File) {
 		if err != nil {
 			return
 		}
-	}
-}
-
-// readSSHLogRecord retains a bounded partial line across EOF polls. Once a
-// line exceeds maxBytes it drains through newline without retaining the tail.
-func readSSHLogRecord(r *bufio.Reader, pending []byte, discarding bool, maxBytes int) (line []byte, complete, nextDiscarding, oversized bool, err error) {
-	if maxBytes <= 0 {
-		return nil, false, discarding, false, os.ErrInvalid
-	}
-	line = pending
-	for {
-		part, readErr := r.ReadSlice('\n')
-		if !discarding {
-			if len(part) > maxBytes-len(line) {
-				discarding = true
-				oversized = true
-				line = nil
-			} else {
-				line = append(line, part...)
-			}
-		}
-		if readErr == bufio.ErrBufferFull {
-			continue
-		}
-		if errors.Is(readErr, io.EOF) {
-			return line, false, discarding, oversized, readErr
-		}
-		if readErr != nil {
-			return nil, false, discarding, oversized, readErr
-		}
-		return line, true, false, oversized, nil
 	}
 }
 

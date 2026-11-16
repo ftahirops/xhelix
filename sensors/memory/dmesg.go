@@ -20,9 +20,11 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/boundedline"
 	"github.com/xhelix/xhelix/pkg/model"
 	"github.com/xhelix/xhelix/sensors"
 )
@@ -37,10 +39,16 @@ type DmesgWatcher struct {
 	Host string
 	open func(string) (*os.File, error) // optional source injection, set before Start
 
-	mu   sync.Mutex
-	out  chan<- model.Event
-	life lifecycle
+	mu      sync.Mutex
+	out     chan<- model.Event
+	life    lifecycle
+	dropped atomic.Uint64
 }
+
+const (
+	maxDmesgRecordBytes = 64 * 1024
+	dmesgReaderBytes    = 4 * 1024
+)
 
 // NewDmesgWatcher constructs a watcher.
 func NewDmesgWatcher(path, host string) *DmesgWatcher {
@@ -71,7 +79,12 @@ func (d *DmesgWatcher) Stop(ctx context.Context) error {
 
 // Health implements sensors.Sensor.
 func (d *DmesgWatcher) Health() sensors.Health {
-	return sensors.Health{Healthy: d.life.running.Load()}
+	dropped := d.dropped.Load()
+	health := sensors.Health{Healthy: d.life.running.Load(), DropCount: dropped}
+	if dropped > 0 {
+		health.Reason = "kernel log input or event delivery was dropped"
+	}
+	return health
 }
 
 func (d *DmesgWatcher) run(ctx context.Context) {
@@ -95,10 +108,25 @@ func (d *DmesgWatcher) run(ctx context.Context) {
 }
 
 func (d *DmesgWatcher) tail(ctx context.Context, f *os.File) {
-	r := bufio.NewReader(f)
+	r := bufio.NewReaderSize(f, dmesgReaderBytes)
+	var pending []byte
+	discarding := false
 	for ctx.Err() == nil {
-		line, err := r.ReadString('\n')
+		line, complete, nextDiscarding, oversized, err := boundedline.Read(r, pending, discarding, maxDmesgRecordBytes)
+		if oversized {
+			d.dropped.Add(1)
+		}
+		pending, discarding = line, nextDiscarding
+		if complete && !discarding {
+			if ev, ok := classify(string(line), d.Host); ok {
+				d.deliver(ctx, ev)
+			}
+			pending = nil
+		}
 		if errors.Is(err, io.EOF) {
+			// Re-arm the buffered reader after EOF so appended journal/FIFO
+			// records remain visible; pending retains a bounded partial line.
+			r.Reset(f)
 			select {
 			case <-ctx.Done():
 				return
@@ -109,9 +137,6 @@ func (d *DmesgWatcher) tail(ctx context.Context, f *os.File) {
 		if err != nil {
 			return
 		}
-		if ev, ok := classify(line, d.Host); ok {
-			d.deliver(ctx, ev)
-		}
 	}
 }
 
@@ -120,12 +145,14 @@ func (d *DmesgWatcher) deliver(ctx context.Context, ev model.Event) {
 	out := d.out
 	d.mu.Unlock()
 	if out == nil {
+		d.dropped.Add(1)
 		return
 	}
 	select {
 	case out <- ev:
 	case <-ctx.Done():
 	default:
+		d.dropped.Add(1)
 	}
 }
 

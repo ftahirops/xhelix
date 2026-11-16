@@ -21,6 +21,35 @@ func waitDone(t *testing.T, done <-chan struct{}) {
 	}
 }
 
+func TestDmesgWatcherReadsAppendedRecordsAfterEOF(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "kmsg.log")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := NewDmesgWatcher(path, "test")
+	out := make(chan model.Event, 1)
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := s.Start(ctx, out); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cancel()
+		_ = s.Stop(context.Background())
+	}()
+	time.Sleep(100 * time.Millisecond)
+	if err := os.WriteFile(path, []byte("kernel BUG at fs/inode.c:1234!\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event := <-out:
+		if event.Tags["class"] != "bug" {
+			t.Fatalf("unexpected appended kernel event: %+v", event)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("watcher did not read appended line after reaching EOF")
+	}
+}
+
 func TestDmesgWatcherJoinsBlockedReaderAndRestarts(t *testing.T) {
 	s := NewDmesgWatcher(filepath.Join(t.TempDir(), "source"), "test")
 	for generation := 0; generation < 3; generation++ {

@@ -11,16 +11,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/boundedline"
 	"github.com/xhelix/xhelix/pkg/model"
 )
 
 func TestReadSSHLogRecordRetainsPartialAndDrainsOversized(t *testing.T) {
 	reader := bufio.NewReaderSize(strings.NewReader(strings.Repeat("x", maxSSHLogRecordBytes+100)+"\nnext\n"), sshLogReaderBytes)
-	line, complete, discarding, oversized, err := readSSHLogRecord(reader, nil, false, maxSSHLogRecordBytes)
+	line, complete, discarding, oversized, err := boundedline.Read(reader, nil, false, maxSSHLogRecordBytes)
 	if err != nil || !complete || discarding || !oversized || line != nil {
 		t.Fatalf("oversized result line=%q complete=%v discarding=%v oversized=%v err=%v", line, complete, discarding, oversized, err)
 	}
-	line, complete, discarding, oversized, err = readSSHLogRecord(reader, nil, false, maxSSHLogRecordBytes)
+	line, complete, discarding, oversized, err = boundedline.Read(reader, nil, false, maxSSHLogRecordBytes)
 	if err != nil || !complete || discarding || oversized || string(line) != "next\n" {
 		t.Fatalf("following result line=%q complete=%v discarding=%v oversized=%v err=%v", line, complete, discarding, oversized, err)
 	}
