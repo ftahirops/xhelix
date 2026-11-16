@@ -53,24 +53,29 @@ type AddResult struct {
 	// TrackingUnavailable means the key could not be admitted, so no budget
 	// check was performed. AnyExceeded treats this as fail-closed.
 	TrackingUnavailable bool
+	// AccountingFault means arithmetic or timestamp integrity was lost. The
+	// caller must treat the budget as exceeded until it is explicitly rebuilt.
+	AccountingFault bool
 }
 
 // AnyExceeded reports whether any configured cap was exceeded.
 func (r AddResult) AnyExceeded() bool {
-	return r.TrackingUnavailable || r.OperationExceeded || r.HourExceeded || r.DayExceeded
+	return r.TrackingUnavailable || r.AccountingFault || r.OperationExceeded || r.HourExceeded || r.DayExceeded
 }
 
 // Budget tracks one key's running totals.
 type Budget struct {
 	caps Caps
 
-	mu             sync.Mutex
-	minuteRing     [1440]uint64 // unix-minute % 1440 → points accumulated that minute
-	lastMinute     int64        // unix-minute of the most-recent Add (or 0 if never)
-	hourTotal      uint64       // running sum of the last 60 minute buckets
-	dayTotal       uint64       // running sum of all 1440 minute buckets
-	operationTotal uint64       // lifetime total since first add
-	lastActivity   time.Time    // wall-clock of most recent Add, for sweeps
+	mu              sync.Mutex
+	minuteRing      [1440]uint64 // unix-minute % 1440 → points accumulated that minute
+	lastMinute      int64        // greatest unix-minute observed by this budget
+	initialized     bool
+	hourTotal       uint64    // running sum of the last 60 minute buckets
+	dayTotal        uint64    // running sum of all 1440 minute buckets
+	operationTotal  uint64    // lifetime total since first add
+	lastActivity    time.Time // wall-clock of most recent Add, for sweeps
+	accountingFault bool      // sticky: counters cannot safely understate usage
 }
 
 // NewBudget constructs a Budget with the given caps. The internal
@@ -84,14 +89,22 @@ func NewBudget(caps Caps) *Budget {
 func (b *Budget) Add(now time.Time, points uint64) AddResult {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-
-	nowMin := now.Unix() / 60
-
-	if b.lastMinute == 0 {
-		b.lastMinute = nowMin
+	if b.accountingFault {
+		return b.addResult()
 	}
 
-	if advance := nowMin - b.lastMinute; advance > 0 {
+	unixSeconds := now.Unix()
+	if unixSeconds < 0 {
+		b.accountingFault = true
+		return b.addResult()
+	}
+	eventMinute := unixSeconds / 60
+	if !b.initialized {
+		b.lastMinute = eventMinute
+		b.initialized = true
+	}
+
+	if advance := eventMinute - b.lastMinute; advance > 0 {
 		if advance >= 1440 {
 			// Entire ring is stale.
 			b.minuteRing = [1440]uint64{}
@@ -110,19 +123,54 @@ func (b *Budget) Add(now time.Time, points uint64) AddResult {
 			// incrementally across rollovers.
 			b.hourTotal = 0
 			for i := int64(0); i < 60; i++ {
-				b.hourTotal += b.minuteRing[((nowMin-i)+1440)%1440]
+				var overflow bool
+				b.hourTotal, overflow = saturatingAdd(b.hourTotal, b.minuteRing[((eventMinute-i)+1440)%1440])
+				if overflow {
+					b.accountingFault = true
+				}
 			}
 		}
 	}
+	if b.accountingFault {
+		return b.addResult()
+	}
 
-	b.lastMinute = nowMin
-	idx := nowMin % 1440
-	b.minuteRing[idx] += points
-	b.hourTotal += points
-	b.dayTotal += points
-	b.operationTotal += points
-	b.lastActivity = now
+	latestMinute := b.lastMinute
+	if eventMinute > latestMinute {
+		latestMinute = eventMinute
+		b.lastMinute = eventMinute
+	}
+	ageMinutes := latestMinute - eventMinute
+	var overflow bool
+	if ageMinutes < 1440 {
+		idx := eventMinute % 1440
+		b.minuteRing[idx], overflow = saturatingAdd(b.minuteRing[idx], points)
+		b.accountingFault = b.accountingFault || overflow
+	}
+	if ageMinutes < 60 {
+		b.hourTotal, overflow = saturatingAdd(b.hourTotal, points)
+		b.accountingFault = b.accountingFault || overflow
+	}
+	if ageMinutes < 1440 {
+		b.dayTotal, overflow = saturatingAdd(b.dayTotal, points)
+		b.accountingFault = b.accountingFault || overflow
+	}
+	b.operationTotal, overflow = saturatingAdd(b.operationTotal, points)
+	b.accountingFault = b.accountingFault || overflow
+	if b.lastActivity.IsZero() || now.After(b.lastActivity) {
+		b.lastActivity = now
+	}
+	return b.addResult()
+}
 
+func saturatingAdd(a, b uint64) (uint64, bool) {
+	if ^uint64(0)-a < b {
+		return ^uint64(0), true
+	}
+	return a + b, false
+}
+
+func (b *Budget) addResult() AddResult {
 	return AddResult{
 		OperationTotal:    b.operationTotal,
 		HourTotal:         b.hourTotal,
@@ -130,6 +178,7 @@ func (b *Budget) Add(now time.Time, points uint64) AddResult {
 		OperationExceeded: b.caps.MaxPerOperation > 0 && b.operationTotal > b.caps.MaxPerOperation,
 		HourExceeded:      b.caps.MaxPerHour > 0 && b.hourTotal > b.caps.MaxPerHour,
 		DayExceeded:       b.caps.MaxPerDay > 0 && b.dayTotal > b.caps.MaxPerDay,
+		AccountingFault:   b.accountingFault,
 	}
 }
 
@@ -139,21 +188,23 @@ func (b *Budget) Snapshot() Snapshot {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return Snapshot{
-		Caps:           b.caps,
-		OperationTotal: b.operationTotal,
-		HourTotal:      b.hourTotal,
-		DayTotal:       b.dayTotal,
-		LastActivity:   b.lastActivity,
+		Caps:            b.caps,
+		OperationTotal:  b.operationTotal,
+		HourTotal:       b.hourTotal,
+		DayTotal:        b.dayTotal,
+		LastActivity:    b.lastActivity,
+		AccountingFault: b.accountingFault,
 	}
 }
 
 // Snapshot is the immutable view returned by Budget.Snapshot.
 type Snapshot struct {
-	Caps           Caps      `json:"caps"`
-	OperationTotal uint64    `json:"operation_total"`
-	HourTotal      uint64    `json:"hour_total"`
-	DayTotal       uint64    `json:"day_total"`
-	LastActivity   time.Time `json:"last_activity"`
+	Caps            Caps      `json:"caps"`
+	OperationTotal  uint64    `json:"operation_total"`
+	HourTotal       uint64    `json:"hour_total"`
+	DayTotal        uint64    `json:"day_total"`
+	LastActivity    time.Time `json:"last_activity"`
+	AccountingFault bool      `json:"accounting_fault"`
 }
 
 // Tracker maps opaque keys to Budgets. The Default caps are applied

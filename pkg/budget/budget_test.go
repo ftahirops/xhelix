@@ -109,6 +109,99 @@ func TestBudget_LongIdle_ClearsEntireRing(t *testing.T) {
 	}
 }
 
+func TestBudget_CounterOverflowSaturatesAndFailsClosed(t *testing.T) {
+	max := ^uint64(0)
+	b := NewBudget(Caps{MaxPerOperation: max, MaxPerHour: max, MaxPerDay: max})
+	if got := b.Add(t0, max-1); got.AnyExceeded() || got.OperationTotal != max-1 {
+		t.Fatalf("pre-overflow total = %+v", got)
+	}
+	got := b.Add(t0.Add(time.Second), 2)
+	if got.OperationTotal != max || got.HourTotal != max || got.DayTotal != max {
+		t.Fatalf("overflow wrapped instead of saturating: %+v", got)
+	}
+	if !got.AccountingFault || !got.AnyExceeded() {
+		t.Fatalf("overflow must be an explicit fail-closed result: %+v", got)
+	}
+	got = b.Add(t0.Add(2*time.Second), 1)
+	if !got.AccountingFault || !got.AnyExceeded() || got.OperationTotal != max {
+		t.Fatalf("accounting fault must remain sticky without wrapping: %+v", got)
+	}
+	if !b.Snapshot().AccountingFault {
+		t.Fatal("snapshot omitted sticky accounting fault")
+	}
+}
+
+func TestBudget_EpochMinuteZeroIsInitializedAndNegativeTimeFailsClosed(t *testing.T) {
+	b := NewBudget(Caps{MaxPerOperation: 10})
+	first := b.Add(time.Unix(0, 0), 2)
+	second := b.Add(time.Unix(60, 0), 3)
+	if first.OperationTotal != 2 || second.OperationTotal != 5 || second.AccountingFault {
+		t.Fatalf("minute-zero initialization lost valid accounting: first=%+v second=%+v", first, second)
+	}
+	negative := NewBudget(Caps{})
+	got := negative.Add(time.Unix(-60, 0), 1)
+	if !got.AccountingFault || !got.AnyExceeded() || got.OperationTotal != 0 {
+		t.Fatalf("negative event time must fail closed without corrupting counters: %+v", got)
+	}
+	preEpochFraction := NewBudget(Caps{})
+	got = preEpochFraction.Add(time.Unix(-1, 900_000_000), 1)
+	if !got.AccountingFault || !got.AnyExceeded() {
+		t.Fatalf("pre-epoch fractional-minute event must fail closed: %+v", got)
+	}
+}
+
+func TestBudget_LateEventsAreAssignedToRetainedWindowsWithoutRegressingClock(t *testing.T) {
+	b := NewBudget(Caps{})
+	b.Add(t0, 10)
+	latest := b.Add(t0.Add(2*time.Hour), 5)
+	if latest.HourTotal != 5 || latest.DayTotal != 15 {
+		t.Fatalf("latest totals = %+v", latest)
+	}
+
+	// Exactly 60 minutes behind the latest minute is retained for the day,
+	// but falls outside the 60-minute hour window.
+	lateHourEdge := b.Add(t0.Add(time.Hour), 3)
+	if lateHourEdge.HourTotal != 5 || lateHourEdge.DayTotal != 18 || lateHourEdge.OperationTotal != 18 {
+		t.Fatalf("late event at hour boundary was misbucketed: %+v", lateHourEdge)
+	}
+	// 59 minutes behind is inside both windows.
+	lateInsideHour := b.Add(t0.Add(time.Hour+time.Minute), 2)
+	if lateInsideHour.HourTotal != 7 || lateInsideHour.DayTotal != 20 || lateInsideHour.OperationTotal != 20 {
+		t.Fatalf("late event inside hour was misbucketed: %+v", lateInsideHour)
+	}
+	if !b.Snapshot().LastActivity.Equal(t0.Add(2 * time.Hour)) {
+		t.Fatalf("late event regressed LastActivity: %s", b.Snapshot().LastActivity)
+	}
+
+	// A fresh event advances the window from the greatest observed minute,
+	// not from the last delayed event timestamp.
+	fresh := b.Add(t0.Add(3*time.Hour), 4)
+	if fresh.HourTotal != 4 || fresh.DayTotal != 24 || fresh.OperationTotal != 24 {
+		t.Fatalf("fresh event after late arrivals used a regressed clock: %+v", fresh)
+	}
+}
+
+func TestBudget_LateEventsAcrossDayBoundaryOnlyCountInOperation(t *testing.T) {
+	b := NewBudget(Caps{})
+	b.Add(t0, 10)
+	b.Add(t0.Add(48*time.Hour), 5)
+	withinDay := b.Add(t0.Add(25*time.Hour), 3)
+	if withinDay.DayTotal != 8 || withinDay.HourTotal != 5 || withinDay.OperationTotal != 18 {
+		t.Fatalf("late event inside 24-hour window was misbucketed: %+v", withinDay)
+	}
+	outsideDay := b.Add(t0.Add(24*time.Hour), 2)
+	if outsideDay.DayTotal != 8 || outsideDay.HourTotal != 5 || outsideDay.OperationTotal != 20 {
+		t.Fatalf("late event older than 24 hours affected rolling totals: %+v", outsideDay)
+	}
+	boundary := b.Add(t0.Add(24*time.Hour+time.Minute), 4)
+	if boundary.DayTotal != 12 || boundary.HourTotal != 5 || boundary.OperationTotal != 24 {
+		t.Fatalf("late event at the retained day boundary was misbucketed: %+v", boundary)
+	}
+	if !b.Snapshot().LastActivity.Equal(t0.Add(48 * time.Hour)) {
+		t.Fatalf("delayed event regressed LastActivity: %s", b.Snapshot().LastActivity)
+	}
+}
+
 func TestBudget_ConcurrentAdds_Race(t *testing.T) {
 	// -race in CI catches torn updates inside the ring.
 	b := NewBudget(Caps{MaxPerHour: 1_000_000})
