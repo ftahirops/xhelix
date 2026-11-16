@@ -35,10 +35,22 @@ func (s *Scorer) validateMeasuredWorkflowsLocked(review Review, workflows []stri
 	if !s.cfg.RequireAuthenticatedIdentity {
 		return nil
 	}
+	selected := make(map[string]struct{}, len(workflows))
 	for _, workflow := range workflows {
+		selected[workflow] = struct{}{}
 		m := review.WorkflowMeasurements[workflow]
 		if m.SuccessfulExecutions < minSuccessfulWorkflowExecutions || m.SuccessfulWindows < minSuccessfulWorkflowWindows {
 			return fmt.Errorf("workflow profile %q lacks measured support: need at least %d successful executions across %d clean windows; observed %d executions across %d windows", workflow, minSuccessfulWorkflowExecutions, minSuccessfulWorkflowWindows, m.SuccessfulExecutions, m.SuccessfulWindows)
+		}
+	}
+	// A signed reviewer cannot make a candidate appear adequately exercised by
+	// listing only its best-covered workflows. Require a selector for every
+	// authenticated workflow profile already present in this candidate. This
+	// closes omissions among observed profiles; it does not prove the workload's
+	// business workflow catalog is complete.
+	for profileID := range review.WorkflowMeasurements {
+		if _, ok := selected[profileID]; !ok {
+			return fmt.Errorf("review omitted observed workflow profile %q", profileID)
 		}
 	}
 	return nil

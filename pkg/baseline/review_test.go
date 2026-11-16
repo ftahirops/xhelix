@@ -108,6 +108,45 @@ func TestMeasuredWorkflowSupportDoesNotPoolAcrossVersions(t *testing.T) {
 	}
 }
 
+func TestSignedSealCannotOmitAnObservedWorkflowProfile(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Hour)
+	cfg := ScorerConfig{BaselineDir: t.TempDir(), WarmupHours: 1, RequireAuthenticatedIdentity: true, RequireSignedApprovals: true, ApprovalTarget: "machine:test", ApprovalKeys: map[string]ed25519.PublicKey{"operator": pub}}
+	s := NewScorer(cfg)
+	profiles := []string{}
+	for _, workflow := range []string{"GET /orders", "GET /admin"} {
+		subject := measuredWorkflowSubject()
+		subject.Workflow = workflow
+		profileID := ProfileKey(&Window{Binary: "runtime-adapter:orders", Subject: subject})
+		profiles = append(profiles, profileID)
+		for _, at := range []time.Time{now.Add(-3 * time.Hour), now.Add(-time.Hour)} {
+			s.Score(&Window{Binary: "runtime-adapter:orders", Subject: subject, Hour: at, Events: 2, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: 2}}, now)
+		}
+	}
+	review := s.Review()
+	if !review.Ready || len(review.WorkflowMeasurements) != 2 {
+		t.Fatalf("unexpected candidate state: ready=%v workflows=%d blockers=%v", review.Ready, len(review.WorkflowMeasurements), review.Blockers)
+	}
+	makeAuthorization := func(workflows []string) Authorization {
+		t.Helper()
+		issued := time.Now().UTC()
+		a, err := SignAuthorization(Authorization{Target: review.Target, Hash: review.Hash, Signer: "operator", Reason: "review all observed workflow profiles", Workflows: workflows, IssuedAt: issued, ExpiresAt: issued.Add(time.Minute)}, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	if err := s.SealAuthorized(makeAuthorization(profiles[:1])); err == nil {
+		t.Fatal("signed seal omitted an observed workflow profile")
+	}
+	if err := s.SealAuthorized(makeAuthorization(profiles)); err != nil {
+		t.Fatalf("signed seal with all observed profiles failed: %v", err)
+	}
+}
+
 func TestReviewedSealRejectsStaleCandidateAndMissingCoverage(t *testing.T) {
 	s := reviewedScorer(t)
 	review := s.Review()

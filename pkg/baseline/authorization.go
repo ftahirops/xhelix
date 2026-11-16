@@ -10,8 +10,10 @@ import (
 )
 
 // Authorization is a short-lived operator approval for an exact candidate and
-// target. The private key remains outside the daemon. Workflow names attest to
-// operator review; the daemon still applies its independent health gates.
+// target. The private key remains outside the daemon. Workflow selectors attest
+// to operator review; authenticated sealing additionally requires every
+// observed candidate workflow profile to be listed and measured. This does not
+// prove that the observed profile set is a complete business-workflow catalog.
 type Authorization struct {
 	ProposalIDs []string           `json:"proposal_ids,omitempty"`
 	Changes     []PermissionChange `json:"changes,omitempty"`
