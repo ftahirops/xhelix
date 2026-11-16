@@ -352,13 +352,24 @@ func (b *Banner) nftDel(ip net.IP) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if out, err := b.runNFT(ctx, "nft", "delete", "element", "inet", "xhelix", setName, fmt.Sprintf("{ %s }", ip.String())); err != nil {
-		lower := strings.ToLower(string(out))
-		if strings.Contains(lower, "no such file or directory") || strings.Contains(lower, "no such element") {
-			return nil
+	deleteOut, deleteErr := b.runNFT(ctx, "nft", "delete", "element", "inet", "xhelix", setName, fmt.Sprintf("{ %s }", ip.String()))
+	readback, readErr := b.runNFT(ctx, "nft", "list", "set", "inet", "xhelix", setName)
+	if readErr != nil {
+		var cause error
+		if deleteErr != nil {
+			cause = fmt.Errorf("nft delete failed: %w (%s)", deleteErr, strings.TrimSpace(string(deleteOut)))
 		}
-		return fmt.Errorf("nft delete: %w (%s)", err, strings.TrimSpace(string(out)))
+		return errors.Join(ErrEffectUncertain, cause, fmt.Errorf("nft delete absence readback failed: %w (%s)", readErr, strings.TrimSpace(string(readback))))
 	}
+	if nftSetContainsIP(readback, ip) {
+		var cause error
+		if deleteErr != nil {
+			cause = fmt.Errorf("nft delete failed: %w (%s)", deleteErr, strings.TrimSpace(string(deleteOut)))
+		}
+		return errors.Join(ErrEffectUncertain, cause, fmt.Errorf("nft delete readback still contains %s", ip.String()))
+	}
+	// Command errors such as “no such element” and timeout-after-apply are
+	// harmless only after the independent set readback proves absence.
 	return nil
 }
 

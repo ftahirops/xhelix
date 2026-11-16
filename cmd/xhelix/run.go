@@ -46,6 +46,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/cdndetect"
 	"github.com/xhelix/xhelix/pkg/cgroupclass"
 	"github.com/xhelix/xhelix/pkg/chain"
+	"github.com/xhelix/xhelix/pkg/chainmirror"
 	"github.com/xhelix/xhelix/pkg/coldstore"
 	"github.com/xhelix/xhelix/pkg/config"
 	"github.com/xhelix/xhelix/pkg/configaudit"
@@ -192,7 +193,9 @@ var predeclaredAuditKeys = []string{
 	"netban.enabled", "netban.use_nftables",
 	"remediate.enabled", "remediate.backup_dir",
 	"intel.enabled",
-	"chain.enabled", "chain.dir", "chain.key_path",
+	"chain.enabled", "chain.dir", "chain.key_path", "chain.max_batches",
+	"chain.mirror.url", "chain.mirror.host_id", "chain.mirror.client_cert", "chain.mirror.client_key",
+	"chain.mirror.ca_bundle", "chain.mirror.timeout", "chain.mirror.max_queue", "chain.mirror.max_in_flight",
 	"logging.level", "logging.format",
 	// P-RF.9b takeover knobs
 	"takeover.active", "takeover.tick_interval", "takeover.min_score",
@@ -3000,7 +3003,37 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	}
 
 	// Forensics chain
+	witnessChainConfig(cfgAudit)
 	var forensicsChain *chain.Chain
+	var chainMirrorPusher *chainmirror.Pusher
+	chainMirrorClosed := false
+	mirrorHost, _ := os.Hostname()
+	mirrorAlert := func(reason string, gap uint64) {
+		if len(reason) > 1024 {
+			reason = reason[:1024]
+		}
+		log.Error("off-host forensics mirror degraded", "reason", reason, "queued_or_dropped", gap)
+		bus.Send(model.Alert{
+			RuleID: "selfcheck.chain_mirror_unavailable",
+			Reason: reason,
+			Mode:   model.ModeDetect,
+			Event: model.Event{
+				Time: time.Now().UTC(), Host: mirrorHost, Sensor: "selfcheck.chain_mirror", Severity: model.SeverityHigh,
+				Tags: map[string]string{"check": "off_host_chain_mirror", "queue_or_drop_count": strconv.FormatUint(gap, 10)},
+			},
+		})
+	}
+	closeChainMirror := func() {
+		if chainMirrorPusher == nil || chainMirrorClosed {
+			return
+		}
+		chainMirrorClosed = true
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer closeCancel()
+		if err := chainMirrorPusher.Close(closeCtx); err != nil {
+			mirrorAlert("mirror shutdown could not confirm all admitted manifests: "+err.Error(), uint64(chainMirrorPusher.Stats().QueueLen))
+		}
+	}
 	if cfg.Chain.Enabled {
 		chainDir := cfg.Chain.Dir
 		if chainDir == "" {
@@ -3028,7 +3061,52 @@ func runDaemon(parent context.Context, cfgPath string) error {
 					maxBatches = 2000
 				}
 				forensicsChain.MaxBatches = maxBatches
-				defer func() { stopBackground(); _ = forensicsChain.Close() }()
+				if mirrorCfg := cfg.Chain.Mirror; mirrorCfg.URL != "" {
+					if strings.TrimSpace(mirrorCfg.HostID) == "" {
+						mirrorAlert("off-host chain mirror is configured without an explicit host_id", 0)
+					} else {
+						chainMirrorPusher, err = chainmirror.New(chainmirror.Config{
+							URL: mirrorCfg.URL, HostID: mirrorCfg.HostID, ClientCert: mirrorCfg.ClientCert,
+							ClientKey: mirrorCfg.ClientKey, CABundle: mirrorCfg.CABundle, Timeout: mirrorCfg.Timeout,
+							MaxQueue: mirrorCfg.MaxQueue, MaxInFlight: mirrorCfg.MaxInFlight,
+						}, mirrorAlert)
+						if err != nil {
+							chainMirrorPusher = nil
+							mirrorAlert("off-host chain mirror configuration failed: "+err.Error(), 0)
+						} else {
+							forensicsChain.OnFinalized = func(batch chain.FinalizedBatch) {
+								manifest, manifestErr := mirrorManifest(batch, mirrorCfg.HostID)
+								if manifestErr != nil {
+									mirrorAlert("finalized chain batch could not be represented for mirror: "+manifestErr.Error(), 0)
+									return
+								}
+								chainMirrorPusher.Push(context.Background(), manifest)
+							}
+							background.Go("forensics-chain-mirror-drain", func(ctx context.Context) {
+								ticker := time.NewTicker(30 * time.Second)
+								defer ticker.Stop()
+								for {
+									select {
+									case <-ctx.Done():
+										return
+									case <-ticker.C:
+										if err := chainMirrorPusher.Drain(ctx); err != nil && ctx.Err() == nil {
+											mirrorAlert("off-host chain mirror retry drain failed: "+err.Error(), uint64(chainMirrorPusher.Stats().QueueLen))
+										}
+									}
+								}
+							})
+							log.Info("off-host chain mirror configured", "host_id", mirrorCfg.HostID)
+						}
+					}
+				}
+				defer func() {
+					stopBackground()
+					if err := forensicsChain.Close(); err != nil {
+						log.Error("final forensics chain flush failed", "err", err)
+					}
+					closeChainMirror()
+				}()
 				log.Info("forensics chain ready",
 					"dir", chainDir, "max_batches", maxBatches)
 			}
@@ -3061,6 +3139,9 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				},
 			},
 		})
+	}
+	if cfg.Chain.Mirror.URL != "" && forensicsChain == nil {
+		mirrorAlert("off-host mirror URL is configured but the local forensics chain did not start", 0)
 	}
 
 	// Event channel
@@ -4171,8 +4252,11 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		_ = enterpriseSrv.Shutdown(stopCtx)
 	}
 	if forensicsChain != nil {
-		_ = forensicsChain.Close()
+		if err := forensicsChain.Close(); err != nil {
+			log.Error("final forensics chain flush failed", "err", err)
+		}
 	}
+	closeChainMirror()
 	if err := bus.Shutdown(stopCtx); err != nil {
 		log.Warn("alert delivery shutdown incomplete", "err", err)
 		bus.Wait()

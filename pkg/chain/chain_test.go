@@ -3,6 +3,8 @@ package chain
 import (
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -51,6 +53,62 @@ func TestChainRoundTrip(t *testing.T) {
 	}
 	if verified != 3 {
 		t.Errorf("verified = %d, want 3", verified)
+	}
+}
+
+func TestFinalizedCallbackExposesOnlyPersistedVerifiedMetadata(t *testing.T) {
+	dir := t.TempDir()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := New(dir, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.BatchCap = 1
+	var batches []FinalizedBatch
+	c.OnFinalized = func(batch FinalizedBatch) { batches = append(batches, batch) }
+	for i := 0; i < 2; i++ {
+		if err := c.Add(model.NewEvent("test", model.SeverityInfo)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(batches) != 2 {
+		t.Fatalf("callback count=%d want 2", len(batches))
+	}
+	for i, batch := range batches {
+		if batch.Header.BatchID != uint64(i) || batch.PublicKey == nil || !batch.FinalizedAt.After(time.Time{}) {
+			t.Fatalf("invalid callback metadata: %+v", batch)
+		}
+		path := filepath.Join(dir, fmt.Sprintf("%016x.bin", batch.Header.BatchID))
+		hdr, body, err := readBatch(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hdr.BatchID != batch.Header.BatchID || !hdr.StartTime.Equal(batch.Header.StartTime) || !hdr.EndTime.Equal(batch.Header.EndTime) || hdr.EventCount != batch.Header.EventCount || hdr.PrevHash != batch.Header.PrevHash || hdr.BodyHash != batch.Header.BodyHash || hdr.Signature != batch.Header.Signature || hdr.HostKeyID != batch.Header.HostKeyID {
+			t.Fatalf("callback header differs from persisted header: got=%+v want=%+v", batch.Header, hdr)
+		}
+		hash := sha256.Sum256(append(headerBytes(hdr), body...))
+		if hash != batch.Hash {
+			t.Fatalf("callback chain hash does not match persisted bytes")
+		}
+		signed := append(hdr.PrevHash[:], hdr.BodyHash[:]...)
+		if !ed25519.Verify(pub, signed, hdr.Signature[:]) || string(batch.PublicKey) != string(pub) {
+			t.Fatal("callback metadata failed signature verification")
+		}
+	}
+	resumed, err := New(dir, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	resumed.OnFinalized = func(FinalizedBatch) { called = true }
+	if err := resumed.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if called {
+		t.Fatal("resume incorrectly replayed old batches as newly finalized")
 	}
 }
 

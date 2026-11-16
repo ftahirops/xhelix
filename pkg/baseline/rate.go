@@ -7,8 +7,8 @@ import (
 	"time"
 )
 
-// RateDetector flags binaries whose hourly event rate spikes above the
-// moving expectation or drifts far above a frozen initial reference.
+// RateDetector flags binaries whose hourly event rate spikes away from the
+// moving expectation or drifts far from a frozen initial reference.
 // It uses bounded online statistics and no ML.
 //
 // This is the "binary suddenly doing 100× more work than it has all
@@ -16,6 +16,8 @@ import (
 //
 //   - exfil bursts (a normally-quiet daemon suddenly produces
 //     thousands of events)
+//   - unexplained loss of expected work (for example, a security
+//     worker or request path stops performing its normal activity)
 //   - log floods (which often mean an attacker is making a daemon
 //     loop on errors)
 //   - crypto miner installs (CPU-bound process suddenly very chatty)
@@ -23,6 +25,8 @@ import (
 // The EWMA adapts to admitted traffic. A separate reference computed from
 // the initial clean warmup remains frozen, so gradual upward drift can be
 // surfaced even when each individual step stays close to the moving mean.
+// Frozen-reference comparisons are two-sided, so sustained unexpected drops
+// are visible as well as increases.
 // Neither signal expands an approved permission.
 type RateDetector struct {
 	cfg RateConfig
@@ -133,10 +137,9 @@ func NewRateDetector(cfg RateConfig) *RateDetector {
 	}
 }
 
-// Observe folds a window's event count into the EWMA. Returns a
-// non-nil RateVerdict when the window is more than SigmaThreshold
-// stddevs above the mean, MinHistory has accumulated, and the
-// MinAbsoluteEvents floor is met.
+// Observe folds a clean window's event count into the EWMA. Returns a
+// non-nil RateVerdict when the window materially deviates from the EWMA,
+// frozen reference, or supported seasonal expectation after MinHistory.
 //
 // Observe must be called once per (binary, hour) tuple.
 func (d *RateDetector) Observe(w *Window) *RateVerdict { return d.observe(w, true) }
@@ -214,12 +217,18 @@ func (d *RateDetector) observe(w *Window, learn bool) *RateVerdict {
 			refStdDev = 1
 		}
 		refSigmas = (x - t.referenceMean) / refStdDev
-		referenceDrift = priorCount >= d.cfg.MinHistory && w.Events >= d.cfg.MinAbsoluteEvents && refSigmas >= d.cfg.SigmaThreshold && !seasonalSupported
+		// A drop in activity can indicate sensor impairment, disabled security
+		// work, or an execution path that has stopped performing expected checks.
+		// Compare against a meaningful frozen baseline and a meaningful absolute
+		// difference; do not require the current value to remain above the floor.
+		delta := math.Abs(x - t.referenceMean)
+		referenceDrift = priorCount >= d.cfg.MinHistory && t.referenceMean >= float64(d.cfg.MinAbsoluteEvents) && delta >= float64(d.cfg.MinAbsoluteEvents) && math.Abs(refSigmas) >= d.cfg.SigmaThreshold && !seasonalSupported
 	}
 
-	// Do not train expectations on a volume already judged anomalous.
-	// Repeated spikes must not inflate variance until they appear normal.
-	abnormal := t.count >= d.cfg.MinHistory && w.Events >= d.cfg.MinAbsoluteEvents && sigmas >= d.cfg.SigmaThreshold && !seasonalSupported
+	// Do not train expectations on a volume already judged anomalous. Both
+	// unexpectedly high and unexpectedly low rates can be meaningful; the
+	// baseline floor avoids treating tiny-count noise as a downward incident.
+	abnormal := t.count >= d.cfg.MinHistory && t.mean >= float64(d.cfg.MinAbsoluteEvents) && math.Abs(x-t.mean) >= float64(d.cfg.MinAbsoluteEvents) && math.Abs(sigmas) >= d.cfg.SigmaThreshold && !seasonalSupported
 	// Now update the EWMA + variance proxy only for admitted observations.
 	if learn && !abnormal && !referenceDrift && !seasonalDrift {
 		residual := x - t.mean
@@ -227,9 +236,9 @@ func (d *RateDetector) observe(w *Window, learn bool) *RateVerdict {
 		t.varEW = (1 - d.cfg.Alpha) * (t.varEW + d.cfg.Alpha*residual*residual)
 	}
 	if learn {
-		t.count++
 		t.last = w.Hour
 		if !abnormal && !referenceDrift && !seasonalDrift {
+			t.count++
 			t.allHist = append(t.allHist, w.Events)
 			if len(t.allHist) > 1024 {
 				t.allHist = t.allHist[len(t.allHist)-1024:]
@@ -249,7 +258,7 @@ func (d *RateDetector) observe(w *Window, learn bool) *RateVerdict {
 	if priorCount < d.cfg.MinHistory {
 		return nil
 	}
-	if w.Events < d.cfg.MinAbsoluteEvents && !seasonalDrift {
+	if w.Events < d.cfg.MinAbsoluteEvents && !seasonalDrift && !referenceDrift {
 		return nil
 	}
 	if sigmas < d.cfg.SigmaThreshold && !referenceDrift && !seasonalDrift {

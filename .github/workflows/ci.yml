@@ -43,8 +43,11 @@ jobs:
       - name: runtime SDK prerequisites
         run: |
           sudo apt-get update
-          sudo apt-get install -y g++ libnode-dev
+          # Ubuntu's PHP CLI brings php8.3-common, which provides sockets;
+          # sodium is bundled/enabled by the PHP CLI build.
+          sudo apt-get install -y g++ libnode-dev php-cli
           python -m pip install ./sdk/python
+          php -r 'if (PHP_VERSION_ID < 80100 || !extension_loaded("sockets") || !extension_loaded("sodium")) { fwrite(STDERR, "PHP 8.1+ with sockets and sodium required\n"); exit(1); }'
       - name: installed Python SDK import
         working-directory: /tmp
         run: python -c 'from xhelix_runtime import Reporter, Operation, Secret'
@@ -56,6 +59,13 @@ jobs:
         run: |
           npm run build
           npm test
+      - name: PHP SDK syntax and runtime tests
+        env:
+          XHELIX_REQUIRE_FOREIGN_SDK: '1'
+        run: |
+          php -l sdk/php/src/Runtime.php
+          php -l sdk/php/fixture.php
+          go test -race -count=1 ./tests/runtimeinterop -run '^TestPHPForeignRuntime'
       - name: required cross-language signed socket interoperability
         env:
           XHELIX_REQUIRE_FOREIGN_SDK: '1'

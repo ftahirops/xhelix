@@ -42,6 +42,17 @@ type Header struct {
 	HostKeyID  [16]byte
 }
 
+// FinalizedBatch is immutable chain metadata made available after a batch is
+// durably written. Hash is SHA-256(header || body), and PublicKey is the key
+// that verifies Header.Signature. OnFinalized must be nonblocking because it
+// runs while the chain's serialization lock is held.
+type FinalizedBatch struct {
+	Header      Header
+	Hash        [32]byte
+	PublicKey   ed25519.PublicKey
+	FinalizedAt time.Time
+}
+
 // Chain manages the lifecycle of finalised batches in dir.
 type Chain struct {
 	Dir       string
@@ -50,6 +61,9 @@ type Chain struct {
 	Interval  time.Duration // periodic finalise (default 60s)
 	PrivKey   ed25519.PrivateKey
 	HostKeyID [16]byte
+	// OnFinalized is called once for each newly persisted batch. It is not
+	// called for batches already on disk when New resumes the chain.
+	OnFinalized func(FinalizedBatch)
 
 	// MaxBatches caps the number of *.bin files kept in Dir. After each
 	// finalise, the oldest batches are deleted until the count is at or
@@ -174,6 +188,10 @@ func (c *Chain) finaliseLocked() error {
 	c.nextBatchID++
 	c.current = c.current[:0]
 	c.bodyBytes = 0
+	if c.OnFinalized != nil {
+		pub, _ := c.PrivKey.Public().(ed25519.PublicKey)
+		c.OnFinalized(FinalizedBatch{Header: hdr, Hash: c.prevHash, PublicKey: append(ed25519.PublicKey(nil), pub...), FinalizedAt: now})
+	}
 
 	// Rotate: delete oldest batches if we exceed MaxBatches. 0 = no
 	// rotation (legacy unbounded growth). Operators should set this

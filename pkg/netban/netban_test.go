@@ -247,8 +247,8 @@ func TestNftAddRequiresExactElementReadback(t *testing.T) {
 	if err := b.nftAdd(ip, time.Minute); err == nil {
 		t.Fatal("substring address match must not verify target membership")
 	}
-	if len(calls) != 3 || !strings.Contains(calls[1], "list set") || !strings.Contains(calls[2], "delete element") {
-		t.Fatalf("failed readback should trigger cleanup: %v", calls)
+	if len(calls) != 4 || !strings.Contains(calls[1], "list set") || !strings.Contains(calls[2], "delete element") || !strings.Contains(calls[3], "list set") {
+		t.Fatalf("failed readback should trigger cleanup and absence confirmation: %v", calls)
 	}
 }
 
@@ -278,17 +278,22 @@ func TestBanPublishesEntryOnlyAfterNftMembershipReadback(t *testing.T) {
 	}
 }
 
-func TestNftAddRetainsUncertainEffectWhenRollbackFails(t *testing.T) {
+func TestNftAddRetainsUncertainEffectWhenRollbackReadbackStillContainsIP(t *testing.T) {
 	ip := net.ParseIP("198.51.100.19")
 	x := newFake()
 	b := NewBanner(x, true)
+	setReads := 0
 	b.nftRun = func(_ context.Context, args ...string) ([]byte, error) {
 		cmd := strings.Join(args, " ")
 		switch {
 		case strings.Contains(cmd, "add element"):
 			return nil, nil
 		case strings.Contains(cmd, "list set"):
-			return []byte("set bad_ips_v4 { elements = { } }"), nil
+			setReads++
+			if setReads == 1 {
+				return []byte("set bad_ips_v4 { elements = { } }"), nil
+			}
+			return []byte("set bad_ips_v4 { elements = { 198.51.100.19 timeout 1m } }"), nil
 		case strings.Contains(cmd, "delete element"):
 			return []byte("operation not permitted"), errors.New("permission denied")
 		default:
@@ -301,6 +306,86 @@ func TestNftAddRetainsUncertainEffectWhenRollbackFails(t *testing.T) {
 	}
 	if got, _ := b.List(); len(got) != 1 {
 		t.Fatalf("uncertain effect was not retained for retry: %v", got)
+	}
+}
+
+func TestNftDeleteRequiresExactAbsenceReadback(t *testing.T) {
+	ip := net.ParseIP("2001:db8::21")
+	t.Run("delete command error but absent", func(t *testing.T) {
+		b := NewBanner(nil, true)
+		var reads int
+		b.nftRun = func(_ context.Context, args ...string) ([]byte, error) {
+			cmd := strings.Join(args, " ")
+			switch {
+			case strings.Contains(cmd, "delete element"):
+				return []byte("No such file or directory"), errors.New("exit status 1")
+			case strings.Contains(cmd, "list set"):
+				reads++
+				return []byte("set bad_ips_v6 { elements = { 2001:db8::210 timeout 1m } }"), nil
+			default:
+				return nil, errors.New("unexpected nft command")
+			}
+		}
+		if err := b.nftDel(ip); err != nil {
+			t.Fatalf("readback proved exact target absent: %v", err)
+		}
+		if reads != 1 {
+			t.Fatalf("absence readbacks=%d, want 1", reads)
+		}
+	})
+	t.Run("target remains after delete", func(t *testing.T) {
+		b := NewBanner(nil, true)
+		b.nftRun = func(_ context.Context, args ...string) ([]byte, error) {
+			cmd := strings.Join(args, " ")
+			if strings.Contains(cmd, "delete element") {
+				return nil, nil
+			}
+			if strings.Contains(cmd, "list set") {
+				return []byte("set bad_ips_v6 { elements = { 2001:db8::21 timeout 1m } }"), nil
+			}
+			return nil, errors.New("unexpected nft command")
+		}
+		if err := b.nftDel(ip); err == nil || !errors.Is(err, ErrEffectUncertain) {
+			t.Fatalf("present element was reported removed: %v", err)
+		}
+	})
+	t.Run("readback unavailable", func(t *testing.T) {
+		b := NewBanner(nil, true)
+		b.nftRun = func(_ context.Context, args ...string) ([]byte, error) {
+			if strings.Contains(strings.Join(args, " "), "delete element") {
+				return nil, nil
+			}
+			return []byte("permission denied"), errors.New("read failed")
+		}
+		if err := b.nftDel(ip); err == nil || !errors.Is(err, ErrEffectUncertain) {
+			t.Fatalf("unverified delete was accepted: %v", err)
+		}
+	})
+}
+
+func TestUnbanRetainsEntryWhenNFTDeleteEffectIsUncertain(t *testing.T) {
+	ip := net.ParseIP("198.51.100.22")
+	x := newFake()
+	b := NewBanner(x, false)
+	if err := b.Ban(ip, "test", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	b.useNFT = true
+	b.nftRun = func(_ context.Context, args ...string) ([]byte, error) {
+		cmd := strings.Join(args, " ")
+		if strings.Contains(cmd, "delete element") {
+			return nil, errors.New("timeout")
+		}
+		if strings.Contains(cmd, "list set") {
+			return []byte("set bad_ips_v4 { elements = { 198.51.100.22 timeout 1m } }"), nil
+		}
+		return nil, errors.New("unexpected nft command")
+	}
+	if err := b.Unban(ip); err == nil || !errors.Is(err, ErrEffectUncertain) {
+		t.Fatalf("uncertain delete was not returned: %v", err)
+	}
+	if got, _ := b.List(); len(got) != 1 || got[0] != ip.String() {
+		t.Fatalf("uncertain active ban lost retry state: %v", got)
 	}
 }
 

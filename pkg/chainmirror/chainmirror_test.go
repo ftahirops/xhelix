@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -81,14 +82,30 @@ func testMirrorTLS(t *testing.T, handler http.Handler) (*httptest.Server, Config
 }
 
 func validTestManifest() Manifest {
-	return Manifest{Version: 1, HostID: "host-test", Sequence: 7, HashHex: hex.EncodeToString(make([]byte, 32)), SignatureHex: hex.EncodeToString(make([]byte, 64)), PubKeyHex: hex.EncodeToString(make([]byte, 32)), FlushedAt: time.Now().UTC()}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		panic(err)
+	}
+	prev := make([]byte, 32)
+	body := bytesOf(0x11, 32)
+	signature := ed25519.Sign(priv, append(append([]byte(nil), prev...), body...))
+	keyHash := sha256.Sum256(pub)
+	return Manifest{Version: 2, HostID: "host-test", Sequence: 7, BatchID: 6, EventCount: 1, StartTime: time.Now().Add(-time.Minute).UTC(), EndTime: time.Now().UTC(), PrevHashHex: hex.EncodeToString(prev), BodyHashHex: hex.EncodeToString(body), HashHex: hex.EncodeToString(bytesOf(0x22, 32)), HostKeyIDHex: hex.EncodeToString(keyHash[:16]), SignatureHex: hex.EncodeToString(signature), PubKeyHex: hex.EncodeToString(pub), FlushedAt: time.Now().UTC()}
+}
+
+func bytesOf(value byte, count int) []byte {
+	out := make([]byte, count)
+	for i := range out {
+		out[i] = value
+	}
+	return out
 }
 
 func TestNewRequiresHTTPSAndClientIdentity(t *testing.T) {
 	if _, err := New(Config{URL: "http://mirror.example/v1/append"}, nil); err == nil {
 		t.Fatal("accepted plaintext mirror")
 	}
-	if _, err := New(Config{URL: "https://mirror.example/v1/append"}, nil); err == nil {
+	if _, err := New(Config{URL: "https://mirror.example/v1/append", HostID: "test-node"}, nil); err == nil {
 		t.Fatal("accepted mirror without client identity")
 	}
 	_, cfg := testMirrorTLS(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
@@ -144,6 +161,15 @@ func TestPushRejectsInvalidManifestWithoutNetwork(t *testing.T) {
 	if p.Stats().Failed != 1 || calls.Load() != 0 || alarms.Load() != 1 {
 		t.Fatalf("invalid manifest not rejected: stats=%+v calls=%d alarms=%d", p.Stats(), calls.Load(), alarms.Load())
 	}
+	forged := validTestManifest()
+	forged.SignatureHex = hex.EncodeToString(bytesOf(0x33, ed25519.SignatureSize))
+	p.Push(context.Background(), forged)
+	wrongHost := validTestManifest()
+	wrongHost.HostID = "other-node"
+	p.Push(context.Background(), wrongHost)
+	if got := p.Stats(); got.Dropped != 3 || calls.Load() != 0 {
+		t.Fatalf("forged or misbound manifest reached transport: stats=%+v calls=%d", got, calls.Load())
+	}
 }
 
 func TestPushBoundsInFlightRequestsAndRetryQueue(t *testing.T) {
@@ -177,9 +203,11 @@ func TestPushBoundsInFlightRequestsAndRetryQueue(t *testing.T) {
 	}
 	second := validTestManifest()
 	second.Sequence = 8
+	second.BatchID = 7
 	p.Push(context.Background(), second)
 	third := validTestManifest()
 	third.Sequence = 9
+	third.BatchID = 8
 	p.Push(context.Background(), third)
 	if got := p.Stats(); got.QueueLen != 1 || got.Dropped != 1 {
 		t.Fatalf("in-flight/queue limits not enforced: %+v", got)
@@ -191,5 +219,118 @@ func TestPushBoundsInFlightRequestsAndRetryQueue(t *testing.T) {
 	}
 	if got := p.Stats(); got.Pushed != 1 || got.QueueLen != 1 {
 		t.Fatalf("unexpected bounded completion: %+v", got)
+	}
+}
+
+func TestCloseJoinsInflightAndMakesOneFinalRetry(t *testing.T) {
+	var calls atomic.Int32
+	server, cfg := testMirrorTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m Manifest
+		if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+			http.Error(w, "bad manifest", 400)
+			return
+		}
+		if calls.Add(1) == 1 {
+			http.Error(w, "retry once", http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(Receipt{Sequence: m.Sequence, TailHashHex: m.HashHex, StoredAt: time.Now().UTC()})
+	}))
+	cfg.URL = server.URL
+	p, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Push(context.Background(), validTestManifest())
+	deadline := time.Now().Add(2 * time.Second)
+	for p.Stats().QueueLen == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if err := p.Close(ctx); err != nil {
+		t.Fatalf("close failed after successful final retry: %v stats=%+v", err, p.Stats())
+	}
+	if got := p.Stats(); got.QueueLen != 0 || got.Pushed != 1 || calls.Load() != 2 {
+		t.Fatalf("final retry not joined and acknowledged: stats=%+v requests=%d", got, calls.Load())
+	}
+	post := validTestManifest()
+	post.Sequence = 8
+	post.BatchID = 7
+	p.Push(context.Background(), post)
+	if got := p.Stats(); got.Dropped != 1 {
+		t.Fatalf("push after close was not fenced: %+v", got)
+	}
+	if err := p.Close(ctx); err == nil {
+		t.Fatal("close concealed a previously dropped manifest")
+	}
+}
+
+func TestCloseHonorsDeadlineWhileJoiningAndCanBeRetried(t *testing.T) {
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var once sync.Once
+	defer func() { once.Do(func() { close(release) }) }()
+	server, cfg := testMirrorTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m Manifest
+		if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+			http.Error(w, "bad manifest", 400)
+			return
+		}
+		started <- struct{}{}
+		<-release
+		_ = json.NewEncoder(w).Encode(Receipt{Sequence: m.Sequence, TailHashHex: m.HashHex, StoredAt: time.Now().UTC()})
+	}))
+	cfg.URL = server.URL
+	p, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Push(context.Background(), validTestManifest())
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("request did not start")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if err := p.Close(ctx); err == nil {
+		t.Fatal("close should report deadline while request is active")
+	}
+	once.Do(func() { close(release) })
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel2()
+	if err := p.Close(ctx2); err != nil {
+		t.Fatalf("retrying close did not join completed request: %v", err)
+	}
+}
+
+func TestReceiptWarningGapRemainsUnhealthyAfterReceipt(t *testing.T) {
+	var alarms atomic.Int32
+	server, cfg := testMirrorTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m Manifest
+		if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+			http.Error(w, "bad manifest", 400)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(Receipt{Sequence: m.Sequence, TailHashHex: m.HashHex, StoredAt: time.Now().UTC(), WarningGap: 2})
+	}))
+	cfg.URL = server.URL
+	p, err := New(cfg, func(string, uint64) { alarms.Add(1) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Push(context.Background(), validTestManifest())
+	deadline := time.Now().Add(2 * time.Second)
+	for p.Stats().Pushed == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := p.Stats(); got.WarningGaps != 2 || alarms.Load() == 0 {
+		t.Fatalf("warning gap was not surfaced: stats=%+v alarms=%d", got, alarms.Load())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := p.Close(ctx); err == nil {
+		t.Fatal("close claimed complete mirror history after server reported a gap")
 	}
 }

@@ -46,6 +46,31 @@ func TestRateDetectorCatchesGradualDriftAgainstFrozenReference(t *testing.T) {
 	}
 }
 
+func TestRateDetectorCatchesDownwardDriftAgainstFrozenReference(t *testing.T) {
+	d := NewRateDetector(RateConfig{Alpha: 0.5, SigmaThreshold: 4, MinHistory: 4, MinAbsoluteEvents: 10, SeasonalMinHistory: 100})
+	t0 := time.Date(2026, 8, 3, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 4; i++ {
+		if v := d.Observe(&Window{Binary: "worker", Hour: t0.Add(time.Duration(i) * time.Hour), Events: 100}); v != nil {
+			t.Fatalf("warmup unexpectedly alerted: %+v", v)
+		}
+	}
+	track := d.tracks[ProfileKey(&Window{Binary: "worker"})]
+	priorCount, priorMean, priorHistory := track.count, track.mean, len(track.allHist)
+	v := d.Observe(&Window{Binary: "worker", Hour: t0.Add(4 * time.Hour), Events: 0})
+	if v == nil || !v.ReferenceDrift || v.ReferenceSigmaAbove >= -4 {
+		t.Fatalf("large downward change was not reported against the frozen reference: %+v", v)
+	}
+	if v.ReferenceMean != 100 || track.referenceMean != 100 || track.mean != priorMean || track.count != priorCount || len(track.allHist) != priorHistory {
+		t.Fatalf("downward anomaly changed learned expectations: verdict=%+v track=%+v", v, track)
+	}
+	// Repeated low windows remain anomalous; they do not become the new normal
+	// merely by incrementing the readiness/sample count.
+	v = d.Observe(&Window{Binary: "worker", Hour: t0.Add(5 * time.Hour), Events: 0})
+	if v == nil || !v.ReferenceDrift || track.mean != priorMean || track.count != priorCount {
+		t.Fatalf("repeated downward activity was learned as normal: verdict=%+v track=%+v", v, track)
+	}
+}
+
 func TestIncompleteWindowCanBeScoredButCannotTrainRateReference(t *testing.T) {
 	d := NewRateDetector(RateConfig{SigmaThreshold: 5, MinHistory: 3, MinAbsoluteEvents: 1})
 	t0 := time.Date(2026, 7, 2, 0, 0, 0, 0, time.UTC)

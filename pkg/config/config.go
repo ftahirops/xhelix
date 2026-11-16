@@ -628,13 +628,28 @@ type MLConfig struct {
 }
 
 type ChainConfig struct {
-	Enabled bool   `yaml:"enabled"`
-	Dir     string `yaml:"dir"`
-	KeyPath string `yaml:"key_path"`
+	Enabled bool              `yaml:"enabled"`
+	Dir     string            `yaml:"dir"`
+	KeyPath string            `yaml:"key_path"`
+	Mirror  ChainMirrorConfig `yaml:"mirror"`
 	// MaxBatches caps the number of *.bin batch files kept under Dir.
 	// 0 = use default (2000). Negative = unbounded (legacy unsafe;
 	// destroyed disk in 2026-05-24 incident — 5571 files / 20GB in 28h).
 	MaxBatches int `yaml:"max_batches"`
+}
+
+// ChainMirrorConfig opts into best-effort off-host chain mirroring. A URL
+// requires explicit host identity and mutual-TLS client credentials. The
+// local chain remains authoritative; pending mirror retries are in memory.
+type ChainMirrorConfig struct {
+	URL         string        `yaml:"url"`
+	HostID      string        `yaml:"host_id"`
+	ClientCert  string        `yaml:"client_cert"`
+	ClientKey   string        `yaml:"client_key"`
+	CABundle    string        `yaml:"ca_bundle"`
+	Timeout     time.Duration `yaml:"timeout"`
+	MaxQueue    int           `yaml:"max_queue"`
+	MaxInFlight int           `yaml:"max_in_flight"`
 }
 
 // HardeningConfig is the operator surface for the runtime hardening
@@ -1125,6 +1140,9 @@ func Load(path string) (Config, error) {
 		return cfg, fmt.Errorf("config: %w", err)
 	}
 	cfg = ApplyPreset(cfg)
+	if cfg.Chain.Mirror.URL != "" && !cfg.Chain.Enabled {
+		return cfg, fmt.Errorf("config: chain.mirror.url requires chain.enabled")
+	}
 	if err := cfg.validateNativeRelease(); err != nil {
 		return cfg, fmt.Errorf("config: %w", err)
 	}

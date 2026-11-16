@@ -49,6 +49,32 @@ func TestLoadMissingFileReturnsDefault(t *testing.T) {
 	}
 }
 
+func TestMirrorRequiresLocalChain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mirror.yaml")
+	if err := os.WriteFile(path, []byte("chain:\n  enabled: false\n  mirror:\n    url: https://mirror.example/v1/append\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("mirror was accepted while local chain was disabled")
+	}
+}
+
+func TestChainMirrorYAMLLoad(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mirror.yaml")
+	body := []byte("chain:\n  enabled: true\n  mirror:\n    url: https://mirror.example/v1/append\n    host_id: node-a\n    client_cert: /etc/xhelix/client.crt\n    client_key: /etc/xhelix/client.key\n    ca_bundle: /etc/xhelix/ca.pem\n    timeout: 5s\n    max_queue: 512\n    max_in_flight: 4\n")
+	if err := os.WriteFile(path, body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := cfg.Chain.Mirror
+	if got.URL != "https://mirror.example/v1/append" || got.HostID != "node-a" || got.Timeout != 5*time.Second || got.MaxQueue != 512 || got.MaxInFlight != 4 {
+		t.Fatalf("chain mirror config not loaded exactly: %+v", got)
+	}
+}
+
 func TestLoadOverridesPresetWatchPaths(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "x.yaml")

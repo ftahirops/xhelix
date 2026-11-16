@@ -72,6 +72,28 @@ func TestStrictAuditCatchesUnwitnessedKnob(t *testing.T) {
 	}
 }
 
+func TestStrictAuditWitnessesConfiguredChainMirror(t *testing.T) {
+	var cfg config.Config
+	cfg.Chain.Enabled = true
+	cfg.Chain.Dir = "/var/lib/xhelix/chain"
+	cfg.Chain.KeyPath = "/var/lib/xhelix/chain.key"
+	cfg.Chain.MaxBatches = 2000
+	cfg.Chain.Mirror = config.ChainMirrorConfig{
+		URL: "https://mirror.example/v1/append", HostID: "node-a",
+		ClientCert: "/etc/xhelix/client.crt", ClientKey: "/etc/xhelix/client.key",
+		CABundle: "/etc/xhelix/ca.pem", Timeout: 5_000_000_000, MaxQueue: 512, MaxInFlight: 4,
+	}
+	a := configaudit.New()
+	for _, key := range predeclaredAuditKeys {
+		a.Declare(key)
+	}
+	witnessChainConfig(a)
+	findings := a.Audit(&cfg)
+	if strictAuditFails(true, findings) {
+		t.Fatalf("strict config audit rejected consumed chain/mirror fields: %+v", findings)
+	}
+}
+
 // TestExampleConfigsLoad guards that the shipped example configs still
 // parse — they are the operator's starting point and the corpus a strict
 // audit would run against.
