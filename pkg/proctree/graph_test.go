@@ -290,3 +290,47 @@ func TestGraphEviction(t *testing.T) {
 		t.Errorf("count = %d, want <= 10 after eviction", g.Count())
 	}
 }
+
+func TestGraphRejectsCyclicParentAndStaysWithinCapacity(t *testing.T) {
+	g := New(2)
+	if !g.OnSpawn(Node{PID: 1, Comm: "one"}) || !g.OnSpawn(Node{PID: 2, PPID: 1, Comm: "two"}) {
+		t.Fatal("initial process nodes rejected")
+	}
+	// A duplicate observation that revises PPID must not create a cyclic
+	// relation in incomplete legacy telemetry.
+	if !g.OnSpawn(Node{PID: 1, PPID: 2, Comm: "one"}) {
+		t.Fatal("duplicate process observation was not retained")
+	}
+	if primary, _ := g.SourceOf(1); primary != 0 {
+		t.Fatalf("cyclic parent claim retained source attribution %d", primary)
+	}
+	for pid := uint32(3); pid < 20; pid++ {
+		if !g.OnSpawn(Node{PID: pid, PPID: pid - 1, Comm: "worker"}) {
+			t.Fatalf("spawn %d rejected despite evictable leaves", pid)
+		}
+		if count := g.Count(); count > 2 {
+			t.Fatalf("process graph exceeded hard capacity: %d", count)
+		}
+	}
+	if stats := g.Stats(); stats.NodeCount > stats.Capacity || stats.EvictionCount == 0 {
+		t.Fatalf("capacity eviction was not reflected in stats: %+v", stats)
+	}
+}
+
+func TestGraphAdmissionFailsClosedWhenNoLeafCanBeEvicted(t *testing.T) {
+	g := New(1)
+	if !g.OnSpawn(Node{PID: 1, Comm: "one"}) {
+		t.Fatal("initial process node rejected")
+	}
+	// Defensive regression for a stale/corrupt child index: never let the
+	// graph exceed its hard bound when safe eviction cannot make room.
+	key := g.active[1]
+	g.nodes[key].Children[ProcessIdentity{PID: 999}] = struct{}{}
+	if g.OnSpawn(Node{PID: 2, Comm: "two"}) {
+		t.Fatal("process admitted when no evictable leaf was available")
+	}
+	stats := g.Stats()
+	if stats.NodeCount != 1 || stats.Capacity != 1 || !stats.AtCapacity || stats.AdmissionDrops != 1 {
+		t.Fatalf("failed admission was not reflected in graph stats: %+v", stats)
+	}
+}

@@ -81,10 +81,12 @@ func IdentityFromEvent(ev model.Event) (ProcessIdentity, bool) {
 
 // Graph is the live view of all known pids.
 type Graph struct {
-	mu     sync.RWMutex
-	nodes  map[ProcessIdentity]*Node
-	active map[uint32]ProcessIdentity
-	cap    int
+	mu             sync.RWMutex
+	nodes          map[ProcessIdentity]*Node
+	active         map[uint32]ProcessIdentity
+	cap            int
+	evictionCount  uint64
+	admissionDrops uint64
 }
 
 // New returns a Graph with the given soft cap. cap <= 0 selects
@@ -113,15 +115,13 @@ func (g *Graph) OnSpawn(n Node) bool {
 		return false
 	}
 	key := n.Identity
+	n.Parent, n.HasParent = ProcessIdentity{}, false
+	n.Children = make(map[ProcessIdentity]struct{})
 	now := time.Now()
 	if n.FirstSeen.IsZero() {
 		n.FirstSeen = now
 	}
 	n.LastEvent = now
-	if n.Children == nil {
-		n.Children = make(map[ProcessIdentity]struct{})
-	}
-
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
@@ -130,6 +130,13 @@ func (g *Graph) OnSpawn(n Node) bool {
 			return false // incomplete telemetry cannot replace a trusted generation
 		}
 		g.retireLocked(previous, true)
+	}
+	if g.nodes[key] == nil && len(g.nodes) >= g.cap {
+		g.evictToLocked(g.cap - 1)
+		if len(g.nodes) >= g.cap {
+			g.admissionDrops++
+			return false
+		}
 	}
 	if old := g.nodes[key]; old != nil {
 		// Duplicate bootstrap/exec records for one exact lifetime refresh the
@@ -151,13 +158,19 @@ func (g *Graph) OnSpawn(n Node) bool {
 		}
 	}
 	parentKey, hasParent := g.active[n.PPID]
-	if parent, ok := g.nodes[parentKey]; ok && n.PPID != n.PID {
+	parent, parentExists := g.nodes[parentKey]
+	compatible := processScopeCompatible(parent, &n, hasParent) && n.PPID != n.PID
+	if old := g.nodes[key]; old != nil && old.HasParent && (!compatible || old.Parent != parentKey) {
+		if previousParent := g.nodes[old.Parent]; previousParent != nil {
+			delete(previousParent.Children, key)
+		}
+	}
+	if parentExists && compatible {
 		// Inherit only if the spawn event didn't already attribute the
 		// child explicitly, and the event identities do not contradict the
 		// parent relation. Workload identity is deliberately never inherited:
 		// signed manifests bind exact process references.
-		compatible := processScopeCompatible(parent, &n, hasParent)
-		if compatible {
+		if !g.wouldCreateCycleLocked(key, parentKey) {
 			n.Parent, n.HasParent = parentKey, true
 			parent.Children[key] = struct{}{}
 			if n.PrimarySource == 0 && parent.PrimarySource != 0 {
@@ -166,7 +179,13 @@ func (g *Graph) OnSpawn(n Node) bool {
 			if n.CausalSet.IsEmpty() && !parent.CausalSet.IsEmpty() {
 				n.CausalSet.Merge(parent.CausalSet)
 			}
+		} else {
+			n.LineageUncertain = true
 		}
+	} else if hasParent && parentExists && n.PPID != n.PID {
+		// An observed but incompatible parent contradicts the claimed edge;
+		// source lineage must not be inferred across it.
+		n.LineageUncertain = true
 	}
 	// Invariant: if PrimarySource is set, CausalSet must contain it.
 	// This holds whether PrimarySource came from inheritance or from
@@ -424,9 +443,26 @@ func (g *Graph) Ancestors(pid uint32, depth int) []model.ProcNode {
 
 // Stats returns a small status snapshot for the TUI.
 type Stats struct {
-	NodeCount     int
-	MaxDepthSeen  int
-	EvictionCount uint64
+	NodeCount      int
+	MaxDepthSeen   int
+	EvictionCount  uint64
+	AdmissionDrops uint64
+	Capacity       int
+	AtCapacity     bool
+}
+
+// Stats returns bounded graph size and the evidence-loss counters caused by
+// leaf eviction or rejected admission at capacity.
+func (g *Graph) Stats() Stats {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	return Stats{
+		NodeCount:      len(g.nodes),
+		EvictionCount:  g.evictionCount,
+		AdmissionDrops: g.admissionDrops,
+		Capacity:       g.cap,
+		AtCapacity:     len(g.nodes) >= g.cap,
+	}
 }
 
 // Count returns the live node count.
@@ -440,6 +476,10 @@ func (g *Graph) Count() int {
 // 10% under cap. Caller must hold g.mu (writable).
 func (g *Graph) evictLocked() {
 	target := g.cap - g.cap/10
+	g.evictToLocked(target)
+}
+
+func (g *Graph) evictToLocked(target int) {
 	if len(g.nodes) <= target {
 		return
 	}
@@ -466,6 +506,7 @@ func (g *Graph) evictLocked() {
 			}
 		}
 		delete(g.nodes, l.id)
+		g.evictionCount++
 		if g.active[l.id.PID] == l.id {
 			delete(g.active, l.id.PID)
 		}
@@ -473,6 +514,22 @@ func (g *Graph) evictLocked() {
 			return
 		}
 	}
+}
+
+func (g *Graph) wouldCreateCycleLocked(child, parent ProcessIdentity) bool {
+	cur := parent
+	for steps := 0; steps <= len(g.nodes); steps++ {
+		if cur == child {
+			return true
+		}
+		n := g.nodes[cur]
+		if n == nil || !n.HasParent {
+			return false
+		}
+		cur = n.Parent
+	}
+	// Treat an already-cyclic chain as unsafe rather than traversing forever.
+	return true
 }
 
 func processScopeCompatible(parent, child *Node, hasParent bool) bool {

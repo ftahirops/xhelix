@@ -1017,7 +1017,12 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 			if ev.Workload != nil && ev.Workload.Authenticated {
 				node.Workload = ev.Workload
 			}
-			p.ProcTree.OnSpawn(node)
+			if !p.ProcTree.OnSpawn(node) {
+				if ev.Tags == nil {
+					ev.Tags = map[string]string{}
+				}
+				ev.Tags["process_tree_admission"] = "rejected"
+			}
 			p.populateHotGraph(ev, explicitSource)
 			p.PkgLifecycle.TagSpawn(ev.PID, ev.ParentPID)
 			// Root Emitters "B": give processes under a systemd service unit a
