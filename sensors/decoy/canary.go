@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -38,7 +39,44 @@ type CanaryReceiver struct {
 	srv     *http.Server
 	running atomic.Bool
 	hits    atomic.Uint64
+	dropped atomic.Uint64
 	bound   string
+}
+
+const maxCanaryConnections = 128
+
+type limitedCanaryListener struct {
+	net.Listener
+	slots   chan struct{}
+	dropped *atomic.Uint64
+}
+
+type limitedCanaryConn struct {
+	net.Conn
+	slots chan struct{}
+	once  sync.Once
+}
+
+func (c *limitedCanaryConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() { <-c.slots })
+	return err
+}
+
+func (l *limitedCanaryListener) Accept() (net.Conn, error) {
+	for {
+		conn, err := l.Listener.Accept()
+		if err != nil {
+			return nil, err
+		}
+		select {
+		case l.slots <- struct{}{}:
+			return &limitedCanaryConn{Conn: conn, slots: l.slots}, nil
+		default:
+			l.dropped.Add(1)
+			_ = conn.Close()
+		}
+	}
 }
 
 // NewCanaryReceiver returns a receiver listening on addr.
@@ -87,7 +125,8 @@ func (r *CanaryReceiver) Start(ctx context.Context, out chan<- model.Event) erro
 	r.bound = ln.Addr().String()
 	r.mu.Unlock()
 
-	go func() { _ = srv.Serve(ln) }()
+	limited := &limitedCanaryListener{Listener: ln, slots: make(chan struct{}, maxCanaryConnections), dropped: &r.dropped}
+	go func() { _ = srv.Serve(limited) }()
 	return nil
 }
 
@@ -108,7 +147,7 @@ func (r *CanaryReceiver) Stop(ctx context.Context) error {
 
 // Health implements sensors.Sensor.
 func (r *CanaryReceiver) Health() sensors.Health {
-	return sensors.Health{Healthy: r.running.Load()}
+	return sensors.Health{Healthy: r.running.Load(), DropCount: r.dropped.Load()}
 }
 
 // Addr returns the bound address (after Start).
@@ -143,11 +182,18 @@ func (r *CanaryReceiver) handle(w http.ResponseWriter, req *http.Request) {
 		ev.Tags["user_agent"] = req.UserAgent()
 		ev.Tags["method"] = req.Method
 		ev.Tags["path"] = req.URL.Path
-		if out != nil {
+		if out == nil {
+			r.dropped.Add(1)
+		} else {
+			timer := time.NewTimer(50 * time.Millisecond)
 			select {
 			case out <- ev:
-			case <-time.After(50 * time.Millisecond):
+			case <-req.Context().Done():
+				r.dropped.Add(1)
+			case <-timer.C:
+				r.dropped.Add(1)
 			}
+			timer.Stop()
 		}
 	}
 

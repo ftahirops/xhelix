@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/model"
@@ -33,11 +34,12 @@ type FilesSensor struct {
 	out   chan<- model.Event
 	host  string
 
-	mu       sync.Mutex
-	cancel   context.CancelFunc
-	watcher  fileWatcher
-	hits     map[string]int
-	created  []string
+	mu      sync.Mutex
+	cancel  context.CancelFunc
+	watcher fileWatcher
+	hits    map[string]int
+	created []string
+	dropped atomic.Uint64
 }
 
 // NewFilesSensor returns a configured sensor.
@@ -112,7 +114,7 @@ func (s *FilesSensor) Health() sensors.Health {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	healthy := s.watcher != nil
-	return sensors.Health{Healthy: healthy}
+	return sensors.Health{Healthy: healthy, DropCount: s.dropped.Load()}
 }
 
 // Hits returns how many opens were observed per honey path. Useful
@@ -145,11 +147,16 @@ func (s *FilesSensor) onHit(hit FileHit) {
 	ev.Tags["honey_file_open"] = "true"
 	ev.Tags["path"] = hit.Path
 	ev.Tags["persona"] = s.fileSpec(hit.Path).Persona
-	if s.out != nil {
-		select {
-		case s.out <- ev:
-		case <-time.After(50 * time.Millisecond):
-		}
+	if s.out == nil {
+		s.dropped.Add(1)
+		return
+	}
+	timer := time.NewTimer(50 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case s.out <- ev:
+	case <-timer.C:
+		s.dropped.Add(1)
 	}
 }
 

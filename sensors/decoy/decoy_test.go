@@ -72,6 +72,15 @@ func TestFilesSensorRendersAndDetectsAccess(t *testing.T) {
 	}
 }
 
+func TestFilesSensorReportsDroppedDecoyEvent(t *testing.T) {
+	s := NewFilesSensor(nil, "host")
+	s.out = make(chan model.Event)
+	s.onHit(FileHit{Path: "/decoy/credentials", PID: 99, Comm: "cat"})
+	if got := s.Health().DropCount; got != 1 {
+		t.Fatalf("dropped file decoy event count=%d, want 1", got)
+	}
+}
+
 // TestFilesSensorWatchesPreexistingHoneyFile: an operator pre-seeds the
 // honey file on a read-only-visible path (the only way decoys work under
 // the daemon's own ProtectSystem=strict hardening). Start must watch it
@@ -168,6 +177,57 @@ func TestServicesSensorAcceptsConnect(t *testing.T) {
 	}
 }
 
+func TestServicesSensorReportsEventLossAndBoundsHandlers(t *testing.T) {
+	s := NewServicesSensor([]HoneyService{{Persona: "redis", Bind: "127.0.0.1:0"}}, "test-host")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := s.Start(ctx, make(chan model.Event)); err != nil {
+		t.Fatal(err)
+	}
+	defer s.Stop(context.Background())
+	c, err := net.Dial("tcp", s.Addrs()[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = c.Write([]byte("PING\r\n"))
+	_ = c.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := c.Read(make([]byte, 64)); err != nil {
+		t.Fatalf("honey service did not respond: %v", err)
+	}
+	_ = c.Close()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if s.Health().DropCount > 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if s.Health().DropCount == 0 {
+		t.Fatalf("service event loss not reported: %+v", s.Health())
+	}
+	clients := make([]net.Conn, 0, cap(s.sessions)+1)
+	for i := 0; i < cap(s.sessions)+1; i++ {
+		peer, err := net.Dial("tcp", s.Addrs()[0])
+		if err != nil {
+			t.Fatalf("open idle peer %d: %v", i, err)
+		}
+		clients = append(clients, peer)
+	}
+	defer func() {
+		for _, peer := range clients {
+			_ = peer.Close()
+		}
+	}()
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if s.Health().DropCount > 1 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("excess service connections were not counted: %+v", s.Health())
+}
+
 func TestCanaryReceiverFires(t *testing.T) {
 	tok := Token{ID: "tok_test_123", Type: "passwd-list", Persona: "passwd-list"}
 	r := NewCanaryReceiver("127.0.0.1:0", "test-host", []Token{tok})
@@ -201,4 +261,58 @@ func TestCanaryReceiverFires(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("no canary event")
 	}
+}
+
+func TestCanaryReceiverReportsDroppedEvent(t *testing.T) {
+	r := NewCanaryReceiver("127.0.0.1:0", "host", []Token{{ID: "token", Type: "secret", Persona: "test"}})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := r.Start(ctx, make(chan model.Event)); err != nil {
+		t.Fatal(err)
+	}
+	defer r.Stop(context.Background())
+	resp, err := http.Get("http://" + r.Addr() + "/token/use")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if r.Health().DropCount == 1 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("canary event loss not reported: %+v", r.Health())
+}
+
+func TestCanaryReceiverBoundsConcurrentConnections(t *testing.T) {
+	r := NewCanaryReceiver("127.0.0.1:0", "host", nil)
+	if err := r.Start(context.Background(), make(chan model.Event)); err != nil {
+		t.Fatal(err)
+	}
+	clients := make([]net.Conn, 0, maxCanaryConnections+1)
+	defer func() {
+		for _, c := range clients {
+			_ = c.Close()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = r.Stop(ctx)
+	}()
+	for i := 0; i < maxCanaryConnections+1; i++ {
+		c, err := net.Dial("tcp", r.Addr())
+		if err != nil {
+			t.Fatalf("connection %d: %v", i, err)
+		}
+		clients = append(clients, c)
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if r.Health().DropCount > 0 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("canary connection overload was not counted: %+v", r.Health())
 }

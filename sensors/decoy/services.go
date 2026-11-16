@@ -26,18 +26,20 @@ type ServicesSensor struct {
 	services []HoneyService
 	host     string
 
-	mu      sync.Mutex
-	out     chan<- model.Event
-	cancel  context.CancelFunc
-	wg      sync.WaitGroup
-	running atomic.Bool
-	hits    map[string]uint64
-	addrs   []string
+	mu       sync.Mutex
+	out      chan<- model.Event
+	cancel   context.CancelFunc
+	wg       sync.WaitGroup
+	running  atomic.Bool
+	hits     map[string]uint64
+	addrs    []string
+	sessions chan struct{}
+	dropped  atomic.Uint64
 }
 
 // NewServicesSensor constructs a sensor.
 func NewServicesSensor(svcs []HoneyService, host string) *ServicesSensor {
-	return &ServicesSensor{services: svcs, host: host, hits: map[string]uint64{}}
+	return &ServicesSensor{services: svcs, host: host, hits: map[string]uint64{}, sessions: make(chan struct{}, 64)}
 }
 
 // Name implements sensors.Sensor.
@@ -94,7 +96,7 @@ func (s *ServicesSensor) Stop(ctx context.Context) error {
 func (s *ServicesSensor) Health() sensors.Health {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return sensors.Health{Healthy: s.running.Load()}
+	return sensors.Health{Healthy: s.running.Load(), DropCount: s.dropped.Load()}
 }
 
 // Addrs returns the listener addresses, useful for tests that need
@@ -130,11 +132,22 @@ func (s *ServicesSensor) serve(ctx context.Context, ln net.Listener, svc HoneySe
 		if err != nil {
 			return
 		}
-		go s.handle(c, svc)
+		select {
+		case s.sessions <- struct{}{}:
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				defer func() { <-s.sessions }()
+				s.handle(ctx, c, svc)
+			}()
+		default:
+			s.dropped.Add(1)
+			_ = c.Close()
+		}
 	}
 }
 
-func (s *ServicesSensor) handle(c net.Conn, svc HoneyService) {
+func (s *ServicesSensor) handle(ctx context.Context, c net.Conn, svc HoneyService) {
 	defer c.Close()
 	src := c.RemoteAddr().String()
 
@@ -154,12 +167,7 @@ func (s *ServicesSensor) handle(c net.Conn, svc HoneyService) {
 	ev.Tags["persona"] = svc.Persona
 	ev.Tags["src"] = src
 	ev.Tags["first_bytes"] = hex.EncodeToString(buf[:n])
-	if s.out != nil {
-		select {
-		case s.out <- ev:
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
+	s.emit(ctx, ev)
 
 	_, _ = c.Write(banner(svc.Persona))
 }
@@ -174,7 +182,26 @@ func (s *ServicesSensor) emitConflict(svc HoneyService, err error) {
 		select {
 		case s.out <- ev:
 		default:
+			s.dropped.Add(1)
 		}
+	} else {
+		s.dropped.Add(1)
+	}
+}
+
+func (s *ServicesSensor) emit(ctx context.Context, ev model.Event) {
+	if s.out == nil {
+		s.dropped.Add(1)
+		return
+	}
+	timer := time.NewTimer(50 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case s.out <- ev:
+	case <-ctx.Done():
+		s.dropped.Add(1)
+	case <-timer.C:
+		s.dropped.Add(1)
 	}
 }
 
