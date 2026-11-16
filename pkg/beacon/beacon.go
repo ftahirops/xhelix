@@ -30,10 +30,29 @@
 package beacon
 
 import (
+	"errors"
+	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/xhelix/xhelix/pkg/budget"
+)
+
+const (
+	maxTrackedKeys      = 8192
+	maxVerdictRecords   = 8192
+	maxSamplesPerTrack  = 256
+	maxDestinationBytes = 64
+	maxCommandBytes     = 128
+	trackBaseStateBytes = 512
+	gapSampleStateBytes = 8
+	verdictStateBytes   = 512
+	trackResource       = "beacon.tracks"
+	gapSampleResource   = "beacon.gap_samples"
+	verdictResource     = "beacon.verdicts"
 )
 
 // Event is one observed outbound connect.
@@ -47,13 +66,13 @@ type Event struct {
 
 // Verdict is what the detector returns when it spots a beacon.
 type Verdict struct {
-	Key       Key
-	Count     int
-	MeanGap   time.Duration
-	JitterCV  float64       // stddev / mean (lower = tighter)
-	First     time.Time
-	Last      time.Time
-	Comm      string
+	Key      Key
+	Count    int
+	MeanGap  time.Duration
+	JitterCV float64 // stddev / mean (lower = tighter)
+	First    time.Time
+	Last     time.Time
+	Comm     string
 }
 
 // Key identifies a (pid, dst) tuple. We deliberately key on PID, not
@@ -93,18 +112,44 @@ type Config struct {
 
 // Detector keeps per-key sliding windows.
 type Detector struct {
-	cfg Config
-
-	mu     sync.Mutex
-	tracks map[Key]*track
-	verdicts map[Key]time.Time // last-emitted, for de-dup
+	cfg                      Config
+	mu                       sync.Mutex
+	tracks                   map[Key]*track
+	verdicts                 map[Key]time.Time // last-emitted, for de-dup
+	inventory                *budget.Inventory
+	maxTracks                int
+	maxVerdicts              int
+	maxSamples               int
+	observed                 uint64
+	trackAdmissionAttempts   uint64
+	trackAdmissionRejected   uint64
+	malformedDestinations    uint64
+	truncatedCommands        uint64
+	verdictAdmissionRejected uint64
 }
 
 type track struct {
-	gaps    []time.Duration
-	first   time.Time
-	last    time.Time
-	comm    string
+	key   Key
+	gaps  []time.Duration
+	first time.Time
+	last  time.Time
+	comm  string
+}
+
+// Stats reports bounded detector state and admission coverage.
+type Stats struct {
+	Tracks                   int    `json:"tracks"`
+	TrackCapacity            int    `json:"track_capacity"`
+	GapSamples               int    `json:"gap_samples"`
+	GapSampleCapacity        int    `json:"gap_sample_capacity"`
+	VerdictRecords           int    `json:"verdict_records"`
+	VerdictCapacity          int    `json:"verdict_capacity"`
+	Observed                 uint64 `json:"observed"`
+	TrackAdmissionAttempts   uint64 `json:"track_admission_attempts"`
+	TrackAdmissionRejected   uint64 `json:"track_admission_rejected"`
+	MalformedDestinations    uint64 `json:"malformed_destinations"`
+	TruncatedCommands        uint64 `json:"truncated_commands"`
+	VerdictAdmissionRejected uint64 `json:"verdict_admission_rejected"`
 }
 
 // New builds a detector with sane defaults filled in.
@@ -118,17 +163,78 @@ func New(cfg Config) *Detector {
 	if cfg.MinSpan == 0 {
 		cfg.MinSpan = 5 * time.Minute
 	}
-	if cfg.MaxSamples == 0 {
+	if cfg.MaxSamples <= 0 {
 		cfg.MaxSamples = 64
+	}
+	if cfg.MaxSamples > maxSamplesPerTrack {
+		cfg.MaxSamples = maxSamplesPerTrack
 	}
 	if cfg.IdleTTL == 0 {
 		cfg.IdleTTL = time.Hour
 	}
 	return &Detector{
-		cfg:      cfg,
-		tracks:   map[Key]*track{},
-		verdicts: map[Key]time.Time{},
+		cfg:       cfg,
+		tracks:    map[Key]*track{},
+		verdicts:  map[Key]time.Time{},
+		maxTracks: maxTrackedKeys, maxVerdicts: maxVerdictRecords, maxSamples: cfg.MaxSamples,
 	}
+}
+
+// NewWithInventory creates a detector whose track windows and verdict
+// dedupe state are bounded and charged to the shared engine inventory.
+func NewWithInventory(cfg Config, inventory *budget.Inventory) (*Detector, error) {
+	if inventory == nil {
+		return nil, errors.New("beacon: resource inventory required")
+	}
+	if cfg.MaxJitterCV < 0 || cfg.MinSpan < 0 || cfg.IdleTTL < 0 || math.IsNaN(cfg.MaxJitterCV) || math.IsInf(cfg.MaxJitterCV, 0) {
+		return nil, errors.New("beacon: invalid jitter, span, or idle TTL")
+	}
+	if cfg.MaxSamples < 0 || cfg.MaxSamples > maxSamplesPerTrack {
+		return nil, fmt.Errorf("beacon: max_samples must be between 1 and %d", maxSamplesPerTrack)
+	}
+	d := New(cfg)
+	if d.cfg.MaxSamples < 1 || d.cfg.MaxSamples > maxSamplesPerTrack {
+		return nil, fmt.Errorf("beacon: max_samples must be between 1 and %d", maxSamplesPerTrack)
+	}
+	if d.cfg.MinSamples < 1 || d.cfg.MinSamples > d.cfg.MaxSamples {
+		return nil, fmt.Errorf("beacon: min_samples must be between 1 and max_samples (%d)", d.cfg.MaxSamples)
+	}
+	registrations := []struct {
+		name  string
+		unit  string
+		limit uint64
+	}{
+		{budget.EngineEstimatedBytesResource, "bytes", budget.DefaultEngineEstimatedBytes},
+		{trackResource, "entries", maxTrackedKeys},
+		{gapSampleResource, "entries", uint64(maxTrackedKeys * d.cfg.MaxSamples)},
+		{verdictResource, "entries", maxVerdictRecords},
+	}
+	for _, registration := range registrations {
+		if err := inventory.RegisterCeiling(registration.name, registration.unit, registration.limit); err != nil {
+			return nil, err
+		}
+	}
+	d.inventory = inventory
+	return d, nil
+}
+
+func (d *Detector) Stats() Stats {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	s := Stats{
+		Tracks: len(d.tracks), TrackCapacity: d.maxTracks,
+		VerdictRecords: len(d.verdicts), VerdictCapacity: d.maxVerdicts,
+		Observed: d.observed, TrackAdmissionAttempts: d.trackAdmissionAttempts,
+		TrackAdmissionRejected:   d.trackAdmissionRejected,
+		MalformedDestinations:    d.malformedDestinations,
+		TruncatedCommands:        d.truncatedCommands,
+		VerdictAdmissionRejected: d.verdictAdmissionRejected,
+	}
+	for _, t := range d.tracks {
+		s.GapSamples += len(t.gaps)
+	}
+	s.GapSampleCapacity = d.maxTracks * d.maxSamples
+	return s
 }
 
 // Observe records an outbound connect. If, with this event, the track
@@ -139,28 +245,61 @@ func New(cfg Config) *Detector {
 // further verdicts for that key for cfg.IdleTTL. The caller can rely
 // on a non-nil return being a fresh detection worth alerting on.
 func (d *Detector) Observe(e Event) *Verdict {
+	if e.DstIP == "" || len(e.DstIP) > maxDestinationBytes {
+		d.mu.Lock()
+		d.malformedDestinations++
+		d.mu.Unlock()
+		return nil
+	}
 	if d.cfg.AllowList != nil && d.cfg.AllowList[e.DstIP] {
 		return nil
+	}
+	if len(e.Comm) > maxCommandBytes {
+		e.Comm = e.Comm[:maxCommandBytes]
+		d.mu.Lock()
+		d.truncatedCommands++
+		d.mu.Unlock()
 	}
 	k := Key{PID: e.PID, DstIP: e.DstIP, DstPort: e.DstPort}
 
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.observed++
 
 	t, ok := d.tracks[k]
 	if !ok {
-		t = &track{first: e.At, last: e.At, comm: e.Comm}
+		d.trackAdmissionAttempts++
+		if len(d.tracks) >= d.maxTracks {
+			d.rejectTrackAdmissionLocked()
+			return nil
+		}
+		if d.inventory != nil {
+			if err := d.inventory.Acquire(map[string]uint64{
+				budget.EngineEstimatedBytesResource: d.trackReservationBytes(),
+				trackResource:                       1,
+				gapSampleResource:                   uint64(d.maxSamples),
+			}); err != nil {
+				d.trackAdmissionRejected++
+				return nil
+			}
+		}
+		k.DstIP = strings.Clone(e.DstIP)
+		e.Comm = strings.Clone(e.Comm)
+		t = &track{key: k, gaps: make([]time.Duration, 0, d.maxSamples), first: e.At, last: e.At, comm: e.Comm}
 		d.tracks[k] = t
 		return nil
 	}
+	k = t.key
 	gap := e.At.Sub(t.last)
 	t.last = e.At
 	if e.Comm != "" {
-		t.comm = e.Comm
+		t.comm = strings.Clone(e.Comm)
 	}
-	t.gaps = append(t.gaps, gap)
-	if len(t.gaps) > d.cfg.MaxSamples {
-		t.gaps = t.gaps[len(t.gaps)-d.cfg.MaxSamples:]
+	if len(t.gaps) >= d.maxSamples {
+		copy(t.gaps, t.gaps[1:])
+		t.gaps[len(t.gaps)-1] = gap
+	} else {
+		t.gaps = append(t.gaps, gap)
 	}
 
 	if len(t.gaps) < d.cfg.MinSamples {
@@ -177,7 +316,21 @@ func (d *Detector) Observe(e Event) *Verdict {
 	if last, ok := d.verdicts[k]; ok && e.At.Sub(last) < d.cfg.IdleTTL {
 		return nil
 	}
-	d.verdicts[k] = e.At
+	if _, ok := d.verdicts[k]; !ok {
+		if len(d.verdicts) >= d.maxVerdicts {
+			d.verdictAdmissionRejected++
+		} else if d.inventory != nil {
+			if err := d.inventory.Acquire(map[string]uint64{budget.EngineEstimatedBytesResource: verdictStateBytes, verdictResource: 1}); err != nil {
+				d.verdictAdmissionRejected++
+			} else {
+				d.verdicts[k] = e.At
+			}
+		} else {
+			d.verdicts[k] = e.At
+		}
+	} else {
+		d.verdicts[k] = e.At
+	}
 	return &Verdict{
 		Key:      k,
 		Count:    len(t.gaps) + 1, // gaps = N samples ⇒ N+1 events
@@ -191,28 +344,72 @@ func (d *Detector) Observe(e Event) *Verdict {
 
 // Sweep purges idle tracks. Run on a 1-min ticker.
 func (d *Detector) Sweep(now time.Time) {
+	if now.IsZero() {
+		now = time.Now()
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	var expiredTracks uint64
+	var staleTracks []Key
 	for k, t := range d.tracks {
 		if now.Sub(t.last) > d.cfg.IdleTTL {
-			delete(d.tracks, k)
+			staleTracks = append(staleTracks, k)
+			expiredTracks++
 		}
 	}
+	if expiredTracks > 0 && d.inventory != nil {
+		if err := d.inventory.Adjust(map[string]uint64{
+			budget.EngineEstimatedBytesResource: expiredTracks * d.trackReservationBytes(),
+			trackResource:                       expiredTracks,
+			gapSampleResource:                   expiredTracks * uint64(d.maxSamples),
+		}, nil); err != nil {
+			return
+		}
+	}
+	for _, k := range staleTracks {
+		delete(d.tracks, k)
+	}
+	var expiredVerdicts uint64
+	var staleVerdicts []Key
 	for k, ts := range d.verdicts {
-		if now.Sub(ts) > 24*time.Hour {
-			delete(d.verdicts, k)
+		if now.Sub(ts) > d.cfg.IdleTTL {
+			staleVerdicts = append(staleVerdicts, k)
+			expiredVerdicts++
 		}
 	}
+	if expiredVerdicts > 0 && d.inventory != nil {
+		if err := d.inventory.Adjust(map[string]uint64{budget.EngineEstimatedBytesResource: expiredVerdicts * verdictStateBytes, verdictResource: expiredVerdicts}, nil); err != nil {
+			return
+		}
+	}
+	for _, k := range staleVerdicts {
+		delete(d.verdicts, k)
+	}
+}
+
+func (d *Detector) rejectTrackAdmissionLocked() {
+	d.trackAdmissionRejected++
+	if d.inventory != nil {
+		_ = d.inventory.Acquire(map[string]uint64{
+			budget.EngineEstimatedBytesResource: d.trackReservationBytes(),
+			trackResource:                       1,
+			gapSampleResource:                   uint64(d.maxSamples),
+		})
+	}
+}
+
+func (d *Detector) trackReservationBytes() uint64 {
+	return trackBaseStateBytes + uint64(d.maxSamples)*gapSampleStateBytes
 }
 
 // Snapshot returns a copy of current tracks for the dashboard.
 type TrackView struct {
-	Key       Key
-	Comm      string
-	Samples   int
-	MeanGap   time.Duration
-	JitterCV  float64
-	Span      time.Duration
+	Key      Key
+	Comm     string
+	Samples  int
+	MeanGap  time.Duration
+	JitterCV float64
+	Span     time.Duration
 }
 
 // Tracks returns a sorted view of the current sliding-window state,

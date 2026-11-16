@@ -1060,7 +1060,10 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				bcfg.AllowList[ip] = true
 			}
 		}
-		beaconDet = beacon.New(bcfg)
+		beaconDet, err = beacon.NewWithInventory(bcfg, foundation.EngineResources)
+		if err != nil {
+			return fmt.Errorf("beacon detector inventory initialization: %w", err)
+		}
 		log.Info("beacon detector enabled")
 	}
 	var dnsexfilDet *dnsexfil.Detector
@@ -1869,6 +1872,9 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				return
 			case now := <-t.C:
 				connTable.Sweep(now, 2*time.Minute, 30*time.Minute)
+				if beaconDet != nil {
+					beaconDet.Sweep(now)
+				}
 				if dnsexfilDet != nil {
 					dnsexfilDet.Sweep(now)
 				}
@@ -3584,7 +3590,11 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		if dnsexfilDet != nil {
 			dnsExfilHealth = dnsexfilDet.Stats()
 		}
-		return map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "sources": lossMonitor.Snapshot(), "alerts": bus.Stats(), "alert_dedupe": dedupeHealth, "rate_detector": rateDetectorHealth(baselineRate), "baseline_scorer": scorerTelemetryHealth(baselineScorer), "process_tree": procTree.Stats(), "dns_collector": dnsCollector.Stats(), "dns_exfil": dnsExfilHealth, "resource_budget_health": resourceHealth, "resource_budgets": resources}, nil
+		var beaconHealth any
+		if beaconDet != nil {
+			beaconHealth = beaconDet.Stats()
+		}
+		return map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "sources": lossMonitor.Snapshot(), "alerts": bus.Stats(), "alert_dedupe": dedupeHealth, "rate_detector": rateDetectorHealth(baselineRate), "baseline_scorer": scorerTelemetryHealth(baselineScorer), "process_tree": procTree.Stats(), "beacon": beaconHealth, "dns_collector": dnsCollector.Stats(), "dns_exfil": dnsExfilHealth, "resource_budget_health": resourceHealth, "resource_budgets": resources}, nil
 	})
 	registerDurableAlertsAPI(apiSrv, durableAlerts)
 	registerNativeReleaseAPI(apiSrv, nativeRelease)
@@ -4420,6 +4430,13 @@ func runDaemon(parent context.Context, cfgPath string) error {
 					counters = append(counters,
 						telemetryhealth.Counter{Name: "detector:dns-exfil-domains", Total: s.DomainAdmissionAttempts, Lost: s.DomainAdmissionRejected},
 						telemetryhealth.Counter{Name: "detector:dns-exfil-malformed", Total: s.Observed + s.MalformedDomains, Lost: s.MalformedDomains},
+					)
+				}
+				if beaconDet != nil {
+					s := beaconDet.Stats()
+					counters = append(counters,
+						telemetryhealth.Counter{Name: "detector:beacon-tracks", Total: s.TrackAdmissionAttempts, Lost: s.TrackAdmissionRejected},
+						telemetryhealth.Counter{Name: "detector:beacon-destinations", Total: s.Observed + s.MalformedDestinations, Lost: s.MalformedDestinations},
 					)
 				}
 				return counters
