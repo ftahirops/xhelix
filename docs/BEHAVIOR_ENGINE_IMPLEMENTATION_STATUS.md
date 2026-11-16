@@ -2728,3 +2728,21 @@ Focused race/vet checks and repository-wide `go vet ./...`,
 and `make static-check` (all 13 binaries static) passed. F01 remains partial: the metadata is still adapter assertion rather than native
 DB audit, and broad language/driver instrumentation, schema authorization,
 prepared/encrypted traffic, and authoritative principal attribution are open.
+
+### Make TLS uprobe coverage gaps block admission (2026-11-16)
+
+The Linux eBPF backend now records missing `SSL_read` entry/return programs,
+no supported libssl discovery, and per-library open/attach failures as skipped
+coverage. This feeds the existing baseline-seal health gate, which rejects
+kernel telemetry when skipped programs exist. Sensor health retains the
+specific coverage reason alongside reader and kernel-loss-accounting failures
+instead of overwriting one with another. This is status accounting and a
+promotion blocker; it does not add TLS support or prove that every TLS library
+or encrypted protocol is observable.
+
+`go test -race ./sensors/ebpf`, `go vet ./sensors/ebpf`, the full
+`XHELIX_DISPOSABLE_KERNEL=0 go test -race -count=1 -p 2 ./...`, `go vet ./...`,
+`make build`, `make static-check` (all 13 binaries static), and
+`git diff --check` pass. Runtime attachment qualification across supported
+kernels and TLS implementations remains open; L01 and the applicable TLS
+coverage acceptance rows remain partial.

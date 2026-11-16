@@ -55,3 +55,27 @@ func TestSensorReadinessReportsBackendState(t *testing.T) {
 		t.Fatalf("attachment state missing: %+v", h)
 	}
 }
+
+func TestCoverageGapAndLossAccountingReasonsAreBothVisible(t *testing.T) {
+	b := &linuxBackend{}
+	b.recordCoverageGap(2, "TLS plaintext uprobe coverage unavailable: no supported libssl library found")
+	b.healthy.Store(true)
+
+	h := b.Health()
+	if h.SkippedPrograms != 2 {
+		t.Fatalf("skipped TLS probes = %d, want 2", h.SkippedPrograms)
+	}
+	if !strings.Contains(h.Reason, "TLS plaintext uprobe coverage unavailable") {
+		t.Fatalf("coverage reason missing: %q", h.Reason)
+	}
+	if !strings.Contains(h.Reason, "kernel loss accounting unavailable") {
+		t.Fatalf("loss-accounting reason hid or replaced coverage reason: %q", h.Reason)
+	}
+}
+
+func TestAppendHealthReasonDoesNotDuplicate(t *testing.T) {
+	got := appendHealthReason("partial coverage; reader failed", "reader failed")
+	if got != "partial coverage; reader failed" {
+		t.Fatalf("duplicate reason = %q", got)
+	}
+}

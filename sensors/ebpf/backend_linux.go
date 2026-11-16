@@ -165,11 +165,30 @@ func (b *linuxBackend) Health() sensors.Health {
 		h.Reason = "telemetry reader is not running"
 	}
 	if b.readerFailed.Load() {
-		h.Reason = "ring buffer reader failed"
+		h.Reason = appendHealthReason(h.Reason, "ring buffer reader failed")
 	} else if h.Healthy && !h.KernelLossKnown {
-		h.Reason = "kernel loss accounting unavailable; rebuild the eBPF object"
+		h.Reason = appendHealthReason(h.Reason, "kernel loss accounting unavailable; rebuild the eBPF object")
 	}
 	return h
+}
+
+func appendHealthReason(current, next string) string {
+	if next == "" || strings.Contains(current, next) {
+		return current
+	}
+	if current == "" {
+		return next
+	}
+	return current + "; " + next
+}
+
+func (b *linuxBackend) recordCoverageGap(skipped int, reason string) {
+	if skipped > 0 {
+		b.status.SkippedPrograms += skipped
+	}
+	if reason != "" {
+		b.status.Reason = appendHealthReason(b.status.Reason, reason)
+	}
 }
 
 // Caller holds mu so collection teardown cannot race map lookup.
@@ -377,7 +396,7 @@ func (b *linuxBackend) loadELF(parent context.Context, path string) error {
 		return errors.New("ebpf: no telemetry programs attached")
 	}
 	if b.status.SkippedPrograms > 0 {
-		b.status.Reason = fmt.Sprintf("partial coverage: %d programs skipped", b.status.SkippedPrograms)
+		b.status.Reason = appendHealthReason(b.status.Reason, fmt.Sprintf("partial coverage: %d programs skipped", b.status.SkippedPrograms))
 	}
 
 	// Start ringbuf reader
@@ -473,23 +492,28 @@ func (b *linuxBackend) attachLibsslUprobes(coll *ebpf.Collection, spec *ebpf.Col
 	entry := coll.Programs["up_ssl_read_entry"]
 	ret := coll.Programs["up_ssl_read_ret"]
 	if entry == nil || ret == nil {
+		b.recordCoverageGap(2, "TLS plaintext uprobe coverage unavailable: object lacks the SSL_read entry/return program pair")
 		return
 	}
 	targets := libssldiscover.Discover(nil)
 	if len(targets) == 0 {
 		fmt.Fprintln(os.Stderr, "ebpf: no libssl-class library found; SSL_read uprobe disabled")
+		b.recordCoverageGap(2, "TLS plaintext uprobe coverage unavailable: no supported libssl library found")
 		return
 	}
+	attachedPairs := 0
 	for _, tgt := range targets {
 		exe, err := link.OpenExecutable(tgt.LibPath)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "ebpf: open %s: %v\n", tgt.LibPath, err)
+			b.recordCoverageGap(2, "TLS plaintext uprobe coverage incomplete: a discovered library could not be opened")
 			continue
 		}
 		// Entry uprobe — captures buf+num at call time.
 		l1, err := exe.Uprobe(tgt.Symbol, entry, &link.UprobeOptions{Address: tgt.Offset})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "ebpf: uprobe %s @ %s: %v\n", tgt.Symbol, tgt.LibPath, err)
+			b.recordCoverageGap(2, "TLS plaintext uprobe coverage incomplete: SSL_read entry or return probe could not be attached")
 			continue
 		}
 		b.links = append(b.links, l1)
@@ -498,11 +522,16 @@ func (b *linuxBackend) attachLibsslUprobes(coll *ebpf.Collection, spec *ebpf.Col
 		l2, err := exe.Uretprobe(tgt.Symbol, ret, &link.UprobeOptions{Address: tgt.Offset})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "ebpf: uretprobe %s @ %s: %v\n", tgt.Symbol, tgt.LibPath, err)
+			b.recordCoverageGap(1, "TLS plaintext uprobe coverage incomplete: SSL_read return probe could not be attached")
 			continue
 		}
 		b.links = append(b.links, l2)
 		b.status.AttachedPrograms++
+		attachedPairs++
 		fmt.Fprintf(os.Stderr, "ebpf: attached %s @ %s +0x%x (%s)\n",
 			tgt.Symbol, tgt.LibPath, tgt.Offset, tgt.Family)
+	}
+	if attachedPairs == 0 && len(targets) > 0 {
+		b.recordCoverageGap(0, "TLS plaintext uprobe coverage unavailable: no discovered library had a complete SSL_read probe pair")
 	}
 }
