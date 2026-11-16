@@ -1244,12 +1244,17 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				if alpha == 0 {
 					alpha = 0.1
 				}
-				baselineRate = baseline.NewRateDetector(baseline.RateConfig{
+				baselineRate, err = baseline.OpenRateDetector(baseline.RateConfig{
 					Alpha:             alpha,
 					SigmaThreshold:    float64(cfg.Baseline.Scoring.RateSigmaThreshold),
 					MinHistory:        cfg.Baseline.Scoring.RateMinHistory,
 					MinAbsoluteEvents: uint64(cfg.Baseline.Scoring.RateMinEvents),
+					Path:              filepath.Join(storeDir, "rate-detector.json"),
 				})
+				if err != nil {
+					return fmt.Errorf("rate detector checkpoint initialization: %w", err)
+				}
+				serviceStops = append(serviceStops, serviceStop{"rate-detector", func(context.Context) error { return baselineRate.Close() }})
 				if cfg.RuntimeAdapter.Enabled {
 					databaseVolume, err = baseline.OpenDatabaseVolumeDetector(baseline.DatabaseVolumeConfig{Path: filepath.Join(storeDir, "database-volume.json")})
 					if err != nil {
@@ -3074,29 +3079,119 @@ func runDaemon(parent context.Context, cfgPath string) error {
 							chainMirrorPusher = nil
 							mirrorAlert("off-host chain mirror configuration failed: "+err.Error(), 0)
 						} else {
-							forensicsChain.OnFinalized = func(batch chain.FinalizedBatch) {
-								manifest, manifestErr := mirrorManifest(batch, mirrorCfg.HostID)
-								if manifestErr != nil {
-									mirrorAlert("finalized chain batch could not be represented for mirror: "+manifestErr.Error(), 0)
-									return
-								}
-								chainMirrorPusher.Push(context.Background(), manifest)
+							maxEntries := mirrorCfg.MaxOutboxEntries
+							if maxEntries <= 0 {
+								maxEntries = 4096
 							}
-							background.Go("forensics-chain-mirror-drain", func(ctx context.Context) {
-								ticker := time.NewTicker(30 * time.Second)
-								defer ticker.Stop()
-								for {
-									select {
-									case <-ctx.Done():
-										return
-									case <-ticker.C:
-										if err := chainMirrorPusher.Drain(ctx); err != nil && ctx.Err() == nil {
-											mirrorAlert("off-host chain mirror retry drain failed: "+err.Error(), uint64(chainMirrorPusher.Stats().QueueLen))
+							maxBytes := mirrorCfg.MaxOutboxBytes
+							if maxBytes <= 0 {
+								maxBytes = 64 << 20
+							}
+							stateRoot, stateErr := filepath.Abs(cfg.Agent.StateDir)
+							chainRoot, chainErr := filepath.Abs(chainDir)
+							var outbox *chainmirror.Outbox
+							var outboxErr error
+							if mirrorCfg.MaxOutboxEntries < 0 || mirrorCfg.MaxOutboxBytes < 0 {
+								outboxErr = errors.New("chain mirror outbox limits cannot be negative")
+							} else if strings.TrimSpace(cfg.Agent.StateDir) == "" {
+								outboxErr = errors.New("chain mirror requires an explicit trusted agent state directory")
+							} else if stateErr != nil {
+								outboxErr = stateErr
+							} else if chainErr != nil {
+								outboxErr = chainErr
+							} else if rel, relErr := filepath.Rel(stateRoot, chainRoot); relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+								outboxErr = errors.New("chain mirror outbox must reside under the configured private agent state directory")
+							} else {
+								outbox, outboxErr = chainmirror.OpenOutbox(filepath.Join(chainRoot, "mirror-outbox"), privKey, maxEntries, maxBytes)
+							}
+							if outboxErr == nil {
+								outboxErr = chainMirrorPusher.EnableOutbox(outbox)
+							}
+							if outboxErr != nil {
+								mirrorAlert("off-host chain mirror durable outbox unavailable: "+outboxErr.Error(), 0)
+								chainMirrorPusher = nil
+							} else {
+								retained, replayErr := forensicsChain.RetainedBatches()
+								mirrorReplaySafe := replayErr == nil
+								if replayErr != nil {
+									chainMirrorPusher.NoteGap("retained local chain cannot be reconciled with mirror outbox: "+replayErr.Error(), 1)
+								} else {
+									checkpoint, checkpointHash := outbox.Checkpoint()
+									if len(retained) == 0 && outbox.HasDurableHistory() {
+										chainMirrorPusher.NoteGap("local chain files are empty while durable mirror history exists; refusing sequence reset", 1)
+										mirrorReplaySafe = false
+									}
+									if len(retained) > 0 && retained[0].Header.BatchID+1 > checkpoint+1 {
+										for seq := checkpoint + 1; seq < retained[0].Header.BatchID+1; seq++ {
+											if !outbox.Covers(seq) {
+												chainMirrorPusher.NoteGap("local chain rotation removed batches not covered by the durable mirror outbox or receipt checkpoint", 1)
+											}
+										}
+									}
+									if len(retained) > 0 && retained[0].Header.BatchID > 0 {
+										prevSeq := retained[0].Header.BatchID
+										expected, ok := outbox.HashAt(prevSeq)
+										actual := hex.EncodeToString(retained[0].Header.PrevHash[:])
+										if !ok {
+											chainMirrorPusher.NoteGap("retained chain predecessor hash is unavailable from the durable mirror outbox/checkpoint", 1)
+										} else if expected != actual {
+											chainMirrorPusher.NoteGap("retained chain predecessor hash conflicts with the durable mirror record", 1)
+											mirrorReplaySafe = false
+										}
+									}
+									if len(retained) > 0 && checkpoint > retained[len(retained)-1].Header.BatchID+1 {
+										chainMirrorPusher.NoteGap("durable mirror checkpoint is ahead of the local retained chain tail", checkpoint-(retained[len(retained)-1].Header.BatchID+1))
+										mirrorReplaySafe = false
+									}
+									for _, batch := range retained {
+										manifest, manifestErr := mirrorManifest(batch, mirrorCfg.HostID)
+										if manifestErr != nil {
+											chainMirrorPusher.NoteGap("retained chain batch could not be represented for mirror: "+manifestErr.Error(), 1)
+											continue
+										}
+										if manifest.Sequence == checkpoint && manifest.HashHex != checkpointHash {
+											chainMirrorPusher.NoteGap("local retained chain conflicts with the signed mirror receipt checkpoint", 1)
+											mirrorReplaySafe = false
+										}
+										if outbox.IsCheckpointed(manifest.Sequence) || outbox.HasPending(manifest.Sequence) || outbox.HasAck(manifest.Sequence, manifest.HashHex) {
+											continue
+										}
+										if err := outbox.Put(manifest); err != nil {
+											chainMirrorPusher.NoteGap("retained chain batch could not enter durable mirror outbox: "+err.Error(), 1)
 										}
 									}
 								}
-							})
-							log.Info("off-host chain mirror configured", "host_id", mirrorCfg.HostID)
+								if mirrorReplaySafe {
+									forensicsChain.OnFinalized = func(batch chain.FinalizedBatch) {
+										manifest, manifestErr := mirrorManifest(batch, mirrorCfg.HostID)
+										if manifestErr != nil {
+											mirrorAlert("finalized chain batch could not be represented for mirror: "+manifestErr.Error(), 0)
+											return
+										}
+										chainMirrorPusher.Push(context.Background(), manifest)
+									}
+								} else {
+									mirrorAlert("off-host mirror delivery for new local batches disabled because local sequence continuity is unverified", 1)
+								}
+								background.Go("forensics-chain-mirror-drain", func(ctx context.Context) {
+									if err := chainMirrorPusher.Drain(ctx); err != nil && ctx.Err() == nil {
+										mirrorAlert("startup off-host chain mirror replay failed: "+err.Error(), uint64(chainMirrorPusher.Stats().QueueLen))
+									}
+									ticker := time.NewTicker(30 * time.Second)
+									defer ticker.Stop()
+									for {
+										select {
+										case <-ctx.Done():
+											return
+										case <-ticker.C:
+											if err := chainMirrorPusher.Drain(ctx); err != nil && ctx.Err() == nil {
+												mirrorAlert("off-host chain mirror retry drain failed: "+err.Error(), uint64(chainMirrorPusher.Stats().QueueLen))
+											}
+										}
+									}
+								})
+								log.Info("off-host chain mirror configured", "host_id", mirrorCfg.HostID)
+							}
 						}
 					}
 				}

@@ -25,6 +25,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/model"
@@ -150,6 +151,53 @@ func (c *Chain) Tick() error {
 // Close finalises any pending batch.
 func (c *Chain) Close() error { return c.Tick() }
 
+// RetainedBatches returns the currently retained, locally verified chain range
+// in sequence order. A nonzero first BatchID means rotation removed the local
+// prefix; callers must not treat the returned range as complete history.
+func (c *Chain) RetainedBatches() ([]FinalizedBatch, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	files, err := batchFiles(c.Dir)
+	if err != nil {
+		return nil, err
+	}
+	pub, ok := c.PrivKey.Public().(ed25519.PublicKey)
+	if !ok {
+		return nil, errors.New("chain: invalid public key")
+	}
+	out := make([]FinalizedBatch, 0, len(files))
+	var prev [32]byte
+	var lastID uint64
+	for i, path := range files {
+		h, body, err := readBatch(path)
+		if err != nil {
+			return nil, fmt.Errorf("read retained batch %s: %w", filepath.Base(path), err)
+		}
+		if h.BatchID == ^uint64(0) {
+			return nil, errors.New("retained chain batch sequence exhausted")
+		}
+		if filepath.Base(path) != fmt.Sprintf("%016x.bin", h.BatchID) {
+			return nil, fmt.Errorf("retained batch filename does not match header batch id %d", h.BatchID)
+		}
+		if i > 0 && (h.BatchID != lastID+1 || h.PrevHash != prev) {
+			return nil, fmt.Errorf("retained chain gap or predecessor mismatch at batch %d", h.BatchID)
+		}
+		if sha256.Sum256(body) != h.BodyHash || h.HostKeyID != c.HostKeyID {
+			return nil, fmt.Errorf("retained batch %d body or host key mismatch", h.BatchID)
+		}
+		signed := append(append([]byte(nil), h.PrevHash[:]...), h.BodyHash[:]...)
+		if !ed25519.Verify(pub, signed, h.Signature[:]) {
+			return nil, fmt.Errorf("retained batch %d signature invalid", h.BatchID)
+		}
+		hash := sha256.Sum256(append(headerBytes(h), body...))
+		// This is replay time, not an assertion about the original filesystem
+		// mtime; the latter is mutable and is not covered by the chain signature.
+		out = append(out, FinalizedBatch{Header: h, Hash: hash, PublicKey: append(ed25519.PublicKey(nil), pub...), FinalizedAt: time.Now().UTC()})
+		prev, lastID = hash, h.BatchID
+	}
+	return out, nil
+}
+
 // finaliseLocked writes the in-progress batch to disk and clears it.
 // Caller holds c.mu.
 func (c *Chain) finaliseLocked() error {
@@ -234,6 +282,9 @@ func (c *Chain) resume() error {
 	hdr, body, err := readBatch(last)
 	if err != nil {
 		return err
+	}
+	if hdr.BatchID == ^uint64(0) {
+		return errors.New("chain batch sequence exhausted")
 	}
 	c.nextBatchID = hdr.BatchID + 1
 	c.prevHash = sha256.Sum256(append(headerBytes(hdr), body...))
@@ -323,18 +374,38 @@ func writeBatch(path string, hdr Header, body []byte) error {
 	if err := f.Sync(); err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	err = d.Sync()
+	cerr := d.Close()
+	if err != nil {
+		return err
+	}
+	return cerr
 }
 
 func readBatch(path string) (Header, []byte, error) {
-	f, err := os.Open(path)
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
 	if err != nil {
 		return Header{}, nil, err
 	}
+	f := os.NewFile(uintptr(fd), path)
 	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() < 8 || st.Size() > 64<<20 {
+		return Header{}, nil, errors.New("chain batch is not a bounded regular file")
+	}
 	var hLen uint32
 	if err := binary.Read(f, binary.LittleEndian, &hLen); err != nil {
 		return Header{}, nil, err
+	}
+	if hLen != uint32(len(headerBytes(Header{}))) {
+		return Header{}, nil, errors.New("invalid chain header size")
 	}
 	hb := make([]byte, hLen)
 	if _, err := io.ReadFull(f, hb); err != nil {
@@ -344,6 +415,9 @@ func readBatch(path string) (Header, []byte, error) {
 	var bLen uint32
 	if err := binary.Read(f, binary.LittleEndian, &bLen); err != nil {
 		return Header{}, nil, err
+	}
+	if bLen > 64<<20 || int64(8)+int64(hLen)+int64(bLen) != st.Size() {
+		return Header{}, nil, errors.New("invalid or oversized chain body length")
 	}
 	body := make([]byte, bLen)
 	if _, err := io.ReadFull(f, body); err != nil {

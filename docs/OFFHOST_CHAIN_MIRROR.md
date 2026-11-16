@@ -22,26 +22,43 @@ chain:
     timeout: 5s
     max_queue: 1024
     max_in_flight: 8
+    max_outbox_entries: 4096 # default
+    max_outbox_bytes: 67108864 # 64 MiB default; hard maximum 256 MiB
 ```
 
-The client queues retries in memory with a configured cap. Overflow and invalid
-or mismatched receipts raise an alert and increment a dropped count. Shutdown
-fences new pushes, joins admitted requests, tries each queued item once, and
-reports failure if it cannot confirm all admitted manifests. A process crash
-loses queued retries; local chain batches remain on disk, but the current client
-does not replay old retained batches after restart and does not resume from a
-remote cursor. Enabling mirroring after chain history already exists also sends
-only newly finalized batches. A remote `WarningGap` is alerted and causes
-shutdown health to remain degraded. These cases can leave permanent remote
-sequence gaps. Configure external monitoring for the mirror-health alert and
-reconcile local/remote sequence gaps.
+The client writes pending manifests to a signed, bounded outbox under
+`<chain.dir>/mirror-outbox` before network submission. A process restart loads
+and replays those records, and reconciles them against locally retained,
+signature-checked chain batches. This also covers a crash after local
+finalization and before the outbox write. Outbox capacity is controlled by
+`chain.mirror.max_outbox_entries` (default 4096) and
+`chain.mirror.max_outbox_bytes` (default 64 MiB). Tampering, unsafe directory
+permissions, sequence conflicts, full capacity, and mismatched receipts raise
+alarms. A sequence gap caused by local chain rotation, or a remote
+`WarningGap`, remains a sticky degraded state and causes shutdown health to
+remain degraded.
+`max_queue` is retained for callers that use the pusher without a disk outbox;
+the daemon's retry storage is governed by the outbox bounds above.
+
+The daemon enables the outbox only when the resolved chain directory is inside
+the configured `agent.state_dir`. The outbox itself must be owned by the daemon
+effective UID, private, non-symlinked, and below path components with trusted
+owners and no writable non-sticky directories.
+
+The outbox records a matching receipt before cleaning up the pending item. If
+the receiver stores a manifest but the process crashes before recording that
+receipt, restart may POST the same sequence/hash again. The receiver must treat
+an identical duplicate idempotently. The signed local checkpoint records the
+contiguous range for which this client observed receipts; it is not independent
+proof of remote persistence. If a batch is rotated out before it is acknowledged
+and was never put in the durable outbox, the client reports a permanent gap.
 
 The manifest includes batch ID, one-based sequence, event count, timestamps,
 previous tail, body hash, local chain tail, key ID, signature, and public key.
 The external receiver must map each configured `host_id` to an independently
 pinned public key, reject unexpected key changes, enforce monotonic sequence
 and predecessor continuity, durably persist the signed commitment before
-returning its receipt, and alarm on gaps. It cannot recompute the local
+returning its receipt, accept identical duplicates idempotently, and alarm on gaps. It cannot recompute the local
 `HashHex` from this manifest alone because the event body is not transmitted;
 the local tail value is an asserted chain commitment. This repository does not
 ship or operate a mirror receiver, and daemon wiring does not prove remote

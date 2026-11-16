@@ -68,6 +68,9 @@ func TestEvaluateMetricsAndEvidenceExclusions(t *testing.T) {
 	if report.Precision != .5 || report.Recall != .5 {
 		t.Fatalf("bad precision/recall: %+v", report)
 	}
+	if report.Precision95Lower <= 0 || report.Precision95Upper >= 1 || report.Recall95Lower != report.Precision95Lower || report.Recall95Upper != report.Precision95Upper {
+		t.Fatalf("bad nominal Wilson support bounds: %+v", report)
+	}
 	if report.UnsupportedSamples != 1 || report.AmbiguousSamples != 1 || report.UnsupportedThreats != 1 || report.AmbiguousThreats != 1 {
 		t.Fatalf("unsupported/ambiguous evidence disappeared: %+v", report)
 	}
@@ -79,6 +82,55 @@ func TestEvaluateMetricsAndEvidenceExclusions(t *testing.T) {
 	}
 	if report.ProcessingTime < report.MeanProcessingTime || report.ReplayWallTime < report.ProcessingTime || report.EventsPerSecond <= 0 {
 		t.Fatalf("bad measured overhead fields: %+v", report)
+	}
+}
+
+func TestReadJSONLRejectsExcessiveWeight(t *testing.T) {
+	line := `{"event_id":"e1","at":"2026-01-01T00:00:00Z","org":"o","tenant":"t","app":"a","version":"v1","role":"web","label":"normal","evidence":"supported","feature":"read","weight":1000001}`
+	if _, err := ReadJSONL(strings.NewReader(line)); err == nil || !strings.Contains(err.Error(), "count budget") {
+		t.Fatalf("excessive sample weight accepted: %v", err)
+	}
+}
+
+func TestSyntheticFixtureLabelsAreIndependentOfDetectorFeature(t *testing.T) {
+	samples, split, _ := SyntheticVolumeFixture()
+	train, test, err := SplitSamples(samples, split)
+	if err != nil {
+		t.Fatal(err)
+	}
+	feature := "activity=service"
+	for _, sample := range append(train, test...) {
+		if sample.Feature != feature {
+			t.Fatalf("fixture encodes label in detector input: %+v", sample)
+		}
+	}
+	for _, sample := range train {
+		if !sample.At.Before(split.Cutoff) || sample.Label != Normal {
+			t.Fatalf("non-benign or future sample entered training: %+v", sample)
+		}
+	}
+	for _, sample := range test {
+		if sample.At.Before(split.Cutoff) {
+			t.Fatalf("pre-cutoff sample entered test: %+v", sample)
+		}
+	}
+}
+
+func TestCompareCreatesAndClosesFreshCandidateInstances(t *testing.T) {
+	samples, split, exposure := SyntheticVolumeFixture()
+	created, closed := 0, 0
+	factory := func() (Detector, func() error, error) {
+		created++
+		return &featureDetector{}, func() error { closed++; return nil }, nil
+	}
+	_, err := Compare(samples, split, exposure, []Candidate{
+		{Name: "one", Factory: factory}, {Name: "two", Factory: factory},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created != 2 || closed != 2 {
+		t.Fatalf("candidate state was reused or not closed: created=%d closed=%d", created, closed)
 	}
 }
 

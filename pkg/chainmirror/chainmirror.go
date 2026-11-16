@@ -81,9 +81,8 @@ type Config struct {
 	CABundle string `yaml:"ca_bundle"`
 	// Timeout per push attempt.
 	Timeout time.Duration `yaml:"timeout"`
-	// MaxQueue is the in-memory bounded queue size for pending
-	// pushes (when the mirror is unreachable). Excess pushes
-	// trigger a "mirror-backlog" alarm.
+	// MaxQueue bounds retries for clients without a durable Outbox. When an
+	// Outbox is enabled, its independent disk bounds govern pending records.
 	MaxQueue int `yaml:"max_queue"`
 	// MaxInFlight bounds asynchronous network calls made by Push.
 	MaxInFlight int `yaml:"max_in_flight"`
@@ -124,6 +123,7 @@ type Pusher struct {
 	closed    bool
 	workers   sync.WaitGroup
 	waitDone  chan struct{}
+	outbox    *Outbox
 
 	stats struct {
 		pushed      atomic.Uint64
@@ -194,6 +194,39 @@ func New(cfg Config, alarm AlarmFn) (*Pusher, error) {
 // Disabled returns true if no URL is configured.
 func (p *Pusher) Disabled() bool { return p.cfg.URL == "" }
 
+// NoteGap records a known local sequence hole. It is intentionally sticky for
+// this process and prevents Close from reporting a healthy complete mirror.
+func (p *Pusher) NoteGap(reason string, gap uint64) {
+	p.stats.warningGaps.Add(max(uint64(1), gap))
+	if p.alarm != nil {
+		p.alarm(reason, gap)
+	}
+}
+
+// EnableOutbox attaches a disk-backed retry store. Call before Push or Drain.
+// Existing entries are replayed by Drain; callers should reconcile retained
+// local chain batches before starting event sources.
+func (p *Pusher) EnableOutbox(o *Outbox) error {
+	if p == nil || p.Disabled() || o == nil {
+		return errors.New("outbox requires an enabled pusher")
+	}
+	p.lifeMu.Lock()
+	if p.closed || p.outbox != nil {
+		p.lifeMu.Unlock()
+		return errors.New("outbox must be enabled exactly once before pusher use")
+	}
+	p.outbox = o
+	warnings := o.WarningGaps()
+	if warnings != 0 {
+		p.stats.warningGaps.Store(warnings)
+	}
+	p.lifeMu.Unlock()
+	if warnings != 0 && p.alarm != nil {
+		p.alarm("mirror has persisted sequence-gap warning(s) from prior receipts", warnings)
+	}
+	return nil
+}
+
 // Push submits one manifest without blocking the caller. Failures are counted
 // and sent to AlarmFn; saturation enters the bounded retry queue. The local
 // signed chain remains authoritative while the mirror is unavailable.
@@ -228,6 +261,21 @@ func (p *Pusher) Push(ctx context.Context, m Manifest) {
 			p.alarm("chain mirror push rejected after close", 0)
 		}
 		return
+	}
+	if p.outbox != nil {
+		if err := p.outbox.Put(m); err != nil {
+			p.lifeMu.Unlock()
+			p.stats.failed.Add(1)
+			p.stats.dropped.Add(1)
+			if p.alarm != nil {
+				p.alarm("chain mirror durable outbox rejected manifest: "+err.Error(), 1)
+			}
+			return
+		}
+		if p.outbox.IsCheckpointed(m.Sequence) {
+			p.lifeMu.Unlock()
+			return
+		}
 	}
 	select {
 	case p.inFlight <- struct{}{}:
@@ -302,6 +350,15 @@ func (p *Pusher) pushOne(ctx context.Context, m Manifest) {
 			p.alarm(fmt.Sprintf("mirror accepted sequence %d with warning gap", m.Sequence), r.WarningGap)
 		}
 	}
+	if p.outbox != nil {
+		if err := p.outbox.Ack(m, r); err != nil {
+			p.stats.failed.Add(1)
+			if p.alarm != nil {
+				p.alarm("chain mirror receipt could not be durably recorded: "+err.Error(), 1)
+			}
+			return
+		}
+	}
 }
 
 func (p *Pusher) enqueueRetry(m Manifest, cause error) {
@@ -313,6 +370,9 @@ func (p *Pusher) enqueueRetry(m Manifest, cause error) {
 
 func (p *Pusher) queueRetry(m Manifest, cause error) (string, uint64) {
 	p.stats.failed.Add(1)
+	if p.outbox != nil {
+		return fmt.Sprintf("chain mirror retry remains in durable outbox seq=%d (cause: %v)", m.Sequence, cause), 1
+	}
 	p.queueMu.Lock()
 	if len(p.queue) >= p.cfg.MaxQueue {
 		queued := len(p.queue)
@@ -345,14 +405,30 @@ func (p *Pusher) Drain(ctx context.Context) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
+	var durable []Manifest
+	if p.outbox != nil {
+		durable = p.outbox.Pending()
+	}
 	p.queueMu.Lock()
 	attempts := len(p.queue) // each item pending at entry gets at most one retry
+	if p.outbox != nil {
+		attempts = len(durable)
+	}
 	p.queueMu.Unlock()
 	for i := 0; i < attempts; i++ {
 		select {
 		case p.inFlight <- struct{}{}:
 		case <-ctx.Done():
 			return ctx.Err()
+		}
+		if p.outbox != nil {
+			m := durable[i]
+			p.pushOne(ctx, m)
+			<-p.inFlight
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			continue
 		}
 		p.queueMu.Lock()
 		if len(p.queue) == 0 {
@@ -409,7 +485,7 @@ func (p *Pusher) Close(ctx context.Context) error {
 	if dropped := p.stats.dropped.Load(); dropped != 0 {
 		return fmt.Errorf("chain mirror dropped %d manifests; remote completeness is not established", dropped)
 	}
-	if gaps := p.stats.warningGaps.Load(); gaps != 0 {
+	if gaps := p.Stats().WarningGaps; gaps != 0 {
 		return fmt.Errorf("mirror reported %d sequence gap(s); remote completeness is not established", gaps)
 	}
 	return nil
@@ -460,6 +536,14 @@ type Stats struct {
 }
 
 func (p *Pusher) Stats() Stats {
+	if p.outbox != nil {
+		qlen := len(p.outbox.Pending())
+		gaps := p.stats.warningGaps.Load()
+		if stored := p.outbox.WarningGaps(); stored > gaps {
+			gaps = stored
+		}
+		return Stats{Pushed: p.stats.pushed.Load(), Failed: p.stats.failed.Load(), Dropped: p.stats.dropped.Load(), LastSeq: p.stats.lastSeq.Load(), WarningGaps: gaps, QueueLen: qlen}
+	}
 	p.queueMu.Lock()
 	qlen := len(p.queue)
 	p.queueMu.Unlock()

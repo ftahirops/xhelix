@@ -61,7 +61,7 @@ func TestMirrorRequiresLocalChain(t *testing.T) {
 
 func TestChainMirrorYAMLLoad(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "mirror.yaml")
-	body := []byte("chain:\n  enabled: true\n  mirror:\n    url: https://mirror.example/v1/append\n    host_id: node-a\n    client_cert: /etc/xhelix/client.crt\n    client_key: /etc/xhelix/client.key\n    ca_bundle: /etc/xhelix/ca.pem\n    timeout: 5s\n    max_queue: 512\n    max_in_flight: 4\n")
+	body := []byte("chain:\n  enabled: true\n  mirror:\n    url: https://mirror.example/v1/append\n    host_id: node-a\n    client_cert: /etc/xhelix/client.crt\n    client_key: /etc/xhelix/client.key\n    ca_bundle: /etc/xhelix/ca.pem\n    timeout: 5s\n    max_queue: 512\n    max_in_flight: 4\n    max_outbox_entries: 128\n    max_outbox_bytes: 2097152\n")
 	if err := os.WriteFile(path, body, 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func TestChainMirrorYAMLLoad(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := cfg.Chain.Mirror
-	if got.URL != "https://mirror.example/v1/append" || got.HostID != "node-a" || got.Timeout != 5*time.Second || got.MaxQueue != 512 || got.MaxInFlight != 4 {
+	if got.URL != "https://mirror.example/v1/append" || got.HostID != "node-a" || got.Timeout != 5*time.Second || got.MaxQueue != 512 || got.MaxInFlight != 4 || got.MaxOutboxEntries != 128 || got.MaxOutboxBytes != 2097152 {
 		t.Fatalf("chain mirror config not loaded exactly: %+v", got)
 	}
 }

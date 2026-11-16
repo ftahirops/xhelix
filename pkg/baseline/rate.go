@@ -31,9 +31,25 @@ import (
 type RateDetector struct {
 	cfg RateConfig
 
-	mu           sync.Mutex
-	tracks       map[string]*rateTrack
-	staleWindows uint64
+	mu                       sync.Mutex
+	tracks                   map[string]*rateTrack
+	staleWindows             uint64
+	droppedProfiles          uint64
+	rejectedWindows          uint64
+	persistencePath          string
+	persistenceMaxBytes      int
+	persistenceRevision      uint64
+	persistenceInitialized   bool
+	persistenceBlocked       error
+	persistenceErrors        uint64
+	persistenceUnlock        func()
+	persistenceClosed        bool
+	checkpointWriter         func(string, []byte) error
+	persistenceRegistry      map[string]struct{}
+	persistenceSizes         map[string]int
+	persistenceBytes         int
+	persistenceRegistryCount int
+	persistenceRegistryHash  string
 }
 
 // RateConfig tunes the detector.
@@ -61,20 +77,29 @@ type RateConfig struct {
 	// MinSeasonalDelta is the minimum absolute difference from a seasonal
 	// expectation. Zero inherits MinAbsoluteEvents.
 	MinSeasonalDelta uint64
+	// MaxProfiles bounds attacker-influenced identity cardinality. Defaults
+	// to 4096 and is capped at 8192.
+	MaxProfiles int
+	// Path opts the detector into a durable checkpoint. Empty preserves the
+	// legacy in-memory-only constructor behavior.
+	Path string
+	// MaxBytes bounds the serialized durable checkpoint. Defaults to 64 MiB.
+	MaxBytes int
 }
 
 type rateTrack struct {
-	binary         string
-	count          int     // windows seen
-	mean           float64 // EWMA mean of events-per-window
-	varEW          float64 // EWMA variance proxy
-	referenceCount int     // clean initial windows retained in the frozen reference
-	referenceMean  float64
-	referenceM2    float64
-	referenceReady bool
-	seasonal       [168]seasonalRate
-	last           time.Time
-	allHist        []uint64 // bounded history of admitted values for percentile reporting
+	binary             string
+	count              int     // windows seen
+	mean               float64 // EWMA mean of events-per-window
+	varEW              float64 // EWMA variance proxy
+	referenceCount     int     // clean initial windows retained in the frozen reference
+	referenceMean      float64
+	referenceM2        float64
+	referenceReady     bool
+	seasonal           [168]seasonalRate
+	last               time.Time
+	checkpointRevision uint64
+	allHist            []uint64 // bounded history of admitted values for percentile reporting
 }
 
 type seasonalRate struct {
@@ -110,6 +135,25 @@ type RateVerdict struct {
 
 // NewRateDetector returns a fresh detector with sane defaults.
 func NewRateDetector(cfg RateConfig) *RateDetector {
+	if cfg.Path != "" {
+		d, err := OpenRateDetector(cfg)
+		if err == nil {
+			return d
+		}
+		// This compatibility constructor cannot return an error. On startup
+		// failure, preserve scoring-only behavior while permanently blocking
+		// learning; use OpenRateDetector when the caller needs the error.
+		cfg.Path = ""
+		d = newRateDetector(cfg)
+		d.persistencePath = ""
+		d.persistenceBlocked = err
+		d.persistenceErrors = 1
+		return d
+	}
+	return newRateDetector(cfg)
+}
+
+func newRateDetector(cfg RateConfig) *RateDetector {
 	if cfg.Alpha <= 0 || cfg.Alpha > 1 {
 		cfg.Alpha = 0.1
 	}
@@ -131,6 +175,11 @@ func NewRateDetector(cfg RateConfig) *RateDetector {
 	if cfg.MinSeasonalDelta == 0 {
 		cfg.MinSeasonalDelta = cfg.MinAbsoluteEvents
 	}
+	if cfg.MaxProfiles <= 0 {
+		cfg.MaxProfiles = 4096
+	} else if cfg.MaxProfiles > 8192 {
+		cfg.MaxProfiles = 8192
+	}
 	return &RateDetector{
 		cfg:    cfg,
 		tracks: map[string]*rateTrack{},
@@ -149,16 +198,36 @@ func (d *RateDetector) Observe(w *Window) *RateVerdict { return d.observe(w, tru
 func (d *RateDetector) ScoreOnly(w *Window) *RateVerdict { return d.observe(w, false) }
 
 func (d *RateDetector) observe(w *Window, learn bool) *RateVerdict {
-	if w == nil || w.Binary == "" {
+	if w == nil {
+		return nil
+	}
+	if w.Binary == "" || !rateIdentityWithinBounds(w) || !w.Hour.After(time.Unix(0, 0)) || !w.Hour.Equal(w.Hour.Truncate(time.Hour)) {
+		d.mu.Lock()
+		d.rejectedWindows++
+		d.mu.Unlock()
+		return nil
+	}
+	profileKey := ProfileKey(w)
+	if len(profileKey) > 16<<10 {
+		d.mu.Lock()
+		d.rejectedWindows++
+		d.mu.Unlock()
 		return nil
 	}
 	learn = learn && windowEvidenceEligible(w)
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.persistenceBlocked != nil || d.persistenceClosed {
+		learn = false
+	}
 
-	t, ok := d.tracks[ProfileKey(w)]
+	t, ok := d.tracks[profileKey]
 	if !ok {
 		if !learn {
+			return nil
+		}
+		if len(d.tracks) >= d.cfg.MaxProfiles {
+			d.droppedProfiles++
 			return nil
 		}
 		t = &rateTrack{
@@ -173,6 +242,12 @@ func (d *RateDetector) observe(w *Window, learn bool) *RateVerdict {
 		d.tracks[ProfileKey(w)] = t
 		t.count = 1
 		t.allHist = append(t.allHist, w.Events)
+		if learn && d.persistencePath != "" {
+			if err := d.persistMutationLocked(profileKey, true); err != nil {
+				delete(d.tracks, profileKey)
+				d.blockPersistenceLocked(err)
+			}
+		}
 		return nil // no baseline yet
 	}
 	// Each learned profile/hour is one sample. Duplicate or reordered windows
@@ -180,6 +255,10 @@ func (d *RateDetector) observe(w *Window, learn bool) *RateVerdict {
 	if learn && !w.Hour.IsZero() && !t.last.IsZero() && !w.Hour.After(t.last) {
 		d.staleWindows++
 		return nil
+	}
+	var previous *rateTrack
+	if learn && d.persistencePath != "" {
+		previous = cloneRateTrack(t)
 	}
 	priorCount := t.count
 	x := float64(w.Events)
@@ -255,6 +334,13 @@ func (d *RateDetector) observe(w *Window, learn bool) *RateVerdict {
 			updateSeasonal(seasonal, x, d.cfg.Alpha)
 		}
 	}
+	if learn && d.persistencePath != "" {
+		if err := d.persistMutationLocked(profileKey, false); err != nil {
+			d.tracks[profileKey] = previous
+			t = previous
+			d.blockPersistenceLocked(err)
+		}
+	}
 	if priorCount < d.cfg.MinHistory {
 		return nil
 	}
@@ -307,21 +393,41 @@ func updateSeasonal(s *seasonalRate, x, alpha float64) {
 
 // Stats reports per-binary state.
 type RateDetectorStats struct {
-	Binaries     int
-	Warmed       int
-	StaleWindows uint64
+	Binaries            int
+	Warmed              int
+	StaleWindows        uint64
+	DroppedProfiles     uint64
+	RejectedWindows     uint64
+	PersistenceBlocked  bool
+	PersistenceErrors   uint64
+	PersistenceRevision uint64
 }
 
 func (d *RateDetector) Stats() RateDetectorStats {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	out := RateDetectorStats{Binaries: len(d.tracks), StaleWindows: d.staleWindows}
+	out := RateDetectorStats{Binaries: len(d.tracks), StaleWindows: d.staleWindows, DroppedProfiles: d.droppedProfiles, RejectedWindows: d.rejectedWindows, PersistenceBlocked: d.persistenceBlocked != nil, PersistenceErrors: d.persistenceErrors, PersistenceRevision: d.persistenceRevision}
 	for _, t := range d.tracks {
 		if t.count >= d.cfg.MinHistory {
 			out.Warmed++
 		}
 	}
 	return out
+}
+
+// rateIdentityWithinBounds caps strings used to derive the per-profile map key
+// before JSON/base64 canonicalization can allocate a large attacker-controlled
+// key. The profile-key cap below also bounds the encoded representation.
+func rateIdentityWithinBounds(w *Window) bool {
+	if len(w.Binary) > 8192 {
+		return false
+	}
+	if w.Subject == nil {
+		return true
+	}
+	s := w.Subject
+	total := len(s.AttributionConfidence) + len(s.Module) + len(s.Fidelity) + len(s.Organization) + len(s.Role) + len(s.BindingRole) + len(s.Application) + len(s.Tenant) + len(s.Version) + len(s.Phase) + len(s.Workflow) + len(s.IdentitySource)
+	return total <= 12<<10
 }
 
 // percentile returns the requested percentile from a slice (sorted

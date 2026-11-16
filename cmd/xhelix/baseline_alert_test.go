@@ -89,6 +89,21 @@ func TestBaselineNilEmitDoesNotPanic(t *testing.T) {
 	scoreOneWindow(slog.New(slog.NewTextHandler(io.Discard, nil)), s, nil, w, nil) // must not panic
 }
 
+func TestRateDecreaseIsSurfacedAsAnomalyNotSpike(t *testing.T) {
+	rate := baseline.NewRateDetector(baseline.RateConfig{MinHistory: 4, MinAbsoluteEvents: 10, SigmaThreshold: 4, SeasonalMinHistory: 100})
+	t0 := time.Date(2026, 8, 3, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 4; i++ {
+		rate.Observe(&baseline.Window{Binary: "nginx", Hour: t0.Add(time.Duration(i) * time.Hour), Events: 100})
+	}
+	var alerts []model.Alert
+	scoreOneWindow(slog.New(slog.NewTextHandler(io.Discard, nil)), nil, rate,
+		&baseline.Window{Binary: "nginx", Hour: t0.Add(4 * time.Hour), Events: 0},
+		func(a model.Alert) { alerts = append(alerts, a) })
+	if len(alerts) != 1 || alerts[0].Event.Tags["rate_direction"] != "decrease" || alerts[0].Event.Tags["expectation_source"] != "frozen_reference" || alerts[0].Event.Tags["expected_events"] != "100.0" || !strings.Contains(alerts[0].Reason, "decrease") {
+		t.Fatalf("downward behavior anomaly was mislabeled or lost: %+v", alerts)
+	}
+}
+
 // writeBaselineWindows writes n hourly windows for php-fpm into a single
 // day file the scorer's LoadBaseline will read.
 func writeBaselineWindows(t *testing.T, dir string, t0 time.Time, n int,

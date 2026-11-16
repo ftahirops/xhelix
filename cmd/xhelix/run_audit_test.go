@@ -81,7 +81,7 @@ func TestStrictAuditWitnessesConfiguredChainMirror(t *testing.T) {
 	cfg.Chain.Mirror = config.ChainMirrorConfig{
 		URL: "https://mirror.example/v1/append", HostID: "node-a",
 		ClientCert: "/etc/xhelix/client.crt", ClientKey: "/etc/xhelix/client.key",
-		CABundle: "/etc/xhelix/ca.pem", Timeout: 5_000_000_000, MaxQueue: 512, MaxInFlight: 4,
+		CABundle: "/etc/xhelix/ca.pem", Timeout: 5_000_000_000, MaxQueue: 512, MaxInFlight: 4, MaxOutboxEntries: 128, MaxOutboxBytes: 2 << 20,
 	}
 	a := configaudit.New()
 	for _, key := range predeclaredAuditKeys {

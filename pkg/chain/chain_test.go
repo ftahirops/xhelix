@@ -186,3 +186,32 @@ func TestChainResumes(t *testing.T) {
 		return nil
 	})
 }
+
+func TestRetainedBatchesVerifiesRotatedRange(t *testing.T) {
+	dir := t.TempDir()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := New(dir, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.BatchCap = 1
+	c.MaxBatches = 2
+	for i := 0; i < 4; i++ {
+		if err := c.Add(model.NewEvent("retained", model.SeverityInfo)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	batches, err := c.RetainedBatches()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(batches) != 2 || batches[0].Header.BatchID != 2 || batches[1].Header.BatchID != 3 {
+		t.Fatalf("unexpected retained sequence: %+v", batches)
+	}
+	if batches[1].Header.PrevHash != batches[0].Hash {
+		t.Fatal("retained range predecessor hash was not checked")
+	}
+}

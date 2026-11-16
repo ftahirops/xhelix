@@ -364,11 +364,26 @@ func scoreOneWindowWithDelivery(log *slog.Logger, scorer *baseline.Scorer, rate 
 			r = rate.Observe(w)
 		}
 		if r != nil {
-			log.Warn("baseline rate: spike",
+			direction := "increase"
+			signedDeviation := r.SigmaAbove
+			expectationSource, expected := "moving", r.BaselineMean
+			if r.SeasonalDrift {
+				signedDeviation = r.SeasonalSigma
+				expectationSource, expected = "hour_of_week", r.SeasonalExpected
+			} else if r.ReferenceDrift {
+				signedDeviation = r.ReferenceSigmaAbove
+				expectationSource, expected = "frozen_reference", r.ReferenceMean
+			}
+			if signedDeviation < 0 {
+				direction = "decrease"
+			}
+			log.Warn("baseline rate: anomaly",
 				"binary", r.Binary,
+				"direction", direction,
 				"current_events", r.CurrentEvents,
-				"baseline_mean", r.BaselineMean,
-				"sigma_above", r.SigmaAbove,
+				"expectation_source", expectationSource,
+				"expected_events", expected,
+				"sigma_deviation", signedDeviation,
 			)
 			ev := model.NewEvent("baseline.rate", model.SeverityWarn)
 			ev.Comm = w.Binary
@@ -383,12 +398,15 @@ func scoreOneWindowWithDelivery(log *slog.Logger, scorer *baseline.Scorer, rate 
 			}
 			ev.Tags["current_events"] = fmt.Sprintf("%d", r.CurrentEvents)
 			ev.Tags["baseline_mean"] = fmt.Sprintf("%.1f", r.BaselineMean)
-			ev.Tags["sigma_above"] = fmt.Sprintf("%.2f", r.SigmaAbove)
+			ev.Tags["expected_events"] = fmt.Sprintf("%.1f", expected)
+			ev.Tags["expectation_source"] = expectationSource
+			ev.Tags["rate_direction"] = direction
+			ev.Tags["sigma_deviation"] = fmt.Sprintf("%.2f", signedDeviation)
 			emit(model.Alert{
 				Event:  ev,
 				RuleID: "baseline.rate_spike",
-				Reason: fmt.Sprintf("Binary %s rate spike: %d events vs baseline mean %.0f (%.1fσ)",
-					r.Binary, r.CurrentEvents, r.BaselineMean, r.SigmaAbove),
+				Reason: fmt.Sprintf("Binary %s rate %s: %d events vs %s expectation %.0f (%.1fσ)",
+					r.Binary, direction, r.CurrentEvents, expectationSource, expected, signedDeviation),
 				Mode: model.ModeDetect,
 			})
 		}

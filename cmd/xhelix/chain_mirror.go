@@ -12,18 +12,20 @@ import (
 
 func witnessChainConfig(a *configaudit.Audit) {
 	for key, consumer := range map[string]string{
-		"chain.enabled":              "forensics-chain",
-		"chain.dir":                  "forensics-chain",
-		"chain.key_path":             "forensics-chain",
-		"chain.max_batches":          "forensics-chain-rotation",
-		"chain.mirror.url":           "chain-mirror-client",
-		"chain.mirror.host_id":       "chain-mirror-client",
-		"chain.mirror.client_cert":   "chain-mirror-client",
-		"chain.mirror.client_key":    "chain-mirror-client",
-		"chain.mirror.ca_bundle":     "chain-mirror-client",
-		"chain.mirror.timeout":       "chain-mirror-client",
-		"chain.mirror.max_queue":     "chain-mirror-client",
-		"chain.mirror.max_in_flight": "chain-mirror-client",
+		"chain.enabled":                   "forensics-chain",
+		"chain.dir":                       "forensics-chain",
+		"chain.key_path":                  "forensics-chain",
+		"chain.max_batches":               "forensics-chain-rotation",
+		"chain.mirror.url":                "chain-mirror-client",
+		"chain.mirror.host_id":            "chain-mirror-client",
+		"chain.mirror.client_cert":        "chain-mirror-client",
+		"chain.mirror.client_key":         "chain-mirror-client",
+		"chain.mirror.ca_bundle":          "chain-mirror-client",
+		"chain.mirror.timeout":            "chain-mirror-client",
+		"chain.mirror.max_queue":          "chain-mirror-client",
+		"chain.mirror.max_in_flight":      "chain-mirror-client",
+		"chain.mirror.max_outbox_entries": "chain-mirror-durable-outbox",
+		"chain.mirror.max_outbox_bytes":   "chain-mirror-durable-outbox",
 	} {
 		a.Witness(key, consumer)
 	}

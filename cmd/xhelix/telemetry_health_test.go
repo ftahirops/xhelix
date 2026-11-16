@@ -86,4 +86,10 @@ func TestRateDetectorStaleWindowsAreVisibleInHealth(t *testing.T) {
 	if got := rateDetectorHealth(d); got.StaleWindows != 1 || got.Binaries != 1 {
 		t.Fatalf("stale-rate evidence not surfaced: %+v", got)
 	}
+	bounded := baseline.NewRateDetector(baseline.RateConfig{MaxProfiles: 1})
+	bounded.Observe(&baseline.Window{Binary: "worker-a", Hour: hour, Events: 1})
+	bounded.Observe(&baseline.Window{Binary: "worker-b", Hour: hour, Events: 1})
+	if got := rateDetectorHealth(bounded); got.DroppedProfiles != 1 || got.Binaries != 1 {
+		t.Fatalf("rate profile capacity loss not surfaced: %+v", got)
+	}
 }

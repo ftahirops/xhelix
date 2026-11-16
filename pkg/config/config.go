@@ -640,16 +640,19 @@ type ChainConfig struct {
 
 // ChainMirrorConfig opts into best-effort off-host chain mirroring. A URL
 // requires explicit host identity and mutual-TLS client credentials. The
-// local chain remains authoritative; pending mirror retries are in memory.
+// local chain remains authoritative; pending retries are stored in a bounded
+// authenticated outbox under the chain directory and replayed on restart.
 type ChainMirrorConfig struct {
-	URL         string        `yaml:"url"`
-	HostID      string        `yaml:"host_id"`
-	ClientCert  string        `yaml:"client_cert"`
-	ClientKey   string        `yaml:"client_key"`
-	CABundle    string        `yaml:"ca_bundle"`
-	Timeout     time.Duration `yaml:"timeout"`
-	MaxQueue    int           `yaml:"max_queue"`
-	MaxInFlight int           `yaml:"max_in_flight"`
+	URL              string        `yaml:"url"`
+	HostID           string        `yaml:"host_id"`
+	ClientCert       string        `yaml:"client_cert"`
+	ClientKey        string        `yaml:"client_key"`
+	CABundle         string        `yaml:"ca_bundle"`
+	Timeout          time.Duration `yaml:"timeout"`
+	MaxQueue         int           `yaml:"max_queue"`
+	MaxInFlight      int           `yaml:"max_in_flight"`
+	MaxOutboxEntries int           `yaml:"max_outbox_entries"`
+	MaxOutboxBytes   int           `yaml:"max_outbox_bytes"`
 }
 
 // HardeningConfig is the operator surface for the runtime hardening

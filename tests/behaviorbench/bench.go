@@ -20,6 +20,7 @@ const MaxTraceLine = 1 << 20
 const MaxTraceBytes = 256 << 20
 const MaxTraceSamples = 250_000
 const MaxExposureIntervals = 100_000
+const MaxSampleWeight = 1_000_000
 
 type Label string
 
@@ -51,6 +52,9 @@ type Sample struct {
 	Label    Label     `json:"label"`
 	Evidence Evidence  `json:"evidence"`
 	Feature  string    `json:"feature"`
+	// Weight is the number of raw observations represented by this labeled
+	// record (for example, one complete hourly count window). Zero means 1.
+	Weight uint32 `json:"weight,omitempty"`
 }
 
 type Observation struct {
@@ -61,6 +65,7 @@ type Observation struct {
 	Version string
 	Role    string
 	Feature string
+	Weight  uint32
 }
 
 type Detector interface {
@@ -106,7 +111,11 @@ type Report struct {
 	UndetectedIncidents    int           `json:"undetected_incidents"`
 	DetectedIncidents      int           `json:"detected_incidents"`
 	Precision              float64       `json:"precision"`
+	Precision95Lower       float64       `json:"precision_95_lower_wilson"`
+	Precision95Upper       float64       `json:"precision_95_upper_wilson"`
 	Recall                 float64       `json:"recall"`
+	Recall95Lower          float64       `json:"recall_95_lower_wilson"`
+	Recall95Upper          float64       `json:"recall_95_upper_wilson"`
 	FalseAlertsPerAppDay   float64       `json:"false_alerts_per_app_day"`
 	AppExposureDays        float64       `json:"app_exposure_days"`
 	MeanDetectionLatency   time.Duration `json:"mean_detection_latency"`
@@ -209,6 +218,9 @@ func validateSample(s Sample) error {
 	if s.Label == Malicious && s.Incident == "" {
 		return errors.New("malicious sample requires incident id")
 	}
+	if s.Weight > MaxSampleWeight {
+		return errors.New("sample weight exceeds count budget")
+	}
 	return nil
 }
 
@@ -265,7 +277,11 @@ func incidentKey(s Sample) string {
 	return workloadKey(s) + "\x00" + s.Incident
 }
 func observation(s Sample) Observation {
-	return Observation{At: s.At, Org: s.Org, Tenant: s.Tenant, App: s.App, Version: s.Version, Role: s.Role, Feature: s.Feature}
+	weight := s.Weight
+	if weight == 0 {
+		weight = 1
+	}
+	return Observation{At: s.At, Org: s.Org, Tenant: s.Tenant, App: s.App, Version: s.Version, Role: s.Role, Feature: s.Feature, Weight: weight}
 }
 
 // Evaluate trains only with the training observations, then scores supported,
@@ -433,12 +449,34 @@ func Evaluate(samples []Sample, split Split, exposure []Exposure, detector Detec
 		report.FalseAlertsPerAppDay = float64(report.FalsePositive) / days
 	}
 	if report.TruePositive+report.FalsePositive > 0 {
-		report.Precision = float64(report.TruePositive) / float64(report.TruePositive+report.FalsePositive)
+		n := report.TruePositive + report.FalsePositive
+		report.Precision = float64(report.TruePositive) / float64(n)
+		report.Precision95Lower, report.Precision95Upper = wilson95(report.TruePositive, n)
 	}
 	if report.TruePositive+report.FalseNegative > 0 {
-		report.Recall = float64(report.TruePositive) / float64(report.TruePositive+report.FalseNegative)
+		n := report.TruePositive + report.FalseNegative
+		report.Recall = float64(report.TruePositive) / float64(n)
+		report.Recall95Lower, report.Recall95Upper = wilson95(report.TruePositive, n)
 	}
 	return report, nil
+}
+
+// wilson95 computes a nominal 95% Wilson score interval for a binomial rate.
+// The interval summarizes finite sample support only; clustered events and
+// repeated observations within one workload violate the independent-trial
+// assumption, so workload-level confidence requires independent workloads.
+func wilson95(successes, total int) (lower, upper float64) {
+	if total <= 0 || successes < 0 || successes > total {
+		return 0, 0
+	}
+	const z = 1.959963984540054
+	n := float64(total)
+	p := float64(successes) / n
+	z2 := z * z
+	denom := 1 + z2/n
+	center := (p + z2/(2*n)) / denom
+	half := z * math.Sqrt((p*(1-p)+z2/(4*n))/n) / denom
+	return math.Max(0, center-half), math.Min(1, center+half)
 }
 
 // validateExposureCoverage ensures that every test event falls within the

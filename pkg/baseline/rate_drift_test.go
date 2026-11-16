@@ -138,3 +138,25 @@ func TestRateDetectorRejectsDuplicateAndReorderedLearningWindows(t *testing.T) {
 		t.Fatal("fresh hour after stale inputs was not scored")
 	}
 }
+
+func TestRateDetectorBoundsProfileCardinalityAndIdentitySize(t *testing.T) {
+	d := NewRateDetector(RateConfig{MaxProfiles: 1, MinHistory: 2})
+	t0 := time.Date(2026, 8, 1, 0, 0, 0, 0, time.UTC)
+	d.Observe(&Window{Binary: "worker-a", Hour: t0, Events: 10})
+	d.Observe(&Window{Binary: "worker-b", Hour: t0, Events: 10})
+	if got := d.Stats(); got.Binaries != 1 || got.DroppedProfiles != 1 {
+		t.Fatalf("profile cardinality was not bounded/accounted: %+v", got)
+	}
+	if verdict := d.Observe(&Window{Binary: "x" + string(make([]byte, 8192)), Hour: t0, Events: 10}); verdict != nil {
+		t.Fatal("oversized identity should be rejected before profile-key construction")
+	}
+	if got := d.Stats(); got.Binaries != 1 || got.DroppedProfiles != 1 || got.RejectedWindows != 1 {
+		t.Fatalf("oversized identity changed bounded profile state: %+v", got)
+	}
+	if verdict := d.Observe(&Window{Binary: "worker-a", Hour: t0.Add(time.Minute), Events: 1000}); verdict != nil {
+		t.Fatalf("non-hour-aligned window unexpectedly scored: %+v", verdict)
+	}
+	if got := d.Stats(); got.RejectedWindows != 2 || got.Binaries != 1 {
+		t.Fatalf("invalid time bucket was not rejected/accounted: %+v", got)
+	}
+}
