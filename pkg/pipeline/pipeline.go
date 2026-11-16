@@ -120,23 +120,27 @@ type Pipeline struct {
 	// ByOriginIP/ByCgroup queries (already exposed via LocalAPI) return
 	// live data. ProcKeys resolves a PID to its canonical (PID,StartTicks)
 	// key. Both nil-safe — population is skipped when unset.
-	HotGraph         *hotgraph.Graph
-	ProcKeys         *canonical.ProcKeyCache
-	ForensicsChain   *chain.Chain
-	ImageCache       *imagecache.Cache
-	SessionTracker   *session.Tracker
-	BeaconDet        *beacon.Detector
-	DNSExfilDet      *dnsexfil.Detector
-	FreezeLearning   func(model.Event) (string, error)
-	LearningGate     func(model.Event) error
-	BaselineAgg      *baseline.Aggregator
-	CGroupClassifier *cgroupclass.Classifier
-	ConnTable        *connstate.Table
-	DNSCollector     *dnsresolver.Collector
-	ShmDet           *shmguard.Detector
-	BrandDet         *brandcheck.Detector
-	Catalog          *catalog.Catalog
-	ColdStore        *coldstore.Store
+	HotGraph       *hotgraph.Graph
+	ProcKeys       *canonical.ProcKeyCache
+	ForensicsChain *chain.Chain
+	ImageCache     *imagecache.Cache
+	SessionTracker *session.Tracker
+	BeaconDet      *beacon.Detector
+	DNSExfilDet    *dnsexfil.Detector
+	FreezeLearning func(model.Event) (string, error)
+	LearningGate   func(model.Event) error
+	// DatabaseVolumeOperation scores authenticated terminal adapter reports
+	// against warmed hourly expectations and durably delivers any verdict.
+	// It must not learn from or mutate the hourly expectation model.
+	DatabaseVolumeOperation func(context.Context, model.Event) (bool, error)
+	BaselineAgg             *baseline.Aggregator
+	CGroupClassifier        *cgroupclass.Classifier
+	ConnTable               *connstate.Table
+	DNSCollector            *dnsresolver.Collector
+	ShmDet                  *shmguard.Detector
+	BrandDet                *brandcheck.Detector
+	Catalog                 *catalog.Catalog
+	ColdStore               *coldstore.Store
 
 	// RuntimeAllow recognises well-known userland runtimes that
 	// exercise primitives xhelix flags as suspicious. When the
@@ -1908,6 +1912,18 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	}
 
 	// Final learning decision includes the risk context computed above.
+	if p.DatabaseVolumeOperation != nil {
+		anomalous, err := p.DatabaseVolumeOperation(ctx, ev)
+		if err != nil {
+			ev.Tags["database_volume_fast_error"] = err.Error()
+			ev.Tags["learnable"] = "false"
+			ev.Tags["learning_exclusion"] = "database volume fast scoring unavailable"
+		} else if anomalous {
+			ev.Tags["database_volume_fast_anomaly"] = "true"
+			ev.Tags["learnable"] = "false"
+			ev.Tags["learning_exclusion"] = "database volume fast anomaly"
+		}
+	}
 	p.stampWorkflowChain(&ev)
 	if ev.Tags["learning_exclusion"] != "" {
 		ev.Tags["learnable"] = "false"

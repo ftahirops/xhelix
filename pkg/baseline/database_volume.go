@@ -47,7 +47,11 @@ type databaseVolumeTrack struct {
 	Samples     int
 	Mean, M2    float64
 	LastHour    time.Time
-	Buckets     []databaseBucket
+	// LastFastAlertWindow is the most recent durable 15-minute operation-level
+	// alert bucket. It suppresses a duplicate alert after the outbox item has
+	// been acknowledged, without changing the hourly statistical reference.
+	LastFastAlertWindow time.Time `json:"last_fast_alert_window,omitempty"`
+	Buckets             []databaseBucket
 }
 type databaseVolumeState struct {
 	Version     int
@@ -68,25 +72,66 @@ type DatabaseVolumeDetector struct {
 	stateBytes       int
 	initialized      bool
 	checkpointWriter func(string, []byte) error
+	fastTracks       map[string]*databaseFastTrack
+	fastSeen         map[string]time.Time
+	fastSeenOrder    []databaseFastSeen
+	fastSeenHead     int
+	fastDropped      uint64
+	fastRejected     uint64
+	fastDuplicates   uint64
+	fastDegraded     bool
+}
+
+const (
+	databaseFastBucket  = 5 * time.Minute
+	databaseFastSpan    = 15 * time.Minute
+	databaseFastSlots   = 3
+	databaseFastSeenCap = 65536
+)
+
+type databaseFastSlot struct {
+	Start      time.Time
+	Rows       uint64
+	Bytes      uint64
+	LowerRows  bool
+	LowerBytes bool
+}
+
+type databaseFastTrack struct {
+	Buckets   [databaseFastSlots]databaseFastSlot
+	LastEvent time.Time
+}
+
+type databaseFastSeen struct {
+	ID string
+	At time.Time
 }
 type DatabaseVolumeVerdict struct {
-	ProfileID  string
-	Binary     string
-	Subject    *Subject
-	Resource   model.DatabaseMeasurement
-	Metric     string
-	Hour       time.Time
-	Observed   float64
-	Expected   float64
-	SigmaAbove float64
-	Hours      int
-	Samples    int
-	LowerBound bool
+	ProfileID   string
+	Binary      string
+	Subject     *Subject
+	Resource    model.DatabaseMeasurement
+	Metric      string
+	Hour        time.Time
+	Observed    float64
+	Expected    float64
+	SigmaAbove  float64
+	Hours       int
+	Samples     int
+	LowerBound  bool
+	Granularity string    `json:"granularity,omitempty"`
+	WindowStart time.Time `json:"window_start,omitempty"`
+	ObservedAt  time.Time `json:"observed_at,omitempty"`
 }
 type DatabaseVolumeStats struct {
 	Profiles, Warmed int
 	Pending          int
 	Dropped          uint64
+	FastProfiles     int
+	FastDropped      uint64
+	FastRejected     uint64
+	FastDuplicates   uint64
+	FastDegraded     bool
 	Blocked          bool
 	Revision         uint64
 }
@@ -116,7 +161,7 @@ func OpenDatabaseVolumeDetector(cfg DatabaseVolumeConfig) (*DatabaseVolumeDetect
 	if cfg.WarmupHours > 168 || cfg.RollingHours > 168 || cfg.MaxProfiles > 8192 || cfg.MaxBytes > 64<<20 || cfg.Sigma <= 0 || math.IsNaN(cfg.Sigma) || math.IsInf(cfg.Sigma, 0) {
 		return nil, fmt.Errorf("invalid database-volume configuration")
 	}
-	d := &DatabaseVolumeDetector{cfg: cfg, state: databaseVolumeState{Version: 2, Calibration: databaseCalibration{cfg.WarmupHours, cfg.RollingHours, cfg.Sigma, cfg.MinRows, cfg.MinBytes}, Tracks: map[string]*databaseVolumeTrack{}}}
+	d := &DatabaseVolumeDetector{cfg: cfg, state: databaseVolumeState{Version: 2, Calibration: databaseCalibration{cfg.WarmupHours, cfg.RollingHours, cfg.Sigma, cfg.MinRows, cfg.MinBytes}, Tracks: map[string]*databaseVolumeTrack{}}, fastTracks: map[string]*databaseFastTrack{}, fastSeen: map[string]time.Time{}}
 	d.stateBytes = 1024
 	if cfg.Path == "" {
 		return d, nil
@@ -207,7 +252,7 @@ func (d *DatabaseVolumeDetector) validateState(s databaseVolumeState) error {
 		return fmt.Errorf("invalid database-volume checkpoint")
 	}
 	for key, t := range s.Tracks {
-		if t == nil || !qualifiedDatabaseSubject(t.Subject) || !validDatabaseResource(t.Resource) || t.ResourceKey != t.Resource.ResourceKey() || t.Binary == "" || len(t.Binary) > 8192 || len(t.ProfileID) > 16384 || len(t.ResourceKey) > 4096 || t.ProfileID != ProfileKey(&Window{Binary: t.Binary, Subject: t.Subject}) || key != databaseTrackKey(t.ProfileID, t.ResourceKey, t.Metric) || t.Samples < 1 || t.Samples > d.cfg.WarmupHours || t.Mean < 0 || t.M2 < 0 || math.IsNaN(t.Mean) || math.IsNaN(t.M2) || math.IsInf(t.Mean, 0) || math.IsInf(t.M2, 0) || len(t.Buckets) == 0 || len(t.Buckets) > d.cfg.RollingHours || t.LastHour.IsZero() || !t.LastHour.Equal(t.LastHour.Truncate(time.Hour)) {
+		if t == nil || !qualifiedDatabaseSubject(t.Subject) || !validDatabaseResource(t.Resource) || t.ResourceKey != t.Resource.ResourceKey() || t.Binary == "" || len(t.Binary) > 8192 || len(t.ProfileID) > 16384 || len(t.ResourceKey) > 4096 || t.ProfileID != ProfileKey(&Window{Binary: t.Binary, Subject: t.Subject}) || key != databaseTrackKey(t.ProfileID, t.ResourceKey, t.Metric) || t.Samples < 1 || t.Samples > d.cfg.WarmupHours || t.Mean < 0 || t.M2 < 0 || math.IsNaN(t.Mean) || math.IsNaN(t.M2) || math.IsInf(t.Mean, 0) || math.IsInf(t.M2, 0) || len(t.Buckets) == 0 || len(t.Buckets) > d.cfg.RollingHours || t.LastHour.IsZero() || !t.LastHour.Equal(t.LastHour.Truncate(time.Hour)) || (!t.LastFastAlertWindow.IsZero() && !t.LastFastAlertWindow.Equal(t.LastFastAlertWindow.Truncate(databaseFastSpan))) {
 			return fmt.Errorf("invalid database-volume profile")
 		}
 		if t.Metric != "rows" && t.Metric != "bytes" {
@@ -479,7 +524,7 @@ func (d *DatabaseVolumeDetector) Observe(w *Window, allowLearning bool) ([]Datab
 func (d *DatabaseVolumeDetector) Stats() DatabaseVolumeStats {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	s := DatabaseVolumeStats{Profiles: len(d.state.Tracks), Pending: len(d.state.Pending), Dropped: d.dropped, Blocked: d.blocked != nil, Revision: d.state.Revision}
+	s := DatabaseVolumeStats{Profiles: len(d.state.Tracks), Pending: len(d.state.Pending), Dropped: d.dropped, FastProfiles: len(d.fastTracks), FastDropped: d.fastDropped, FastRejected: d.fastRejected, FastDuplicates: d.fastDuplicates, FastDegraded: d.fastDegraded, Blocked: d.blocked != nil, Revision: d.state.Revision}
 	for _, t := range d.state.Tracks {
 		if t.Samples >= d.cfg.WarmupHours {
 			s.Warmed++

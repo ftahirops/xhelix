@@ -61,3 +61,25 @@ func TestFinalAdmissionFreezesLearningButRulesStillSeeEvent(t *testing.T) {
 		t.Fatalf("excluded event disappeared instead of remaining observable: %+v", windows[0])
 	}
 }
+
+func TestDatabaseFastAnomalyExcludesEventFromHourlyLearning(t *testing.T) {
+	agg := baseline.NewAggregator(baseline.Config{})
+	called := false
+	p := &Pipeline{
+		BaselineAgg: agg,
+		DatabaseVolumeOperation: func(_ context.Context, ev model.Event) (bool, error) {
+			called = ev.Sensor == "runtime.adapter"
+			return true, nil
+		},
+	}
+	e := model.NewEvent("runtime.adapter", model.SeverityInfo)
+	e.Time = time.Now().UTC()
+	p.Handle(context.Background(), e)
+	if !called || e.Tags["database_volume_fast_anomaly"] != "true" || e.Tags["learning_exclusion"] != "database volume fast anomaly" {
+		t.Fatalf("fast anomaly did not become a learning exclusion: called=%v tags=%v", called, e.Tags)
+	}
+	windows := agg.FlushAll()
+	if len(windows) != 1 || !windows[0].LearningExcluded {
+		t.Fatalf("fast-anomalous event entered hourly training: %+v", windows)
+	}
+}

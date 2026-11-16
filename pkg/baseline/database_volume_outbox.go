@@ -14,8 +14,14 @@ import (
 )
 
 func (v DatabaseVolumeVerdict) DeliveryID() string {
-	raw, _ := json.Marshal([]string{v.ProfileID, v.Resource.ResourceKey(), v.Metric, v.Hour.UTC().Format(time.RFC3339Nano)})
-	h := sha256.Sum256(append([]byte("xhelix.database-volume.alert.v1\x00"), raw...))
+	domain := "xhelix.database-volume.alert.v1\x00"
+	key := []string{v.ProfileID, v.Resource.ResourceKey(), v.Metric, v.Hour.UTC().Format(time.RFC3339Nano)}
+	if v.Granularity == "rolling_15m" {
+		domain = "xhelix.database-volume.fast-alert.v1\x00"
+		key = []string{v.ProfileID, v.Resource.ResourceKey(), v.Metric, v.Granularity, v.WindowStart.UTC().Format(time.RFC3339Nano)}
+	}
+	raw, _ := json.Marshal(key)
+	h := sha256.Sum256(append([]byte(domain), raw...))
 	return hex.EncodeToString(h[:])
 }
 func cloneDatabaseVerdict(v DatabaseVolumeVerdict) DatabaseVolumeVerdict {
@@ -23,7 +29,14 @@ func cloneDatabaseVerdict(v DatabaseVolumeVerdict) DatabaseVolumeVerdict {
 	return v
 }
 func validDatabaseVerdict(v DatabaseVolumeVerdict) bool {
-	return qualifiedDatabaseSubject(v.Subject) && validDatabaseResource(v.Resource) && v.ProfileID == ProfileKey(&Window{Binary: v.Binary, Subject: v.Subject}) && len(v.ProfileID) <= 16384 && (v.Metric == "rows" || v.Metric == "bytes") && v.Hour.After(time.Unix(0, 0)) && v.Hour.Equal(v.Hour.Truncate(time.Hour)) && v.Hours > 0 && v.Hours <= 168 && v.Samples > 0 && v.Samples <= 168 && v.Observed >= 0 && v.Expected >= 0 && v.SigmaAbove > 0 && !math.IsNaN(v.Observed) && !math.IsInf(v.Observed, 0) && !math.IsNaN(v.Expected) && !math.IsInf(v.Expected, 0) && !math.IsNaN(v.SigmaAbove) && !math.IsInf(v.SigmaAbove, 0)
+	valid := qualifiedDatabaseSubject(v.Subject) && validDatabaseResource(v.Resource) && v.ProfileID == ProfileKey(&Window{Binary: v.Binary, Subject: v.Subject}) && len(v.ProfileID) <= 16384 && len(v.Binary) > 0 && (v.Metric == "rows" || v.Metric == "bytes") && v.Hour.After(time.Unix(0, 0)) && v.Hour.Equal(v.Hour.Truncate(time.Hour)) && v.Hours > 0 && v.Hours <= 168 && v.Samples > 0 && v.Samples <= 168 && v.Observed >= 0 && v.Expected >= 0 && v.SigmaAbove > 0 && !math.IsNaN(v.Observed) && !math.IsInf(v.Observed, 0) && !math.IsNaN(v.Expected) && !math.IsInf(v.Expected, 0) && !math.IsNaN(v.SigmaAbove) && !math.IsInf(v.SigmaAbove, 0)
+	if !valid {
+		return false
+	}
+	if v.Granularity == "" {
+		return v.WindowStart.IsZero() && v.ObservedAt.IsZero()
+	}
+	return v.Granularity == "rolling_15m" && v.WindowStart.After(time.Unix(0, 0)) && v.WindowStart.Equal(v.WindowStart.Truncate(databaseFastSpan)) && v.ObservedAt.After(time.Unix(0, 0)) && !v.ObservedAt.Before(v.WindowStart) && v.ObservedAt.Before(v.WindowStart.Add(databaseFastSpan)) && v.Hour.Equal(v.ObservedAt.Truncate(time.Hour)) && v.Hours == 1
 }
 
 // Alert is stable across restart/replay. The full 256-bit DeliveryID is the
@@ -32,10 +45,14 @@ func (v DatabaseVolumeVerdict) Alert() model.Alert {
 	ev := model.NewEvent("baseline.database-volume", model.SeverityHigh)
 	digest, _ := hex.DecodeString(v.DeliveryID())
 	var id ulid.ULID
-	_ = id.SetTime(ulid.Timestamp(v.Hour))
+	timestamp := v.Hour
+	if v.Granularity == "rolling_15m" {
+		timestamp = v.ObservedAt
+	}
+	_ = id.SetTime(ulid.Timestamp(timestamp))
 	copy(id[6:], digest[:10])
 	ev.ID = id
-	ev.Time = v.Hour
+	ev.Time = timestamp
 	ev.Image = v.Binary
 	ev.Comm = v.Binary
 	ev.Tags["durable_alert_id"] = v.DeliveryID()
@@ -46,6 +63,11 @@ func (v DatabaseVolumeVerdict) Alert() model.Alert {
 	ev.Tags["db_rows_kind"] = v.Resource.RowsKind
 	ev.Tags["metric"], ev.Tags["observed"], ev.Tags["expected"], ev.Tags["sigma_above"] = v.Metric, fmt.Sprintf("%.0f", v.Observed), fmt.Sprintf("%.2f", v.Expected), fmt.Sprintf("%.2f", v.SigmaAbove)
 	ev.Tags["observed_hours"], ev.Tags["lower_bound"] = fmt.Sprint(v.Hours), fmt.Sprint(v.LowerBound)
+	if v.Granularity != "" {
+		ev.Tags["detection_granularity"] = v.Granularity
+		ev.Tags["window_start"] = v.WindowStart.UTC().Format(time.RFC3339)
+		ev.Tags["elapsed_seconds"] = fmt.Sprint(int64(v.ObservedAt.Sub(v.WindowStart).Seconds()))
+	}
 	if v.Subject != nil {
 		ev.Tags["app_id"], ev.Tags["tenant_id"], ev.Tags["deployment_digest"], ev.Tags["module_id"], ev.Tags["workflow"] = v.Subject.Application, v.Subject.Tenant, v.Subject.Version, v.Subject.Module, v.Subject.Workflow
 	}
@@ -53,6 +75,9 @@ func (v DatabaseVolumeVerdict) Alert() model.Alert {
 	resource := v.Resource.Object
 	if v.Resource.Scope == "database_aggregate_v1" {
 		resource = "all objects for principal " + v.Resource.Principal
+	}
+	if v.Granularity == "rolling_15m" {
+		return model.Alert{Event: ev, RuleID: "baseline.database_volume.fast", Class: 2, Mode: model.ModeDetect, Action: "log", Reason: fmt.Sprintf("Adapter-reported database %s volume: %.0f observed vs %.0f rate-scaled expected in a rolling 15-minute window, %.1f sigma; database %s, %s, verb %s", v.Metric, v.Observed, v.Expected, v.SigmaAbove, v.Resource.Database, resource, v.Resource.Verb)}
 	}
 	return model.Alert{Event: ev, RuleID: "baseline.database_volume", Class: 2, Mode: model.ModeDetect, Action: "log", Reason: fmt.Sprintf("Adapter-reported database %s volume: %.0f observed vs %.0f expected across %d observed hour(s), %.1f sigma; database %s, %s, verb %s", v.Metric, v.Observed, v.Expected, v.Hours, v.SigmaAbove, v.Resource.Database, resource, v.Resource.Verb)}
 }

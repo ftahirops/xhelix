@@ -9,7 +9,7 @@ import (
 
 func databaseWindow(hour time.Time, rows uint64) *Window {
 	resource := model.DatabaseMeasurement{System: "postgres", Database: "shop", Principal: "orders_reader", Object: "orders", Verb: "SELECT", RowsKind: "consumed"}
-	return &Window{Binary: "runtime-adapter:orders-go", Subject: &Subject{Application: "shop", Tenant: "a", Organization: "org", Generation: 1, Version: "release", Module: "orders", Workflow: "GET /orders", Fidelity: "adapter_reported", AuthenticatedIntent: true}, Hour: hour, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: 1}, DatabaseUsage: map[string]*DatabaseUsage{resource.ResourceKey(): {Resource: resource, Results: 1, Rows: rows, UnknownBytes: 1}}}
+	return &Window{Binary: "runtime-adapter:orders-go", Subject: &Subject{Application: "shop", Tenant: "a", Organization: "org", Generation: 1, Version: "release", Role: "web", IdentitySource: "signed_intent", AttributionConfidence: "reported_context", Module: "orders", Workflow: "GET /orders", Fidelity: "adapter_reported", AuthenticatedIntent: true}, Hour: hour, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: 1}, DatabaseUsage: map[string]*DatabaseUsage{resource.ResourceKey(): {Resource: resource, Results: 1, Rows: rows, UnknownBytes: 1}}}
 }
 func volumeDetector(t *testing.T, cfg DatabaseVolumeConfig) *DatabaseVolumeDetector {
 	t.Helper()

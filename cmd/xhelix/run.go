@@ -3539,7 +3539,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		}
 		if databaseVolume != nil {
 			s := databaseVolume.Stats()
-			if s.Blocked || s.Dropped > 0 || s.Pending > 0 {
+			if s.Blocked || s.Dropped > 0 || s.Pending > 0 || s.FastDegraded || s.FastRejected > 0 || s.FastDropped > 0 {
 				return fmt.Errorf("database-volume evidence unavailable")
 			}
 		}
@@ -4157,6 +4157,22 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	}
 
 	// Join dispatch before closing the stores and evidence it writes to.
+	var databaseVolumeOperation func(context.Context, model.Event) (bool, error)
+	if databaseVolume != nil && durableAlerts != nil {
+		databaseVolumeOperation = func(opCtx context.Context, ev model.Event) (bool, error) {
+			verdicts, err := databaseVolume.ObserveRuntimeOperation(ev, time.Now().UTC())
+			if err != nil {
+				return false, err
+			}
+			if len(verdicts) == 0 {
+				return false, nil
+			}
+			if err := deliverDatabaseAlerts(opCtx, databaseVolume, durableAlerts, emit, verdicts, learningControl); err != nil {
+				return true, err
+			}
+			return true, nil
+		}
+	}
 	dispatchTask := lifecycle.StartTask(ctx, func(dispatchCtx context.Context) {
 		dispatch(dispatchCtx, log, events, bus, apiSrv, hot, ruleEngine, corrEngine,
 			yaraScanner, intelMgr, mlDetector,
@@ -4215,7 +4231,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			foundation.ProcCache,
 			foundation.Origins,
 			cfg.WorkflowChain.RecordWindow,
-			rec, workloadRegistry, learningGate, freezeLearning)
+			rec, workloadRegistry, learningGate, freezeLearning, databaseVolumeOperation)
 	})
 	defer func() {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -4275,7 +4291,20 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				if databaseVolume != nil {
 					s := databaseVolume.Stats()
 					lost := s.Dropped
+					if ^uint64(0)-lost < s.FastRejected {
+						lost = ^uint64(0)
+					} else {
+						lost += s.FastRejected
+					}
+					if ^uint64(0)-lost < s.FastDropped {
+						lost = ^uint64(0)
+					} else {
+						lost += s.FastDropped
+					}
 					if s.Blocked && lost < ^uint64(0) {
+						lost++
+					}
+					if s.FastDegraded && lost < ^uint64(0) {
 						lost++
 					}
 					counters = append(counters, telemetryhealth.Counter{Name: "baseline:database-volume", Total: s.Revision, Lost: lost})
@@ -4431,6 +4460,7 @@ func dispatch(
 	workloads *workloadidentity.Registry,
 	learningGate func(model.Event) error,
 	freezeLearning func(model.Event) (string, error),
+	databaseVolumeOperation func(context.Context, model.Event) (bool, error),
 ) {
 	dispatchWorkers := lifecycle.NewGroup(ctx)
 	defer func() { _ = dispatchWorkers.Stop(context.Background()) }()
@@ -4897,14 +4927,15 @@ func dispatch(
 			dc.SetOrgProvider(geoOrgAdapter{db: orgGeo})
 			return dc
 		}(),
-		EgressPolicy:   egressPolicyEng,
-		TrustZone:      trustMgr,
-		TLSPlaintext:   tlsPlaintext,
-		Origins:        origins,
-		RecordWindow:   recWindow,
-		Recorder:       rec,
-		LearningGate:   learningGate,
-		FreezeLearning: freezeLearning,
+		EgressPolicy:            egressPolicyEng,
+		TrustZone:               trustMgr,
+		TLSPlaintext:            tlsPlaintext,
+		Origins:                 origins,
+		RecordWindow:            recWindow,
+		Recorder:                rec,
+		LearningGate:            learningGate,
+		FreezeLearning:          freezeLearning,
+		DatabaseVolumeOperation: databaseVolumeOperation,
 	}
 	if rec != nil {
 		dispatchWorkers.Go("recorder-flush", func(ctx context.Context) {
