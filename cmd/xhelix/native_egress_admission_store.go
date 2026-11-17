@@ -81,6 +81,14 @@ func (r *nativeReleaseRuntime) openEgressAdmissionLedger(path, bootID string) er
 	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
 		return errors.New("native egress admission ledger has trailing data")
 	}
+	canonicalCheckpoint, err := json.Marshal(checkpoint)
+	if err != nil {
+		return err
+	}
+	canonicalCheckpoint = append(canonicalCheckpoint, '\n')
+	if !bytes.Equal(data, canonicalCheckpoint) {
+		return errors.New("native egress admission ledger is not canonically encoded")
+	}
 	if checkpoint.Version != nativeEgressAdmissionStoreVersion || checkpoint.BootID == "" || len(checkpoint.Admissions) > maxNativeEgressAdmissions {
 		return errors.New("native egress admission ledger version or cardinality invalid")
 	}

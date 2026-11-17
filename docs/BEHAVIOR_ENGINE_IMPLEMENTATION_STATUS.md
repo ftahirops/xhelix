@@ -3469,6 +3469,11 @@ successful removal, so a daemon restart can retry an interrupted retirement.
 Admission and manifest/process binding changes are also persisted before the
 workload identity transaction is made visible.
 
+Checkpoint loading now also requires byte-for-byte canonical JSON from the
+writer, rejecting duplicate keys and alternate encodings that Go's standard
+decoder would otherwise accept. Race regression coverage verifies duplicate
+key rejection alongside checksum corruption and cross-boot reset.
+
 An exact release retry after completed policy removal now tolerates newly
 loaded BPF program IDs when the policy row, allow tuples, deny entries, local
 state and effective hooks are all absent. If deny entries or hooks remain,

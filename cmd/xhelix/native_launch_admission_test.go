@@ -139,6 +139,16 @@ func TestNativeEgressAdmissionLedgerRejectsCorruptionAndResetsAcrossBoots(t *tes
 	if err != nil {
 		t.Fatal(err)
 	}
+	duplicateKey := strings.Replace(string(data), `"version":1`, `"version":1,"version":1`, 1)
+	if duplicateKey == string(data) {
+		t.Fatal("could not create duplicate-key ledger fixture")
+	}
+	if err := os.WriteFile(path, []byte(duplicateKey), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&nativeReleaseRuntime{}).openEgressAdmissionLedger(path, bootA); err == nil {
+		t.Fatal("duplicate-key egress admission ledger accepted")
+	}
 	checksum := strings.Index(string(data), `"sha256":"`)
 	if checksum < 0 {
 		t.Fatal("ledger checksum field missing")
