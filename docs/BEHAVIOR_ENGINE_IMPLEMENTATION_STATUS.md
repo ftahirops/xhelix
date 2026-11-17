@@ -3052,3 +3052,15 @@ saturation, corrupt-journal rejection, and unsafe file mode rejection.
 `go test -race ./pkg/secrettaint ./pkg/pipeline ./cmd/xhelix -count=1`,
 `go vet ./pkg/secrettaint ./pkg/pipeline ./cmd/xhelix`, and `git diff --check`
 pass. No host policy or running service was changed.
+
+The shipped `tainted_secret_egress` correlation rule previously compared the
+pipeline's `secret_taint` tag to the boolean string `true`, but the producer
+emits canonical states such as `secret_touched`; the rule could not match the
+real event shape. Its first step now matches the explicit tainted states, and
+an end-to-end regression loads the shipped lateral-movement YAML and confirms
+that a same-cgroup secret-touch followed by outbound connect fires the rule.
+`go test -race ./pkg/correlator -count=1`, `go vet ./pkg/correlator`, and
+`git diff --check` pass. This restores detection/alerting for that sequence
+only; it does not prove the outbound connection is blocked, and it does not
+resolve the separate missing automatic promotion path from `secret_touched`
+to `outbound_restricted`.

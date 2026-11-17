@@ -7,9 +7,9 @@
 # single step alone (notably cred_proc_scrape, which is noisy by itself).
 #
 # Tags used are the live, pipeline-stamped shapes verified against
-# pkg/pipeline (cred_proc_scrape / secret_read / secret_taint at ~L1937;
-# net_connect+outbound from ebpf.net; cgroup_id at ~L1064). No invented
-# tags — an unverifiable correlation rule is worse than none.
+# pkg/pipeline (cred_proc_scrape / secret_read / secret_taint;
+# net_connect+outbound from ebpf.net; cgroup_id). Secret-taint values are
+# canonical state strings from pkg/secrettaint, not boolean strings.
 ---
 id: cred_access_then_exfil
 desc: |
@@ -61,7 +61,9 @@ window: 15m
 group_by: [cgroup_id]
 steps:
   - select: |
-      event.tags["secret_taint"] == "true" &&
+      (event.tags["secret_taint"] == "secret_touched" ||
+       event.tags["secret_taint"] == "outbound_restricted" ||
+       event.tags["secret_taint"] == "containment_required") &&
       event.tags["pkg_install_window"] != "true"
     within: 15m
   - select: |
