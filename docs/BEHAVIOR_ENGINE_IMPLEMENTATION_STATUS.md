@@ -3035,6 +3035,15 @@ cannot be rebound. The journal is local integrity-checked state, not remote
 attestation against compromise of the daemon's state owner. It does not add
 module/request attribution or new enforcement actions.
 
+The egress guard now maps `tracking_overflow` to `verify` before profile-based
+destination allowance, while existing hard policy floors and explicit signed
+policy actions retain precedence. This surfaces uncertain secret-taint state
+on external outbound attempts without claiming pre-effect denial; promoted
+`outbound_restricted` and `containment_required` states remain hard deny
+decisions. A focused regression verifies a destination otherwise declared for
+the application is not silently treated as fully normal when taint tracking is
+uncertain.
+
 Regression coverage includes exact-generation restore, restriction promotion
 across a second restart, PID/start-time and boot mismatch, missing identity,
 shared-anchor child inheritance and parent-exit isolation, sticky TTL

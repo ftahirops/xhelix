@@ -219,6 +219,23 @@ func TestDecide_SecretTouchedAloneDoesNotDeny(t *testing.T) {
 	}
 }
 
+func TestDecide_SecretTaintTrackingOverflowRequiresVerification(t *testing.T) {
+	profiles := &fakeProfileLookup{byRole: map[string][]string{
+		"application": {"api.example.test:443"},
+	}}
+	g := mkGuard(t, profiles, ModeShadow)
+	d, reason := g.Decide(Request{
+		AppRole:     "application",
+		DestIP:      "203.0.113.8",
+		DestPort:    443,
+		DNSName:     "api.example.test",
+		SecretTaint: "tracking_overflow",
+	})
+	if d != EgressVerify || !strings.Contains(reason, "uncertain") {
+		t.Fatalf("uncertain secret-taint egress was treated as authorized: decision=%s reason=%q", d, reason)
+	}
+}
+
 func TestDecide_DeclaredPeerAllowed(t *testing.T) {
 	profiles := &fakeProfileLookup{
 		byRole: map[string][]string{

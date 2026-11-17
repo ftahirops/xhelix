@@ -192,6 +192,9 @@ func (g *guard) Decide(r Request) (Decision, string) {
 	case "outbound_restricted", "containment_required":
 		return EgressDeny,
 			fmt.Sprintf("secret-tainted lineage (state=%s) attempting outbound", r.SecretTaint)
+	case "tracking_overflow":
+		return EgressVerify,
+			"secret-taint tracking is uncertain for this process generation"
 	}
 
 	// Missing scoped evidence is uncertainty, not authorization or proof of
