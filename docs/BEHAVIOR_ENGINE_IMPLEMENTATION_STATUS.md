@@ -2986,10 +2986,13 @@ mistaken for a cold start. `Forget` now participates in the batch commit.
 
 Race regressions cover failed-commit retry, prior-file restoration, rollback
 reload failure reporting, staged retry, invalid unit/CIDR rejection,
-restart-time stale allowlist removal and existing batching/grace behavior.
-Focused race tests and vet pass for `pkg/egressrefresh` and `cmd/xhelix`;
-`git diff --check` passes.
-This remains process-lifetime rollback, not a crash-recovery journal. A
-successful `daemon-reload` is not independent readback of effective kernel
+restart-time stale allowlist removal, journal recovery after an interrupted
+batch, corrupt-journal fail-closed behavior and existing batching/grace
+behavior. The applier durably records bounded preimages before changing
+drop-ins, restores them and reloads systemd during startup recovery, and blocks
+new updates if recovery cannot be validated or completed. The journal and its
+directory are checked for owner, mode, size, format and path safety. Focused
+race tests, vet and `git diff --check` are run for the affected packages.
+A successful `daemon-reload` is not independent readback of effective kernel
 filters, nor proof of active-connection behavior or first-effect prevention.
 No live egress setting was changed.

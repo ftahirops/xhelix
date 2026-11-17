@@ -3925,8 +3925,20 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		cfgAudit.Witness("hardening.egress_refresh_enforce", "egressRefresher")
 		var egressApplier egressrefresh.Applier = egressrefresh.LogApplier{Log: log}
 		if cfg.Hardening.EgressRefreshEnforce && foundation.Armorer != nil {
-			egressApplier = newLiveEgressApplier(foundation.Armorer)
-			log.Warn("egress refresh ENFORCE mode — live IPAddressAllow updates are ON")
+			egressStateDir := cfg.Baseline.StoreDir
+			if egressStateDir == "" {
+				egressStateDir = filepath.Join(cfg.Agent.StateDir, "baseline")
+			}
+			liveApplier := newLiveEgressApplier(foundation.Armorer, filepath.Join(egressStateDir, "egress-refresh-recovery.json"))
+			egressApplier = liveApplier
+			if err := liveApplier.Recover(); err != nil {
+				log.Error("egress refresh recovery failed; live policy updates are blocked", "err", err)
+				ev := model.NewEvent("egressrefresh", model.SeverityCritical)
+				ev.Tags["recovery"] = "blocked"
+				emit(model.Alert{Event: ev, RuleID: "egressrefresh.recovery_failed", Reason: err.Error(), Mode: model.ModeDetect, Action: "log", Class: 1})
+			} else {
+				log.Warn("egress refresh ENFORCE mode — live IPAddressAllow updates are enabled")
+			}
 		}
 		refresher := egressrefresh.New(
 			registryUnitSource{reg: foundation.AppRegistry},

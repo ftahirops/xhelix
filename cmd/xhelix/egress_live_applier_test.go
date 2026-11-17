@@ -90,7 +90,7 @@ func TestLiveApplierForgetRemovesDropIn(t *testing.T) {
 func TestLiveApplierReloadFailureRestoresFilesAndRetainsRetry(t *testing.T) {
 	a, _, dir := newTestApplier(t)
 	path := filepath.Join(dir, "nginx.service.d", liveEgressDropIn)
-	previous := []byte("[Service]\nIPAddressAllow=192.0.2.1/32\n")
+	previous := []byte("# Managed by xhelix egressrefresh. Do not edit by hand.\n[Service]\nIPAddressAllow=192.0.2.1/32\n")
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -168,7 +168,7 @@ func TestLiveApplierRecognizesExistingPolicyAfterRestart(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(path, []byte("[Service]\nIPAddressAllow=203.0.113.1/32\n"), 0644); err != nil {
+	if err := os.WriteFile(path, []byte("# Managed by xhelix egressrefresh. Do not edit by hand.\n[Service]\nIPAddressAllow=203.0.113.1/32\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	var reloads int
@@ -186,5 +186,70 @@ func TestLiveApplierRecognizesExistingPolicyAfterRestart(t *testing.T) {
 	}
 	if reloads != 1 {
 		t.Fatalf("expected one reload, got %d", reloads)
+	}
+}
+
+func TestLiveApplierRecoversInterruptedBatchFromJournal(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "nginx.service.d", liveEgressDropIn)
+	previous := []byte("# Managed by xhelix egressrefresh. Do not edit by hand.\n[Service]\nIPAddressAllow=192.0.2.1/32\n")
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, previous, 0644); err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := snapshotEgressDropIn(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arm := &contractarm.Armorer{SystemdDir: dir, Runner: func(...string) error { return nil }}
+	interrupted := newLiveEgressApplier(arm)
+	if err := writeEgressDropIn(path, egressDropInChange{allow: []string{"203.0.113.7/32"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := interrupted.writeJournal(egressRefreshJournal{Version: 1, Entries: []egressRefreshJournalEntry{journalEntry("nginx.service", snapshot)}}); err != nil {
+		t.Fatal(err)
+	}
+
+	reloads := 0
+	restarted := newLiveEgressApplier(&contractarm.Armorer{SystemdDir: dir, Runner: func(args ...string) error {
+		reloads++
+		if len(args) != 1 || args[0] != "daemon-reload" {
+			t.Fatalf("unexpected recovery command: %v", args)
+		}
+		return nil
+	}})
+	if err := restarted.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != string(previous) {
+		t.Fatalf("interrupted batch did not restore prior policy: got=%q err=%v", got, err)
+	}
+	if reloads != 1 {
+		t.Fatalf("recovery reloads=%d, want 1", reloads)
+	}
+	if _, err := os.Stat(restarted.journalPath); !os.IsNotExist(err) {
+		t.Fatalf("recovery journal remains after successful rollback: %v", err)
+	}
+}
+
+func TestLiveApplierCorruptRecoveryJournalBlocksUpdates(t *testing.T) {
+	a, _, dir := newTestApplier(t)
+	if err := os.WriteFile(a.journalPath, []byte("{corrupt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Recover(); err == nil {
+		t.Fatal("corrupt recovery journal accepted")
+	}
+	if err := a.Apply("nginx.service", []string{"203.0.113.1/32"}); err == nil {
+		t.Fatal("updates were admitted while recovery was unresolved")
+	}
+	if err := a.Commit(); err == nil {
+		t.Fatal("commit did not report unresolved recovery")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "nginx.service.d", liveEgressDropIn)); !os.IsNotExist(err) {
+		t.Fatalf("blocked recovery changed policy: %v", err)
 	}
 }
