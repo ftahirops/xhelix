@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -208,8 +209,21 @@ type recoveryEntry struct {
 }
 
 type recoveryJournal struct {
-	Version int             `json:"version"`
-	Entries []recoveryEntry `json:"entries"`
+	Version         int                    `json:"version"`
+	Entries         []recoveryEntry        `json:"entries"`
+	Phase           string                 `json:"phase,omitempty"`
+	ServiceRecovery *serviceRecoveryIntent `json:"service_recovery,omitempty"`
+}
+
+type serviceRecoveryIntent struct {
+	App      string                `json:"app"`
+	Units    []serviceRecoveryUnit `json:"units"`
+	Profiles []string              `json:"profiles,omitempty"`
+}
+
+type serviceRecoveryUnit struct {
+	Unit      string `json:"unit"`
+	Recovered bool   `json:"recovered,omitempty"`
 }
 
 const maxRecoveryJournalBytes = 16 << 20
@@ -281,6 +295,45 @@ func (a *Armorer) writeRecoveryJournalEntries(entries []recoveryEntry) error {
 	}
 	if len(raw) > maxRecoveryJournalBytes {
 		return fmt.Errorf("recovery transaction exceeds journal size limit")
+	}
+	return atomicWrite(a.journalPath(), raw, 0o600)
+}
+
+func (a *Armorer) writeServiceRecoveryIntent(intent serviceRecoveryIntent) error {
+	if len(intent.Units) == 0 || len(intent.Units) > 256 {
+		return fmt.Errorf("service recovery unit count outside supported bounds")
+	}
+	name := DropInName(intent.App)
+	if app, ok := appFromDropIn(name); !ok || app != intent.App {
+		return fmt.Errorf("invalid application for service recovery")
+	}
+	seen := make(map[string]struct{}, len(intent.Units))
+	for _, unit := range intent.Units {
+		if unit.Unit == "" || safeUnit(unit.Unit) != unit.Unit {
+			return fmt.Errorf("invalid unit in service recovery intent")
+		}
+		if _, exists := seen[unit.Unit]; exists {
+			return fmt.Errorf("duplicate unit in service recovery intent")
+		}
+		seen[unit.Unit] = struct{}{}
+	}
+	seenProfiles := make(map[string]struct{}, len(intent.Profiles))
+	for _, profile := range intent.Profiles {
+		if !validAppArmorName(profile) {
+			return fmt.Errorf("invalid AppArmor profile in service recovery intent")
+		}
+		if _, exists := seenProfiles[profile]; exists {
+			return fmt.Errorf("duplicate AppArmor profile in service recovery intent")
+		}
+		seenProfiles[profile] = struct{}{}
+	}
+	journal := recoveryJournal{Version: 3, Phase: "restart-and-verify", ServiceRecovery: &intent}
+	raw, err := json.Marshal(journal)
+	if err != nil {
+		return err
+	}
+	if len(raw) > maxRecoveryJournalBytes {
+		return fmt.Errorf("service recovery intent exceeds journal size limit")
 	}
 	return atomicWrite(a.journalPath(), raw, 0o600)
 }
@@ -366,8 +419,8 @@ func (a *Armorer) unloadAppArmor(path string) error {
 }
 
 // Recover restores the managed filesystem and AppArmor pre-image of an
-// interrupted activation or disarm transaction. Call at daemon startup and
-// before every subsequent mutation.
+// interrupted activation/disarm transaction, or completes a pending unarmed
+// service-recovery intent. Call at daemon startup and before every mutation.
 func (a *Armorer) Recover() error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -404,7 +457,13 @@ func (a *Armorer) recoverLocked() error {
 	if err != nil || !bytes.Equal(raw, canonical) {
 		return fmt.Errorf("recovery journal is not canonical")
 	}
-	if (journal.Version != 1 && journal.Version != 2) || len(journal.Entries) == 0 || len(journal.Entries) > 256 {
+	if journal.Version == 3 {
+		if journal.Phase != "restart-and-verify" || journal.ServiceRecovery == nil || len(journal.Entries) != 0 {
+			return fmt.Errorf("unsupported or invalid service recovery journal")
+		}
+		return a.recoverServiceRecoveryLocked(journal.ServiceRecovery)
+	}
+	if (journal.Version != 1 && journal.Version != 2) || len(journal.Entries) == 0 || len(journal.Entries) > 256 || journal.Phase != "" || journal.ServiceRecovery != nil {
 		return fmt.Errorf("unsupported or invalid recovery journal")
 	}
 	seen := make(map[string]struct{}, len(journal.Entries))
@@ -466,6 +525,162 @@ func (a *Armorer) recoverLocked() error {
 		return fmt.Errorf("daemon-reload recovered policy: %w", err)
 	}
 	return a.clearRecoveryJournal()
+}
+
+// recoverServiceRecoveryLocked completes a durable auto-rollback intent. The
+// journal represents the desired unarmed state, so recovery removes generated
+// policy, reloads systemd, restarts each affected unit unconstrained, verifies
+// it active, then clears the intent. The caller holds a.mu.
+func (a *Armorer) recoverServiceRecoveryLocked(intent *serviceRecoveryIntent) error {
+	if intent == nil || len(intent.Units) == 0 || len(intent.Units) > 256 {
+		return fmt.Errorf("invalid service recovery intent")
+	}
+	name := DropInName(intent.App)
+	if app, ok := appFromDropIn(name); !ok || app != intent.App {
+		return fmt.Errorf("invalid application in service recovery intent")
+	}
+	seenUnits := make(map[string]struct{}, len(intent.Units))
+	excluded := make(map[string]struct{}, len(intent.Units))
+	for _, unit := range intent.Units {
+		if unit.Unit == "" || safeUnit(unit.Unit) != unit.Unit {
+			return fmt.Errorf("invalid unit in service recovery intent")
+		}
+		if _, exists := seenUnits[unit.Unit]; exists {
+			return fmt.Errorf("duplicate unit in service recovery intent")
+		}
+		seenUnits[unit.Unit] = struct{}{}
+		excluded[filepath.Join(a.dropInDir(unit.Unit), name)] = struct{}{}
+	}
+	profiles := make(map[string]string, len(intent.Profiles))
+	for _, profile := range intent.Profiles {
+		if !validAppArmorName(profile) {
+			return fmt.Errorf("invalid AppArmor profile in service recovery intent")
+		}
+		if _, exists := profiles[profile]; exists {
+			return fmt.Errorf("duplicate AppArmor profile in service recovery intent")
+		}
+		if _, err := a.recoveryTarget("apparmor", profile); err != nil {
+			return fmt.Errorf("unsafe service recovery profile: %w", err)
+		}
+		profiles[profile] = filepath.Join(a.apparmorDir(), profile)
+	}
+	dropIns := make([]string, 0, len(intent.Units))
+	for _, unit := range intent.Units {
+		path := filepath.Join(a.dropInDir(unit.Unit), name)
+		if _, err := a.recoveryTarget("systemd", filepath.Join(safeUnit(unit.Unit)+".d", name)); err != nil {
+			return fmt.Errorf("unsafe service recovery drop-in: %w", err)
+		}
+		snapshot, err := snapshotDropIn(path)
+		if err != nil {
+			return err
+		}
+		if !snapshot.exists {
+			continue
+		}
+		dropIns = append(dropIns, path)
+	}
+	profileNames := make([]string, 0, len(profiles))
+	for profile := range profiles {
+		profileNames = append(profileNames, profile)
+	}
+	sort.Strings(profileNames)
+	for _, profile := range profileNames {
+		path := profiles[profile]
+		referenced, err := a.appArmorProfileReferencedOutside(profile, excluded)
+		if err != nil {
+			return fmt.Errorf("check service recovery profile references: %w", err)
+		}
+		if referenced {
+			continue
+		}
+		if _, err := os.Lstat(path); os.IsNotExist(err) {
+			continue // a prior recovery attempt removed it after successful unload.
+		} else if err != nil {
+			return err
+		}
+		if err := a.unloadAppArmor(path); err != nil {
+			return fmt.Errorf("unload service recovery AppArmor profile %s: %w", profile, err)
+		}
+		if err := removeManagedFile(path); err != nil {
+			return fmt.Errorf("remove service recovery AppArmor profile %s: %w", profile, err)
+		}
+	}
+	for _, path := range dropIns {
+		if err := removeManagedFile(path); err != nil {
+			return fmt.Errorf("remove service recovery policy: %w", err)
+		}
+	}
+	if err := a.Runner("daemon-reload"); err != nil {
+		return fmt.Errorf("daemon-reload service recovery policy: %w", err)
+	}
+	for i := range intent.Units {
+		if intent.Units[i].Recovered {
+			continue
+		}
+		unit := intent.Units[i].Unit
+		if err := a.Runner("reset-failed", "--", safeUnit(unit)); err != nil {
+			return fmt.Errorf("reset-failed %s during service recovery: %w", unit, err)
+		}
+		if err := a.Runner("restart", "--", safeUnit(unit)); err != nil {
+			return fmt.Errorf("restart %s during service recovery: %w", unit, err)
+		}
+		if !a.isActive(unit) {
+			return fmt.Errorf("%s did not become active during service recovery", unit)
+		}
+		intent.Units[i].Recovered = true
+		if err := a.writeServiceRecoveryIntent(*intent); err != nil {
+			return fmt.Errorf("persist verified service recovery for %s: %w", unit, err)
+		}
+	}
+	return a.clearRecoveryJournal()
+}
+
+func (a *Armorer) beginServiceRecoveryLocked(app string, units []string) error {
+	if len(units) != 1 || units[0] == "" || safeUnit(units[0]) != units[0] {
+		return fmt.Errorf("service recovery requires one canonical unit")
+	}
+	name := DropInName(app)
+	if resolved, ok := appFromDropIn(name); !ok || resolved != app {
+		return fmt.Errorf("invalid application for service recovery")
+	}
+	intent := serviceRecoveryIntent{App: app, Units: []serviceRecoveryUnit{{Unit: units[0]}}}
+	path := filepath.Join(a.dropInDir(units[0]), name)
+	if _, err := a.recoveryTarget("systemd", filepath.Join(safeUnit(units[0])+".d", name)); err != nil {
+		return fmt.Errorf("unsafe service recovery drop-in: %w", err)
+	}
+	snapshot, err := snapshotDropIn(path)
+	if err != nil {
+		return err
+	}
+	if snapshot.exists {
+		profile, err := appArmorProfileFromDropIn(snapshot.data)
+		if err != nil {
+			return fmt.Errorf("inspect service recovery AppArmor directive: %w", err)
+		}
+		if profile != "" {
+			referenced, err := a.appArmorProfileReferencedOutside(profile, map[string]struct{}{path: {}})
+			if err != nil {
+				return fmt.Errorf("check service recovery profile references: %w", err)
+			}
+			if !referenced {
+				if _, err := a.recoveryTarget("apparmor", profile); err != nil {
+					return fmt.Errorf("unsafe service recovery profile: %w", err)
+				}
+				profileSnapshot, err := snapshotDropIn(filepath.Join(a.apparmorDir(), profile))
+				if err != nil {
+					return err
+				}
+				if !profileSnapshot.exists {
+					return fmt.Errorf("referenced AppArmor profile is missing; loaded state is ambiguous")
+				}
+				intent.Profiles = append(intent.Profiles, profile)
+			}
+		}
+	}
+	if err := a.writeServiceRecoveryIntent(intent); err != nil {
+		return fmt.Errorf("persist service recovery intent: %w", err)
+	}
+	return a.recoverServiceRecoveryLocked(&intent)
 }
 
 func (a *Armorer) recoveryTarget(root, rel string) (string, error) {
@@ -750,6 +965,9 @@ func (a *Armorer) Disarm(app string, svcs []ServiceSpec) (ArmResult, error) {
 func (a *Armorer) Restart(units []string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := a.recoverLocked(); err != nil {
+		return fmt.Errorf("contractarm: recover interrupted transaction before restart: %w", err)
+	}
 	for _, u := range units {
 		// "--" terminates option parsing so a unit name can never be
 		// interpreted as a systemctl flag (registry validation already
@@ -976,6 +1194,9 @@ type RolledBack struct {
 func (a *Armorer) RestartAndVerify(app string, units []string) ([]RolledBack, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if err := a.recoverLocked(); err != nil {
+		return nil, fmt.Errorf("contractarm: recover interrupted transaction before restart verification: %w", err)
+	}
 	for _, u := range units {
 		if err := a.Runner("try-restart", "--", safeUnit(u)); err != nil {
 			return nil, fmt.Errorf("contractarm: try-restart %s: %w", u, err)
@@ -986,35 +1207,12 @@ func (a *Armorer) RestartAndVerify(app string, units []string) ([]RolledBack, er
 		if a.isActive(u) {
 			continue
 		}
-		// Bricked by the armed policy — revert this unit and restore it.
-		removed, err := a.removeManagedUnitsLocked(app, []string{u})
-		if err != nil || removed == 0 {
-			if err == nil {
-				err = fmt.Errorf("managed drop-in disappeared during auto-rollback")
-			}
-			rolled = append(rolled, RolledBack{Unit: u,
-				Reason: "failed to start after arm AND auto-rollback failed: " + err.Error()})
-			continue
-		}
-		// Recovery MUST use reset-failed + restart, NOT try-restart:
-		// after a brick the unit is in the FAILED state, and try-restart
-		// is a no-op on a non-active unit — it would leave the service
-		// down (drop-in gone but never restarted). reset-failed clears the
-		// failed state (and any start-limit) so restart reliably brings it
-		// back unconstrained. Found by live validation: try-restart left a
-		// bricked unit dead even though the dangerous drop-in was removed.
-		if err := a.Runner("reset-failed", "--", safeUnit(u)); err != nil {
-			rolled = append(rolled, RolledBack{Unit: u, Reason: "policy removed but reset-failed failed: " + err.Error()})
-			return rolled, fmt.Errorf("contractarm: reset-failed %s after policy rollback: %w", u, err)
-		}
-		if err := a.Runner("restart", "--", safeUnit(u)); err != nil {
-			rolled = append(rolled, RolledBack{Unit: u, Reason: "policy removed but unconstrained restart failed: " + err.Error()})
-			return rolled, fmt.Errorf("contractarm: restart %s unconstrained after policy rollback: %w", u, err)
-		}
-		if !a.isActive(u) {
-			reason := "policy removed but unit did not become active after unconstrained restart"
-			rolled = append(rolled, RolledBack{Unit: u, Reason: reason})
-			return rolled, fmt.Errorf("contractarm: %s: %s", u, reason)
+		// Keep a durable desired-unarmed intent until systemd reload, reset,
+		// unconstrained restart and active-state readback all succeed. Startup
+		// recovery resumes this phase before any later policy mutation.
+		if err := a.beginServiceRecoveryLocked(app, []string{u}); err != nil {
+			rolled = append(rolled, RolledBack{Unit: u, Reason: "policy removal/service recovery remains pending: " + err.Error()})
+			return rolled, fmt.Errorf("contractarm: finish unarmed recovery for %s: %w", u, err)
 		}
 		rolled = append(rolled, RolledBack{Unit: u,
 			Reason: "failed to become active after arm; drop-in removed and unit restored unconstrained"})

@@ -2839,3 +2839,22 @@ provenance. Taint remains memory-only, and this change does not establish
 complete event coverage, prevent all effects for uncertain lineage, or qualify
 production sealing under every concurrent daemon path. J01 and G01 remain
 partial.
+
+### Keep service recovery intent through verified unarmed restart (2026-11-17)
+
+`RestartAndVerify` now writes a canonical mode-0600 v3 journal describing the
+desired unarmed application/unit/profile state before removing policy. Recovery
+removes the app-owned drop-in and unshared generated AppArmor profile, reloads
+systemd, runs `reset-failed` and unconstrained `restart`, and requires active
+state readback before it clears the intent. Each recovered unit is checkpointed
+in the journal. Startup `Recover` and later mutation paths resume this phase;
+failed recovery keeps the journal and blocks a new `Arm`. `Restart` also checks
+for pending recovery before issuing a restart.
+
+Fake-runner regressions cover daemon-reload failure, restart failure, retry
+through `Recover`, and refusal to write a new policy while recovery remains
+blocked. `go test -race ./pkg/contractarm` passes. B09/L05 remain partial: no
+real systemd/AppArmor loaded-state or restart qualification was performed, and
+an interruption between successful AppArmor unload and file removal may repeat
+the unload call on recovery. The recovery intent is locally durable; it is not
+independently anchored or a complete cross-surface rollback transaction.

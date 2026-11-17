@@ -586,7 +586,7 @@ func TestDisarmUnits_RecoversInterruptedDropInAndAppArmorRemoval(t *testing.T) {
 	}
 }
 
-func TestRestartAndVerify_RestartFailureLeavesJournaledPolicyRemovalCommitted(t *testing.T) {
+func TestRestartAndVerify_RestartFailureRetainsRecoveryIntentUntilRetry(t *testing.T) {
 	systemdDir, aaDir := t.TempDir(), t.TempDir()
 	dropinPath := filepath.Join(systemdDir, "broken.service.d", DropInName("app"))
 	profilePath := filepath.Join(aaDir, "xhelix.nginx")
@@ -621,14 +621,24 @@ func TestRestartAndVerify_RestartFailureLeavesJournaledPolicyRemovalCommitted(t 
 	if unloads != 1 {
 		t.Fatalf("associated AppArmor profile was not unloaded, calls=%d", unloads)
 	}
-	for _, path := range []string{dropinPath, profilePath, a.journalPath()} {
+	for _, path := range []string{dropinPath, profilePath} {
 		if _, err := os.Lstat(path); !os.IsNotExist(err) {
 			t.Fatalf("policy rollback left %s: %v", path, err)
 		}
 	}
+	if _, err := os.Stat(a.journalPath()); err != nil {
+		t.Fatalf("service recovery intent was not retained after restart failure: %v", err)
+	}
+	restarted := &Armorer{SystemdDir: systemdDir, ApparmorDir: aaDir, Runner: func(args ...string) error { return nil }}
+	if err := restarted.Recover(); err != nil {
+		t.Fatalf("retained service recovery intent did not complete on retry: %v", err)
+	}
+	if _, err := os.Stat(restarted.journalPath()); !os.IsNotExist(err) {
+		t.Fatalf("verified recovery did not clear journal: %v", err)
+	}
 }
 
-func TestRestartAndVerify_DaemonReloadFailureRestoresPolicyAndReportsRollbackFailure(t *testing.T) {
+func TestRestartAndVerify_DaemonReloadFailureRetainsUnarmedRecoveryIntent(t *testing.T) {
 	systemdDir, aaDir := t.TempDir(), t.TempDir()
 	dropinPath := filepath.Join(systemdDir, "broken.service.d", DropInName("app"))
 	profilePath := filepath.Join(aaDir, "xhelix.nginx")
@@ -644,6 +654,7 @@ func TestRestartAndVerify_DaemonReloadFailureRestoresPolicyAndReportsRollbackFai
 		t.Fatal(err)
 	}
 	var reloads, loads int
+	failReload := true
 	a := &Armorer{
 		SystemdDir: systemdDir, ApparmorDir: aaDir, SettleDelay: 0, SettleTries: 1,
 		Runner: func(args ...string) error {
@@ -652,7 +663,8 @@ func TestRestartAndVerify_DaemonReloadFailureRestoresPolicyAndReportsRollbackFai
 				return errors_New("inactive")
 			case "daemon-reload":
 				reloads++
-				if reloads == 1 {
+				if failReload {
+					failReload = false
 					return errors_New("injected reload failure")
 				}
 			case "reset-failed", "restart":
@@ -671,16 +683,34 @@ func TestRestartAndVerify_DaemonReloadFailureRestoresPolicyAndReportsRollbackFai
 		},
 	}
 	rolled, err := a.RestartAndVerify("app", []string{"broken.service"})
-	if err != nil || len(rolled) != 1 || !strings.Contains(rolled[0].Reason, "auto-rollback failed") {
+	if err == nil || len(rolled) != 1 || !strings.Contains(rolled[0].Reason, "remains pending") {
 		t.Fatalf("failed rollback was not surfaced: rolled=%+v err=%v", rolled, err)
 	}
-	gotDropIn, dropErr := os.ReadFile(dropinPath)
-	gotProfile, profileErr := os.ReadFile(profilePath)
-	if dropErr != nil || profileErr != nil || string(gotDropIn) != string(priorDropIn) || string(gotProfile) != string(priorProfile) {
-		t.Fatalf("failed reload did not restore policy: dropin=%q profile=%q errs=%v/%v", gotDropIn, gotProfile, dropErr, profileErr)
+	for _, path := range []string{dropinPath, profilePath} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("policy removal was not retained for service recovery at %s: %v", path, err)
+		}
 	}
-	if reloads != 2 || loads != 1 {
-		t.Fatalf("unexpected restore calls: reloads=%d profile loads=%d", reloads, loads)
+	if _, err := os.Stat(a.journalPath()); err != nil {
+		t.Fatalf("pending recovery intent was not preserved: %v", err)
+	}
+	if reloads != 1 || loads != 0 {
+		t.Fatalf("unexpected first-attempt calls: reloads=%d profile loads=%d", reloads, loads)
+	}
+	failReload = true
+	newDropIn := filepath.Join(systemdDir, "next.service.d", DropInName("other"))
+	if _, err := a.Arm("other", "locked", []ServiceSpec{{Unit: "next.service", SeccompDirective: "SystemCallFilter=~ptrace"}}); err == nil {
+		t.Fatal("new policy mutation proceeded while recovery reload failed")
+	}
+	if _, err := os.Lstat(newDropIn); !os.IsNotExist(err) {
+		t.Fatalf("new policy was written before pending recovery completed: %v", err)
+	}
+	a.Runner = func(args ...string) error { return nil }
+	if err := a.Recover(); err != nil {
+		t.Fatalf("journaled service recovery failed after retry: %v", err)
+	}
+	if _, err := os.Stat(a.journalPath()); !os.IsNotExist(err) {
+		t.Fatalf("verified recovery did not clear intent: %v", err)
 	}
 }
 
