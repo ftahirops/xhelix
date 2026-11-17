@@ -572,19 +572,16 @@ func (e *ebpfBackend) removeDefaultDenyPolicy(cgroupID uint64, receipt *Workload
 			if _, stale := e.policyState[cgroupID]; stale {
 				return errors.New("egressguard: kernel policy row absent but local active state remains")
 			}
-			expected, expectedErr := e.expectedProgramIDsForCgroupLocked(cgroupID)
-			if expectedErr != nil {
-				return expectedErr
-			}
 			observed, observedErr := e.observeHookProgramIDsLocked(cgroupID)
 			if observedErr != nil {
 				return observedErr
 			}
-			if expected != receipt.ExpectedProgramIDs {
-				return errors.New("egressguard: receipt program ownership differs from current backend")
-			}
 			if hasDenyEntriesForCgroup(e.entryExpiry, cgroupID) {
-				if observed != receipt.ObservedProgramIDs || observed != expected {
+				expected, expectedErr := e.expectedProgramIDsForCgroupLocked(cgroupID)
+				if expectedErr != nil {
+					return expectedErr
+				}
+				if expected != receipt.ExpectedProgramIDs || observed != receipt.ObservedProgramIDs || observed != expected {
 					return errors.New("egressguard: retained deny hook differs from workload receipt")
 				}
 			} else if observed != [5]uint32{} {

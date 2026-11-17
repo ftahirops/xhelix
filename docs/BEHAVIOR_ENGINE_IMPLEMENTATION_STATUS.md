@@ -3453,3 +3453,37 @@ recovery. Receipt and workload-process lifecycle metadata remain memory-only,
 and interrupted retirement with partially removed pins can require operator
 recovery. E06, E07, L02 and L06 remain partial. No host service, host policy or
 deployment was changed.
+
+### Durable native egress admission receipts (2026-11-17)
+
+Native workload egress receipts and their signed workload scope are now stored
+in a bounded, versioned, checksummed checkpoint under the configured xhelix
+state directory. The loader rejects symlinks, unexpected ownership, unsafe
+permissions, non-regular or multiply linked files, oversized data, unknown
+fields, trailing data, invalid scopes/bindings, duplicate cgroups and checksum
+mismatch. Updates use a private temporary file, file sync, atomic replacement
+and directory sync. Entries are boot-ID scoped; a valid previous-boot ledger
+is discarded because its cgroup IDs and kernel policy generation are stale.
+The `Releasing` state is persisted before kernel removal and `Retired` after
+successful removal, so a daemon restart can retry an interrupted retirement.
+Admission and manifest/process binding changes are also persisted before the
+workload identity transaction is made visible.
+
+An exact release retry after completed policy removal now tolerates newly
+loaded BPF program IDs when the policy row, allow tuples, deny entries, local
+state and effective hooks are all absent. If deny entries or hooks remain,
+their ownership must still match the receipt. Focused checks passed:
+`go test ./cmd/xhelix ./pkg/egressguard -count=1`, matching `go vet`, and
+`git diff --check`. Regressions cover ledger reopen after binding, checksum
+tampering and stale-boot reset.
+
+The checkpoint checksum detects accidental corruption; it is not an
+independent signature or rollback-resistant root of trust. The record is
+protected by local filesystem ownership/mode and kernel receipt readback, but
+a privileged attacker able to rewrite both xhelix state and kernel state can
+forge a consistent local snapshot. The complete process/cgroup retirement
+transaction has not yet been exercised across forced daemon death at each
+write/removal boundary, and the VM packet test has not yet been rerun with the
+native API ledger path. Host reboot, distro/kernel matrix and packaged service
+verification remain open. E06, E07, L02 and L06 remain partial; no live host
+service or deployment was changed.

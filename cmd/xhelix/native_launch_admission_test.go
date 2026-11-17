@@ -119,3 +119,47 @@ func TestNativeLaunchRequiresExactManifestProcessAndScope(t *testing.T) {
 		})
 	}
 }
+
+func TestNativeEgressAdmissionLedgerRejectsCorruptionAndResetsAcrossBoots(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "admissions.json")
+	const bootA = "01234567-89ab-cdef-0123-456789abcdef"
+	const bootB = "11234567-89ab-cdef-0123-456789abcdef"
+	runtime := &nativeReleaseRuntime{egressAdmissionPath: path, egressBootID: bootA, egressAdmissions: map[uint64]nativeEgressAdmission{}}
+	if err := runtime.persistEgressAdmissionsLocked(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checksum := strings.Index(string(data), `"sha256":"`)
+	if checksum < 0 {
+		t.Fatal("ledger checksum field missing")
+	}
+	checksum += len(`"sha256":"`)
+	if data[checksum] == '0' {
+		data[checksum] = '1'
+	} else {
+		data[checksum] = '0'
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&nativeReleaseRuntime{}).openEgressAdmissionLedger(path, bootA); err == nil {
+		t.Fatal("corrupt egress admission ledger accepted")
+	}
+	if err := runtime.persistEgressAdmissionsLocked(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := &nativeReleaseRuntime{}
+	if err := reopened.openEgressAdmissionLedger(path, bootB); err != nil {
+		t.Fatal(err)
+	}
+	if len(reopened.egressAdmissions) != 0 || reopened.egressBootID != bootB {
+		t.Fatal("stale boot-scoped admission ledger survived reboot")
+	}
+}
