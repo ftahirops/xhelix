@@ -746,6 +746,60 @@ func TestServiceRecoveryFailsClosedWhenProfileFileIsMissingButKernelStillHasProf
 	}
 }
 
+func TestServiceRecoveryPreservesProfileReferencedByOtherSystemdUnitSources(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		path string
+	}{
+		{name: "unit file", path: "nginx.service"},
+		{name: "unit drop-in", path: filepath.Join("nginx.service.d", "vendor.conf")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			systemdDir, vendorDir, aaDir := t.TempDir(), t.TempDir(), t.TempDir()
+			dropIn := filepath.Join(systemdDir, "broken.service.d", DropInName("app"))
+			profile := filepath.Join(aaDir, "xhelix.nginx")
+			external := filepath.Join(vendorDir, tt.path)
+			for _, dir := range []string{filepath.Dir(dropIn), filepath.Dir(external)} {
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for path, data := range map[string][]byte{
+				dropIn:   []byte("[Service]\nAppArmorProfile=xhelix.nginx\n"),
+				profile:  []byte("profile body"),
+				external: []byte("[Service]\nAppArmorProfile=xhelix.nginx\n"),
+			} {
+				if err := os.WriteFile(path, data, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var unloads int
+			a := &Armorer{
+				SystemdDir: systemdDir, SystemdUnitDirs: []string{vendorDir}, ApparmorDir: aaDir,
+				Runner:         func(...string) error { return nil },
+				AppArmorUnload: func(string) error { unloads++; return nil },
+				AppArmorLoaded: func(string) (bool, error) { return true, nil },
+			}
+			intent := serviceRecoveryIntent{App: "app", Units: []serviceRecoveryUnit{{Unit: "broken.service"}}, Profiles: []string{"xhelix.nginx"}}
+			if err := a.writeServiceRecoveryIntent(intent); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.Recover(); err != nil {
+				t.Fatalf("recovery should preserve a shared profile and finish service cleanup: %v", err)
+			}
+			if unloads != 0 {
+				t.Fatalf("shared profile was unloaded %d times", unloads)
+			}
+			if _, err := os.Stat(profile); err != nil {
+				t.Fatalf("profile referenced by another unit was removed: %v", err)
+			}
+			if _, err := os.Stat(dropIn); !os.IsNotExist(err) {
+				t.Fatalf("target recovery drop-in remains: %v", err)
+			}
+		})
+	}
+}
+
 func TestServiceRecoveryFailsClosedWhenAppArmorStateCannotBeRead(t *testing.T) {
 	systemdDir, aaDir := t.TempDir(), t.TempDir()
 	dropIn := filepath.Join(systemdDir, "broken.service.d", DropInName("app"))

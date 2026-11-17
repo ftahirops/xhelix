@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -48,11 +49,15 @@ type ArmResult struct {
 // compiled contract. All systemd interaction goes through Runner so the
 // flow is unit-testable and the destructive op is isolated.
 type Armorer struct {
-	mu          sync.Mutex
-	SystemdDir  string // default /etc/systemd/system
-	ApparmorDir string // default apparmor.DefaultProfileDir
-	Apparmor    bool   // attempt AppArmor arming
-	Runner      func(args ...string) error
+	mu         sync.Mutex
+	SystemdDir string // default /etc/systemd/system
+	// SystemdUnitDirs are additional systemd unit source roots to inspect
+	// before unloading a managed AppArmor profile. New configures the standard
+	// vendor, administrator, runtime, and generator directories.
+	SystemdUnitDirs []string
+	ApparmorDir     string // default apparmor.DefaultProfileDir
+	Apparmor        bool   // attempt AppArmor arming
+	Runner          func(args ...string) error
 	// AppArmorLoad and AppArmorUnload are injectable for transaction tests.
 	// Production defaults invoke apparmor_parser directly.
 	AppArmorLoad   func(path string) error
@@ -81,7 +86,12 @@ type dropInSnapshot struct {
 // enabled only when the host actually supports it.
 func New() *Armorer {
 	return &Armorer{
-		SystemdDir:  "/etc/systemd/system",
+		SystemdDir: "/etc/systemd/system",
+		SystemdUnitDirs: []string{
+			"/etc/systemd/system", "/run/systemd/system",
+			"/usr/local/lib/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system",
+			"/run/systemd/generator.early", "/run/systemd/generator", "/run/systemd/generator.late",
+		},
 		ApparmorDir: apparmor.DefaultProfileDir,
 		Apparmor:    apparmor.Available(),
 		Runner:      defaultRunner,
@@ -1200,55 +1210,133 @@ func appArmorProfileFromDropIn(raw []byte) (string, error) {
 }
 
 func (a *Armorer) appArmorProfileReferencedOutside(profile string, excluded map[string]struct{}) (bool, error) {
-	units, err := os.ReadDir(a.systemdDir())
-	if os.IsNotExist(err) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	for _, unitDir := range units {
-		if !unitDir.IsDir() || !strings.HasSuffix(unitDir.Name(), ".service.d") {
+	const (
+		maxEntries = 65536
+		maxBytes   = 32 << 20
+		maxFile    = 1 << 20
+	)
+	entriesSeen, bytesRead := 0, int64(0)
+	for _, root := range a.systemdUnitDirs() {
+		root = filepath.Clean(root)
+		rootInfo, err := os.Stat(root)
+		if os.IsNotExist(err) {
 			continue
 		}
-		dirPath := filepath.Join(a.systemdDir(), unitDir.Name())
-		dirInfo, err := os.Lstat(dirPath)
-		if err != nil || !dirInfo.IsDir() || dirInfo.Mode()&os.ModeSymlink != 0 {
-			return false, fmt.Errorf("unsafe managed drop-in directory %s", dirPath)
-		}
-		files, err := os.ReadDir(dirPath)
 		if err != nil {
-			return false, err
+			return false, fmt.Errorf("inspect systemd unit source root %s: %w", root, err)
 		}
-		for _, file := range files {
-			if _, ok := appFromDropIn(file.Name()); !ok {
-				continue
+		if !rootInfo.IsDir() {
+			return false, fmt.Errorf("systemd unit source root is not a directory: %s", root)
+		}
+		resolvedRoot, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			return false, fmt.Errorf("resolve systemd unit source root %s: %w", root, err)
+		}
+		root = resolvedRoot
+		err = filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+			if os.IsNotExist(walkErr) && path == root {
+				return filepath.SkipDir
 			}
-			path := filepath.Join(dirPath, file.Name())
+			if walkErr != nil {
+				return walkErr
+			}
+			entriesSeen++
+			if entriesSeen > maxEntries {
+				return fmt.Errorf("systemd unit source scan exceeds entry limit")
+			}
+			if path == root {
+				return nil
+			}
+			if entry.Type()&os.ModeSymlink != 0 && strings.HasSuffix(entry.Name(), ".service.d") {
+				return fmt.Errorf("cannot verify AppArmor references through symlinked drop-in directory %s", path)
+			}
+			if entry.IsDir() {
+				return nil
+			}
+			isUnit := strings.HasSuffix(entry.Name(), ".service")
+			isDropIn := strings.Contains(filepath.ToSlash(path), ".service.d/") && strings.HasSuffix(entry.Name(), ".conf")
+			if !isUnit && !isDropIn {
+				return nil
+			}
 			if _, ok := excluded[path]; ok {
-				continue
+				return nil
 			}
-			info, err := os.Lstat(path)
+			info, err := os.Stat(path)
 			if err != nil {
-				return false, err
+				return fmt.Errorf("inspect systemd unit source %s: %w", path, err)
 			}
-			if !info.Mode().IsRegular() {
-				return false, fmt.Errorf("managed drop-in is not a regular file: %s", path)
+			if !info.Mode().IsRegular() || info.Size() > maxFile {
+				return fmt.Errorf("systemd unit source is not a bounded regular file: %s", path)
 			}
-			data, err := os.ReadFile(path)
+			if info.Size() > maxBytes-bytesRead {
+				return fmt.Errorf("systemd unit source scan exceeds byte limit")
+			}
+			file, err := os.Open(path)
 			if err != nil {
-				return false, err
+				return err
 			}
-			name, err := appArmorProfileFromDropIn(data)
-			if err != nil {
-				return false, fmt.Errorf("inspect managed drop-in %s: %w", path, err)
+			data, readErr := io.ReadAll(io.LimitReader(file, maxFile+1))
+			closeErr := file.Close()
+			if readErr != nil {
+				return readErr
 			}
-			if name == profile {
-				return true, nil
+			if closeErr != nil {
+				return closeErr
 			}
+			if len(data) > maxFile {
+				return fmt.Errorf("systemd unit source exceeds read limit: %s", path)
+			}
+			bytesRead += int64(len(data))
+			if hasAppArmorProfileDirective(data, profile) {
+				return errAppArmorProfileReferenced
+			}
+			return nil
+		})
+		if errors.Is(err, errAppArmorProfileReferenced) {
+			return true, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("scan systemd unit sources in %s: %w", root, err)
 		}
 	}
 	return false, nil
+}
+
+var errAppArmorProfileReferenced = errors.New("AppArmor profile referenced")
+
+func (a *Armorer) systemdUnitDirs() []string {
+	seen := make(map[string]struct{}, len(a.SystemdUnitDirs)+1)
+	dirs := make([]string, 0, len(a.SystemdUnitDirs)+1)
+	add := func(path string) {
+		if path == "" {
+			return
+		}
+		path = filepath.Clean(path)
+		if _, ok := seen[path]; ok {
+			return
+		}
+		seen[path] = struct{}{}
+		dirs = append(dirs, path)
+	}
+	add(a.systemdDir())
+	for _, path := range a.SystemdUnitDirs {
+		add(path)
+	}
+	return dirs
+}
+
+func hasAppArmorProfileDirective(raw []byte, profile string) bool {
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if ok && strings.TrimSpace(key) == "AppArmorProfile" && strings.TrimSpace(value) == profile {
+			return true
+		}
+	}
+	return false
 }
 
 // RolledBack names a unit whose arm was auto-reverted after it failed to
