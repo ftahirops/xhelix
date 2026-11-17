@@ -2799,6 +2799,19 @@ startup/reload/migration/outage/rare-workflow completeness is unproven.
 Previously sealed approvals are not retroactively requalified by this schema
 change.
 
+### Enforce post-seal replay cap before profile allocation (2026-11-17)
+
+Post-seal workflow replay now checks its shared profile-hour budget before
+allocating a new profile map. Once the 32,768-entry cap is full, new profiles
+are rejected without leaving empty map state; updates to an already admitted
+profile/hour remain allowed. Capacity exhaustion still makes replay fail closed.
+
+The regression fills a small injected cap, verifies duplicate hour reconciliation
+at capacity, and confirms overflow profiles allocate no retained entries.
+`go test -race ./pkg/baseline`, `go vet ./pkg/baseline`, and `git diff --check`
+pass. B08 remains partial for missing independent workflow catalog, unverified
+adapter labels, and unproven business-flow completeness.
+
 ### Bind secret-taint identity to process generation and seal admission (2026-11-17)
 
 Secret-taint lookups now use the same generation-checked process-tree source

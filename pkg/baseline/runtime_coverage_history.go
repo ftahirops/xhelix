@@ -15,6 +15,32 @@ type postApprovalWindow struct {
 	events    uint64
 }
 
+// retainPostApprovalWindow admits one profile/hour without allocating a new
+// profile map after the global entry budget is exhausted. Existing hours can
+// still be updated to their most conservative duplicate-record maximum.
+func retainPostApprovalWindow(coverage map[string]map[int64]postApprovalWindow, profile string, hour int64, candidate postApprovalWindow, entries, limit int) (int, bool) {
+	byHour := coverage[profile]
+	if byHour == nil {
+		if entries >= limit {
+			return entries, false
+		}
+		byHour = make(map[int64]postApprovalWindow)
+		coverage[profile] = byHour
+	}
+	prior, exists := byHour[hour]
+	if exists {
+		if prior.ends < candidate.ends || (prior.ends == candidate.ends && (prior.completed < candidate.completed || prior.events > candidate.events)) {
+			byHour[hour] = candidate
+		}
+		return entries, true
+	}
+	if entries >= limit {
+		return entries, false
+	}
+	byHour[hour] = candidate
+	return entries + 1, true
+}
+
 // replayPostApprovalWorkflowHistory restores clean workflow measurements
 // without rebuilding or widening the approved permission envelope. It counts
 // at most one record per profile/hour and uses the greatest completion-hour
@@ -58,24 +84,12 @@ func (s *Scorer) replayPostApprovalWorkflowHistory(now time.Time, expectedHash s
 				return
 			}
 			hour := w.Hour.UTC().Truncate(time.Hour).Unix()
-			byHour := coverage[profile]
-			if byHour == nil {
-				byHour = make(map[int64]postApprovalWindow)
-				coverage[profile] = byHour
-			}
-			prior, exists := byHour[hour]
-			if exists {
-				if prior.ends < c.SuccessfulEnds || (prior.ends == c.SuccessfulEnds && (prior.completed < c.Completed || prior.events > w.Events)) {
-					byHour[hour] = postApprovalWindow{completed: c.Completed, ends: c.SuccessfulEnds, events: w.Events}
-				}
-				return
-			}
-			if entriesCount >= maxWorkflowHourEntries {
+			candidate := postApprovalWindow{completed: c.Completed, ends: c.SuccessfulEnds, events: w.Events}
+			var retained bool
+			entriesCount, retained = retainPostApprovalWindow(coverage, profile, hour, candidate, entriesCount, maxWorkflowHourEntries)
+			if !retained {
 				capacityExceeded = true
-				return
 			}
-			byHour[hour] = postApprovalWindow{completed: c.Completed, ends: c.SuccessfulEnds, events: w.Events}
-			entriesCount++
 		}); err != nil {
 			return fmt.Errorf("read %s: %w", filepath.Base(path), err)
 		}

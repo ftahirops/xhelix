@@ -8,6 +8,33 @@ import (
 	"time"
 )
 
+func TestPostApprovalCoverageBudgetDoesNotAllocateOverflowProfiles(t *testing.T) {
+	coverage := make(map[string]map[int64]postApprovalWindow)
+	entries := 0
+	var retained bool
+	entries, retained = retainPostApprovalWindow(coverage, "profile-a", 1, postApprovalWindow{completed: 1, ends: 1, events: 2}, entries, 2)
+	if !retained || entries != 1 {
+		t.Fatalf("first profile-hour was not admitted: entries=%d retained=%v", entries, retained)
+	}
+	entries, retained = retainPostApprovalWindow(coverage, "profile-a", 1, postApprovalWindow{completed: 1, ends: 2, events: 3}, entries, 2)
+	if !retained || entries != 1 || coverage["profile-a"][1].ends != 2 {
+		t.Fatalf("duplicate profile-hour was not merged: entries=%d coverage=%v", entries, coverage)
+	}
+	entries, retained = retainPostApprovalWindow(coverage, "profile-b", 2, postApprovalWindow{completed: 1, ends: 1, events: 2}, entries, 2)
+	if !retained || entries != 2 {
+		t.Fatalf("second profile-hour was not admitted: entries=%d retained=%v", entries, retained)
+	}
+	if _, retained = retainPostApprovalWindow(coverage, "overflow-profile", 3, postApprovalWindow{completed: 1, ends: 1, events: 2}, entries, 2); retained {
+		t.Fatal("profile-hour beyond cap was admitted")
+	}
+	if len(coverage) != 2 || len(coverage["overflow-profile"]) != 0 {
+		t.Fatalf("overflow allocated uncharged profile state: profiles=%d overflow=%v", len(coverage), coverage["overflow-profile"])
+	}
+	if _, retained = retainPostApprovalWindow(coverage, "profile-a", 1, postApprovalWindow{completed: 2, ends: 3, events: 4}, entries, 2); !retained {
+		t.Fatal("existing admitted profile-hour could not be reconciled at capacity")
+	}
+}
+
 func TestRuntimeHistoryAndProposalRequireCompletedLifecycleEvidence(t *testing.T) {
 	for _, mode := range []string{"complete", "pending", "legacy", "rejected"} {
 		t.Run(mode, func(t *testing.T) {
