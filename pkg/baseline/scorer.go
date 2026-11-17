@@ -135,7 +135,7 @@ const (
 	maxScorerMaxRepeatEntries        = 16384
 	defaultScorerMaxFleetRareEntries = 8192
 	maxScorerMaxFleetRareEntries     = 16384
-	maxPostApprovalWorkflowHours     = 32768
+	maxWorkflowHourEntries           = 32768
 )
 
 // binaryBaseline holds the learned "union of seen features" per binary.
@@ -396,9 +396,11 @@ func (s *Scorer) LoadBaseline(now time.Time) (int, error) {
 
 	fresh := map[string]*binaryBaseline{}
 	stateEntries := 0
+	workflowHours := map[string]map[int64]uint64{}
+	workflowHourEntries := 0
 	for _, metadataOnly := range []bool{true, false} {
 		for _, f := range files {
-			if err := s.loadFileInto(f, fresh, metadataOnly, &stateEntries); err != nil {
+			if err := s.loadFileInto(f, fresh, metadataOnly, &stateEntries, workflowHours, &workflowHourEntries); err != nil {
 				return 0, fmt.Errorf("load baseline %s: %w", f, err)
 			}
 		}
@@ -477,7 +479,7 @@ func walkHistoryBounded(path string, visit func(Window), decodedLimit int64) err
 	}
 }
 
-func (s *Scorer) loadFileInto(path string, into map[string]*binaryBaseline, metadataOnly bool, stateEntries *int) error {
+func (s *Scorer) loadFileInto(path string, into map[string]*binaryBaseline, metadataOnly bool, stateEntries *int, workflowHours map[string]map[int64]uint64, workflowHourEntries *int) error {
 	var capacityErr error
 	// Establish the earliest timestamp before admitting features, even when
 	// windows were persisted out of order. Metadata is counted exactly once.
@@ -553,7 +555,16 @@ func (s *Scorer) loadFileInto(path string, into map[string]*binaryBaseline, meta
 			}
 			b.totalWindows++
 			b.totalEvents += w.Events
-			addWorkflowMeasurement(b, &w)
+			if b.subject != nil && b.subject.Workflow != "" {
+				hours := workflowHours[profile]
+				if hours == nil {
+					hours = make(map[int64]uint64)
+					workflowHours[profile] = hours
+				}
+				if err := addLoadedWorkflowMeasurement(b, &w, hours, workflowHourEntries); err != nil {
+					capacityErr = err
+				}
+			}
 		})
 		if err != nil {
 			return err

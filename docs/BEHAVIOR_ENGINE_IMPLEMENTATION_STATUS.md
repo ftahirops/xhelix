@@ -1,6 +1,6 @@
 # Behavior engine implementation status
 
-Updated: 2026-11-16
+Updated: 2026-11-17
 
 ## Baseline correctness milestone
 
@@ -2770,6 +2770,34 @@ Focused race tests cover saturation, uncertainty duration, missing identity,
 invalid class rejection, pipeline learning exclusion, verifier scoring, and
 health-counter reporting. `go test -race ./pkg/secrettaint ./pkg/pipeline ./pkg/verify ./cmd/xhelix`, targeted `go vet`, and `git diff --check` pass.
 J01 and G01 remain partial.
+
+### Count workflow executions at their terminal hour (2026-11-17)
+
+Authenticated runtime coverage schema v2 separates clean completion evidence
+for each hour touched by an execution from successful execution ends that
+actually occurred in that hour. A multi-hour execution can still qualify its
+touched windows as clean for learning, but contributes one execution to the
+workflow support threshold, at its end hour, rather than one per touched hour.
+Pre-seal and post-seal workflow support now consume the end count. Legacy v1
+windows remain eligible for clean-window learning but cannot establish measured
+workflow support. Review readiness now includes the same minimum workflow
+support gate enforced at seal time, so an under-supported candidate is visibly
+blocked before signing. Invalid v2 end counts are not admitted.
+
+Pre-seal history replay now deduplicates support by exact profile and UTC hour,
+keeping the greatest successful-end count for that hour. It is capped at
+32,768 profile-hour entries and fails baseline reload closed if that limit is
+exceeded. Post-seal replay retains the same per-hour deduplication behavior.
+
+Race regressions exercise a single execution spanning three hourly windows and
+verify it contributes one execution in one window, duplicated pre-seal history
+rows, weak-support review readiness, and runtime end-count validation.
+`go test -race ./pkg/baseline` passes.
+B08 remains partial: there is no independent complete signed catalog for
+unobserved critical workflows; adapter workflow labels remain assertions;
+startup/reload/migration/outage/rare-workflow completeness is unproven.
+Previously sealed approvals are not retroactively requalified by this schema
+change.
 
 ### Bind secret-taint identity to process generation and seal admission (2026-11-17)
 

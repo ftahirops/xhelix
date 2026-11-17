@@ -12,10 +12,11 @@ import (
 // not independent coverage of all actual application operations. The source
 // trust boundary remains adapter_reported even when every report is complete.
 type RuntimeCoverage struct {
-	Version   int    `json:"version"`
-	Pending   uint64 `json:"pending"`
-	Completed uint64 `json:"completed"`
-	Rejected  bool   `json:"rejected"`
+	Version        int    `json:"version"`
+	Pending        uint64 `json:"pending"`
+	Completed      uint64 `json:"completed"`
+	SuccessfulEnds uint64 `json:"successful_ends,omitempty"`
+	Rejected       bool   `json:"rejected"`
 }
 
 // addWorkflowMeasurement retains only clean authenticated execution counts.
@@ -27,21 +28,68 @@ func addWorkflowMeasurement(b *binaryBaseline, w *Window) {
 		return
 	}
 	c := w.RuntimeCoverage
-	if c.Version != 1 || c.Pending != 0 || c.Rejected || c.Completed == 0 {
+	if c.Version != 2 || c.Pending != 0 || c.Rejected || c.Completed == 0 || c.Completed > w.Events || c.SuccessfulEnds == 0 || c.SuccessfulEnds > c.Completed || c.SuccessfulEnds > w.Events {
+		if c.Version == 2 && (c.Completed > w.Events || c.SuccessfulEnds > c.Completed || c.SuccessfulEnds > w.Events) {
+			b.incomplete = true
+		}
 		return
 	}
-	if ^uint64(0)-b.successfulWorkflowExecutions < c.Completed || b.successfulWorkflowWindows == ^uint64(0) {
+	if ^uint64(0)-b.successfulWorkflowExecutions < c.SuccessfulEnds || b.successfulWorkflowWindows == ^uint64(0) {
 		b.incomplete = true
 		return
 	}
-	b.successfulWorkflowExecutions += c.Completed
+	b.successfulWorkflowExecutions += c.SuccessfulEnds
 	b.successfulWorkflowWindows++
+}
+
+// addLoadedWorkflowMeasurement deduplicates durable pre-seal records by exact
+// profile and UTC hour. A duplicated history row cannot manufacture either
+// another successful execution or another clean support window.
+func addLoadedWorkflowMeasurement(b *binaryBaseline, w *Window, hours map[int64]uint64, entries *int) error {
+	if b == nil || w == nil || w.Subject == nil || strings.TrimSpace(w.Subject.Workflow) == "" || w.RuntimeCoverage == nil {
+		return nil
+	}
+	c := w.RuntimeCoverage
+	if c.Version != 2 || c.Pending != 0 || c.Rejected || c.Completed == 0 || c.Completed > w.Events || c.SuccessfulEnds == 0 || c.SuccessfulEnds > c.Completed || c.SuccessfulEnds > w.Events {
+		if c.Version == 2 && (c.Completed > w.Events || c.SuccessfulEnds > c.Completed || c.SuccessfulEnds > w.Events) {
+			b.incomplete = true
+		}
+		return nil
+	}
+	if w.Hour.IsZero() || hours == nil || entries == nil {
+		b.incomplete = true
+		return fmt.Errorf("workflow coverage missing profile-hour identity")
+	}
+	hour := w.Hour.UTC().Truncate(time.Hour).Unix()
+	prior, exists := hours[hour]
+	if exists && prior >= c.SuccessfulEnds {
+		return nil
+	}
+	if !exists && *entries >= maxWorkflowHourEntries {
+		b.incomplete = true
+		return fmt.Errorf("pre-approval workflow-hour capacity exceeded")
+	}
+	newExecutions := c.SuccessfulEnds
+	if exists {
+		newExecutions -= prior
+	}
+	if ^uint64(0)-b.successfulWorkflowExecutions < newExecutions || (!exists && b.successfulWorkflowWindows == ^uint64(0)) {
+		b.incomplete = true
+		return fmt.Errorf("pre-approval workflow counter overflow")
+	}
+	if !exists {
+		(*entries)++
+		b.successfulWorkflowWindows++
+	}
+	hours[hour] = c.SuccessfulEnds
+	b.successfulWorkflowExecutions += newExecutions
+	return nil
 }
 
 // addPostApprovalWorkflowMeasurementLocked measures one clean post-seal
 // profile/hour. Caller holds Scorer.mu and has already applied the full
 // observation health and incident gates. Duplicate windows in the same hour
-// retain the greatest completion count instead of inflating coverage.
+// retain the greatest successful end count instead of inflating coverage.
 func (s *Scorer) addPostApprovalWorkflowMeasurementLocked(profile string, b *binaryBaseline, w *Window) error {
 	if b == nil || w == nil || w.Hour.IsZero() || w.Subject == nil || strings.TrimSpace(w.Subject.Workflow) == "" || w.RuntimeCoverage == nil {
 		return nil
@@ -50,7 +98,7 @@ func (s *Scorer) addPostApprovalWorkflowMeasurementLocked(profile string, b *bin
 		return nil
 	}
 	c := w.RuntimeCoverage
-	if c.Version != 1 || c.Pending != 0 || c.Rejected || c.Completed == 0 || c.Completed > w.Events {
+	if c.Version != 2 || c.Pending != 0 || c.Rejected || c.Completed == 0 || c.Completed > w.Events || c.SuccessfulEnds == 0 || c.SuccessfulEnds > c.Completed || c.SuccessfulEnds > w.Events {
 		return nil
 	}
 	hour := w.Hour.UTC().Truncate(time.Hour).Unix()
@@ -59,13 +107,13 @@ func (s *Scorer) addPostApprovalWorkflowMeasurementLocked(profile string, b *bin
 	if b.workflowHours != nil {
 		prior, exists = b.workflowHours[hour]
 	}
-	if exists && prior >= c.Completed {
+	if exists && prior >= c.SuccessfulEnds {
 		return nil
 	}
-	newExecutions := c.Completed
+	newExecutions := c.SuccessfulEnds
 	if exists {
 		newExecutions -= prior
-	} else if s.workflowHourEntries >= maxPostApprovalWorkflowHours {
+	} else if s.workflowHourEntries >= maxWorkflowHourEntries {
 		b.incomplete = true
 		s.evidenceBlocked = true
 		s.capacityBlocked = true
@@ -88,7 +136,7 @@ func (s *Scorer) addPostApprovalWorkflowMeasurementLocked(profile string, b *bin
 		b.successfulWorkflowWindows++
 		s.workflowHourEntries++
 	}
-	b.workflowHours[hour] = c.Completed
+	b.workflowHours[hour] = c.SuccessfulEnds
 	b.successfulWorkflowExecutions += newExecutions
 	return nil
 }
@@ -109,7 +157,7 @@ func runtimeEvidenceIncomplete(w *Window) bool {
 		return false
 	}
 	c := w.RuntimeCoverage
-	return c == nil || c.Version != 1 || c.Pending != 0 || c.Rejected || c.Completed == 0
+	return c == nil || (c.Version != 1 && c.Version != 2) || c.Pending != 0 || c.Rejected || c.Completed == 0
 }
 func windowEvidenceEligible(w *Window) bool {
 	return w != nil && !w.Incomplete && !w.LearningExcluded && evidenceCoverageValid(w) && !runtimeEvidenceIncomplete(w)
@@ -119,7 +167,7 @@ func windowEvidenceEligible(w *Window) bool {
 // exclusion or timeout discards it. Later operation/end cannot resurrect it.
 func (a *Aggregator) observeRuntime(w *Window, e model.Event) {
 	if w.RuntimeCoverage == nil {
-		w.RuntimeCoverage = &RuntimeCoverage{Version: 1}
+		w.RuntimeCoverage = &RuntimeCoverage{Version: 2}
 	}
 	c := w.RuntimeCoverage
 	x := e.Execution
@@ -195,6 +243,9 @@ func (a *Aggregator) observeRuntime(w *Window, e model.Event) {
 						live.RuntimeCoverage.Pending--
 					}
 					live.RuntimeCoverage.Completed++
+					if windowID == w.runtimeID {
+						live.RuntimeCoverage.SuccessfulEnds++
+					}
 				}
 			}
 		}

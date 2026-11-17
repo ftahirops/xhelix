@@ -90,8 +90,40 @@ func TestOverlappingRuntimeExecutionsDoNotClearEachOthersPendingGate(t *testing.
 	}
 	a.Observe(coverageEvent("end", "b", now.Add(2*time.Second)))
 	windows := a.FlushAll()
-	if len(windows) != 1 || !windowEvidenceEligible(windows[0]) || windows[0].RuntimeCoverage.Completed != 2 {
+	if len(windows) != 1 || !windowEvidenceEligible(windows[0]) || windows[0].RuntimeCoverage.Completed != 2 || windows[0].RuntimeCoverage.SuccessfulEnds != 2 {
 		t.Fatal("clean overlap not admitted", windows)
+	}
+}
+
+func TestLongRunningExecutionCountsOnceInItsCompletionHour(t *testing.T) {
+	start := time.Now().UTC().Truncate(time.Hour)
+	a := NewAggregator(Config{})
+	a.Observe(coverageEvent("begin", "long", start.Add(time.Minute)))
+	for at := start.Add(10 * time.Minute); at.Before(start.Add(2*time.Hour + 5*time.Minute)); at = at.Add(9 * time.Minute) {
+		a.Observe(coverageEvent("operation", "long", at))
+	}
+	a.Observe(coverageEvent("end", "long", start.Add(2*time.Hour+5*time.Minute)))
+	windows := a.FlushAll()
+	if len(windows) != 3 {
+		t.Fatalf("expected one touched window per hour, got %d", len(windows))
+	}
+	var completed, ends uint64
+	s := NewScorer(ScorerConfig{BaselineDir: t.TempDir(), WarmupHours: 1})
+	for _, w := range windows {
+		if w.RuntimeCoverage == nil || w.RuntimeCoverage.Version != 2 || !windowEvidenceEligible(w) {
+			t.Fatalf("long execution window lost clean completion evidence: %+v", w.RuntimeCoverage)
+		}
+		completed += w.RuntimeCoverage.Completed
+		ends += w.RuntimeCoverage.SuccessfulEnds
+		s.Score(w, start.Add(4*time.Hour))
+	}
+	if completed != 3 || ends != 1 {
+		t.Fatalf("one execution was not distinguished from touched windows: completion_markers=%d successful_ends=%d", completed, ends)
+	}
+	workflowID := ProfileKey(&Window{Binary: "runtime-adapter:orders-go", Subject: SubjectFromEvent(coverageEvent("begin", "profile", start))})
+	measurement, ok := s.Review().WorkflowMeasurements[workflowID]
+	if !ok || measurement.SuccessfulExecutions != 1 || measurement.SuccessfulWindows != 1 {
+		t.Fatalf("long execution inflated or lost measured workflow support: %+v", measurement)
 	}
 }
 

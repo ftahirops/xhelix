@@ -11,13 +11,14 @@ import (
 
 type postApprovalWindow struct {
 	completed uint64
+	ends      uint64
 	events    uint64
 }
 
 // replayPostApprovalWorkflowHistory restores clean workflow measurements
 // without rebuilding or widening the approved permission envelope. It counts
-// at most one record per profile/hour and uses the greatest completion count
-// for duplicate records, so file duplication cannot inflate coverage.
+// at most one record per profile/hour and uses the greatest completion-hour
+// count for duplicate records, so file duplication cannot inflate coverage.
 func (s *Scorer) replayPostApprovalWorkflowHistory(now time.Time, expectedHash string) error {
 	s.mu.RLock()
 	approvedAt := s.approvedAt
@@ -49,7 +50,7 @@ func (s *Scorer) replayPostApprovalWorkflowHistory(now time.Time, expectedHash s
 				return
 			}
 			c := w.RuntimeCoverage
-			if c.Version != 1 || c.Pending != 0 || c.Rejected || c.Completed == 0 || c.Completed > w.Events || s.WindowLearningAllowed(&w) != nil {
+			if c.Version != 2 || c.Pending != 0 || c.Rejected || c.Completed == 0 || c.Completed > w.Events || c.SuccessfulEnds == 0 || c.SuccessfulEnds > c.Completed || c.SuccessfulEnds > w.Events || s.WindowLearningAllowed(&w) != nil {
 				return
 			}
 			profile, ok := boundedProfileKey(&w, s.cfg.MaxStateKeyBytes)
@@ -64,16 +65,16 @@ func (s *Scorer) replayPostApprovalWorkflowHistory(now time.Time, expectedHash s
 			}
 			prior, exists := byHour[hour]
 			if exists {
-				if prior.completed < c.Completed || (prior.completed == c.Completed && prior.events > w.Events) {
-					byHour[hour] = postApprovalWindow{completed: c.Completed, events: w.Events}
+				if prior.ends < c.SuccessfulEnds || (prior.ends == c.SuccessfulEnds && (prior.completed < c.Completed || prior.events > w.Events)) {
+					byHour[hour] = postApprovalWindow{completed: c.Completed, ends: c.SuccessfulEnds, events: w.Events}
 				}
 				return
 			}
-			if entriesCount >= maxPostApprovalWorkflowHours {
+			if entriesCount >= maxWorkflowHourEntries {
 				capacityExceeded = true
 				return
 			}
-			byHour[hour] = postApprovalWindow{completed: c.Completed, events: w.Events}
+			byHour[hour] = postApprovalWindow{completed: c.Completed, ends: c.SuccessfulEnds, events: w.Events}
 			entriesCount++
 		}); err != nil {
 			return fmt.Errorf("read %s: %w", filepath.Base(path), err)
@@ -105,7 +106,7 @@ func (s *Scorer) replayPostApprovalWorkflowHistory(now time.Time, expectedHash s
 		sort.Slice(hours, func(i, j int) bool { return hours[i] < hours[j] })
 		for _, hour := range hours {
 			measured := coverage[profile][hour]
-			if b.workflowHours != nil && b.workflowHours[hour] >= measured.completed {
+			if b.workflowHours != nil && b.workflowHours[hour] >= measured.ends {
 				continue
 			}
 			if measured.events > ^uint64(0)-b.totalEvents || b.totalWindows == int(^uint(0)>>1) {
@@ -113,7 +114,7 @@ func (s *Scorer) replayPostApprovalWorkflowHistory(now time.Time, expectedHash s
 			}
 			b.totalEvents += measured.events
 			b.totalWindows++
-			w := &Window{Binary: b.binary, Subject: b.subject, Hour: time.Unix(hour, 0).UTC(), Events: measured.events, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: measured.completed}}
+			w := &Window{Binary: b.binary, Subject: b.subject, Hour: time.Unix(hour, 0).UTC(), Events: measured.events, RuntimeCoverage: &RuntimeCoverage{Version: 2, Completed: measured.completed, SuccessfulEnds: measured.ends}}
 			if err := s.addPostApprovalWorkflowMeasurementLocked(profile, b, w); err != nil {
 				return err
 			}

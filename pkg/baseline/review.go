@@ -126,6 +126,9 @@ func (s *Scorer) reviewLocked() Review {
 				r.Blockers = append(r.Blockers, "workflow coverage exceeds profile evidence: "+key)
 			}
 			r.WorkflowMeasurements[key] = WorkflowMeasurement{Binary: b.binary, Subject: cloneSubject(b.subject), SuccessfulExecutions: b.successfulWorkflowExecutions, SuccessfulWindows: b.successfulWorkflowWindows}
+			if s.cfg.RequireAuthenticatedIdentity && (b.successfulWorkflowExecutions < minSuccessfulWorkflowExecutions || b.successfulWorkflowWindows < minSuccessfulWorkflowWindows) {
+				r.Blockers = append(r.Blockers, fmt.Sprintf("workflow profile %q lacks measured support: need at least %d successful executions across %d clean windows; observed %d executions across %d windows", key, minSuccessfulWorkflowExecutions, minSuccessfulWorkflowWindows, b.successfulWorkflowExecutions, b.successfulWorkflowWindows))
+			}
 		}
 		if b.incomplete {
 			r.Blockers = append(r.Blockers, "incomplete historical evidence: "+key)
@@ -193,9 +196,6 @@ func (s *Scorer) SealReviewed(actor, reason, expectedHash string, workflows []st
 	review := s.reviewLocked()
 	if !review.Ready {
 		return fmt.Errorf("candidate not ready: %s", strings.Join(review.Blockers, "; "))
-	}
-	if err := s.validateMeasuredWorkflowsLocked(review, workflows); err != nil {
-		return err
 	}
 	if err := s.validateMeasuredWorkflowsLocked(review, workflows); err != nil {
 		return err

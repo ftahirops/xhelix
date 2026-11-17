@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -31,7 +32,7 @@ func TestSignedSealRequiresMeasuredSuccessfulWorkflowWindowsAndPersistsThem(t *t
 	cfg := ScorerConfig{BaselineDir: t.TempDir(), WarmupHours: 1, HysteresisN: 1, RequireAuthenticatedIdentity: true, RequireSignedApprovals: true, ApprovalTarget: "machine:test", ApprovalKeys: map[string]ed25519.PublicKey{"operator": pub}}
 	s := NewScorer(cfg)
 	for _, at := range []time.Time{now.Add(-3 * time.Hour), now.Add(-time.Hour)} {
-		s.Score(&Window{Binary: "runtime-adapter:orders", Subject: measuredWorkflowSubject(), Hour: at, Events: 2, Endpoints: map[string]uint64{"tcp://db:5432": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: 2}}, now)
+		s.Score(&Window{Binary: "runtime-adapter:orders", Subject: measuredWorkflowSubject(), Hour: at, Events: 2, Endpoints: map[string]uint64{"tcp://db:5432": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 2, Completed: 2, SuccessfulEnds: 2}}, now)
 	}
 	review := s.Review()
 	workflowID := ProfileKey(&Window{Binary: "runtime-adapter:orders", Subject: measuredWorkflowSubject()})
@@ -72,17 +73,42 @@ func TestWorkflowMeasurementExcludesRejectedWindowsAndRequiresMinimumSupport(t *
 	s := NewScorer(ScorerConfig{BaselineDir: t.TempDir(), WarmupHours: 1, RequireAuthenticatedIdentity: true})
 	subject := measuredWorkflowSubject()
 	workflowID := ProfileKey(&Window{Binary: "runtime-adapter:orders", Subject: subject})
-	s.Score(&Window{Binary: "runtime-adapter:orders", Subject: subject, Hour: now.Add(-3 * time.Hour), Events: 3, Endpoints: map[string]uint64{"tcp://db:5432": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: 3, Rejected: true}}, now)
-	s.Score(&Window{Binary: "runtime-adapter:orders", Subject: subject, Hour: now.Add(-time.Hour), Events: 1, Endpoints: map[string]uint64{"tcp://db:5432": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: 1}}, now)
+	s.Score(&Window{Binary: "runtime-adapter:orders", Subject: subject, Hour: now.Add(-3 * time.Hour), Events: 3, Endpoints: map[string]uint64{"tcp://db:5432": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 2, Completed: 3, SuccessfulEnds: 3, Rejected: true}}, now)
+	s.Score(&Window{Binary: "runtime-adapter:orders", Subject: subject, Hour: now.Add(-time.Hour), Events: 1, Endpoints: map[string]uint64{"tcp://db:5432": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 2, Completed: 1, SuccessfulEnds: 1}}, now)
+	if review := s.Review(); review.Ready || !strings.Contains(strings.Join(review.Blockers, " "), "lacks measured support") {
+		t.Fatalf("review reported readiness with weak workflow evidence: %+v", review)
+	}
 	if m := s.Review().WorkflowMeasurements[workflowID]; m.SuccessfulExecutions != 1 || m.SuccessfulWindows != 1 {
 		t.Fatalf("rejected window contributed coverage: %+v", m)
 	}
 	if err := s.SealReviewed("operator", "review", s.Review().Hash, []string{workflowID}); err == nil {
 		t.Fatal("one execution in one window satisfied measured coverage")
 	}
-	s.Score(&Window{Binary: "runtime-adapter:orders", Subject: subject, Hour: now, Events: 2, Endpoints: map[string]uint64{"tcp://db:5432": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: 2}}, now)
+	s.Score(&Window{Binary: "runtime-adapter:orders", Subject: subject, Hour: now, Events: 2, Endpoints: map[string]uint64{"tcp://db:5432": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 2, Completed: 2, SuccessfulEnds: 2}}, now)
 	if err := s.SealReviewed("operator", "review", s.Review().Hash, []string{workflowID}); err != nil {
 		t.Fatalf("three clean executions in two windows rejected: %v", err)
+	}
+}
+
+func TestDuplicatePreApprovalHistoryRowsDoNotInflateWorkflowCoverage(t *testing.T) {
+	hour := time.Now().UTC().Truncate(time.Hour).Add(-2 * time.Hour)
+	subject := measuredWorkflowSubject()
+	window := &Window{
+		Binary:          "runtime-adapter:orders",
+		Subject:         subject,
+		Hour:            hour,
+		Events:          3,
+		RuntimeCoverage: &RuntimeCoverage{Version: 2, Completed: 3, SuccessfulEnds: 1},
+	}
+	dir := writeBaselineDir(t, []*Window{window, window, window})
+	s := NewScorer(ScorerConfig{BaselineDir: dir, WarmupHours: 1, RequireAuthenticatedIdentity: true})
+	if _, err := s.LoadBaseline(hour.Add(2 * time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	profileID := ProfileKey(window)
+	measurement := s.Review().WorkflowMeasurements[profileID]
+	if measurement.SuccessfulExecutions != 1 || measurement.SuccessfulWindows != 1 {
+		t.Fatalf("duplicated history rows inflated workflow coverage: %+v", measurement)
 	}
 }
 
@@ -92,7 +118,7 @@ func TestMeasuredWorkflowSupportDoesNotPoolAcrossVersions(t *testing.T) {
 	for _, version := range []string{"sha256:release-a", "sha256:release-b"} {
 		subject := measuredWorkflowSubject()
 		subject.Version = version
-		w := &Window{Binary: "runtime-adapter:orders", Subject: subject, Hour: now.Add(-2 * time.Hour), Events: 2, Endpoints: map[string]uint64{"tcp://db:5432": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: 2}}
+		w := &Window{Binary: "runtime-adapter:orders", Subject: subject, Hour: now.Add(-2 * time.Hour), Events: 2, Endpoints: map[string]uint64{"tcp://db:5432": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 2, Completed: 2, SuccessfulEnds: 2}}
 		s.Score(w, now)
 	}
 	review := s.Review()
@@ -123,7 +149,7 @@ func TestSignedSealCannotOmitAnObservedWorkflowProfile(t *testing.T) {
 		profileID := ProfileKey(&Window{Binary: "runtime-adapter:orders", Subject: subject})
 		profiles = append(profiles, profileID)
 		for _, at := range []time.Time{now.Add(-3 * time.Hour), now.Add(-time.Hour)} {
-			s.Score(&Window{Binary: "runtime-adapter:orders", Subject: subject, Hour: at, Events: 2, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: 2}}, now)
+			s.Score(&Window{Binary: "runtime-adapter:orders", Subject: subject, Hour: at, Events: 2, RuntimeCoverage: &RuntimeCoverage{Version: 2, Completed: 2, SuccessfulEnds: 2}}, now)
 		}
 	}
 	review := s.Review()
@@ -158,7 +184,7 @@ func TestPostApprovalWorkflowCoverageReplaysAcrossRestartAndDeduplicatesHours(t 
 	subject := measuredWorkflowSubject()
 	profileID := ProfileKey(&Window{Binary: "runtime-adapter:orders", Subject: subject})
 	for _, at := range []time.Time{baseHour.Add(-3 * time.Hour), baseHour.Add(-time.Hour)} {
-		s.Score(&Window{Binary: "runtime-adapter:orders", Subject: subject, Hour: at, Events: 2, Endpoints: map[string]uint64{"tcp://10.0.0.1:443": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: 2}}, baseHour)
+		s.Score(&Window{Binary: "runtime-adapter:orders", Subject: subject, Hour: at, Events: 2, Endpoints: map[string]uint64{"tcp://10.0.0.1:443": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 2, Completed: 2, SuccessfulEnds: 2}}, baseHour)
 	}
 	review := s.Review()
 	issued := time.Now().UTC()
@@ -171,8 +197,8 @@ func TestPostApprovalWorkflowCoverageReplaysAcrossRestartAndDeduplicatesHours(t 
 	}
 	sealedHash := s.approvedHash
 	postSeal := []Window{
-		{Binary: "runtime-adapter:orders", Subject: subject, Hour: baseHour.Add(time.Hour), Events: 2, Endpoints: map[string]uint64{"tcp://203.0.113.9:8443": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: 2}},
-		{Binary: "runtime-adapter:orders", Subject: subject, Hour: baseHour.Add(2 * time.Hour), Events: 2, Endpoints: map[string]uint64{"tcp://203.0.113.9:8443": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: 2}},
+		{Binary: "runtime-adapter:orders", Subject: subject, Hour: baseHour.Add(time.Hour), Events: 2, Endpoints: map[string]uint64{"tcp://203.0.113.9:8443": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 2, Completed: 2, SuccessfulEnds: 2}},
+		{Binary: "runtime-adapter:orders", Subject: subject, Hour: baseHour.Add(2 * time.Hour), Events: 2, Endpoints: map[string]uint64{"tcp://203.0.113.9:8443": 1}, RuntimeCoverage: &RuntimeCoverage{Version: 2, Completed: 2, SuccessfulEnds: 2}},
 	}
 	for i := range postSeal {
 		s.Score(&postSeal[i], baseHour.Add(3*time.Hour))
