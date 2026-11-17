@@ -3472,27 +3472,47 @@ workload identity transaction is made visible.
 An exact release retry after completed policy removal now tolerates newly
 loaded BPF program IDs when the policy row, allow tuples, deny entries, local
 state and effective hooks are all absent. If deny entries or hooks remain,
-their ownership must still match the receipt. Focused checks passed:
+remaining deny hooks must still match the receipt; orphaned hooks without deny
+entries are rejected. Focused checks passed:
 `go test ./cmd/xhelix ./pkg/egressguard -count=1`, matching `go vet`, and
 `git diff --check`. Regressions cover ledger reopen after binding, checksum
 tampering and stale-boot reset.
 
-After this change, the full repository race suite also passed:
+After these changes, the full repository race suite passed:
 `go test -race -count=1 -p 2 ./...`.
+
+The expanded disposable-VM test exposed a separate post-restart readback bug:
+reactive deny verification compared pinned effective hooks to newly loaded
+programs instead of the per-cgroup pinned-link owners. Install/remove
+readbacks now use the exact cgroup-owned link program IDs. The updated guest
+test passed with `GUEST_VERDICT=PASS` and
+`XHELIX_VM_EGRESSGUARD_RESULT=PASS` on kernel `6.8.0-147-generic`; it verified
+receipt release retry after backend reopen, reactive deny installation and
+readback after reopen, first-effect TCP/UDP policy behavior, established
+inherited TCP, raw UDP, IPv6, descendant cgroup scope, and exact removal
+readback. The guest ran with no network, host disk/share, or QEMU capabilities.
+Artifact: `/tmp/xhelix-native-vm/preflight-lrwxkjxw/`; kernel SHA-256
+`41ba36d860aa0b0cd995f4ca8856d80249b244577e704929b55be13fbd1ebd2f`,
+fixture SHA-256
+`a91debdb3ac3dbe63a9dd279fa1fef6520e253dbc619a31a2176c02b49bbc687`, and
+egressguard object SHA-256
+`b496bbb029557d82ab3bdf54cd84bc7109e5f8bc4c3570abaeaf2fb05c6e312a`.
 
 Release fault injection now covers kernel-removal failure and checkpoint
 failure after successful kernel removal. Reopening the runtime from the
 persisted `Releasing` state retries removal and commits `Retired`. The
 race-enabled targeted daemon test, `go vet ./cmd/xhelix`, and
 `git diff --check` pass. This reconstructs the runtime and API server in a
-test process; it is not an actual daemon kill or a BPF VM release test.
+test process; it is not an actual daemon kill or a native API-ledger BPF VM
+test.
 
 The checkpoint checksum detects accidental corruption; it is not an
 independent signature or rollback-resistant root of trust. The record is
 protected by local filesystem ownership/mode and kernel receipt readback, but
 a privileged attacker able to rewrite both xhelix state and kernel state can
-forge a consistent local snapshot. Actual daemon death at each write/removal
-boundary has not been exercised, and the VM packet test has not yet been rerun
-with the native API ledger path. Host reboot, distro/kernel matrix and
+forge a consistent local snapshot. Actual daemon death at each native receipt
+write/removal boundary has not been exercised, and the VM fixture tests the
+backend receipt lifecycle rather than the daemon's native API ledger. Host
+reboot, distro/kernel matrix and
 packaged service verification remain open. E06, E07, L02 and L06 remain
 partial; no live host service or deployment was changed.

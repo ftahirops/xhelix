@@ -492,7 +492,36 @@ func main() {
 			endpoint.Protocol, endpoint.IP.BitLen(), mutation.Readback.ObservedExpiryNS, mutation.Readback.ObservedProgramIDs)
 		installed[endpoint] = true
 	}
-	must(backend.(egressguard.DefaultDenyPolicyBackend).RemoveDefaultDenyPolicy(uint64(prearmedStat.Ino)))
+	receiptRemover, ok := backend.(egressguard.ReceiptAwareDefaultDenyPolicyBackend)
+	if !ok {
+		panic("production backend lacks exact receipt-aware policy removal")
+	}
+	workloadReceipt := egressguard.WorkloadPolicyReceipt{
+		Binary: "/usr/sbin/xhelix-vm-fixture", PolicySHA256: strings.Repeat("a", 64), FloorDigest: strings.Repeat("b", 64),
+		CGroupID: policyReceipt.CGroupID, Generation: policyReceipt.Generation, AllowedEntries: policyReceipt.AllowedEntries,
+		ExpectedProgramIDs: policyReceipt.ExpectedProgramIDs, ObservedProgramIDs: policyReceipt.ObservedProgramIDs,
+	}
+	if !workloadReceipt.Verified() {
+		panic("fixture could not construct exact workload receipt from kernel readback")
+	}
+	must(receiptRemover.RemoveDefaultDenyPolicyWithReceipt(workloadReceipt))
+	must(closer.Close())
+	backend, name = egressguard.SelectBackendWithDedicatedRoot(egressguard.ModeEnforce, root)
+	if name != "ebpf-cgroup-connect" {
+		panic("reopened production backend did not select eBPF for receipt release retry")
+	}
+	if err := backend.(interface{ Reconcile() error }).Reconcile(); err != nil {
+		panic("egress custody failed reconciliation before completed-release retry: " + err.Error())
+	}
+	guard = egressguard.NewGuard(backend, nil, egressguard.ModeEnforce)
+	closer = guard.(interface{ Close() error })
+	readbackBackend = backend.(egressguard.ReadbackBackend)
+	reopenedReceiptRemover, ok := backend.(egressguard.ReceiptAwareDefaultDenyPolicyBackend)
+	if !ok {
+		panic("reopened production backend lacks exact receipt-aware policy removal")
+	}
+	must(reopenedReceiptRemover.RemoveDefaultDenyPolicyWithReceipt(workloadReceipt))
+	fmt.Println("EGRESSGUARD_RECEIPT_RELEASE_RETRY_AFTER_RESTART=PASS")
 	for _, endpoint := range denies {
 		if !installed[endpoint] {
 			continue

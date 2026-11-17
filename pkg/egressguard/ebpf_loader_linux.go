@@ -751,7 +751,7 @@ func (e *ebpfBackend) VerifyInstalled(cgroupID uint64, endpoint Endpoint) (Kerne
 	if err != nil {
 		return KernelReadback{Status: ReadbackFailed, Key: key, ExpectedExpiryNS: expiry}, err
 	}
-	expected, err := e.expectedProgramIDsLocked()
+	expected, err := e.expectedProgramIDsForCgroupLocked(cgroupID)
 	if err != nil {
 		return KernelReadback{Status: ReadbackFailed, Key: key, ExpectedExpiryNS: expiry}, err
 	}
@@ -801,7 +801,7 @@ func (e *ebpfBackend) VerifyRemoved(cgroupID uint64, endpoint Endpoint) (KernelR
 	}
 	var expected [5]uint32
 	if expectAttached {
-		expected, err = e.expectedProgramIDsLocked()
+		expected, err = e.expectedProgramIDsForCgroupLocked(cgroupID)
 		if err != nil {
 			return KernelReadback{Status: ReadbackFailed, Key: key}, err
 		}
