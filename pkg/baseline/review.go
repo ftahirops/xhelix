@@ -69,6 +69,7 @@ type Review struct {
 	Hash                 string                         `json:"hash"`
 	Revision             uint64                         `json:"revision"`
 	ApprovedHash         string                         `json:"approved_hash,omitempty"`
+	ApprovalReceipt      *ApprovalReceipt               `json:"approval_receipt,omitempty"`
 	ApprovalBlocked      bool                           `json:"approval_blocked"`
 	CapacityBlocked      bool                           `json:"capacity_blocked"`
 	FleetRareBlocked     bool                           `json:"fleet_rare_blocked"`
@@ -94,7 +95,7 @@ func copySet(in map[string]struct{}) map[string]struct{} {
 }
 
 func (s *Scorer) reviewLocked() Review {
-	r := Review{ProposalRevision: s.proposals.Revision, AdmittedProposals: append([]string(nil), s.approvedProposals...), IncidentRevision: s.incidents.Revision, Target: s.cfg.ApprovalTarget, RequiresSignature: s.cfg.RequireSignedApprovals, Revision: s.approvedRevision, ApprovedHash: s.approvedHash, ApprovalBlocked: s.approvalBlocked, CapacityBlocked: s.capacityBlocked, FleetRareBlocked: s.fleetRareBlocked, Binaries: map[string]ApprovedBinary{}, WorkflowMeasurements: map[string]WorkflowMeasurement{}, Blockers: []string{}}
+	r := Review{ProposalRevision: s.proposals.Revision, AdmittedProposals: append([]string(nil), s.approvedProposals...), IncidentRevision: s.incidents.Revision, Target: s.cfg.ApprovalTarget, RequiresSignature: s.cfg.RequireSignedApprovals, Revision: s.approvedRevision, ApprovedHash: s.approvedHash, ApprovalReceipt: cloneApprovalReceipt(s.approvalReceipt), ApprovalBlocked: s.approvalBlocked, CapacityBlocked: s.capacityBlocked, FleetRareBlocked: s.fleetRareBlocked, Binaries: map[string]ApprovedBinary{}, WorkflowMeasurements: map[string]WorkflowMeasurement{}, Blockers: []string{}}
 	if stamp, err := s.currentEvidenceHash(); err != nil {
 		r.Blockers = append(r.Blockers, "required evidence unavailable")
 	} else {

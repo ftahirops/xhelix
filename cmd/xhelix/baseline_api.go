@@ -91,6 +91,9 @@ func registerBehaviorBaselineAPI(server *localapi.Server, scorer *baseline.Score
 			if emit != nil {
 				ev := model.NewEvent("behavior.control", model.SeverityNotice)
 				ev.Tags["approval_hash"] = review.ApprovedHash
+				if review.ApprovalReceipt != nil {
+					ev.Tags["approval_receipt_hash"] = review.ApprovalReceipt.Hash
+				}
 				ev.Tags["actor"] = actor
 				ev.Tags["reason"] = req.Reason
 				if req.Authorization != nil {

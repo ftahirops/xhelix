@@ -2877,3 +2877,24 @@ verification on this tree passed: `XHELIX_DISPOSABLE_KERNEL=0 go test -race -cou
 `make static-check`, and `git diff --check`. The recovery intent is locally
 durable; it is not independently anchored or a complete cross-surface rollback
 transaction.
+
+## Transactionally persisted approval receipts
+
+Newly sealed profiles use approved checkpoint schema v2 and include a versioned
+approval receipt in the same atomic, fsynced file replacement as the approved
+permissions. The receipt binds the candidate hash, profile revision and
+predecessor, actor, reason, approval time, reviewed workflows, and (for signed
+approvals) a digest of the authorization signature. Its own domain-separated
+SHA-256 is validated on load, alongside the outer profile hash and candidate
+binding. The behavior review/seal response exposes the stored receipt, and the
+best-effort alert includes its receipt hash. A missed alert therefore does not
+erase the local approval record.
+
+Schema v1 approvals remain readable for compatibility and do not gain a
+retroactive receipt. The local receipt is integrity checked but is not a
+signature, independent rollback anchor, or remote audit acknowledgment. A
+writer able to replace the local checkpoint can recompute its unkeyed hashes;
+remote anchoring, a durable retryable outbox, and an independently protected
+monotonic revision floor remain open. Focused package race tests and the API
+receipt regression pass; this does not close the architecture's B10 audit
+acceptance requirement.

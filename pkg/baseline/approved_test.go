@@ -1,11 +1,60 @@
 package baseline
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 )
+
+func TestApprovalReceiptIsAtomicAndValidatedOnReload(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	dir := t.TempDir()
+	s := NewScorer(ScorerConfig{BaselineDir: dir, HysteresisN: 1})
+	s.Score(&Window{Binary: "app", Hour: now, Endpoints: map[string]uint64{"peer": 1}}, now)
+	if err := s.SealApproved("operator", "initial reviewed profile"); err != nil {
+		t.Fatal(err)
+	}
+	if s.approvalReceipt == nil || s.approvalReceipt.Hash == "" || s.approvalReceipt.CandidateHash == "" {
+		t.Fatal("seal did not publish a complete approval receipt")
+	}
+	var persisted ApprovedProfile
+	raw, err := os.ReadFile(filepath.Join(dir, "approved-profile.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	if persisted.Version != 2 || persisted.Receipt == nil || persisted.Receipt.Hash != s.approvalReceipt.Hash {
+		t.Fatal("receipt was not stored in the approved checkpoint")
+	}
+	restarted := NewScorer(ScorerConfig{BaselineDir: dir, HysteresisN: 1})
+	if _, err := restarted.LoadBaseline(now); err != nil {
+		t.Fatal(err)
+	}
+	if restarted.Review().ApprovalReceipt == nil || restarted.Review().ApprovalReceipt.Hash != persisted.Receipt.Hash {
+		t.Fatal("reloaded review did not expose the durable receipt")
+	}
+	// Recomputing the unkeyed outer profile hash must not repair a modified
+	// receipt: its own digest and candidate binding are checked independently.
+	persisted.Receipt.Reason = "rewritten"
+	persisted.Hash, err = profileHash(persisted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err = json.Marshal(persisted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "approved-profile.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewScorer(ScorerConfig{BaselineDir: dir, HysteresisN: 1}).LoadBaseline(now); err == nil {
+		t.Fatal("tampered receipt accepted after outer profile rehash")
+	}
+}
 
 func TestApprovedEnvelopeSurvivesRetentionAndRestart(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Hour)

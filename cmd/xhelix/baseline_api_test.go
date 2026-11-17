@@ -57,8 +57,11 @@ func TestBehaviorSealRequiresHealthAndExactReview(t *testing.T) {
 	if err := client.Call("behavior.seal", req, &result); err != nil {
 		t.Fatal(err)
 	}
-	if result.Revision != 1 || result.ApprovedHash == "" || len(audits) != 1 {
+	if result.Revision != 1 || result.ApprovedHash == "" || result.ApprovalReceipt == nil || len(audits) != 1 {
 		t.Fatal("seal state or audit missing")
+	}
+	if result.ApprovalReceipt.Hash == "" {
+		t.Fatal("seal response omitted durable receipt hash")
 	}
 }
 

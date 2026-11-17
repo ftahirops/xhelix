@@ -58,6 +58,7 @@ type Scorer struct {
 	approvedRevision    uint64
 	approvedHash        string
 	approvedAt          time.Time
+	approvalReceipt     *ApprovalReceipt
 	workflowHourEntries int
 	approvalBlocked     bool
 	evidenceBlocked     bool

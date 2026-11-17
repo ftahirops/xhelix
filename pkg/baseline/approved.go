@@ -22,6 +22,7 @@ type ApprovedProfile struct {
 	AdmittedProposals []string                  `json:"admitted_proposals,omitempty"`
 	IncidentRevision  uint64                    `json:"incident_revision,omitempty"`
 	Authorization     *Authorization            `json:"authorization,omitempty"`
+	Receipt           *ApprovalReceipt          `json:"approval_receipt,omitempty"`
 	Version           int                       `json:"version"`
 	Revision          uint64                    `json:"revision"`
 	PreviousHash      string                    `json:"previous_hash,omitempty"`
@@ -31,6 +32,49 @@ type ApprovedProfile struct {
 	Binaries          map[string]ApprovedBinary `json:"binaries"`
 	Hash              string                    `json:"hash"`
 	Workflows         []string                  `json:"reviewed_workflows,omitempty"`
+}
+
+// ApprovalReceipt is the durable, locally verifiable record of a profile
+// transition. It is stored in the same atomic checkpoint as the approved
+// permissions. Its hash is not a signature or a remote tamper anchor.
+type ApprovalReceipt struct {
+	Version                int       `json:"version"`
+	CandidateHash          string    `json:"candidate_hash"`
+	Revision               uint64    `json:"revision"`
+	PreviousHash           string    `json:"previous_hash,omitempty"`
+	Actor                  string    `json:"actor"`
+	Reason                 string    `json:"reason"`
+	ApprovedAt             time.Time `json:"approved_at"`
+	Workflows              []string  `json:"workflows,omitempty"`
+	AuthorizationSignature string    `json:"authorization_signature_sha256,omitempty"`
+	Hash                   string    `json:"hash"`
+}
+
+func cloneApprovalReceipt(r *ApprovalReceipt) *ApprovalReceipt {
+	if r == nil {
+		return nil
+	}
+	out := *r
+	out.Workflows = append([]string(nil), r.Workflows...)
+	return &out
+}
+
+func approvalReceiptHash(r ApprovalReceipt) (string, error) {
+	r.Hash = ""
+	raw, err := json.Marshal(r)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(append([]byte("xhelix.behavior.receipt.v1\x00"), raw...))
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func authorizationSignatureHash(a *Authorization) string {
+	if a == nil || a.Signature == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(a.Signature))
+	return hex.EncodeToString(sum[:])
 }
 
 type ApprovedBinary struct {
@@ -117,7 +161,7 @@ func (s *Scorer) saveApprovedLocked(actor, reason string) error {
 	if path == "" {
 		return fmt.Errorf("approved profile requires a persistent baseline directory")
 	}
-	p := ApprovedProfile{ProposalRevision: s.proposals.Revision, AdmittedProposals: append([]string(nil), s.approvedProposals...), IncidentRevision: s.incidents.Revision, Version: 1, Revision: s.approvedRevision + 1, PreviousHash: s.approvedHash, Actor: actor, Reason: reason, ApprovedAt: time.Now().UTC(), Binaries: map[string]ApprovedBinary{}}
+	p := ApprovedProfile{ProposalRevision: s.proposals.Revision, AdmittedProposals: append([]string(nil), s.approvedProposals...), IncidentRevision: s.incidents.Revision, Version: 2, Revision: s.approvedRevision + 1, PreviousHash: s.approvedHash, Actor: actor, Reason: reason, ApprovedAt: time.Now().UTC(), Binaries: map[string]ApprovedBinary{}}
 	stamp, err := s.currentEvidenceHash()
 	if err != nil {
 		return fmt.Errorf("required evidence unavailable")
@@ -139,6 +183,15 @@ func (s *Scorer) saveApprovedLocked(actor, reason string) error {
 			return fmt.Errorf("negative intelligence rejected approval")
 		}
 	}
+	candidateHash, err := profileHash(ApprovedProfile{EvidenceHash: p.EvidenceHash, ProposalRevision: p.ProposalRevision, AdmittedProposals: p.AdmittedProposals, IncidentRevision: p.IncidentRevision, Version: 1, Revision: p.Revision, PreviousHash: p.PreviousHash, Binaries: p.Binaries})
+	if err != nil {
+		return err
+	}
+	p.Receipt = &ApprovalReceipt{Version: 1, CandidateHash: candidateHash, Revision: p.Revision, PreviousHash: p.PreviousHash, Actor: actor, Reason: reason, ApprovedAt: p.ApprovedAt, Workflows: append([]string(nil), p.Workflows...), AuthorizationSignature: authorizationSignatureHash(p.Authorization)}
+	p.Receipt.Hash, err = approvalReceiptHash(*p.Receipt)
+	if err != nil {
+		return err
+	}
 	hash, err := profileHash(p)
 	if err != nil {
 		return err
@@ -156,6 +209,7 @@ func (s *Scorer) saveApprovedLocked(actor, reason string) error {
 	}
 	s.approvedRevision, s.approvedHash = p.Revision, p.Hash
 	s.approvedAt = p.ApprovedAt
+	s.approvalReceipt = p.Receipt
 	return nil
 }
 
@@ -202,8 +256,23 @@ func (s *Scorer) loadApprovedLocked() (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if p.Version != 1 || p.Revision == 0 || p.Actor == "" || p.Reason == "" || p.ApprovedAt.IsZero() || len(p.Binaries) == 0 || hash != p.Hash {
+	if (p.Version != 1 && p.Version != 2) || p.Revision == 0 || p.Actor == "" || p.Reason == "" || p.ApprovedAt.IsZero() || len(p.Binaries) == 0 || hash != p.Hash {
 		return false, fmt.Errorf("invalid approved-profile metadata or hash")
+	}
+	if p.Version == 2 {
+		if p.Receipt == nil || p.Receipt.Version != 1 || p.Receipt.Revision != p.Revision || p.Receipt.PreviousHash != p.PreviousHash || p.Receipt.Actor != p.Actor || p.Receipt.Reason != p.Reason || !p.Receipt.ApprovedAt.Equal(p.ApprovedAt) || p.Receipt.AuthorizationSignature != authorizationSignatureHash(p.Authorization) {
+			return false, fmt.Errorf("invalid approval receipt binding")
+		}
+		receiptHash, receiptErr := approvalReceiptHash(*p.Receipt)
+		candidateHash, candidateErr := profileHash(ApprovedProfile{EvidenceHash: p.EvidenceHash, ProposalRevision: p.ProposalRevision, AdmittedProposals: p.AdmittedProposals, IncidentRevision: p.IncidentRevision, Version: 1, Revision: p.Revision, PreviousHash: p.PreviousHash, Binaries: p.Binaries})
+		if receiptErr != nil || candidateErr != nil || receiptHash != p.Receipt.Hash || candidateHash != p.Receipt.CandidateHash {
+			return false, fmt.Errorf("invalid approval receipt integrity")
+		}
+		left, _ := json.Marshal(p.Workflows)
+		right, _ := json.Marshal(p.Receipt.Workflows)
+		if string(left) != string(right) {
+			return false, fmt.Errorf("approval receipt workflow mismatch")
+		}
 	}
 	if s.cfg.RequireSignedApprovals && p.Authorization == nil {
 		return false, fmt.Errorf("unsigned approved profile")
@@ -297,6 +366,7 @@ func (s *Scorer) loadApprovedLocked() (bool, error) {
 	s.authorization = p.Authorization
 	s.baselines, s.approvedRevision, s.approvedHash = fresh, p.Revision, p.Hash
 	s.approvedAt = p.ApprovedAt
+	s.approvalReceipt = p.Receipt
 	s.workflowHourEntries = 0
 	s.stateEntries = stateEntries
 	s.repeats = map[string]map[string]int{}
