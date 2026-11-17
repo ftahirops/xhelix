@@ -45,38 +45,43 @@ func (s *Scorer) validateMeasuredWorkflowsLocked(review Review, workflows []stri
 	}
 	// A signed reviewer cannot make a candidate appear adequately exercised by
 	// listing only its best-covered workflows. Require a selector for every
-	// authenticated workflow profile already present in this candidate. This
-	// closes omissions among observed profiles; it does not prove the workload's
-	// business workflow catalog is complete.
+	// authenticated workflow profile already present in this candidate. A
+	// separately trusted catalog can additionally enumerate required workflows
+	// that have not yet been observed.
 	for profileID := range review.WorkflowMeasurements {
 		if _, ok := selected[profileID]; !ok {
 			return fmt.Errorf("review omitted observed workflow profile %q", profileID)
 		}
 	}
+	if err := s.validateWorkflowCatalogCoverageLocked(review); err != nil {
+		return err
+	}
 	return nil
 }
 
-// Review is a detached candidate snapshot. Readiness only establishes minimum
-// observation support, not clean training or complete business-workflow coverage.
+// Review is a detached candidate snapshot. Readiness checks minimum measured
+// support and, when configured, signed required-workflow catalog coverage.
 type Review struct {
-	EvidenceHash         string                         `json:"evidence_hash,omitempty"`
-	ProposalRevision     uint64                         `json:"proposal_revision"`
-	AdmittedProposals    []string                       `json:"admitted_proposals,omitempty"`
-	IncidentRevision     uint64                         `json:"incident_revision"`
-	Changes              []PermissionChange             `json:"changes,omitempty"`
-	Target               string                         `json:"target"`
-	RequiresSignature    bool                           `json:"requires_signature"`
-	Hash                 string                         `json:"hash"`
-	Revision             uint64                         `json:"revision"`
-	ApprovedHash         string                         `json:"approved_hash,omitempty"`
-	ApprovalReceipt      *ApprovalReceipt               `json:"approval_receipt,omitempty"`
-	ApprovalBlocked      bool                           `json:"approval_blocked"`
-	CapacityBlocked      bool                           `json:"capacity_blocked"`
-	FleetRareBlocked     bool                           `json:"fleet_rare_blocked"`
-	Ready                bool                           `json:"ready"`
-	Blockers             []string                       `json:"blockers"`
-	Binaries             map[string]ApprovedBinary      `json:"binaries"`
-	WorkflowMeasurements map[string]WorkflowMeasurement `json:"workflow_measurements,omitempty"`
+	EvidenceHash            string                         `json:"evidence_hash,omitempty"`
+	ProposalRevision        uint64                         `json:"proposal_revision"`
+	AdmittedProposals       []string                       `json:"admitted_proposals,omitempty"`
+	IncidentRevision        uint64                         `json:"incident_revision"`
+	Changes                 []PermissionChange             `json:"changes,omitempty"`
+	Target                  string                         `json:"target"`
+	RequiresSignature       bool                           `json:"requires_signature"`
+	Hash                    string                         `json:"hash"`
+	Revision                uint64                         `json:"revision"`
+	ApprovedHash            string                         `json:"approved_hash,omitempty"`
+	ApprovalReceipt         *ApprovalReceipt               `json:"approval_receipt,omitempty"`
+	WorkflowCatalogHash     string                         `json:"workflow_catalog_hash,omitempty"`
+	WorkflowCatalogRevision uint64                         `json:"workflow_catalog_revision,omitempty"`
+	ApprovalBlocked         bool                           `json:"approval_blocked"`
+	CapacityBlocked         bool                           `json:"capacity_blocked"`
+	FleetRareBlocked        bool                           `json:"fleet_rare_blocked"`
+	Ready                   bool                           `json:"ready"`
+	Blockers                []string                       `json:"blockers"`
+	Binaries                map[string]ApprovedBinary      `json:"binaries"`
+	WorkflowMeasurements    map[string]WorkflowMeasurement `json:"workflow_measurements,omitempty"`
 }
 
 type WorkflowMeasurement struct {
@@ -96,6 +101,12 @@ func copySet(in map[string]struct{}) map[string]struct{} {
 
 func (s *Scorer) reviewLocked() Review {
 	r := Review{ProposalRevision: s.proposals.Revision, AdmittedProposals: append([]string(nil), s.approvedProposals...), IncidentRevision: s.incidents.Revision, Target: s.cfg.ApprovalTarget, RequiresSignature: s.cfg.RequireSignedApprovals, Revision: s.approvedRevision, ApprovedHash: s.approvedHash, ApprovalReceipt: cloneApprovalReceipt(s.approvalReceipt), ApprovalBlocked: s.approvalBlocked, CapacityBlocked: s.capacityBlocked, FleetRareBlocked: s.fleetRareBlocked, Binaries: map[string]ApprovedBinary{}, WorkflowMeasurements: map[string]WorkflowMeasurement{}, Blockers: []string{}}
+	if catalogRevision, catalogHash, err := s.workflowCatalogStateLocked(); err != nil {
+		r.Blockers = append(r.Blockers, "required workflow catalog unavailable: "+err.Error())
+	} else {
+		r.WorkflowCatalogHash = catalogHash
+		r.WorkflowCatalogRevision = catalogRevision
+	}
 	if stamp, err := s.currentEvidenceHash(); err != nil {
 		r.Blockers = append(r.Blockers, "required evidence unavailable")
 	} else {
@@ -141,6 +152,9 @@ func (s *Scorer) reviewLocked() Review {
 	if len(r.Binaries) == 0 {
 		r.Blockers = append(r.Blockers, "no observations")
 	}
+	if err := s.validateWorkflowCatalogCoverageLocked(r); err != nil {
+		r.Blockers = append(r.Blockers, "workflow catalog coverage: "+err.Error())
+	}
 	if s.cfg.RequireSignedApprovals {
 		if s.cfg.ApprovalTarget == "" {
 			r.Blockers = append(r.Blockers, "approval target unavailable")
@@ -161,7 +175,7 @@ func (s *Scorer) reviewLocked() Review {
 	if s.approvalBlocked {
 		r.Blockers = append(r.Blockers, "approval state invalid")
 	}
-	hash, err := profileHash(ApprovedProfile{EvidenceHash: r.EvidenceHash, ProposalRevision: s.proposals.Revision, AdmittedProposals: r.AdmittedProposals, IncidentRevision: s.incidents.Revision, Version: 1, Revision: s.approvedRevision + 1, PreviousHash: s.approvedHash, Binaries: r.Binaries})
+	hash, err := profileHash(ApprovedProfile{EvidenceHash: r.EvidenceHash, ProposalRevision: s.proposals.Revision, AdmittedProposals: r.AdmittedProposals, IncidentRevision: s.incidents.Revision, WorkflowCatalogHash: r.WorkflowCatalogHash, WorkflowCatalogRevision: r.WorkflowCatalogRevision, Version: 1, Revision: s.approvedRevision + 1, PreviousHash: s.approvedHash, Binaries: r.Binaries})
 	if err != nil {
 		r.Blockers = append(r.Blockers, "cannot hash candidate")
 	} else {

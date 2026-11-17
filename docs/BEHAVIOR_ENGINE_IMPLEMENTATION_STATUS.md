@@ -2898,3 +2898,56 @@ remote anchoring, a durable retryable outbox, and an independently protected
 monotonic revision floor remain open. Focused package race tests and the API
 receipt regression pass; this does not close the architecture's B10 audit
 acceptance requirement.
+
+## Independently signed required-workflow catalog
+
+Added a versioned Ed25519 workflow catalog whose trust keys are configured
+separately from profile approvers. Entries bind the exact canonical profile ID
+to its binary and authenticated subject, including application, tenant,
+workload version, phase, role, module, workflow and workload generation. Review
+is blocked when any catalog entry is unobserved or under-supported, or when an
+observed workflow profile is omitted or differs in scope. The catalog digest
+and revision are included in the candidate hash, authorization-bound approved
+profile, and persisted approval receipt. Revisions must extend the previously
+approved catalog hash; rollback and same-revision replacement are rejected.
+Production daemon wiring requires `/etc/xhelix/behavior/workflow-catalog.json`
+and a separate `/etc/xhelix/behavior/catalog-keys.d/*.pub` trust root. Missing,
+invalid, writable, symlinked, oversized or untrusted catalogs keep behavior
+review/seal blocked while the daemon reports the reason. Catalog signing keys
+with the same signer ID or key bytes as a profile approval key are rejected.
+
+Operator tooling now provides `xhelixctl behavior catalog-profile-id` to derive
+the canonical ID from a binary and exact subject JSON, and
+`xhelixctl behavior catalog-sign` to sign a catalog template offline. The
+catalog signer must represent an authority that can independently assert the
+application's required workflow inventory; observed workflows alone cannot
+prove this inventory is complete. Exact profile scoping includes workload
+generation, so generation changes require a catalog revision and renewed
+coverage. No catalog, private key or host configuration was provisioned by
+this implementation.
+
+Provisioning outline: generate the catalog signing keypair into an offline
+operator directory with `xhelixctl brp keygen --out-dir <offline-dir>
+--signer <catalog-signer>`, then provision only its public key as
+`/etc/xhelix/behavior/catalog-keys.d/<catalog-signer>.pub`. Keep this private
+key and signer distinct from the profile approval keys. Build the catalog JSON
+from required entries; `xhelixctl behavior catalog-profile-id --input
+<identity.json>` computes an entry ID from its `binary` and exact authenticated
+`subject`. Sign the template with
+`xhelixctl behavior catalog-sign --input <catalog-template.json> --key
+<offline-dir>/<catalog-signer>.key --signer <catalog-signer>`, then install the
+result as root-owned mode 0600 at
+`/etc/xhelix/behavior/workflow-catalog.json`. The daemon loads these artifacts
+at startup; catalog rotation currently requires a daemon restart.
+
+Regressions cover signature and scope tampering, untrusted signatures,
+missing expected profiles, complete catalog admission, distinct signer trust,
+profile/catalog digest binding, restart persistence, revision conflict and
+valid successor revisions, CLI signing and canonical profile-ID generation,
+plus root-owned no-follow file loading. The joined tree passed
+`go test -race -count=1 -p 2 ./...`, `go vet ./...`, `make build` (13 static
+binaries), and `git diff --check`. The valid-successor regression was added
+after the full-suite run and passed a focused baseline race run. This closes the
+code path for an independently specified required workflow set, but not the
+trustworthiness/completeness of a real application's catalog, independent
+catalog signer operation, or live production coverage qualification.

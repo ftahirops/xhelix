@@ -93,7 +93,7 @@ func (s *Scorer) reviewAdmissionsLocked(changes []PermissionChange, ids []string
 		r.Binaries[change.Binary] = b
 	}
 	s.qualifyNegativeReview(&r)
-	hash, err := profileHash(ApprovedProfile{EvidenceHash: r.EvidenceHash, ProposalRevision: s.proposals.Revision, AdmittedProposals: r.AdmittedProposals, IncidentRevision: s.incidents.Revision, Version: 1, Revision: s.approvedRevision + 1, PreviousHash: s.approvedHash, Binaries: r.Binaries})
+	hash, err := profileHash(ApprovedProfile{EvidenceHash: r.EvidenceHash, ProposalRevision: s.proposals.Revision, AdmittedProposals: r.AdmittedProposals, IncidentRevision: s.incidents.Revision, WorkflowCatalogHash: r.WorkflowCatalogHash, WorkflowCatalogRevision: r.WorkflowCatalogRevision, Version: 1, Revision: s.approvedRevision + 1, PreviousHash: s.approvedHash, Binaries: r.Binaries})
 	if err != nil {
 		return Review{}, err
 	}

@@ -45,27 +45,29 @@ import (
 //     after triage; that feature is added to the baseline so future
 //     scoring won't fire on it.
 type Scorer struct {
-	reviewEvidenceHash  string
-	reviewEvidenceSet   bool
-	checkpointWriter    func(string, []byte) error // per-instance fault injection; nil uses durable filesystem writer
-	proposals           ProposalStore
-	proposalErr         error
-	approvedProposals   []string
-	incidents           IncidentState
-	incidentsLoaded     bool
-	incidentErr         error
-	cfg                 ScorerConfig
-	approvedRevision    uint64
-	approvedHash        string
-	approvedAt          time.Time
-	approvalReceipt     *ApprovalReceipt
-	workflowHourEntries int
-	approvalBlocked     bool
-	evidenceBlocked     bool
-	approvedWorkflows   []string
-	authorization       *Authorization
-	capacityBlocked     bool
-	fleetRareBlocked    bool
+	reviewEvidenceHash              string
+	reviewEvidenceSet               bool
+	checkpointWriter                func(string, []byte) error // per-instance fault injection; nil uses durable filesystem writer
+	proposals                       ProposalStore
+	proposalErr                     error
+	approvedProposals               []string
+	incidents                       IncidentState
+	incidentsLoaded                 bool
+	incidentErr                     error
+	cfg                             ScorerConfig
+	approvedRevision                uint64
+	approvedHash                    string
+	approvedAt                      time.Time
+	approvalReceipt                 *ApprovalReceipt
+	approvedWorkflowCatalogRevision uint64
+	approvedWorkflowCatalogHash     string
+	workflowHourEntries             int
+	approvalBlocked                 bool
+	evidenceBlocked                 bool
+	approvedWorkflows               []string
+	authorization                   *Authorization
+	capacityBlocked                 bool
+	fleetRareBlocked                bool
 
 	mu                       sync.RWMutex
 	baselines                map[string]*binaryBaseline
@@ -97,6 +99,10 @@ type ScorerConfig struct {
 	RequireSignedApprovals       bool
 	ApprovalTarget               string
 	ApprovalKeys                 map[string]ed25519.PublicKey
+	WorkflowCatalog              *SignedWorkflowCatalog
+	WorkflowCatalogKeys          map[string]ed25519.PublicKey
+	RequireWorkflowCatalog       bool
+	WorkflowCatalogError         string
 
 	// BaselineDir is the JSONL directory the scorer reads from to
 	// build its baseline. Typically the same dir Store writes to.
@@ -303,6 +309,19 @@ func NewScorer(cfg ScorerConfig) *Scorer {
 		keys[id] = append(ed25519.PublicKey(nil), key...)
 	}
 	cfg.ApprovalKeys = keys
+	catalogKeys := make(map[string]ed25519.PublicKey, len(cfg.WorkflowCatalogKeys))
+	for id, key := range cfg.WorkflowCatalogKeys {
+		catalogKeys[id] = append(ed25519.PublicKey(nil), key...)
+	}
+	cfg.WorkflowCatalogKeys = catalogKeys
+	if cfg.WorkflowCatalog != nil {
+		catalog := *cfg.WorkflowCatalog
+		catalog.Entries = append([]WorkflowCatalogEntry(nil), cfg.WorkflowCatalog.Entries...)
+		for i := range catalog.Entries {
+			catalog.Entries[i].Subject = cloneSubject(catalog.Entries[i].Subject)
+		}
+		cfg.WorkflowCatalog = &catalog
+	}
 	s := &Scorer{
 		cfg:       cfg,
 		baselines: map[string]*binaryBaseline{},

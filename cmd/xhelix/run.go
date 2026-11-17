@@ -1249,6 +1249,13 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			if cfg.Intel.Enabled {
 				negativeAdmission, negativeRevision = intelligenceGate.NegativeAdmission, intelligenceGate.NegativeRevision
 			}
+			workflowCatalogKeys := loadBRPTrustRoot("/etc/xhelix/behavior/catalog-keys.d")
+			workflowCatalog, workflowCatalogErr := loadWorkflowCatalog("/etc/xhelix/behavior/workflow-catalog.json", workflowCatalogKeys, behaviorApprovalTarget())
+			workflowCatalogError := ""
+			if workflowCatalogErr != nil {
+				workflowCatalogError = workflowCatalogErr.Error()
+				log.Warn("required workflow catalog unavailable; behavior promotion will be blocked", "err", workflowCatalogErr)
+			}
 			learningControl = baseline.NewScorer(baseline.ScorerConfig{
 				Inventory:         foundation.EngineResources,
 				NegativeAdmission: negativeAdmission,
@@ -1270,6 +1277,10 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				RequireSignedApprovals:       true,
 				ApprovalTarget:               behaviorApprovalTarget(),
 				ApprovalKeys:                 loadBRPTrustRoot("/etc/xhelix/behavior/trusted-keys.d"),
+				WorkflowCatalog:              workflowCatalog,
+				WorkflowCatalogKeys:          workflowCatalogKeys,
+				RequireWorkflowCatalog:       true,
+				WorkflowCatalogError:         workflowCatalogError,
 				LookbackDays:                 cfg.Baseline.Scoring.LookbackDays,
 				WarmupHours:                  cfg.Baseline.Scoring.WarmupHours,
 				HysteresisN:                  cfg.Baseline.Scoring.HysteresisN,

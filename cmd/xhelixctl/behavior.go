@@ -136,8 +136,109 @@ func newBehaviorCmd() *cobra.Command {
 	_ = seal.MarkFlagRequired("key")
 	_ = seal.MarkFlagRequired("signer")
 	root.AddCommand(seal)
+	root.AddCommand(newWorkflowCatalogSignCmd())
+	root.AddCommand(newWorkflowProfileIDCmd())
 	root.AddCommand(newBehaviorIncidentCmd(&sock))
 	root.AddCommand(newBehaviorProposalCmd(&sock))
 	root.AddCommand(newBehaviorWorkloadCmd(&sock))
 	return root
+}
+
+func newWorkflowCatalogSignCmd() *cobra.Command {
+	var inputPath, keyPath, signer string
+	cmd := &cobra.Command{
+		Use:   "catalog-sign",
+		Short: "Sign a required-workflow catalog with its separate trust key",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if inputPath == "" || keyPath == "" || signer == "" {
+				return fmt.Errorf("--input, --key, and --signer are required")
+			}
+			f, err := os.Open(inputPath)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			info, err := f.Stat()
+			if err != nil {
+				return err
+			}
+			if info.Size() < 1 || info.Size() > 4<<20 {
+				return fmt.Errorf("workflow catalog template exceeds size limit")
+			}
+			var catalog baseline.SignedWorkflowCatalog
+			dec := json.NewDecoder(io.LimitReader(f, (4<<20)+1))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&catalog); err != nil {
+				return err
+			}
+			var extra any
+			if err := dec.Decode(&extra); err != io.EOF {
+				return fmt.Errorf("workflow catalog template has trailing data")
+			}
+			key, err := loadPrivateKey(keyPath)
+			if err != nil {
+				return err
+			}
+			catalog.Signer = signer
+			catalog.Signature = ""
+			catalog, err = baseline.SignWorkflowCatalog(catalog, key)
+			if err != nil {
+				return err
+			}
+			enc := json.NewEncoder(cmd.OutOrStdout())
+			enc.SetIndent("", "  ")
+			return enc.Encode(catalog)
+		},
+	}
+	cmd.Flags().StringVar(&inputPath, "input", "", "unsigned catalog JSON template")
+	cmd.Flags().StringVar(&keyPath, "key", "", "separate workflow-catalog Ed25519 private key")
+	cmd.Flags().StringVar(&signer, "signer", "", "catalog key identifier")
+	return cmd
+}
+
+func newWorkflowProfileIDCmd() *cobra.Command {
+	var inputPath string
+	cmd := &cobra.Command{
+		Use:   "catalog-profile-id",
+		Short: "Compute the canonical profile ID for an expected workflow",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if inputPath == "" {
+				return fmt.Errorf("--input is required")
+			}
+			f, err := os.Open(inputPath)
+			if err != nil {
+				return err
+			}
+			defer f.Close()
+			info, err := f.Stat()
+			if err != nil {
+				return err
+			}
+			if info.Size() < 1 || info.Size() > 1<<20 {
+				return fmt.Errorf("workflow identity input exceeds size limit")
+			}
+			var value struct {
+				Binary  string            `json:"binary"`
+				Subject *baseline.Subject `json:"subject"`
+			}
+			dec := json.NewDecoder(io.LimitReader(f, (1<<20)+1))
+			dec.DisallowUnknownFields()
+			if err := dec.Decode(&value); err != nil {
+				return err
+			}
+			var extra any
+			if err := dec.Decode(&extra); err != io.EOF {
+				return fmt.Errorf("workflow identity input has trailing data")
+			}
+			if value.Binary == "" || value.Subject == nil || !baseline.AuthenticatedSubject(value.Subject) || value.Subject.Workflow == "" {
+				return fmt.Errorf("binary and authenticated workflow subject are required")
+			}
+			id := baseline.ProfileKey(&baseline.Window{Binary: value.Binary, Subject: value.Subject})
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]string{"profile_id": id})
+		},
+	}
+	cmd.Flags().StringVar(&inputPath, "input", "", "JSON object with binary and exact subject fields")
+	return cmd
 }

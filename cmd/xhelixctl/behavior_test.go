@@ -73,6 +73,70 @@ func TestBehaviorCLIProducesBoundSignedApproval(t *testing.T) {
 	}
 }
 
+func TestWorkflowCatalogCLIProducesSeparateSignedCatalog(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "catalog.key")
+	if err := os.WriteFile(keyPath, []byte(base64.StdEncoding.EncodeToString(priv)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	subject := &baseline.Subject{AuthenticatedIntent: true, Organization: "org", Tenant: "tenant", Application: "shop", Version: "sha256:release", Generation: 1, Role: "web", IdentitySource: "signed_intent", Fidelity: "adapter_reported", AttributionConfidence: "reported_context", Module: "orders", Workflow: "GET /orders"}
+	window := &baseline.Window{Binary: "runtime-adapter:orders", Subject: subject}
+	template := baseline.SignedWorkflowCatalog{Target: "machine:test", Revision: 1, Signer: "catalog", Entries: []baseline.WorkflowCatalogEntry{{ProfileID: baseline.ProfileKey(window), Binary: window.Binary, Subject: subject}}}
+	templateBytes, err := json.Marshal(template)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := filepath.Join(dir, "catalog.json")
+	if err := os.WriteFile(input, templateBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := newBehaviorCmd()
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	cmd.SetArgs([]string{"catalog-sign", "--input", input, "--key", keyPath, "--signer", "catalog"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	var signed baseline.SignedWorkflowCatalog
+	if err := json.Unmarshal(output.Bytes(), &signed); err != nil {
+		t.Fatal(err)
+	}
+	if err := baseline.VerifyWorkflowCatalog(signed, map[string]ed25519.PublicKey{"catalog": pub}, "machine:test"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorkflowProfileIDCLIUsesCanonicalSubjectKey(t *testing.T) {
+	subject := &baseline.Subject{AuthenticatedIntent: true, Organization: "org", Tenant: "tenant", Application: "shop", Version: "release", Generation: 1, Role: "web", IdentitySource: "signed_intent", Fidelity: "adapter_reported", AttributionConfidence: "reported_context", Module: "orders", Workflow: "GET /orders"}
+	window := &baseline.Window{Binary: "runtime-adapter:orders", Subject: subject}
+	inputBytes, err := json.Marshal(map[string]any{"binary": window.Binary, "subject": subject})
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := filepath.Join(t.TempDir(), "identity.json")
+	if err := os.WriteFile(input, inputBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := newBehaviorCmd()
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	cmd.SetArgs([]string{"catalog-profile-id", "--input", input})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	var response map[string]string
+	if err := json.Unmarshal(output.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response["profile_id"] != baseline.ProfileKey(window) {
+		t.Fatal("profile ID command differs from scorer canonical key")
+	}
+}
+
 func TestBehaviorIntelligenceCLIShowsReadiness(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "api.sock")
 	server := localapi.NewServer(path)
