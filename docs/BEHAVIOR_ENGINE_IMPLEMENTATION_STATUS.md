@@ -3166,12 +3166,25 @@ request/job/module/operation details: this authenticates the reporting source
 and process join, not module integrity or independent proof that an operation
 executed.
 
-The same milestone adds `chainmirror.Pusher.WaitForReceipt(sequence, hash)` for
-callers that need a bounded wait for an exact matching accepted remote receipt.
-It has race-safe notifications and a bounded 4096-entry in-memory recent
-receipt cache. It is not yet wired into behavior-profile approval: approval is
-still activated after its local durable write and before any remote anchor, and
-the cache cannot recover a receipt after process restart. B10 remains open.
+The daemon requires a ready mirror/outbox before behavior promotion. The seal
+API preflights the exact reviewed candidate, writes a
+`behavior.approval.prepare` event to the local signed chain, admits its exact
+manifest to the durable outbox, and waits for a matching remote sequence/hash
+receipt with no gap before sealing the profile with that receipt. The seal
+rechecks candidate, telemetry health and admission gates after the network
+wait. A failed anchor leaves the profile unsealed. A new integration regression
+exercises the real local chain, signed durable outbox, mTLS pusher, HTTPS receipt,
+and exact durable acknowledgment before returning the approval anchor.
+
+`chainmirror.Pusher.WaitForReceipt(sequence, hash)` uses race-safe
+notifications and a bounded 4096-entry in-memory recent receipt cache. A daemon
+crash while waiting aborts that API request; a retry emits another prepare
+event. After successful sealing the remote anchor is included in the durable
+approved profile. Local checkpoint rollback is not prevented by the receipt
+alone, and this repository's integration test does not establish independent
+administration, backup durability or completeness of a deployed mirror. B10's
+activation-order requirement is implemented; independent remote custody and
+anti-rollback assurance remain open.
 
 Focused regression coverage checks strict V2 codecs and independent V1 wire
 compatibility, V2 client serialization with grant-scoped handoff, V2 receiver

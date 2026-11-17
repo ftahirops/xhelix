@@ -16,6 +16,10 @@ import (
 )
 
 func anchorBehaviorApproval(ctx context.Context, chainLog *chain.Chain, pusher *chainmirror.Pusher, mirrorReady bool, hostID, candidateHash, actor, reason, authorizationSignature string) (baseline.RemoteApprovalAnchor, error) {
+	return anchorBehaviorApprovalForTarget(ctx, chainLog, pusher, mirrorReady, hostID, behaviorApprovalTarget(), candidateHash, actor, reason, authorizationSignature)
+}
+
+func anchorBehaviorApprovalForTarget(ctx context.Context, chainLog *chain.Chain, pusher *chainmirror.Pusher, mirrorReady bool, hostID, target, candidateHash, actor, reason, authorizationSignature string) (baseline.RemoteApprovalAnchor, error) {
 	if ctx == nil || chainLog == nil || pusher == nil || pusher.Disabled() || !mirrorReady || hostID == "" || candidateHash == "" || actor == "" || reason == "" {
 		return baseline.RemoteApprovalAnchor{}, errors.New("durable local chain and ready off-host mirror are required")
 	}
@@ -28,7 +32,6 @@ func anchorBehaviorApproval(ctx context.Context, chainLog *chain.Chain, pusher *
 	if _, err := hex.DecodeString(candidateHash); err != nil {
 		return baseline.RemoteApprovalAnchor{}, errors.New("candidate hash must be canonical SHA-256 hex")
 	}
-	target := behaviorApprovalTarget()
 	if target == "" {
 		return baseline.RemoteApprovalAnchor{}, errors.New("approval target identity unavailable")
 	}
