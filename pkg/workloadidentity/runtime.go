@@ -49,6 +49,9 @@ func (r *Registry) RevalidateReportedEvent(e *model.Event) error {
 	if c == nil || !c.Authenticated || w == nil || !w.Authenticated {
 		return fmt.Errorf("runtime context unverified")
 	}
+	if w.NativeReplica != nil || w.ReplicaRuntimeReport != nil {
+		return r.RevalidateReplicaRuntimeEvent(e)
+	}
 	verified, err := r.AuthorizeReportedProcess(r.cfg.NodeID, c.BootID, Scope{Organization: w.Organization, Tenant: w.Tenant, Application: w.Application, Role: w.BindingRole}, w.Generation, ProcessRef{PID: e.PID, StartBootNS: c.ProcessStartBootNS, CgroupID: e.CGroupID}, c.EventBootNS)
 	if err != nil {
 		e.Execution = nil

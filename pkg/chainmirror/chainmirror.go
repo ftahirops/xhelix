@@ -125,6 +125,11 @@ type Pusher struct {
 	waitDone  chan struct{}
 	outbox    *Outbox
 
+	receiptMu      sync.Mutex
+	receiptChanged chan struct{}
+	receipts       map[uint64]receiptResult
+	receiptOrder   []uint64
+
 	stats struct {
 		pushed      atomic.Uint64
 		failed      atomic.Uint64
@@ -134,12 +139,25 @@ type Pusher struct {
 	}
 }
 
+const receiptCacheLimit = 4096
+
+type receiptResult struct {
+	receipt  Receipt
+	conflict bool
+	rejected bool
+}
+
+// ErrReceiptMismatch means the mirror returned a receipt for this sequence,
+// but its tail hash did not match the requested manifest (or receipts for the
+// same sequence conflicted).
+var ErrReceiptMismatch = errors.New("chain mirror receipt does not match requested manifest")
+
 // New constructs a Pusher. URL == "" gives a disabled (no-op) pusher
 // so the daemon's call sites don't need branches.
 func New(cfg Config, alarm AlarmFn) (*Pusher, error) {
 	requestedHostID := cfg.HostID
 	cfg = Defaults(cfg)
-	p := &Pusher{cfg: cfg, alarm: alarm}
+	p := &Pusher{cfg: cfg, alarm: alarm, receiptChanged: make(chan struct{}), receipts: make(map[uint64]receiptResult)}
 	if cfg.URL == "" {
 		return p, nil
 	}
@@ -333,12 +351,21 @@ func (p *Pusher) pushOne(ctx context.Context, m Manifest) {
 		p.enqueueRetry(m, fmt.Errorf("decode receipt: %w", err))
 		return
 	}
-	if decoder.Decode(new(any)) != io.EOF || r.Sequence != m.Sequence || r.TailHashHex != m.HashHex || !validHash(r.TailHashHex) || r.StoredAt.IsZero() {
+	if decoder.Decode(new(any)) != io.EOF || r.Sequence != m.Sequence || !validHash(r.TailHashHex) || r.StoredAt.IsZero() {
 		p.stats.failed.Add(1)
 		p.stats.dropped.Add(1)
 		if p.alarm != nil {
 			p.alarm(fmt.Sprintf("mirror receipt mismatch seq=%d local=%s remote=%s",
 				m.Sequence, m.HashHex, r.TailHashHex), 0)
+		}
+		return
+	}
+	if r.TailHashHex != m.HashHex {
+		p.rememberReceipt(r, false)
+		p.stats.failed.Add(1)
+		p.stats.dropped.Add(1)
+		if p.alarm != nil {
+			p.alarm(fmt.Sprintf("mirror receipt mismatch seq=%d local=%s remote=%s", m.Sequence, m.HashHex, r.TailHashHex), 0)
 		}
 		return
 	}
@@ -359,6 +386,60 @@ func (p *Pusher) pushOne(ctx context.Context, m Manifest) {
 			return
 		}
 	}
+	p.rememberReceipt(r, true)
+}
+
+// WaitForReceipt waits until this pusher has observed and accepted an exact
+// receipt for sequence/hash. The result is retained in a bounded recent cache,
+// so a receipt completed before the caller starts waiting is still returned.
+func (p *Pusher) WaitForReceipt(ctx context.Context, sequence uint64, hash string) (Receipt, error) {
+	if p == nil || p.Disabled() {
+		return Receipt{}, errors.New("chain mirror is disabled")
+	}
+	if sequence == 0 || !validHash(hash) {
+		return Receipt{}, errors.New("invalid chain mirror receipt wait identity")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		p.receiptMu.Lock()
+		result, ok := p.receipts[sequence]
+		changed := p.receiptChanged
+		p.receiptMu.Unlock()
+		if ok {
+			if result.rejected || result.conflict || result.receipt.TailHashHex != hash {
+				return Receipt{}, fmt.Errorf("sequence %d: %w", sequence, ErrReceiptMismatch)
+			}
+			return result.receipt, nil
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return Receipt{}, ctx.Err()
+		}
+	}
+}
+
+func (p *Pusher) rememberReceipt(r Receipt, accepted bool) {
+	p.receiptMu.Lock()
+	defer p.receiptMu.Unlock()
+	if old, ok := p.receipts[r.Sequence]; ok {
+		if old.receipt.TailHashHex != r.TailHashHex {
+			old.conflict = true
+			p.receipts[r.Sequence] = old
+		}
+	} else {
+		p.receipts[r.Sequence] = receiptResult{receipt: r, rejected: !accepted}
+		p.receiptOrder = append(p.receiptOrder, r.Sequence)
+		for len(p.receiptOrder) > receiptCacheLimit {
+			seq := p.receiptOrder[0]
+			p.receiptOrder = p.receiptOrder[1:]
+			delete(p.receipts, seq)
+		}
+	}
+	close(p.receiptChanged)
+	p.receiptChanged = make(chan struct{})
 }
 
 func (p *Pusher) enqueueRetry(m Manifest, cause error) {

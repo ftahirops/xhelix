@@ -42,34 +42,7 @@ func (r *Registry) ObserveAndEnrichBehavior(ctx context.Context, e *model.Event)
 		if err := callbackCtx.Err(); err != nil {
 			return err
 		}
-		b := observed.Binding.Payload
-		scope := b.Target.Scope
-		identity := &model.NativeReplicaIdentity{
-			Version: 2, NodeID: observed.NodeID, BootID: observed.BootID,
-			Organization: scope.Organization, Tenant: scope.Tenant, Application: scope.Application,
-			Role: scope.Role, DeploymentDigest: b.DeploymentDigest, Generation: b.Generation,
-			RoleEpoch: b.RoleEpoch, BindingID: b.BindingID,
-			GenerationApprovalDigest: HashGenerationApprovalV2(observed.Generation),
-			LifetimeAdmissionDigest:  HashLifetimeBindingV2(observed.Binding),
-			LeaseDigest:              HashReplicaAuthorizationLeaseV3(observed.Lease),
-			MigrationDigest:          observed.MigrationDigest,
-			RoleLeaseDigest:          observed.RoleLeaseDigest,
-			LedgerInstance:           observed.LedgerInstance,
-			LedgerRevision:           observed.LedgerRevision,
-			RegistryRevision:         observed.RegistryRevision,
-			PID:                      observed.Observation.PID,
-			UID:                      observed.Observation.UID,
-			CGroupID:                 observed.Observation.CgroupID,
-			ProcessStartBootNS:       observed.Observation.StartBootNS,
-			EventBootNS:              observed.Observation.EventBootNS,
-			ValidatedAtBootNS:        observed.ValidatedAtBootNS,
-		}
-		workload := &model.WorkloadContext{
-			Authenticated: true, Organization: scope.Organization, Tenant: scope.Tenant,
-			Application: scope.Application, DeploymentDigest: b.DeploymentDigest,
-			Generation: b.Generation, Role: scope.Role, BindingRole: scope.Role,
-			Signer: observed.Binding.Signer, NativeReplica: identity,
-		}
+		workload := nativeReplicaWorkload(observed)
 		e.Workload = workload
 		if err := model.AssessAttribution(*e).CheckLearning(); err != nil {
 			e.Workload = nil
@@ -78,8 +51,8 @@ func (r *Registry) ObserveAndEnrichBehavior(ctx context.Context, e *model.Event)
 		applyContext(e)
 		e.Tags["app_identity_source"] = "native_replica_intent"
 		e.Tags["workload_identity_status"] = "authenticated_replica_process"
-		e.Tags["replica_binding_id"] = b.BindingID
-		e.Tags["replica_role_epoch"] = fmt.Sprint(b.RoleEpoch)
+		e.Tags["replica_binding_id"] = workload.NativeReplica.BindingID
+		e.Tags["replica_role_epoch"] = fmt.Sprint(workload.NativeReplica.RoleEpoch)
 		delete(e.Tags, "workload_manifest_hash")
 		return callbackCtx.Err()
 	})
@@ -104,5 +77,36 @@ func (r *Registry) ObserveAndEnrichBehavior(ctx context.Context, e *model.Event)
 		} else {
 			e.Tags["learnable"] = priorLearnable
 		}
+	}
+}
+
+func nativeReplicaWorkload(observed ObservedReplicaProcess) *model.WorkloadContext {
+	b := observed.Binding.Payload
+	scope := b.Target.Scope
+	identity := &model.NativeReplicaIdentity{
+		Version: 2, NodeID: observed.NodeID, BootID: observed.BootID,
+		Organization: scope.Organization, Tenant: scope.Tenant, Application: scope.Application,
+		Role: scope.Role, DeploymentDigest: b.DeploymentDigest, Generation: b.Generation,
+		RoleEpoch: b.RoleEpoch, BindingID: b.BindingID,
+		GenerationApprovalDigest: HashGenerationApprovalV2(observed.Generation),
+		LifetimeAdmissionDigest:  HashLifetimeBindingV2(observed.Binding),
+		LeaseDigest:              HashReplicaAuthorizationLeaseV3(observed.Lease),
+		MigrationDigest:          observed.MigrationDigest,
+		RoleLeaseDigest:          observed.RoleLeaseDigest,
+		LedgerInstance:           observed.LedgerInstance,
+		LedgerRevision:           observed.LedgerRevision,
+		RegistryRevision:         observed.RegistryRevision,
+		PID:                      observed.Observation.PID,
+		UID:                      observed.Observation.UID,
+		CGroupID:                 observed.Observation.CgroupID,
+		ProcessStartBootNS:       observed.Observation.StartBootNS,
+		EventBootNS:              observed.Observation.EventBootNS,
+		ValidatedAtBootNS:        observed.ValidatedAtBootNS,
+	}
+	return &model.WorkloadContext{
+		Authenticated: true, Organization: scope.Organization, Tenant: scope.Tenant,
+		Application: scope.Application, DeploymentDigest: b.DeploymentDigest,
+		Generation: b.Generation, Role: scope.Role, BindingRole: scope.Role,
+		Signer: observed.Binding.Signer, NativeReplica: identity,
 	}
 }

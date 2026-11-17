@@ -82,6 +82,37 @@ func frameFor(t *testing.T, key ed25519.PrivateKey, ref workloadidentity.Process
 	}
 	return raw
 }
+
+func TestReplicaRuntimeV2DispatchRequiresNativeRegistryJoinAndNeverFallsBack(t *testing.T) {
+	r, key, ref, _ := runtimeFixture(t)
+	session, hello, err := r.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	f := ReplicaFrameV2{Version: ReplicaRuntimeVersion, NodeID: "node", BootID: testBoot, Replica: ReplicaBindingClaimsV2{BindingID: strings.Repeat("a", 64), RoleEpoch: 1, Generation: 1, GenerationApprovalDigest: strings.Repeat("b", 64), LifetimeAdmissionDigest: strings.Repeat("c", 64)}, Process: ref, Session: hello.Session, Sequence: 1, EventBootNS: ref.StartBootNS + 1, Stage: "ping"}
+	signed, err := SignReplicaFrameV2(f, "adapter", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred := Credentials{PID: ref.PID, UID: uint32(os.Geteuid())}
+	if _, ack, err := session.AcceptWithAck(raw, cred); err == nil || ack.Accepted {
+		t.Fatal("legacy-only process accepted as native replica V2", ack, err)
+	} else if strings.Contains(err.Error(), "runtime signature invalid") {
+		t.Fatalf("V2 frame fell through to V1 signature path: %v", err)
+	}
+	// A V2-shaped payload with a downgraded version remains V2-routed because
+	// its replica claim envelope is present; strict V2 decoding rejects it.
+	downgraded := strings.Replace(string(raw), `"version":2`, `"version":1`, 1)
+	if _, _, err := session.AcceptWithAck([]byte(downgraded), cred); err == nil {
+		t.Fatal("downgraded V2 report was accepted")
+	}
+}
+
 func TestConcurrentContextsStaySeparateAndUnexpectedSecretIsDetected(t *testing.T) {
 	r, key, ref, scope := runtimeFixture(t)
 	s, h, err := r.NewSession()

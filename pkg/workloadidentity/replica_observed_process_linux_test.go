@@ -77,6 +77,44 @@ func TestReplicaBehaviorAttributionRequiresJoinedFreshKernelEvent(t *testing.T) 
 	}
 }
 
+func TestRuntimeReportJoinsExactFreshReplicaObservation(t *testing.T) {
+	f, r, clock := observedReplicaFixture(t, true)
+	binding := f.bind(1)
+	f.lease(binding, nil, f.now.Add(10*time.Minute))
+	*clock++
+	observeReplicaTestEvent(r, binding, *clock)
+	process := binding.Payload.Process
+	*clock++
+	called := false
+	err := r.WithObservedReplicaRuntimeReport(context.Background(), binding.Payload.Target.BootID, process.PID, binding.Payload.UID, process, *clock, func(ctx context.Context, observed ObservedReplicaProcess) error {
+		called = true
+		if observed.Binding.Payload.BindingID != binding.Payload.BindingID || observed.Observation.ProcessRef != process {
+			t.Fatal("runtime report resolved to a different native lifetime")
+		}
+		return ctx.Err()
+	})
+	if err != nil || !called {
+		t.Fatalf("fresh runtime report did not join native observation: called=%v err=%v", called, err)
+	}
+	for name, mutate := range map[string]func(*ProcessRef, *uint64){
+		"wrong process birth":                func(p *ProcessRef, _ *uint64) { p.StartBootNS++ },
+		"wrong cgroup":                       func(p *ProcessRef, _ *uint64) { p.CgroupID++ },
+		"report predates kernel observation": func(_ *ProcessRef, at *uint64) { *at = *clock - 2 },
+		"report from future":                 func(_ *ProcessRef, at *uint64) { *at = *clock + 1 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			claim, at := process, *clock
+			mutate(&claim, &at)
+			if err := r.WithObservedReplicaRuntimeReport(context.Background(), binding.Payload.Target.BootID, process.PID, binding.Payload.UID, claim, at, func(context.Context, ObservedReplicaProcess) error {
+				t.Fatal("invalid runtime process report admitted")
+				return nil
+			}); err == nil {
+				t.Fatal("invalid runtime process report accepted")
+			}
+		})
+	}
+}
+
 func TestObservedReplicaSameRoleSiblingIndependenceAndRetirement(t *testing.T) {
 	f, r, clock := observedReplicaFixture(t, true)
 	a := f.bind(1)

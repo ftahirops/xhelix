@@ -92,7 +92,7 @@ func (r *Registry) AttachReplicaLedger(ctx context.Context, ledger *ReplicaStore
 // the synchronous callback. The callback must honor cancellation and must not
 // re-enter/close either owner. New replica retirements can cancel it concurrently.
 func (r *Registry) WithObservedReplica(ctx context.Context, boot string, pid, uid uint32, notBeforeBootNS uint64, admit func(context.Context, ObservedReplicaProcess) error) error {
-	return r.withObservedReplica(ctx, boot, pid, uid, notBeforeBootNS, nil, admit)
+	return r.withObservedReplica(ctx, boot, pid, uid, notBeforeBootNS, nil, 0, admit)
 }
 
 // WithObservedReplicaEvent resolves the exact kernel event just recorded by
@@ -117,10 +117,24 @@ func (r *Registry) WithObservedReplicaEvent(ctx context.Context, e model.Event, 
 		ProcessRef: ProcessRef{PID: e.PID, StartBootNS: e.KernelIdentity.StartBootNS, CgroupID: e.CGroupID},
 		BootID:     e.KernelIdentity.BootID, EventBootNS: e.KernelIdentity.EventBootNS,
 	}
-	return r.withObservedReplica(ctx, expected.BootID, e.PID, e.UID, 0, expected, admit)
+	return r.withObservedReplica(ctx, expected.BootID, e.PID, e.UID, 0, expected, expected.EventBootNS, admit)
 }
 
-func (r *Registry) withObservedReplica(ctx context.Context, boot string, pid, uid uint32, notBeforeBootNS uint64, expected *Observation, admit func(context.Context, ObservedReplicaProcess) error) error {
+// WithObservedReplicaRuntimeReport joins an authenticated adapter's process
+// assertion to the registry's independently observed native process lifetime.
+// The adapter's timestamp must be fresh and no earlier than the trusted kernel
+// observation. The callback receives only registry and ledger derived intent.
+// This establishes process/request attribution, not module integrity or proof
+// that the reported operation occurred.
+func (r *Registry) WithObservedReplicaRuntimeReport(ctx context.Context, boot string, pid, uid uint32, process ProcessRef, reportBootNS uint64, admit func(context.Context, ObservedReplicaProcess) error) error {
+	if process.PID != pid || process.StartBootNS == 0 || process.CgroupID == 0 || reportBootNS == 0 {
+		return fmt.Errorf("runtime process claim and timestamp required")
+	}
+	expected := &Observation{UID: uid, ProcessRef: process, BootID: boot}
+	return r.withObservedReplica(ctx, boot, pid, uid, 0, expected, reportBootNS, admit)
+}
+
+func (r *Registry) withObservedReplica(ctx context.Context, boot string, pid, uid uint32, notBeforeBootNS uint64, expected *Observation, reportBootNS uint64, admit func(context.Context, ObservedReplicaProcess) error) error {
 	if r == nil || ctx == nil || pid <= 1 || admit == nil || (expected == nil && notBeforeBootNS == 0) {
 		return fmt.Errorf("actual replica peer observation and callback required")
 	}
@@ -149,7 +163,8 @@ func (r *Registry) withObservedReplica(ctx context.Context, boot string, pid, ui
 	now, err := r.bootNow()
 	o, ok := r.nativeObserved[pid]
 	if err != nil || !ok || o.Ambiguous || o.UID != uid || now < o.EventBootNS || now-o.EventBootNS > uint64(30*time.Second) ||
-		(expected == nil && o.EventBootNS <= notBeforeBootNS) || (expected != nil && (o.ProcessRef != expected.ProcessRef || o.BootID != expected.BootID || o.EventBootNS != expected.EventBootNS || o.UID != expected.UID)) {
+		(expected == nil && o.EventBootNS <= notBeforeBootNS) || (expected != nil && (o.ProcessRef != expected.ProcessRef || o.BootID != expected.BootID || o.UID != expected.UID || expected.EventBootNS != 0 && o.EventBootNS != expected.EventBootNS)) ||
+		(reportBootNS != 0 && (reportBootNS < o.EventBootNS || reportBootNS > now || now-reportBootNS > uint64(30*time.Second))) {
 		return fmt.Errorf("fresh unambiguous post-pin replica kernel identity required")
 	}
 	ledger := r.replicaLedger
@@ -188,7 +203,7 @@ func (r *Registry) withObservedReplica(ctx context.Context, boot string, pid, ui
 	// observation freshness budget invisibly. Freeze a bounded callback context
 	// from a fresh boot-clock sample after those operations have completed.
 	now, err = r.bootNow()
-	if err != nil || now < o.EventBootNS || now-o.EventBootNS >= uint64(30*time.Second) {
+	if err != nil || now < o.EventBootNS || now-o.EventBootNS >= uint64(30*time.Second) || (reportBootNS != 0 && (reportBootNS < o.EventBootNS || reportBootNS > now || now-reportBootNS > uint64(30*time.Second))) {
 		return fmt.Errorf("replica kernel observation aged out while joining custody")
 	}
 	freshCtx, cancelFresh := context.WithTimeout(ctx, 30*time.Second-time.Duration(now-o.EventBootNS))

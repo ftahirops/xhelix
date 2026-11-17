@@ -27,7 +27,8 @@ type WorkloadContext struct {
 	Signer       string `json:"signer"`
 	// NativeReplica is populated only by the trusted replica identity join.
 	// Its presence in JSON/tags supplies no authentication or permission.
-	NativeReplica *NativeReplicaIdentity `json:"native_replica,omitempty"`
+	NativeReplica        *NativeReplicaIdentity        `json:"native_replica,omitempty"`
+	ReplicaRuntimeReport *ReplicaRuntimeReportIdentity `json:"-"`
 }
 
 // CloneWorkloadContext returns a detached copy of workload metadata. Nested
@@ -41,6 +42,10 @@ func CloneWorkloadContext(w *WorkloadContext) *WorkloadContext {
 	if w.NativeReplica != nil {
 		proof := *w.NativeReplica
 		out.NativeReplica = &proof
+	}
+	if w.ReplicaRuntimeReport != nil {
+		proof := *w.ReplicaRuntimeReport
+		out.ReplicaRuntimeReport = &proof
 	}
 	return &out
 }

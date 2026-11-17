@@ -108,6 +108,53 @@ func TestNativeReplicaModelDoesNotAcceptRuntimeContextWithoutSeparateBridge(t *t
 	}
 }
 
+func TestNativeReplicaRuntimeContextRequiresReceiverReceiptAndExactLifetime(t *testing.T) {
+	e := nativeReplicaModelFixture()
+	e.KernelIdentity = nil // runtime adapter events do not fabricate kernel events
+	e.Execution = &ExecutionContext{Authenticated: true, LearningAllowed: true, Kind: "request", Stage: "operation", Module: "orders", Workflow: "GET /orders", BootID: e.Workload.NativeReplica.BootID, ProcessStartBootNS: 10, EventBootNS: 21, StartedAt: e.Time, Key: "request", Adapter: "go", Session: strings.Repeat("a", 32), ExecutionID: strings.Repeat("b", 32), BeginSequence: 1, Sequence: 2, ReportHash: strings.Repeat("c", 64)}
+	e.Workload.ReplicaRuntimeReport = &ReplicaRuntimeReportIdentity{Version: 2, BindingID: e.Workload.NativeReplica.BindingID, RoleEpoch: e.Workload.NativeReplica.RoleEpoch, Generation: e.Workload.NativeReplica.Generation, GenerationApprovalDigest: e.Workload.NativeReplica.GenerationApprovalDigest, LifetimeAdmissionDigest: e.Workload.NativeReplica.LifetimeAdmissionDigest, Session: e.Execution.Session, ExecutionID: e.Execution.ExecutionID, BeginSequence: e.Execution.BeginSequence, Sequence: e.Execution.Sequence, ReportEventBootNS: e.Execution.EventBootNS, ReportHash: e.Execution.ReportHash}
+	a := AssessAttribution(e)
+	if !a.Learnable || a.CheckLearning() != nil || a.SourceIntegrity != "authenticated_adapter" || a.Fidelity != "adapter_reported" || a.Confidence != "reported_context" {
+		t.Fatal("receiver-joined native runtime context did not qualify", a)
+	}
+	for name, mutate := range map[string]func(*Event){
+		"missing receipt":   func(e *Event) { e.Workload.ReplicaRuntimeReport = nil },
+		"wrong binding":     func(e *Event) { e.Workload.ReplicaRuntimeReport.BindingID = strings.Repeat("d", 64) },
+		"wrong role epoch":  func(e *Event) { e.Workload.ReplicaRuntimeReport.RoleEpoch++ },
+		"wrong sequence":    func(e *Event) { e.Workload.ReplicaRuntimeReport.Sequence++ },
+		"wrong report hash": func(e *Event) { e.Workload.ReplicaRuntimeReport.ReportHash = strings.Repeat("d", 64) },
+		"future report": func(e *Event) {
+			e.Execution.EventBootNS = e.Workload.NativeReplica.ValidatedAtBootNS + 1
+			e.Workload.ReplicaRuntimeReport.ReportEventBootNS++
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			copy, err := e.Snapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			mutate(&copy)
+			if got := AssessAttribution(copy); got.Learnable || got.CheckLearning() == nil {
+				t.Fatal("modified runtime identity qualified", got)
+			}
+		})
+	}
+	raw, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded Event
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	decoded.Workload.Authenticated = true
+	decoded.Execution.Authenticated = true
+	decoded.Execution.LearningAllowed = true
+	if AssessAttribution(decoded).Learnable {
+		t.Fatal("JSON restored replica runtime receipt")
+	}
+}
+
 func TestNativeReplicaModelSerializationCannotRestoreAuthority(t *testing.T) {
 	e := nativeReplicaModelFixture()
 	raw, err := json.Marshal(e)

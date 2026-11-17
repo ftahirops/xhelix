@@ -20,6 +20,8 @@ type ClientConfig struct {
 	Scope                          workloadidentity.Scope
 	Generation                     uint64
 	Process                        workloadidentity.ProcessRef
+	ProtocolVersion                int // zero/one selects the preserved V1 protocol; V2 is explicit
+	ReplicaClaims                  *ReplicaBindingClaimsV2
 	Key                            ed25519.PrivateKey
 	ExpectedDaemonUID              uint32
 	Timeout                        time.Duration
@@ -48,7 +50,25 @@ type handle struct {
 type contextKey struct{}
 
 func NewReporter(cfg ClientConfig) (*Reporter, error) {
-	if cfg.Socket == "" || cfg.NodeID == "" || cfg.BootID == "" || cfg.Generation == 0 || cfg.Process.PID <= 1 || cfg.Process.StartBootNS == 0 || cfg.Process.CgroupID == 0 || len(cfg.Key) != ed25519.PrivateKeySize || !bounded(cfg.Signer, 128) {
+	if cfg.ProtocolVersion == 0 {
+		cfg.ProtocolVersion = 1
+	}
+	if cfg.ProtocolVersion != 1 && cfg.ProtocolVersion != ReplicaRuntimeVersion {
+		return nil, fmt.Errorf("unsupported runtime protocol version")
+	}
+	if cfg.ProtocolVersion == ReplicaRuntimeVersion {
+		if cfg.ReplicaClaims == nil || cfg.Generation != 0 || cfg.Scope != (workloadidentity.Scope{}) {
+			return nil, fmt.Errorf("V2 requires explicit replica claims and forbids caller workload scope")
+		}
+		claims := *cfg.ReplicaClaims
+		if claims.Generation == 0 || claims.RoleEpoch == 0 || !replicaRuntimeHex(claims.BindingID, 64) || !replicaRuntimeHex(claims.GenerationApprovalDigest, 64) || !replicaRuntimeHex(claims.LifetimeAdmissionDigest, 64) {
+			return nil, fmt.Errorf("valid V2 replica binding claims required")
+		}
+		cfg.ReplicaClaims = &claims
+	} else if cfg.Generation == 0 || cfg.ReplicaClaims != nil {
+		return nil, fmt.Errorf("V1 generation required and V2 claims forbidden")
+	}
+	if cfg.Socket == "" || cfg.NodeID == "" || cfg.BootID == "" || cfg.Process.PID <= 1 || cfg.Process.StartBootNS == 0 || cfg.Process.CgroupID == 0 || len(cfg.Key) != ed25519.PrivateKeySize || !bounded(cfg.Signer, 128) {
 		return nil, fmt.Errorf("explicit runtime source identity and key required")
 	}
 	if cfg.Timeout <= 0 {
@@ -111,6 +131,9 @@ func (r *Reporter) Begin(ctx context.Context, kind, workflow, module string) (co
 // BeginWithHandoff begins a context using an opaque token from an authorized
 // prior execution. The receiver consumes the token once and binds it to scope.
 func (r *Reporter) BeginWithHandoff(ctx context.Context, kind, workflow, module, token string) (context.Context, error) {
+	if r.cfg.ProtocolVersion == ReplicaRuntimeVersion {
+		return ctx, r.failure(fmt.Errorf("causal handoff is not implemented for runtime V2"))
+	}
 	if !validID(token) {
 		return ctx, r.failure(fmt.Errorf("valid causal handoff token required"))
 	}
@@ -132,6 +155,9 @@ func (r *Reporter) begin(ctx context.Context, kind, workflow, module, token stri
 // Handoff requests a one-use token for an exact target scope explicitly
 // allowed by the source signer's trust policy.
 func (r *Reporter) Handoff(ctx context.Context, target workloadidentity.Scope) (string, error) {
+	if r.cfg.ProtocolVersion == ReplicaRuntimeVersion {
+		return "", r.failure(fmt.Errorf("causal handoff is not implemented for runtime V2"))
+	}
 	h, _ := ctx.Value(contextKey{}).(*handle)
 	if h == nil || h.owner != r {
 		return "", r.failure(fmt.Errorf("explicit runtime execution context required"))
@@ -252,23 +278,40 @@ func (r *Reporter) send(ctx context.Context, stage string, h *handle, o *Operati
 	if err != nil {
 		return err
 	}
-	f := Frame{NodeID: r.cfg.NodeID, BootID: r.cfg.BootID, Scope: r.cfg.Scope, Generation: r.cfg.Generation, Process: r.cfg.Process, Session: r.session, Sequence: next, EventBootNS: at, Stage: stage, Operation: o}
-	if len(endDetails) > 0 {
-		f.EndOutcome = endDetails[0].outcome
-		f.HTTP = endDetails[0].http
-		f.HandoffTarget = endDetails[0].handoffTarget
-	}
-	if h != nil {
-		f.Context = h.context
-		if stage == "begin" {
-			f.HandoffToken = h.handoffToken
+	var raw []byte
+	if r.cfg.ProtocolVersion == ReplicaRuntimeVersion {
+		f := ReplicaFrameV2{Version: ReplicaRuntimeVersion, NodeID: r.cfg.NodeID, BootID: r.cfg.BootID, Replica: *r.cfg.ReplicaClaims, Process: r.cfg.Process, Session: r.session, Sequence: next, EventBootNS: at, Stage: stage, Operation: o}
+		if len(endDetails) > 0 {
+			f.EndOutcome = endDetails[0].outcome
+			f.HTTP = endDetails[0].http
 		}
+		if h != nil {
+			f.Context = h.context
+		}
+		signed, signErr := SignReplicaFrameV2(f, r.cfg.Signer, r.cfg.Key)
+		if signErr != nil {
+			return signErr
+		}
+		raw, err = json.Marshal(signed)
+	} else {
+		f := Frame{NodeID: r.cfg.NodeID, BootID: r.cfg.BootID, Scope: r.cfg.Scope, Generation: r.cfg.Generation, Process: r.cfg.Process, Session: r.session, Sequence: next, EventBootNS: at, Stage: stage, Operation: o}
+		if len(endDetails) > 0 {
+			f.EndOutcome = endDetails[0].outcome
+			f.HTTP = endDetails[0].http
+			f.HandoffTarget = endDetails[0].handoffTarget
+		}
+		if h != nil {
+			f.Context = h.context
+			if stage == "begin" {
+				f.HandoffToken = h.handoffToken
+			}
+		}
+		signed, signErr := Sign(f, r.cfg.Signer, r.cfg.Key)
+		if signErr != nil {
+			return signErr
+		}
+		raw, err = json.Marshal(signed)
 	}
-	signed, err := Sign(f, r.cfg.Signer, r.cfg.Key)
-	if err != nil {
-		return err
-	}
-	raw, err := json.Marshal(signed)
 	if err != nil || len(raw) > MaxFrame {
 		return fmt.Errorf("runtime frame exceeds bound")
 	}

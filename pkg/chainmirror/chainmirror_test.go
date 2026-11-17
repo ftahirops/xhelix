@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"math/big"
 	"net"
 	"net/http"
@@ -99,6 +100,126 @@ func bytesOf(value byte, count int) []byte {
 		out[i] = value
 	}
 	return out
+}
+
+func TestWaitForReceiptExactAndConcurrentWaiters(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	server, cfg := testMirrorTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m Manifest
+		if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+			http.Error(w, "bad manifest", http.StatusBadRequest)
+			return
+		}
+		close(started)
+		<-release
+		_ = json.NewEncoder(w).Encode(Receipt{Sequence: m.Sequence, TailHashHex: m.HashHex, StoredAt: time.Now().UTC()})
+	}))
+	cfg.URL = server.URL
+	p, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := validTestManifest()
+	const waiters = 12
+	type outcome struct {
+		r   Receipt
+		err error
+	}
+	results := make(chan outcome, waiters)
+	for i := 0; i < waiters; i++ {
+		go func() {
+			r, e := p.WaitForReceipt(context.Background(), m.Sequence, m.HashHex)
+			results <- outcome{r, e}
+		}()
+	}
+	p.Push(context.Background(), m)
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("mirror request did not start")
+	}
+	close(release)
+	for i := 0; i < waiters; i++ {
+		select {
+		case got := <-results:
+			if got.err != nil || got.r.Sequence != m.Sequence || got.r.TailHashHex != m.HashHex {
+				t.Fatalf("waiter %d got receipt=%+v err=%v", i, got.r, got.err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("waiter %d was not notified", i)
+		}
+	}
+	// A waiter arriving after delivery must observe the retained exact receipt.
+	if got, err := p.WaitForReceipt(context.Background(), m.Sequence, m.HashHex); err != nil || got.TailHashHex != m.HashHex {
+		t.Fatalf("late waiter got receipt=%+v err=%v", got, err)
+	}
+}
+
+func TestWaitForReceiptTimeoutThenQueuedRetrySucceeds(t *testing.T) {
+	var calls atomic.Int32
+	server, cfg := testMirrorTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m Manifest
+		if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+			http.Error(w, "bad manifest", http.StatusBadRequest)
+			return
+		}
+		if calls.Add(1) == 1 {
+			http.Error(w, "retry", http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(Receipt{Sequence: m.Sequence, TailHashHex: m.HashHex, StoredAt: time.Now().UTC()})
+	}))
+	cfg.URL = server.URL
+	p, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := validTestManifest()
+	p.Push(context.Background(), m)
+	deadline := time.Now().Add(time.Second)
+	for p.Stats().QueueLen == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if p.Stats().QueueLen == 0 {
+		t.Fatal("failed first attempt was not queued for retry")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	if _, err := p.WaitForReceipt(ctx, m.Sequence, m.HashHex); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected bounded wait timeout, got %v", err)
+	}
+	if err := p.Drain(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	got, err := p.WaitForReceipt(context.Background(), m.Sequence, m.HashHex)
+	if err != nil || got.Sequence != m.Sequence || calls.Load() != 2 {
+		t.Fatalf("retry receipt=%+v err=%v calls=%d", got, err, calls.Load())
+	}
+}
+
+func TestWaitForReceiptRejectsMismatchedHash(t *testing.T) {
+	server, cfg := testMirrorTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m Manifest
+		if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+			http.Error(w, "bad manifest", http.StatusBadRequest)
+			return
+		}
+		wrong := hex.EncodeToString(bytesOf(0x44, 32))
+		_ = json.NewEncoder(w).Encode(Receipt{Sequence: m.Sequence, TailHashHex: wrong, StoredAt: time.Now().UTC()})
+	}))
+	cfg.URL = server.URL
+	p, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := validTestManifest()
+	p.Push(context.Background(), m)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := p.WaitForReceipt(ctx, m.Sequence, m.HashHex); !errors.Is(err, ErrReceiptMismatch) {
+		t.Fatalf("expected hash mismatch, got %v", err)
+	}
 }
 
 func TestNewRequiresHTTPSAndClientIdentity(t *testing.T) {

@@ -46,15 +46,16 @@ type active struct {
 	operationCount uint64
 }
 type Session struct {
-	mu       sync.Mutex
-	receiver *Receiver
-	epoch    string
-	sequence uint64
-	signer   string
-	binding  string
-	active   map[string]active
-	closed   bool
-	tracked  int
+	mu              sync.Mutex
+	protocolVersion int
+	receiver        *Receiver
+	epoch           string
+	sequence        uint64
+	signer          string
+	binding         string
+	active          map[string]active
+	closed          bool
+	tracked         int
 }
 
 func decode(raw []byte, out any) error {
@@ -222,6 +223,9 @@ func (s *Session) AcceptWithAck(raw []byte, cred Credentials) (*model.Event, Ack
 	if len(raw) > MaxFrame {
 		return nil, ack, fmt.Errorf("runtime frame too large")
 	}
+	if isReplicaRuntimeFrameV2(raw) {
+		return s.acceptReplicaFrameV2(raw, cred)
+	}
 	var signed SignedFrame
 	if err := decode(raw, &signed); err != nil {
 		return nil, ack, err
@@ -263,13 +267,26 @@ func (s *Session) AcceptWithAck(raw []byte, cred Credentials) (*model.Event, Ack
 		Generation uint64
 		Process    workloadidentity.ProcessRef
 	}{f.NodeID, f.BootID, f.Scope, f.Generation, f.Process})
-	if s.signer != "" && (s.signer != signed.Signer || s.binding != string(bindingRaw)) {
+	return s.acceptVerifiedFrame(f, signed.Signer, g, workload, cred, Hash(signed), bindingRaw, signed, nil, 1)
+}
+
+// acceptVerifiedFrame runs the shared bounded execution lifecycle after the
+// transport-specific signature, peer, and workload identity checks succeed.
+// The caller holds s.mu for the whole operation.
+func (s *Session) acceptVerifiedFrame(f Frame, signer string, g Grant, workload *model.WorkloadContext, cred Credentials, reportHash string, bindingRaw []byte, rawReport any, replicaProof *model.ReplicaRuntimeReportIdentity, protocolVersion int) (*model.Event, Ack, error) {
+	ack := Ack{}
+	var err error
+	if s.protocolVersion != 0 && s.protocolVersion != protocolVersion {
+		return nil, ack, fmt.Errorf("runtime protocol version cannot change within a session")
+	}
+	if s.signer != "" && (s.signer != signer || s.binding != string(bindingRaw)) {
 		return nil, ack, fmt.Errorf("runtime session cannot change process/workload/source")
 	}
 	if f.Stage == "ping" {
-		s.signer = signed.Signer
+		s.signer = signer
 		s.binding = string(bindingRaw)
 		s.sequence = f.Sequence
+		s.protocolVersion = protocolVersion
 		ack.Accepted, ack.Sequence = true, f.Sequence
 		return nil, ack, nil
 	}
@@ -345,7 +362,7 @@ func (s *Session) AcceptWithAck(raw []byte, cred Credentials) (*model.Event, Ack
 	}
 	issuedToken := ""
 	if f.Stage == "handoff" {
-		issuedToken, err = s.receiver.issueHandoff(f, previous, signed.Signer, s.epoch)
+		issuedToken, err = s.receiver.issueHandoff(f, previous, signer, s.epoch)
 		if err != nil {
 			return nil, Ack{}, err
 		}
@@ -359,9 +376,10 @@ func (s *Session) AcceptWithAck(raw []byte, cred Credentials) (*model.Event, Ack
 	} else {
 		s.active[f.Context.ID] = active{started: previous.started, context: f.Context, last: f.EventBootNS, excluded: previous.excluded, causalChainID: inherited, operations: previous.operations, stateBytes: previous.stateBytes, operationBytes: previous.operationBytes, operationCount: previous.operationCount}
 	}
-	s.signer = signed.Signer
+	s.signer = signer
 	s.binding = string(bindingRaw)
 	s.sequence = f.Sequence
+	s.protocolVersion = protocolVersion
 	if f.Stage == "heartbeat" {
 		ack.Accepted, ack.Sequence = true, f.Sequence
 		return nil, ack, nil
@@ -371,20 +389,27 @@ func (s *Session) AcceptWithAck(raw []byte, cred Credentials) (*model.Event, Ack
 		Context         Context
 		Scope           workloadidentity.Scope
 		Process         workloadidentity.ProcessRef
-	}{signed.Signer, s.epoch, f.Context, f.Scope, f.Process})
-	contextHash := sha256.Sum256(append([]byte("xhelix.runtime.execution.v1\x00"), contextRaw...))
+	}{signer, s.epoch, f.Context, f.Scope, f.Process})
+	executionDomain := "xhelix.runtime.execution.v1\x00"
+	if protocolVersion == ReplicaRuntimeVersion {
+		executionDomain = "xhelix.runtime.execution.v2\x00"
+	}
+	contextHash := sha256.Sum256(append([]byte(executionDomain), contextRaw...))
 	e := model.NewEvent("runtime.adapter", model.SeverityInfo)
 	e.PID = f.Process.PID
 	e.UID = cred.UID
 	e.CGroupID = f.Process.CgroupID
 	e.Comm = "runtime-adapter"
-	e.Image = "runtime-adapter:" + signed.Signer
+	e.Image = "runtime-adapter:" + signer
 	e.Workload = workload
-	e.Execution = &model.ExecutionContext{StartedAt: previous.started, Authenticated: true, LearningAllowed: g.AllowLearning, Stage: f.Stage, EndOutcome: f.EndOutcome, Key: hex.EncodeToString(contextHash[:]), Kind: f.Context.Kind, Workflow: f.Context.Workflow, Module: f.Context.Module, Adapter: signed.Signer, Session: s.epoch, ExecutionID: f.Context.ID, BeginSequence: f.Context.BeginSequence, Sequence: f.Sequence, ProcessStartBootNS: f.Process.StartBootNS, BootID: f.BootID, EventBootNS: f.EventBootNS, ReportHash: Hash(signed), CausalChainID: inherited, CausalContextState: map[bool]string{true: "inherited", false: "missing"}[inherited != ""]}
+	e.Execution = &model.ExecutionContext{StartedAt: previous.started, Authenticated: true, LearningAllowed: g.AllowLearning, Stage: f.Stage, EndOutcome: f.EndOutcome, Key: hex.EncodeToString(contextHash[:]), Kind: f.Context.Kind, Workflow: f.Context.Workflow, Module: f.Context.Module, Adapter: signer, Session: s.epoch, ExecutionID: f.Context.ID, BeginSequence: f.Context.BeginSequence, Sequence: f.Sequence, ProcessStartBootNS: f.Process.StartBootNS, BootID: f.BootID, EventBootNS: f.EventBootNS, ReportHash: reportHash, CausalChainID: inherited, CausalContextState: map[bool]string{true: "inherited", false: "missing"}[inherited != ""]}
+	if replicaProof != nil {
+		e.Workload.ReplicaRuntimeReport = replicaProof
+	}
 	e.Tags["kind"] = "runtime_" + f.Stage
 	e.Tags["fidelity"] = "adapter_reported"
 	e.Tags["module_id"] = f.Context.Module
-	e.Tags["runtime_report_hash"] = Hash(signed)
+	e.Tags["runtime_report_hash"] = reportHash
 	e.Tags["app_id"], e.Tags["tenant_id"], e.Tags["deployment_digest"] = workload.Application, workload.Tenant, workload.DeploymentDigest
 	if f.Context.Kind == "request" {
 		e.Tags["request_id"] = e.Execution.Key
@@ -517,7 +542,7 @@ func (s *Session) AcceptWithAck(raw []byte, cred Credentials) (*model.Event, Ack
 	}
 	// The signature is retained with metadata. No SQL, parameters, secret values
 	// or response bodies are accepted anywhere in this schema.
-	e.Raw = signed
+	e.Raw = rawReport
 	ack.Accepted, ack.Sequence = true, f.Sequence
 	ack.HandoffToken = issuedToken
 	return &e, ack, nil

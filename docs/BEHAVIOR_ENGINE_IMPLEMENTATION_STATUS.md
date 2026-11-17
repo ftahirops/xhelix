@@ -3115,3 +3115,45 @@ native replica runtime request/job attribution, full pipeline behavior against
 a running native replica, performance under event load, and production/kernel
 qualification remain open. No acceptance row is promoted and no service or
 deployment was changed.
+
+### Replica runtime report V2 joins (2026-11-17)
+
+Added a separately signed runtime report V2 codec and explicit SDK protocol
+selection. V2 has a distinct domain and no application/tenant/role scope field;
+the receiver derives that scope from the current protected replica registry
+and ledger, then checks the reported binding, epoch, generation, process birth,
+cgroup, and source grant. V1 encoding/signature bytes remain unchanged. Strict
+V2 decoding rejects scope/handoff fields, ambiguous JSON, foreign versions and
+invalid bounds. V2 never falls back to V1. Causal handoff is intentionally
+unavailable on V2 until it has its own authenticated binding protocol.
+
+The receiver now routes V2 reports through a 50 ms context budget and joins each
+report to a fresh (30 second maximum age), unambiguous kernel-observed native
+replica lifetime and its current lease/role/migration state. Its immutable
+session binding includes the selected replica, generation, ledger instance and
+migration identity; mutable lease renewal does not by itself rebind the
+session. Accepted reports carry an in-memory receipt that JSON/tags cannot
+restore. The pipeline revalidates that receipt against current registry and
+ledger state before learning. Model fidelity remains `adapter_reported` for
+request/job/module/operation details: this authenticates the reporting source
+and process join, not module integrity or independent proof that an operation
+executed.
+
+The same milestone adds `chainmirror.Pusher.WaitForReceipt(sequence, hash)` for
+callers that need a bounded wait for an exact matching accepted remote receipt.
+It has race-safe notifications and a bounded 4096-entry in-memory recent
+receipt cache. It is not yet wired into behavior-profile approval: approval is
+still activated after its local durable write and before any remote anchor, and
+the cache cannot recover a receipt after process restart. B10 remains open.
+
+Focused regression coverage checks strict V2 codecs and independent V1 wire
+compatibility, V2 client serialization without scope/handoff, V2 receiver
+dispatch refusing a legacy-only identity, model receipt/lifetime binding,
+process-report-to-kernel-observation joins, current-registry revalidation before
+learning, and exact remote receipt waits. `go test -race ./pkg/model
+./pkg/workloadidentity ./pkg/runtimecontext ./pkg/pipeline ./pkg/chainmirror
+-count=1`, matching `go vet` for those five packages, and `git diff --check`
+pass. This is package/unit evidence; the positive receiver-to-pipeline test
+using a complete native replica fixture, supported-kernel testing,
+transport/pipeline load measurements, and independent runtime module
+attestation remain open. No service, host policy or deployment was changed.

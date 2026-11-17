@@ -3,6 +3,7 @@ package model
 import (
 	"encoding/hex"
 	"fmt"
+	"time"
 )
 
 // AttributionAssessment describes only the scope established by trusted receiver
@@ -41,6 +42,34 @@ func AssessAttribution(e Event) AttributionAssessment {
 		return out
 	}
 	if w.NativeReplica != nil {
+		if e.Execution != nil && e.Execution.Authenticated {
+			out.Fidelity = "process_observed"
+			out.Confidence = "process_bound"
+			out.ScopeComplete = true
+			if !nativeReplicaRuntimeMatchesEvent(w.NativeReplica, w, e) {
+				out.Reason = "native_replica_runtime_context_unsupported"
+				return out
+			}
+			if !validAuthenticatedExecution(e.Execution, e.Time) {
+				out.Reason = "incomplete_reported_context"
+				return out
+			}
+			out.SourceIntegrity = "authenticated_adapter"
+			out.Fidelity = "adapter_reported"
+			out.Confidence = "reported_context"
+			out.ScopeComplete = true
+			if !e.Execution.LearningAllowed {
+				out.Reason = "runtime_source_learning_disabled"
+				return out
+			}
+			if e.Execution.Stage == "end" && e.Execution.EndOutcome != "success" {
+				out.Reason = "runtime_execution_not_clean"
+				return out
+			}
+			out.qualified, out.Learnable = true, true
+			out.Reason = ""
+			return out
+		}
 		if !nativeReplicaMatchesEvent(w.NativeReplica, w, e) {
 			out.Reason = "native_replica_identity_mismatch"
 			return out
@@ -48,10 +77,6 @@ func AssessAttribution(e Event) AttributionAssessment {
 		out.Fidelity = "process_observed"
 		out.Confidence = "process_bound"
 		out.ScopeComplete = true
-		if e.Execution != nil && e.Execution.Authenticated {
-			out.Reason = "native_replica_runtime_context_unsupported"
-			return out
-		}
 		out.qualified = true
 		out.Learnable = true
 		out.Reason = ""
@@ -60,7 +85,7 @@ func AssessAttribution(e Event) AttributionAssessment {
 	if x := e.Execution; x != nil && x.Authenticated {
 		out.SourceIntegrity = "authenticated_adapter"
 		out.Fidelity = "adapter_reported"
-		if x.BootID == "" || x.ProcessStartBootNS == 0 || x.EventBootNS < x.ProcessStartBootNS || x.StartedAt.IsZero() || x.StartedAt.After(e.Time) || x.Key == "" || x.Module == "" || x.Workflow == "" || x.Adapter == "" || x.Session == "" || !attributionHash(x.ReportHash) || (x.Kind != "request" && x.Kind != "job") {
+		if !validAuthenticatedExecution(x, e.Time) {
 			out.Reason = "incomplete_reported_context"
 			return out
 		}
@@ -92,6 +117,16 @@ func AssessAttribution(e Event) AttributionAssessment {
 	out.Learnable = true
 	out.Reason = ""
 	return out
+}
+
+func validAuthenticatedExecution(x *ExecutionContext, eventTime time.Time) bool {
+	if x == nil || x.BootID == "" || x.ProcessStartBootNS == 0 || x.EventBootNS < x.ProcessStartBootNS || x.StartedAt.IsZero() || x.StartedAt.After(eventTime) || x.Key == "" || x.Module == "" || x.Workflow == "" || x.Adapter == "" || x.Session == "" || !attributionHash(x.ReportHash) || (x.Kind != "request" && x.Kind != "job") {
+		return false
+	}
+	if x.Stage != "begin" && x.Stage != "operation" && x.Stage != "end" {
+		return false
+	}
+	return x.Stage != "end" || x.EndOutcome == "success" || x.EndOutcome == "error" || x.EndOutcome == "canceled" || x.EndOutcome == "unknown"
 }
 func (a AttributionAssessment) CheckLearning() error {
 	if !a.qualified || !a.Learnable {
