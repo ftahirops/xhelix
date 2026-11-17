@@ -127,6 +127,14 @@ func TestRateDetectorStaleWindowsAreVisibleInHealth(t *testing.T) {
 	if got := rateDetectorHealth(d); got.StaleWindows != 1 || got.Binaries != 1 {
 		t.Fatalf("stale-rate evidence not surfaced: %+v", got)
 	}
+	counter := rateDetectorLossCounter(d)
+	if counter.Total != 2 || counter.Lost != 1 {
+		t.Fatalf("stale rate window not represented as cumulative loss: %+v", counter)
+	}
+	transitions := telemetryhealth.New(telemetryhealth.Config{}).Observe(time.Now(), []telemetryhealth.Counter{counter})
+	if len(transitions) != 1 || transitions[0].Kind != telemetryhealth.Degraded {
+		t.Fatalf("stale rate window did not degrade promotion health: %+v", transitions)
+	}
 	bounded := baseline.NewRateDetector(baseline.RateConfig{MaxProfiles: 1})
 	bounded.Observe(&baseline.Window{Binary: "worker-a", Hour: hour, Events: 1})
 	bounded.Observe(&baseline.Window{Binary: "worker-b", Hour: hour, Events: 1})

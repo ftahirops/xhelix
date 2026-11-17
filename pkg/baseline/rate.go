@@ -5,6 +5,7 @@ import (
 	"math"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/budget"
@@ -37,6 +38,7 @@ type RateDetector struct {
 	mu                       sync.Mutex
 	tracks                   map[string]*rateTrack
 	staleWindows             uint64
+	observedWindows          atomic.Uint64
 	droppedProfiles          uint64
 	rejectedWindows          uint64
 	persistencePath          string
@@ -216,6 +218,7 @@ func (d *RateDetector) observe(w *Window, learn bool) *RateVerdict {
 	if w == nil {
 		return nil
 	}
+	d.observedWindows.Add(1)
 	if w.Binary == "" || !rateIdentityWithinBounds(w) || !w.Hour.After(time.Unix(0, 0)) || !w.Hour.Equal(w.Hour.Truncate(time.Hour)) {
 		d.mu.Lock()
 		d.rejectedWindows++
@@ -420,6 +423,7 @@ func updateSeasonal(s *seasonalRate, x, alpha float64) {
 type RateDetectorStats struct {
 	Binaries            int
 	Warmed              int
+	WindowsObserved     uint64
 	StaleWindows        uint64
 	DroppedProfiles     uint64
 	RejectedWindows     uint64
@@ -432,7 +436,7 @@ type RateDetectorStats struct {
 func (d *RateDetector) Stats() RateDetectorStats {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	out := RateDetectorStats{Binaries: len(d.tracks), StaleWindows: d.staleWindows, DroppedProfiles: d.droppedProfiles, RejectedWindows: d.rejectedWindows, PersistenceBlocked: d.persistenceBlocked != nil, PersistenceErrors: d.persistenceErrors, PersistenceRevision: d.persistenceRevision, SharedBudgetBlocked: d.inventoryErr != nil}
+	out := RateDetectorStats{Binaries: len(d.tracks), WindowsObserved: d.observedWindows.Load(), StaleWindows: d.staleWindows, DroppedProfiles: d.droppedProfiles, RejectedWindows: d.rejectedWindows, PersistenceBlocked: d.persistenceBlocked != nil, PersistenceErrors: d.persistenceErrors, PersistenceRevision: d.persistenceRevision, SharedBudgetBlocked: d.inventoryErr != nil}
 	for _, t := range d.tracks {
 		if t.count >= d.cfg.MinHistory {
 			out.Warmed++

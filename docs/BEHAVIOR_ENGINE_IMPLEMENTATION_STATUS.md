@@ -2276,9 +2276,11 @@ other stores and whole-process resource budgets remain open under J01.
 
 Rate-detector learning now rejects duplicate or reordered hourly windows per
 profile and increments a stale-window counter. This prevents replayed hourly
-samples from warming a model or repeatedly applying evidence. The counter is
-available through detector stats but is not yet wired into daemon telemetry
-health, and durable replay protection across daemon restarts remains open.
+samples from warming a model or repeatedly applying evidence. A monotonic
+observed-window count and stale/rejected/profile-drop/persistence health are
+now exported as `baseline:rate-windows` into daemon telemetry and the promotion
+health monitor. Regression coverage proves that a replayed window degrades the
+health monitor. Durable replay protection across daemon restarts remains open.
 
 ### Contract proposal approval binding (2026-11-16)
 

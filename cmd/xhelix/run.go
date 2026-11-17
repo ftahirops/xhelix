@@ -4484,6 +4484,9 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		background.Go("telemetry-health", func(ctx context.Context) {
 			pollTelemetryHealth(ctx, cfg.TelemetryHealth.Interval, lossMonitor, func() []telemetryhealth.Counter {
 				counters := runtimeLossCounters(activeSensors, bus, hot, foundation, baselineAgg)
+				if baselineRate != nil {
+					counters = append(counters, rateDetectorLossCounter(baselineRate))
+				}
 				if egressObs != nil {
 					s := egressObs.Stats()
 					metadataLoss := s.MalformedMetadata + s.TruncatedSNI

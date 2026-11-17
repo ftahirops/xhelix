@@ -125,6 +125,28 @@ func rateDetectorHealth(rate *baseline.RateDetector) baseline.RateDetectorStats 
 	return rate.Stats()
 }
 
+func rateDetectorLossCounter(rate *baseline.RateDetector) telemetryhealth.Counter {
+	if rate == nil {
+		return telemetryhealth.Counter{Name: "baseline:rate-windows"}
+	}
+	s := rate.Stats()
+	lost := s.StaleWindows
+	for _, n := range []uint64{s.DroppedProfiles, s.RejectedWindows, s.PersistenceErrors} {
+		if ^uint64(0)-lost < n {
+			lost = ^uint64(0)
+		} else {
+			lost += n
+		}
+	}
+	if s.PersistenceBlocked && lost < ^uint64(0) {
+		lost++
+	}
+	if s.SharedBudgetBlocked && lost < ^uint64(0) {
+		lost++
+	}
+	return telemetryhealth.Counter{Name: "baseline:rate-windows", Total: s.WindowsObserved, Lost: lost, QueueDepth: s.Binaries}
+}
+
 func scorerTelemetryHealth(scorer *baseline.Scorer) map[string]any {
 	if scorer == nil {
 		return map[string]any{"enabled": false}
