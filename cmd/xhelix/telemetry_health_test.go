@@ -11,6 +11,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/baseline"
 	"github.com/xhelix/xhelix/pkg/model"
 	"github.com/xhelix/xhelix/pkg/secrettaint"
+	"github.com/xhelix/xhelix/pkg/source"
 	"github.com/xhelix/xhelix/pkg/telemetryhealth"
 )
 
@@ -91,6 +92,28 @@ func TestSecretTaintAdmissionLossAppearsInHealthCounters(t *testing.T) {
 		}
 	}
 	t.Fatal("secret-taint loss counter missing")
+}
+
+func TestFileTaintLossAppearsInPromotionHealthCounters(t *testing.T) {
+	tracker := source.NewFileTaint(1, time.Hour)
+	tracker.RecordWrite("/a", 1, source.NewCausalSet(1), time.Now())
+	tracker.RecordWrite("/b", 2, source.NewCausalSet(2), time.Now())
+	foundation := &foundationContext{FileTaint: tracker}
+	counters := runtimeLossCounters(nil, nil, nil, foundation)
+	var found *telemetryhealth.Counter
+	for i := range counters {
+		if counters[i].Name == "attribution:file-taint" {
+			found = &counters[i]
+			break
+		}
+	}
+	if found == nil || found.Total != 2 || found.Lost != 1 || found.QueueDepth != 1 || found.QueueCapacity != 1 {
+		t.Fatalf("file-taint loss not represented in promotion health: %+v", found)
+	}
+	transitions := telemetryhealth.New(telemetryhealth.Config{}).Observe(time.Now(), counters)
+	if len(transitions) != 1 || transitions[0].Name != "attribution:file-taint" || transitions[0].Kind != telemetryhealth.Degraded {
+		t.Fatalf("file-taint loss did not degrade telemetry health: %+v", transitions)
+	}
 }
 
 func TestRateDetectorStaleWindowsAreVisibleInHealth(t *testing.T) {

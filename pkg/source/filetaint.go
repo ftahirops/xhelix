@@ -62,6 +62,7 @@ type FileTaint struct {
 	rejectedWrites  uint64
 	accountingFault bool
 	loss            atomic.Bool
+	writeAttempts   atomic.Uint64
 }
 
 const (
@@ -76,6 +77,7 @@ const (
 // provenance coverage loss. The byte charge is a conservative accounting
 // estimate, not a direct Go heap measurement.
 type FileTaintStats struct {
+	WriteAttempts  uint64                    `json:"write_attempts"`
 	TrackedPaths   int                       `json:"tracked_paths"`
 	MaxPaths       int                       `json:"max_paths"`
 	Evictions      uint64                    `json:"evictions"`
@@ -151,6 +153,7 @@ func (f *FileTaint) RecordWriteChecked(path string, primary lineage.LineageID, s
 	if primary == 0 && set.IsEmpty() {
 		return nil
 	}
+	f.writeAttempts.Add(1)
 	if len(path) > MaxFileTaintPathBytes {
 		f.mu.Lock()
 		f.rejectedWrites++
@@ -257,7 +260,7 @@ func (f *FileTaint) Stats() FileTaintStats {
 	if evictions > 0 || rejected > 0 || fault {
 		h.Healthy = false
 	}
-	return FileTaintStats{TrackedPaths: tracked, MaxPaths: maxPaths, Evictions: evictions, RejectedWrites: rejected, Inventory: inventory, Health: h}
+	return FileTaintStats{WriteAttempts: f.writeAttempts.Load(), TrackedPaths: tracked, MaxPaths: maxPaths, Evictions: evictions, RejectedWrites: rejected, Inventory: inventory, Health: h}
 }
 
 // HasLoss reports whether this tracker has ever evicted or rejected lineage

@@ -84,7 +84,7 @@ func TestFileTaint_FIFOEvictionAtCap(t *testing.T) {
 	if _, ok := ft.Lookup("/d"); !ok {
 		t.Error("/d should be present (newest)")
 	}
-	if stats := ft.Stats(); stats.Evictions != 1 || stats.Health.Healthy {
+	if stats := ft.Stats(); stats.Evictions != 1 || stats.WriteAttempts != 4 || stats.Health.Healthy {
 		t.Fatalf("eviction/loss should be visible in health: %+v", stats)
 	}
 }

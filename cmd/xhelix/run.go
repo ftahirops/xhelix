@@ -3636,6 +3636,10 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		if foundation.EngineResources != nil {
 			resources, resourceHealth = foundation.EngineResources.SnapshotWithHealth()
 		}
+		var fileTaintHealth any
+		if foundation.FileTaint != nil {
+			fileTaintHealth = foundation.FileTaint.Stats()
+		}
 		var dnsExfilHealth any
 		if dnsexfilDet != nil {
 			dnsExfilHealth = dnsexfilDet.Stats()
@@ -3648,7 +3652,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		if egressObs != nil {
 			egressHealth = egressObs.Stats()
 		}
-		return map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "sources": lossMonitor.Snapshot(), "alerts": bus.Stats(), "alert_dedupe": dedupeHealth, "rate_detector": rateDetectorHealth(baselineRate), "baseline_scorer": scorerTelemetryHealth(baselineScorer), "process_tree": procTree.Stats(), "beacon": beaconHealth, "egress_observer": egressHealth, "dns_collector": dnsCollector.Stats(), "dns_exfil": dnsExfilHealth, "resource_budget_health": resourceHealth, "resource_budgets": resources}, nil
+		return map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "sources": lossMonitor.Snapshot(), "alerts": bus.Stats(), "alert_dedupe": dedupeHealth, "rate_detector": rateDetectorHealth(baselineRate), "baseline_scorer": scorerTelemetryHealth(baselineScorer), "process_tree": procTree.Stats(), "file_taint": fileTaintHealth, "beacon": beaconHealth, "egress_observer": egressHealth, "dns_collector": dnsCollector.Stats(), "dns_exfil": dnsExfilHealth, "resource_budget_health": resourceHealth, "resource_budgets": resources}, nil
 	})
 	registerDurableAlertsAPI(apiSrv, durableAlerts)
 	registerNativeReleaseAPI(apiSrv, nativeRelease)

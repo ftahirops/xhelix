@@ -59,6 +59,21 @@ func runtimeLossCounters(members []sensors.Sensor, bus *alert.Bus, hot *store.Ho
 				QueueCapacity: s.MaxLineages,
 			})
 		}
+		if foundation.FileTaint != nil {
+			s := foundation.FileTaint.Stats()
+			lost := s.Evictions
+			if ^uint64(0)-lost < s.RejectedWrites {
+				lost = ^uint64(0)
+			} else {
+				lost += s.RejectedWrites
+			}
+			// A shared attribution-budget fault can invalidate provenance
+			// without a FileTaint-local eviction/rejection counter.
+			if !s.Health.Healthy && lost == 0 {
+				lost = 1
+			}
+			out = append(out, telemetryhealth.Counter{Name: "attribution:file-taint", Total: s.WriteAttempts, Lost: lost, QueueDepth: s.TrackedPaths, QueueCapacity: s.MaxPaths})
+		}
 	}
 	for _, aggregator := range aggregators {
 		if aggregator == nil {
