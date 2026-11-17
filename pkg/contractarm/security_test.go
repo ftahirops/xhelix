@@ -708,6 +708,44 @@ func TestServiceRecoverySkipsRepeatedAppArmorUnloadWhenKernelReportsAbsent(t *te
 	}
 }
 
+func TestServiceRecoveryFailsClosedWhenProfileFileIsMissingButKernelStillHasProfile(t *testing.T) {
+	systemdDir, aaDir := t.TempDir(), t.TempDir()
+	dropIn := filepath.Join(systemdDir, "broken.service.d", DropInName("app"))
+	if err := os.MkdirAll(filepath.Dir(dropIn), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dropIn, []byte("[Service]\nAppArmorProfile=xhelix.nginx\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var systemdCalls, unloads int
+	a := &Armorer{
+		SystemdDir: systemdDir, ApparmorDir: aaDir,
+		Runner: func(...string) error { systemdCalls++; return nil },
+		AppArmorLoaded: func(name string) (bool, error) {
+			if name != "xhelix.nginx" {
+				t.Fatalf("unexpected AppArmor profile query: %s", name)
+			}
+			return true, nil
+		},
+		AppArmorUnload: func(string) error { unloads++; return nil },
+	}
+	intent := serviceRecoveryIntent{App: "app", Units: []serviceRecoveryUnit{{Unit: "broken.service"}}, Profiles: []string{"xhelix.nginx"}}
+	if err := a.writeServiceRecoveryIntent(intent); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Recover(); err == nil || !strings.Contains(err.Error(), "policy file is missing") {
+		t.Fatalf("expected fail-closed missing policy error, got %v", err)
+	}
+	for _, path := range []string{dropIn, a.journalPath()} {
+		if _, err := os.Lstat(path); err != nil {
+			t.Fatalf("failed recovery changed or cleared %s: %v", path, err)
+		}
+	}
+	if systemdCalls != 0 || unloads != 0 {
+		t.Fatalf("recovery caused effects without a safe unload source: systemd=%d unloads=%d", systemdCalls, unloads)
+	}
+}
+
 func TestServiceRecoveryFailsClosedWhenAppArmorStateCannotBeRead(t *testing.T) {
 	systemdDir, aaDir := t.TempDir(), t.TempDir()
 	dropIn := filepath.Join(systemdDir, "broken.service.d", DropInName("app"))

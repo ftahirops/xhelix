@@ -599,14 +599,23 @@ func (a *Armorer) recoverServiceRecoveryLocked(intent *serviceRecoveryIntent) er
 		if referenced {
 			continue
 		}
-		if _, err := os.Lstat(path); os.IsNotExist(err) {
-			continue // a prior recovery attempt removed it after successful unload.
-		} else if err != nil {
-			return err
+		info, statErr := os.Lstat(path)
+		profileExists := statErr == nil
+		if statErr != nil && !os.IsNotExist(statErr) {
+			return statErr
 		}
+		if profileExists && !info.Mode().IsRegular() {
+			return fmt.Errorf("managed AppArmor profile is not a regular file")
+		}
+		// A missing policy file is not proof that the kernel profile was
+		// unloaded: another actor may have removed it after a crash. Always
+		// read kernel state before permitting recovery to continue.
 		loaded, err := a.appArmorProfileLoaded(profile)
 		if err != nil {
 			return fmt.Errorf("read loaded AppArmor state for %s: %w", profile, err)
+		}
+		if loaded && !profileExists {
+			return fmt.Errorf("AppArmor profile %s remains loaded but its managed policy file is missing", profile)
 		}
 		if loaded {
 			if err := a.unloadAppArmor(path); err != nil {
@@ -620,8 +629,10 @@ func (a *Armorer) recoverServiceRecoveryLocked(intent *serviceRecoveryIntent) er
 				return fmt.Errorf("AppArmor profile %s remains loaded after unload", profile)
 			}
 		}
-		if err := removeManagedFile(path); err != nil {
-			return fmt.Errorf("remove service recovery AppArmor profile %s: %w", profile, err)
+		if profileExists {
+			if err := removeManagedFile(path); err != nil {
+				return fmt.Errorf("remove service recovery AppArmor profile %s: %w", profile, err)
+			}
 		}
 	}
 	for _, path := range dropIns {
