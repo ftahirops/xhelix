@@ -137,6 +137,26 @@ func (c *Chain) Add(ev model.Event) error {
 	return nil
 }
 
+// AddAndFinalize appends ev and returns the exact durably finalized batch that
+// contains it. It holds the chain lock across append and finalization so a
+// caller can safely bind an external receipt to this batch even while other
+// event producers are active.
+func (c *Chain) AddAndFinalize(ev model.Event) (FinalizedBatch, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	snapshot, err := ev.Snapshot()
+	if err != nil {
+		return FinalizedBatch{}, err
+	}
+	body, err := json.Marshal(snapshot)
+	if err != nil {
+		return FinalizedBatch{}, err
+	}
+	c.current = append(c.current, snapshot)
+	c.bodyBytes += len(body) + 1
+	return c.finalizeBatchLocked()
+}
+
 // Tick finalises the in-progress batch if non-empty. Call from a
 // goroutine on Interval cadence.
 func (c *Chain) Tick() error {
@@ -201,8 +221,13 @@ func (c *Chain) RetainedBatches() ([]FinalizedBatch, error) {
 // finaliseLocked writes the in-progress batch to disk and clears it.
 // Caller holds c.mu.
 func (c *Chain) finaliseLocked() error {
+	_, err := c.finalizeBatchLocked()
+	return err
+}
+
+func (c *Chain) finalizeBatchLocked() (FinalizedBatch, error) {
 	if len(c.current) == 0 {
-		return nil
+		return FinalizedBatch{}, nil
 	}
 	now := time.Now().UTC()
 	body := encodeBody(c.current)
@@ -229,16 +254,17 @@ func (c *Chain) finaliseLocked() error {
 
 	path := filepath.Join(c.Dir, fmt.Sprintf("%016x.bin", hdr.BatchID))
 	if err := writeBatch(path, hdr, body); err != nil {
-		return err
+		return FinalizedBatch{}, err
 	}
 
 	c.prevHash = sha256.Sum256(append(headerBytes(hdr), body...))
 	c.nextBatchID++
 	c.current = c.current[:0]
 	c.bodyBytes = 0
+	pub, _ := c.PrivKey.Public().(ed25519.PublicKey)
+	finalized := FinalizedBatch{Header: hdr, Hash: c.prevHash, PublicKey: append(ed25519.PublicKey(nil), pub...), FinalizedAt: now}
 	if c.OnFinalized != nil {
-		pub, _ := c.PrivKey.Public().(ed25519.PublicKey)
-		c.OnFinalized(FinalizedBatch{Header: hdr, Hash: c.prevHash, PublicKey: append(ed25519.PublicKey(nil), pub...), FinalizedAt: now})
+		c.OnFinalized(finalized)
 	}
 
 	// Rotate: delete oldest batches if we exceed MaxBatches. 0 = no
@@ -247,7 +273,7 @@ func (c *Chain) finaliseLocked() error {
 	if c.MaxBatches > 0 {
 		_ = c.rotateLocked()
 	}
-	return nil
+	return finalized, nil
 }
 
 // rotateLocked deletes oldest batch files until count ≤ MaxBatches.

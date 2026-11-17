@@ -22,7 +22,7 @@ func TestIncidentAPIRequiresSignatureAndRejectsCallerActor(t *testing.T) {
 	s := baseline.NewScorer(cfg)
 	path := filepath.Join(t.TempDir(), "api.sock")
 	server := localapi.NewServer(path)
-	registerBehaviorBaselineAPI(server, s, func() error { return nil }, nil, nil)
+	registerBehaviorBaselineAPI(server, s, func() error { return nil }, nil, nil, nil)
 	if err := server.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}

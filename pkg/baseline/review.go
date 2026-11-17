@@ -197,6 +197,16 @@ func (s *Scorer) Review() Review {
 // review. The local control plane separately checks live sensor health. Named
 // workflows are a human review attestation, not an inferred coverage proof.
 func (s *Scorer) SealReviewed(actor, reason, expectedHash string, workflows []string) error {
+	return s.sealReviewed(actor, reason, expectedHash, workflows, nil)
+}
+
+// SealReviewedWithRemoteAnchor seals a reviewed candidate with an exact
+// remote chain-mirror receipt observed by the caller.
+func (s *Scorer) SealReviewedWithRemoteAnchor(actor, reason, expectedHash string, workflows []string, anchor *RemoteApprovalAnchor) error {
+	return s.sealReviewed(actor, reason, expectedHash, workflows, anchor)
+}
+
+func (s *Scorer) sealReviewed(actor, reason, expectedHash string, workflows []string, anchor *RemoteApprovalAnchor) error {
 	if strings.TrimSpace(actor) == "" || strings.TrimSpace(reason) == "" || expectedHash == "" {
 		return fmt.Errorf("actor, reason and reviewed hash are required")
 	}
@@ -205,20 +215,19 @@ func (s *Scorer) SealReviewed(actor, reason, expectedHash string, workflows []st
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.cfg.RequireSignedApprovals {
-		return fmt.Errorf("signed approval required")
+	if s.cfg.RequireRemoteApprovalAnchor {
+		if err := validateRemoteApprovalAnchor(anchor, true); err != nil {
+			return fmt.Errorf("remote approval anchor required: %w", err)
+		}
 	}
-	review := s.reviewLocked()
-	if !review.Ready {
-		return fmt.Errorf("candidate not ready: %s", strings.Join(review.Blockers, "; "))
-	}
-	if err := s.validateMeasuredWorkflowsLocked(review, workflows); err != nil {
+	review, err := s.validateReviewedLocked(actor, expectedHash, workflows)
+	if err != nil {
 		return err
 	}
-	if review.Hash != expectedHash {
-		return fmt.Errorf("candidate changed since review; review again")
-	}
 	old := s.approvedWorkflows
+	oldAnchor := s.sealingRemoteAnchor
+	s.sealingRemoteAnchor = cloneRemoteApprovalAnchor(anchor)
+	defer func() { s.sealingRemoteAnchor = oldAnchor }()
 	oldEvidence, oldSet := s.reviewEvidenceHash, s.reviewEvidenceSet
 	s.reviewEvidenceSet = true
 	s.reviewEvidenceHash = review.EvidenceHash
@@ -229,4 +238,39 @@ func (s *Scorer) SealReviewed(actor, reason, expectedHash string, workflows []st
 		return err
 	}
 	return nil
+}
+
+// ValidateReviewed performs the reviewed-seal checks without persisting an
+// approval. SealReviewed rechecks them after any remote receipt wait.
+func (s *Scorer) ValidateReviewed(actor, reason, expectedHash string, workflows []string) error {
+	if strings.TrimSpace(actor) == "" || strings.TrimSpace(reason) == "" || expectedHash == "" {
+		return fmt.Errorf("actor, reason and reviewed hash are required")
+	}
+	if err := validateWorkflowList(workflows); err != nil {
+		return err
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, err := s.validateReviewedLocked(actor, expectedHash, workflows)
+	return err
+}
+
+func (s *Scorer) validateReviewedLocked(actor, expectedHash string, workflows []string) (Review, error) {
+	if strings.TrimSpace(actor) == "" {
+		return Review{}, fmt.Errorf("actor is required")
+	}
+	if s.cfg.RequireSignedApprovals {
+		return Review{}, fmt.Errorf("signed approval required")
+	}
+	review := s.reviewLocked()
+	if !review.Ready {
+		return Review{}, fmt.Errorf("candidate not ready: %s", strings.Join(review.Blockers, "; "))
+	}
+	if err := s.validateMeasuredWorkflowsLocked(review, workflows); err != nil {
+		return Review{}, err
+	}
+	if review.Hash != expectedHash {
+		return Review{}, fmt.Errorf("candidate changed since review; review again")
+	}
+	return review, nil
 }

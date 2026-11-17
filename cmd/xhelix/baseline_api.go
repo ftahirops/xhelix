@@ -16,7 +16,9 @@ import (
 
 // Registered only on the root-only daemon socket. Actor identity is supplied
 // by this authenticated boundary, never taken from caller JSON.
-func registerBehaviorBaselineAPI(server *localapi.Server, scorer *baseline.Scorer, health func() error, emit func(model.Alert), sealBarrier func(func() error) error, incidentControl ...*baseline.Scorer) {
+type behaviorApprovalAnchorFunc func(context.Context, string, string, string, string) (baseline.RemoteApprovalAnchor, error)
+
+func registerBehaviorBaselineAPI(server *localapi.Server, scorer *baseline.Scorer, health func() error, emit func(model.Alert), sealBarrier func(func() error) error, anchorApproval behaviorApprovalAnchorFunc, incidentControl ...*baseline.Scorer) {
 	control := scorer
 	if len(incidentControl) > 0 {
 		control = incidentControl[0]
@@ -54,35 +56,72 @@ func registerBehaviorBaselineAPI(server *localapi.Server, scorer *baseline.Score
 			return nil, fmt.Errorf("secret-taint admission barrier unavailable")
 		}
 		var result any
+		var req struct {
+			Hash          string                  `json:"hash"`
+			Reason        string                  `json:"reason"`
+			Workflows     []string                `json:"workflows"`
+			Authorization *baseline.Authorization `json:"authorization,omitempty"`
+		}
+		if err := decodeBehaviorRequest(raw, &req); err != nil {
+			return nil, err
+		}
+		if scorer == nil {
+			return nil, fmt.Errorf("behavior scorer disabled")
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if health == nil {
+			return nil, fmt.Errorf("sensor coverage gate unavailable")
+		}
+		if err := health(); err != nil {
+			return nil, err
+		}
+		actor, reason, candidateHash, signature := "local-root", req.Reason, req.Hash, ""
+		var preflightErr error
+		if req.Authorization != nil {
+			actor = "signer:" + req.Authorization.Signer
+			reason = req.Authorization.Reason
+			candidateHash = req.Authorization.Hash
+			signature = req.Authorization.Signature
+			preflightErr = scorer.ValidateAuthorization(*req.Authorization)
+		} else {
+			preflightErr = scorer.ValidateReviewed(actor, reason, candidateHash, req.Workflows)
+		}
+		if preflightErr != nil {
+			return nil, preflightErr
+		}
+		var remoteAnchor *baseline.RemoteApprovalAnchor
+		if anchorApproval != nil {
+			anchor, err := anchorApproval(ctx, candidateHash, actor, reason, signature)
+			if err != nil {
+				return nil, fmt.Errorf("remote behavior approval anchor failed: %w", err)
+			}
+			remoteAnchor = &anchor
+		}
 		seal := func() error {
 			if scorer == nil {
 				return fmt.Errorf("behavior scorer disabled")
 			}
-			var req struct {
-				Hash          string                  `json:"hash"`
-				Reason        string                  `json:"reason"`
-				Workflows     []string                `json:"workflows"`
-				Authorization *baseline.Authorization `json:"authorization,omitempty"`
-			}
-			if err := decodeBehaviorRequest(raw, &req); err != nil {
-				return err
-			}
 			if err := ctx.Err(); err != nil {
 				return err
-			}
-			if health == nil {
-				return fmt.Errorf("sensor coverage gate unavailable")
 			}
 			if err := health(); err != nil {
 				return err
 			}
-			actor := "local-root"
 			var sealErr error
 			if req.Authorization != nil {
-				actor = "signer:" + req.Authorization.Signer
-				sealErr = scorer.SealAuthorized(*req.Authorization)
+				if remoteAnchor != nil {
+					sealErr = scorer.SealAuthorizedWithRemoteAnchor(*req.Authorization, remoteAnchor)
+				} else {
+					sealErr = scorer.SealAuthorized(*req.Authorization)
+				}
 			} else {
-				sealErr = scorer.SealReviewed(actor, req.Reason, req.Hash, req.Workflows)
+				if remoteAnchor != nil {
+					sealErr = scorer.SealReviewedWithRemoteAnchor(actor, reason, candidateHash, req.Workflows, remoteAnchor)
+				} else {
+					sealErr = scorer.SealReviewed(actor, reason, candidateHash, req.Workflows)
+				}
 			}
 			if sealErr != nil {
 				return sealErr
@@ -95,10 +134,7 @@ func registerBehaviorBaselineAPI(server *localapi.Server, scorer *baseline.Score
 					ev.Tags["approval_receipt_hash"] = review.ApprovalReceipt.Hash
 				}
 				ev.Tags["actor"] = actor
-				ev.Tags["reason"] = req.Reason
-				if req.Authorization != nil {
-					ev.Tags["reason"] = req.Authorization.Reason
-				}
+				ev.Tags["reason"] = reason
 				emit(model.Alert{Event: ev, RuleID: "behavior.profile_approved", Reason: "reviewed behavior profile sealed", Mode: model.ModeDetect, Action: "log", Class: 3})
 			}
 			result = review

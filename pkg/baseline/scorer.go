@@ -59,6 +59,7 @@ type Scorer struct {
 	approvedHash                    string
 	approvedAt                      time.Time
 	approvalReceipt                 *ApprovalReceipt
+	sealingRemoteAnchor             *RemoteApprovalAnchor
 	approvedWorkflowCatalogRevision uint64
 	approvedWorkflowCatalogHash     string
 	workflowHourEntries             int
@@ -97,6 +98,7 @@ type ScorerConfig struct {
 	EvidenceStamp                func() (string, error)
 	RequireAuthenticatedIdentity bool
 	RequireSignedApprovals       bool
+	RequireRemoteApprovalAnchor  bool
 	ApprovalTarget               string
 	ApprovalKeys                 map[string]ed25519.PublicKey
 	WorkflowCatalog              *SignedWorkflowCatalog

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -53,6 +54,79 @@ func TestApprovalReceiptIsAtomicAndValidatedOnReload(t *testing.T) {
 	}
 	if _, err := NewScorer(ScorerConfig{BaselineDir: dir, HysteresisN: 1}).LoadBaseline(now); err == nil {
 		t.Fatal("tampered receipt accepted after outer profile rehash")
+	}
+}
+
+func TestRemoteApprovalAnchorRequiredAndPersisted(t *testing.T) {
+	cfg := ScorerConfig{BaselineDir: t.TempDir(), WarmupHours: 1, HysteresisN: 1, RequireRemoteApprovalAnchor: true}
+	s := NewScorer(cfg)
+	now := time.Now().UTC().Truncate(time.Hour)
+	s.Score(&Window{Binary: "app", Hour: now.Add(-2 * time.Hour), Endpoints: map[string]uint64{"approved": 1}}, now)
+	s.Score(&Window{Binary: "app", Hour: now}, now)
+	review := s.Review()
+	if err := s.SealReviewed("operator", "reviewed", review.Hash, []string{"startup"}); err == nil {
+		t.Fatal("required remote anchor was omitted")
+	}
+	if s.approvedRevision != 0 {
+		t.Fatal("approval without required anchor was published")
+	}
+	anchor := RemoteApprovalAnchor{Version: 1, HostID: "host-a", Sequence: 19, TailHashHex: strings.Repeat("a", 64), StoredAt: time.Now().UTC()}
+	if err := s.SealReviewedWithRemoteAnchor("operator", "reviewed", review.Hash, []string{"startup"}, &anchor); err != nil {
+		t.Fatalf("valid anchored seal failed: %v", err)
+	}
+	if got := s.Review().ApprovalReceipt.RemoteApprovalAnchor; got == nil || *got != anchor {
+		t.Fatalf("anchor not recorded in receipt: %+v", got)
+	}
+	restarted := NewScorer(cfg)
+	if _, err := restarted.LoadBaseline(now); err != nil {
+		t.Fatalf("valid anchored profile failed reload: %v", err)
+	}
+	if got := restarted.Review().ApprovalReceipt.RemoteApprovalAnchor; got == nil || *got != anchor {
+		t.Fatalf("reloaded anchor mismatch: %+v", got)
+	}
+
+	path := filepath.Join(cfg.BaselineDir, "approved-profile.json")
+	var persisted ApprovedProfile
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	persisted.Receipt.RemoteApprovalAnchor.TailHashHex = strings.Repeat("b", 64)
+	persisted.Hash, err = profileHash(persisted) // outer hash must not repair receipt integrity
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err = json.Marshal(persisted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewScorer(cfg).LoadBaseline(now); err == nil {
+		t.Fatal("tampered remote anchor accepted after outer profile rehash")
+	}
+}
+
+func TestRemoteAnchorRequirementPreservesLegacyApprovalAndValidateReviewed(t *testing.T) {
+	cfg := ScorerConfig{BaselineDir: t.TempDir(), WarmupHours: 1, HysteresisN: 1}
+	s := NewScorer(cfg)
+	now := time.Now().UTC().Truncate(time.Hour)
+	s.Score(&Window{Binary: "app", Hour: now.Add(-2 * time.Hour), Endpoints: map[string]uint64{"approved": 1}}, now)
+	s.Score(&Window{Binary: "app", Hour: now}, now)
+	r := s.Review()
+	if err := s.ValidateReviewed("operator", "review", r.Hash, []string{"startup"}); err != nil {
+		t.Fatalf("preflight rejected ready review: %v", err)
+	}
+	if err := s.SealReviewed("operator", "review", r.Hash, []string{"startup"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg.RequireRemoteApprovalAnchor = true
+	if _, err := NewScorer(cfg).LoadBaseline(now); err != nil {
+		t.Fatalf("legacy unanchored receipt must remain loadable: %v", err)
 	}
 }
 

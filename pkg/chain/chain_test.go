@@ -112,6 +112,54 @@ func TestFinalizedCallbackExposesOnlyPersistedVerifiedMetadata(t *testing.T) {
 	}
 }
 
+func TestAddAndFinalizeReturnsExactBatchUnderConcurrentProducers(t *testing.T) {
+	dir := t.TempDir()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := New(dir, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const count = 16
+	type result struct {
+		id    string
+		batch FinalizedBatch
+		err   error
+	}
+	results := make(chan result, count)
+	for i := 0; i < count; i++ {
+		id := fmt.Sprintf("approval-%02d", i)
+		go func(id string) {
+			event := model.NewEvent("behavior.approval.prepare", model.SeverityNotice)
+			event.Tags["approval_id"] = id
+			batch, err := c.AddAndFinalize(event)
+			results <- result{id: id, batch: batch, err: err}
+		}(id)
+	}
+	seen := map[uint64]string{}
+	for i := 0; i < count; i++ {
+		result := <-results
+		if result.err != nil || result.batch.Header.EventCount != 1 || result.batch.Header.BatchID >= count {
+			t.Fatalf("AddAndFinalize failed to return a singleton finalized batch: %+v", result)
+		}
+		if old, exists := seen[result.batch.Header.BatchID]; exists {
+			t.Fatalf("batch %d returned to both %q and %q", result.batch.Header.BatchID, old, result.id)
+		}
+		seen[result.batch.Header.BatchID] = result.id
+		if result.batch.Hash == ([32]byte{}) || len(result.batch.PublicKey) != ed25519.PublicKeySize {
+			t.Fatalf("finalized receipt metadata incomplete: %+v", result.batch)
+		}
+	}
+	if len(seen) != count {
+		t.Fatalf("got %d exact batches, want %d", len(seen), count)
+	}
+	if _, err := Verify(dir, priv.Public().(ed25519.PublicKey)); err != nil {
+		t.Fatalf("concurrent finalized chain failed verification: %v", err)
+	}
+}
+
 func TestVerifyDetectsTampering(t *testing.T) {
 	dir := t.TempDir()
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)

@@ -96,13 +96,25 @@ func VerifyAuthorization(a Authorization, keys map[string]ed25519.PublicKey, tar
 }
 
 func (s *Scorer) SealAuthorized(a Authorization) error {
+	return s.sealAuthorized(a, nil)
+}
+
+// SealAuthorizedWithRemoteAnchor seals a signed approval together with the
+// exact remote chain-mirror receipt that was observed by the caller.
+func (s *Scorer) SealAuthorizedWithRemoteAnchor(a Authorization, anchor *RemoteApprovalAnchor) error {
+	return s.sealAuthorized(a, anchor)
+}
+
+func (s *Scorer) sealAuthorized(a Authorization, anchor *RemoteApprovalAnchor) error {
 	a.ProposalIDs = append([]string(nil), a.ProposalIDs...)
 	a.Changes = append([]PermissionChange(nil), a.Changes...)
 	a.Workflows = append([]string(nil), a.Workflows...)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if err := VerifyAuthorization(a, s.cfg.ApprovalKeys, s.cfg.ApprovalTarget, time.Now().UTC()); err != nil {
-		return err
+	if s.cfg.RequireRemoteApprovalAnchor {
+		if err := validateRemoteApprovalAnchor(anchor, true); err != nil {
+			return fmt.Errorf("remote approval anchor required: %w", err)
+		}
 	}
 	if len(a.ProposalIDs) > 0 || s.proposals.Revision > 0 {
 		unlock, err := lockBehaviorStore(s.cfg.BaselineDir, ".behavior-proposals.lock")
@@ -114,20 +126,14 @@ func (s *Scorer) SealAuthorized(a Authorization) error {
 			return err
 		}
 	}
-	review, err := s.reviewAdmissionsLocked(a.Changes, a.ProposalIDs)
+	review, err := s.validateAuthorizationLocked(a)
 	if err != nil {
 		return err
 	}
-	if !review.Ready {
-		return fmt.Errorf("candidate not ready: %s", strings.Join(review.Blockers, "; "))
-	}
-	if review.Hash != a.Hash {
-		return fmt.Errorf("candidate changed since signed review")
-	}
-	if err := s.validateMeasuredWorkflowsLocked(review, a.Workflows); err != nil {
-		return err
-	}
 	oldWorkflows, oldAuthorization := s.approvedWorkflows, s.authorization
+	oldAnchor := s.sealingRemoteAnchor
+	s.sealingRemoteAnchor = cloneRemoteApprovalAnchor(anchor)
+	defer func() { s.sealingRemoteAnchor = oldAnchor }()
 	s.approvedWorkflows = append([]string(nil), a.Workflows...)
 	s.authorization = &a
 	if err := s.commitReviewLocked(review, "signer:"+a.Signer, a.Reason); err != nil {
@@ -135,4 +141,54 @@ func (s *Scorer) SealAuthorized(a Authorization) error {
 		return err
 	}
 	return nil
+}
+
+// ValidateAuthorization performs the signed-review readiness checks without
+// sealing or writing state. SealAuthorized rechecks them after any remote wait.
+func (s *Scorer) ValidateAuthorization(a Authorization) error {
+	a.ProposalIDs = append([]string(nil), a.ProposalIDs...)
+	a.Changes = append([]PermissionChange(nil), a.Changes...)
+	a.Workflows = append([]string(nil), a.Workflows...)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(a.ProposalIDs) > 0 || s.proposals.Revision > 0 {
+		unlock, err := lockBehaviorStore(s.cfg.BaselineDir, ".behavior-proposals.lock")
+		if err != nil {
+			return err
+		}
+		defer unlock()
+		if err := s.loadProposalsLocked(); err != nil {
+			return err
+		}
+	}
+	_, err := s.validateAuthorizationLocked(a)
+	return err
+}
+
+func (s *Scorer) validateAuthorizationLocked(a Authorization) (Review, error) {
+	if err := VerifyAuthorization(a, s.cfg.ApprovalKeys, s.cfg.ApprovalTarget, time.Now().UTC()); err != nil {
+		return Review{}, err
+	}
+	review, err := s.reviewAdmissionsLocked(a.Changes, a.ProposalIDs)
+	if err != nil {
+		return Review{}, err
+	}
+	if !review.Ready {
+		return Review{}, fmt.Errorf("candidate not ready: %s", strings.Join(review.Blockers, "; "))
+	}
+	if review.Hash != a.Hash {
+		return Review{}, fmt.Errorf("candidate changed since signed review")
+	}
+	if err := s.validateMeasuredWorkflowsLocked(review, a.Workflows); err != nil {
+		return Review{}, err
+	}
+	return review, nil
+}
+
+func cloneRemoteApprovalAnchor(a *RemoteApprovalAnchor) *RemoteApprovalAnchor {
+	if a == nil {
+		return nil
+	}
+	out := *a
+	return &out
 }

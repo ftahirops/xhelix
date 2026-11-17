@@ -29,7 +29,7 @@ func TestBehaviorSealRequiresHealthAndExactReview(t *testing.T) {
 			return fmt.Errorf("loss observed")
 		}
 		return nil
-	}, func(a model.Alert) { audits <- a }, func(fn func() error) error { return fn() })
+	}, func(a model.Alert) { audits <- a }, func(fn func() error) error { return fn() }, nil)
 	if err := server.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +88,7 @@ func TestSecretTaintAdmissionLossBlocksReviewAndSeal(t *testing.T) {
 	barrier := func(fn func() error) error { return secrettaint.AsMemStore(taintStore).WithAdmissionBarrier(fn) }
 	path := filepath.Join(t.TempDir(), "api.sock")
 	server := localapi.NewServer(path)
-	registerBehaviorBaselineAPI(server, scorer, health, nil, barrier)
+	registerBehaviorBaselineAPI(server, scorer, health, nil, barrier, nil)
 	if err := server.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +116,7 @@ func TestBehaviorSealFailsClosedWithoutAdmissionBarrier(t *testing.T) {
 	scorer := baseline.NewScorer(baseline.ScorerConfig{BaselineDir: t.TempDir()})
 	path := filepath.Join(t.TempDir(), "api.sock")
 	server := localapi.NewServer(path)
-	registerBehaviorBaselineAPI(server, scorer, func() error { return nil }, nil, nil)
+	registerBehaviorBaselineAPI(server, scorer, func() error { return nil }, nil, nil, nil)
 	if err := server.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}
@@ -130,5 +130,68 @@ func TestBehaviorSealFailsClosedWithoutAdmissionBarrier(t *testing.T) {
 	err = client.Call("behavior.seal", map[string]any{"hash": "candidate", "reason": "test"}, &review)
 	if err == nil || !strings.Contains(err.Error(), "admission barrier unavailable") {
 		t.Fatalf("seal without secret-taint barrier was not rejected: %v", err)
+	}
+}
+
+func TestBehaviorSealRequiresExactRemoteAnchorBeforeActivation(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	baselineDir := t.TempDir()
+	scorer := baseline.NewScorer(baseline.ScorerConfig{BaselineDir: baselineDir, WarmupHours: 1, RequireRemoteApprovalAnchor: true})
+	scorer.Score(&baseline.Window{Binary: "app", Hour: now.Add(-2 * time.Hour)}, now)
+	scorer.Score(&baseline.Window{Binary: "app", Hour: now}, now)
+	path := filepath.Join(t.TempDir(), "api.sock")
+	server := localapi.NewServer(path)
+	var barrierDepth atomic.Int32
+	anchorAvailable := atomic.Bool{}
+	anchor := func(_ context.Context, candidateHash, actor, reason, signature string) (baseline.RemoteApprovalAnchor, error) {
+		if barrierDepth.Load() != 0 {
+			return baseline.RemoteApprovalAnchor{}, fmt.Errorf("anchor ran inside admission barrier")
+		}
+		if candidateHash == "" || actor != "local-root" || reason != "reviewed workflows" || signature != "" {
+			return baseline.RemoteApprovalAnchor{}, fmt.Errorf("wrong approval anchor binding")
+		}
+		if !anchorAvailable.Load() {
+			return baseline.RemoteApprovalAnchor{}, fmt.Errorf("mirror unavailable")
+		}
+		return baseline.RemoteApprovalAnchor{Version: 1, HostID: "mirror-host", Sequence: 17, TailHashHex: strings.Repeat("a", 64), StoredAt: time.Now().UTC()}, nil
+	}
+	registerBehaviorBaselineAPI(server, scorer, func() error { return nil }, nil, func(fn func() error) error {
+		barrierDepth.Add(1)
+		defer barrierDepth.Add(-1)
+		return fn()
+	}, anchor)
+	if err := server.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer server.Shutdown(context.Background())
+	client, err := localapi.Dial(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	var review baseline.Review
+	if err := client.Call("behavior.review", nil, &review); err != nil {
+		t.Fatal(err)
+	}
+	request := map[string]any{"hash": review.Hash, "reason": "reviewed workflows", "workflows": []string{"startup"}}
+	if err := client.Call("behavior.seal", request, &review); err == nil || !strings.Contains(err.Error(), "remote behavior approval anchor failed") {
+		t.Fatalf("seal without remote receipt succeeded: %v", err)
+	}
+	if current := scorer.Review(); current.Revision != 0 || current.ApprovalReceipt != nil {
+		t.Fatal("failed remote anchor changed the active profile")
+	}
+	anchorAvailable.Store(true)
+	if err := client.Call("behavior.seal", request, &review); err != nil {
+		t.Fatal(err)
+	}
+	if review.Revision != 1 || review.ApprovalReceipt == nil || review.ApprovalReceipt.RemoteApprovalAnchor == nil {
+		t.Fatalf("anchored approval receipt missing: %+v", review)
+	}
+	remote := review.ApprovalReceipt.RemoteApprovalAnchor
+	if remote.HostID != "mirror-host" || remote.Sequence != 17 || remote.TailHashHex != strings.Repeat("a", 64) || remote.WarningGap != 0 {
+		t.Fatalf("wrong remote receipt was persisted: %+v", remote)
+	}
+	if audit := scorer.Review(); audit.ApprovalReceipt == nil || audit.ApprovalReceipt.RemoteApprovalAnchor == nil || audit.ApprovalReceipt.RemoteApprovalAnchor.Sequence != remote.Sequence {
+		t.Fatal("active profile does not expose durable remote anchor")
 	}
 }

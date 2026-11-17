@@ -1275,6 +1275,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				RequireAuthenticatedIdentity: true,
 				BaselineDir:                  storeDir,
 				RequireSignedApprovals:       true,
+				RequireRemoteApprovalAnchor:  true,
 				ApprovalTarget:               behaviorApprovalTarget(),
 				ApprovalKeys:                 loadBRPTrustRoot("/etc/xhelix/behavior/trusted-keys.d"),
 				WorkflowCatalog:              workflowCatalog,
@@ -3104,6 +3105,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	var forensicsChain *chain.Chain
 	var chainMirrorPusher *chainmirror.Pusher
 	chainMirrorClosed := false
+	approvalMirrorReady := false
 	mirrorHost, _ := os.Hostname()
 	mirrorAlert := func(reason string, gap uint64) {
 		if len(reason) > 1024 {
@@ -3254,6 +3256,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 									}
 								}
 								if mirrorReplaySafe {
+									approvalMirrorReady = true
 									forensicsChain.OnFinalized = func(batch chain.FinalizedBatch) {
 										manifest, manifestErr := mirrorManifest(batch, mirrorCfg.HostID)
 										if manifestErr != nil {
@@ -3690,6 +3693,8 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			return errors.New("secret-taint admission barrier unavailable")
 		}
 		return secretTaint.WithAdmissionBarrier(fn)
+	}, func(ctx context.Context, candidateHash, actor, reason, signature string) (baseline.RemoteApprovalAnchor, error) {
+		return anchorBehaviorApproval(ctx, forensicsChain, chainMirrorPusher, approvalMirrorReady, cfg.Chain.Mirror.HostID, candidateHash, actor, reason, signature)
 	}, learningControl)
 	for _, key := range []string{"xgenstack_incident_bridge.enabled", "xgenstack_incident_bridge.socket_path", "xgenstack_incident_bridge.peer_uid"} {
 		cfgAudit.Witness(key, "xgenstack-incident-bridge")

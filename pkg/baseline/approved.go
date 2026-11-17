@@ -41,16 +41,43 @@ type ApprovedProfile struct {
 // transition. It is stored in the same atomic checkpoint as the approved
 // permissions. Its hash is not a signature or a remote tamper anchor.
 type ApprovalReceipt struct {
-	Version                int       `json:"version"`
-	CandidateHash          string    `json:"candidate_hash"`
-	Revision               uint64    `json:"revision"`
-	PreviousHash           string    `json:"previous_hash,omitempty"`
-	Actor                  string    `json:"actor"`
-	Reason                 string    `json:"reason"`
-	ApprovedAt             time.Time `json:"approved_at"`
-	Workflows              []string  `json:"workflows,omitempty"`
-	AuthorizationSignature string    `json:"authorization_signature_sha256,omitempty"`
-	Hash                   string    `json:"hash"`
+	Version                int                   `json:"version"`
+	CandidateHash          string                `json:"candidate_hash"`
+	Revision               uint64                `json:"revision"`
+	PreviousHash           string                `json:"previous_hash,omitempty"`
+	Actor                  string                `json:"actor"`
+	Reason                 string                `json:"reason"`
+	ApprovedAt             time.Time             `json:"approved_at"`
+	Workflows              []string              `json:"workflows,omitempty"`
+	AuthorizationSignature string                `json:"authorization_signature_sha256,omitempty"`
+	RemoteApprovalAnchor   *RemoteApprovalAnchor `json:"remote_approval_anchor,omitempty"`
+	Hash                   string                `json:"hash"`
+}
+
+// RemoteApprovalAnchor records the exact chain-mirror receipt that was
+// observed before an approval was sealed. It is covered by ApprovalReceipt.Hash.
+type RemoteApprovalAnchor struct {
+	Version     int       `json:"version"`
+	HostID      string    `json:"host_id"`
+	Sequence    uint64    `json:"sequence"`
+	TailHashHex string    `json:"tail_hash_hex"`
+	StoredAt    time.Time `json:"stored_at"`
+	WarningGap  uint64    `json:"warning_gap,omitempty"`
+}
+
+func validateRemoteApprovalAnchor(a *RemoteApprovalAnchor, requireGapFree bool) error {
+	if a == nil || a.Version != 1 || strings.TrimSpace(a.HostID) == "" || a.HostID != strings.TrimSpace(a.HostID) || len(a.HostID) > 256 || strings.ContainsAny(a.HostID, "\x00\r\n") || a.Sequence == 0 || !validApprovalAnchorHash(a.TailHashHex) || a.StoredAt.IsZero() || (requireGapFree && a.WarningGap != 0) {
+		return fmt.Errorf("invalid remote approval anchor")
+	}
+	return nil
+}
+
+func validApprovalAnchorHash(value string) bool {
+	if len(value) != 64 || strings.ToLower(value) != value {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
 }
 
 func cloneApprovalReceipt(r *ApprovalReceipt) *ApprovalReceipt {
@@ -59,6 +86,10 @@ func cloneApprovalReceipt(r *ApprovalReceipt) *ApprovalReceipt {
 	}
 	out := *r
 	out.Workflows = append([]string(nil), r.Workflows...)
+	if r.RemoteApprovalAnchor != nil {
+		anchor := *r.RemoteApprovalAnchor
+		out.RemoteApprovalAnchor = &anchor
+	}
 	return &out
 }
 
@@ -142,6 +173,15 @@ func (s *Scorer) SealApproved(actor, reason string) error {
 }
 
 func (s *Scorer) saveApprovedLocked(actor, reason string) error {
+	if s.cfg.RequireRemoteApprovalAnchor {
+		if err := validateRemoteApprovalAnchor(s.sealingRemoteAnchor, true); err != nil {
+			return fmt.Errorf("remote approval anchor required: %w", err)
+		}
+	} else if s.sealingRemoteAnchor != nil {
+		if err := validateRemoteApprovalAnchor(s.sealingRemoteAnchor, false); err != nil {
+			return err
+		}
+	}
 	if s.cfg.RequireWorkflowCatalog {
 		review := s.reviewLocked()
 		if !review.Ready {
@@ -200,7 +240,7 @@ func (s *Scorer) saveApprovedLocked(actor, reason string) error {
 	if err != nil {
 		return err
 	}
-	p.Receipt = &ApprovalReceipt{Version: 1, CandidateHash: candidateHash, Revision: p.Revision, PreviousHash: p.PreviousHash, Actor: actor, Reason: reason, ApprovedAt: p.ApprovedAt, Workflows: append([]string(nil), p.Workflows...), AuthorizationSignature: authorizationSignatureHash(p.Authorization)}
+	p.Receipt = &ApprovalReceipt{Version: 1, CandidateHash: candidateHash, Revision: p.Revision, PreviousHash: p.PreviousHash, Actor: actor, Reason: reason, ApprovedAt: p.ApprovedAt, Workflows: append([]string(nil), p.Workflows...), AuthorizationSignature: authorizationSignatureHash(p.Authorization), RemoteApprovalAnchor: cloneRemoteApprovalAnchor(s.sealingRemoteAnchor)}
 	p.Receipt.Hash, err = approvalReceiptHash(*p.Receipt)
 	if err != nil {
 		return err
@@ -289,6 +329,11 @@ func (s *Scorer) loadApprovedLocked() (bool, error) {
 		right, _ := json.Marshal(p.Receipt.Workflows)
 		if string(left) != string(right) {
 			return false, fmt.Errorf("approval receipt workflow mismatch")
+		}
+		if p.Receipt.RemoteApprovalAnchor != nil {
+			if err := validateRemoteApprovalAnchor(p.Receipt.RemoteApprovalAnchor, s.cfg.RequireRemoteApprovalAnchor); err != nil {
+				return false, err
+			}
 		}
 	}
 	if s.cfg.RequireSignedApprovals && p.Authorization == nil {

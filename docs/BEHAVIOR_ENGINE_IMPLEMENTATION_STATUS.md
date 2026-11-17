@@ -3157,3 +3157,35 @@ pass. This is package/unit evidence; the positive receiver-to-pipeline test
 using a complete native replica fixture, supported-kernel testing,
 transport/pipeline load measurements, and independent runtime module
 attestation remain open. No service, host policy or deployment was changed.
+
+### Behavior approval waits for exact remote chain receipt (2026-11-17)
+
+Behavior-profile sealing now requires an exact off-host chain-mirror receipt in
+the production scorer configuration. Before activation, the API validates the
+candidate, appends and finalizes a `behavior.approval.prepare` audit event, and
+waits up to two minutes for the pusher to accept the exact finalized sequence
+and tail hash. It rejects missing/unready mirrors, warning gaps, dropped
+outbox items, mismatched receipts and continuity degradation. The resulting
+receipt identity is stored in the signed approval receipt hash. The seal path
+rechecks candidate, workflow and current scorer readiness after the remote
+wait; failure leaves the currently approved profile active. Older local
+profiles without this new anchor remain loadable for compatibility, but new
+seals cannot be created through the legacy unanchored methods when the
+requirement is enabled.
+
+`chain.AddAndFinalize` returns the exact batch while holding the chain lock,
+avoiding an event-to-batch race with concurrent producers. Unit tests cover
+concurrent batch identity, receipt wait/failure, no activation after mirror
+failure, and persistence/reload/tampering of the anchor. The following checks
+pass: `go test ./pkg/baseline ./pkg/chain ./pkg/chainmirror ./cmd/xhelix
+-count=1`, with race verification pending for this milestone, plus
+`git diff --check`.
+
+This is a two-step prepare/commit protocol: a crash after remote prepare and
+before local profile persistence can leave an orphaned prepare record. The
+remote receipt proves that the exact prepare event was accepted; it does not
+prove that the subsequent local approval write completed, nor does it provide
+restart recovery of the pusher's recent-receipt cache. Therefore B10 remains
+partial. External mirror behavior, receiver-side independent custody and
+restart/reconciliation testing remain open. No service, host policy or
+deployment was changed.
