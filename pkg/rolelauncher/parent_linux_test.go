@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/egressguard"
 	"github.com/xhelix/xhelix/pkg/secretrelease"
 	"github.com/xhelix/xhelix/pkg/taskprobe"
 	"github.com/xhelix/xhelix/pkg/workloadidentity"
@@ -45,6 +46,43 @@ func parentApprovalFixture(t *testing.T) (Config, ApprovalRequest, Approval) {
 		t.Fatal(err)
 	}
 	return cfg, req, Approval{Manifest: manifest, Binding: binding}
+}
+
+func TestParentApprovalRequiresPrearmedPolicyDigestBinding(t *testing.T) {
+	cfg, req, approval := parentApprovalFixture(t)
+	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{4}, 32))
+	receipt := egressguard.WorkloadPolicyReceipt{Binary: "/opt/app/worker", PolicySHA256: strings.Repeat("9", 64), FloorDigest: secretrelease.ConfinementRoleFloorDigest(cfg.Floor.Floor), CGroupID: req.Process.CgroupID, Generation: 7, AllowedEntries: 2, ExpectedProgramIDs: [5]uint32{1, 2, 3, 4, 5}, ObservedProgramIDs: [5]uint32{1, 2, 3, 4, 5}}
+	req.EgressPolicy = &receipt
+	cfg.EgressPolicyBinary = receipt.Binary
+	approval.Manifest.Manifest.EgressPolicySHA256 = receipt.PolicySHA256
+	var err error
+	approval.Manifest, err = workloadidentity.Sign(approval.Manifest.Manifest, "deployer", key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindingKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{2}, 32))
+	approval.Binding.Approval.Binding.ManifestHash = workloadidentity.Hash(approval.Manifest)
+	approval.Binding, err = secretrelease.SignConfinementBinding(approval.Binding.Approval, "binding", bindingKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approval.EgressPolicy = &receipt
+	if err := validateApproval(cfg, req, approval, time.Now()); err != nil {
+		t.Fatalf("exact prearmed policy admission rejected: %v", err)
+	}
+
+	wrongReceipt := receipt
+	wrongReceipt.PolicySHA256 = strings.Repeat("8", 64)
+	badRequest := req
+	badRequest.EgressPolicy = &wrongReceipt
+	if err := validateApproval(cfg, badRequest, approval, time.Now()); err == nil {
+		t.Fatal("policy digest not bound to signed workload manifest")
+	}
+	badRequest = req
+	badRequest.EgressPolicy = nil
+	if err := validateApproval(cfg, badRequest, approval, time.Now()); err == nil {
+		t.Fatal("prearmed policy dropped from activation request")
+	}
 }
 func TestParentApprovalRequiresIndependentExactSignatures(t *testing.T) {
 	cfg, req, a := parentApprovalFixture(t)

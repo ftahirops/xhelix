@@ -3,6 +3,7 @@ package egressguard
 import (
 	"errors"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 )
@@ -79,6 +80,103 @@ func TestDefaultDenyInstallRejectsBackendWithoutVerifiedReceipt(t *testing.T) {
 	backend := unverifiedDefaultDenyBackend{observeBackend: newObserveBackend(ModeEnforce)}
 	if _, err := InstallDefaultDenyPolicy(backend, 42, nil); err == nil {
 		t.Fatal("caller accepted backend success without independent hook readback")
+	}
+}
+
+type workloadPolicyTestBackend struct {
+	*observeBackend
+	receipt DefaultDenyPolicyReceipt
+	removed uint64
+}
+
+func (b *workloadPolicyTestBackend) InstallDefaultDenyPolicy(cgroupID uint64, allowed []Endpoint) (DefaultDenyPolicyReceipt, error) {
+	r := b.receipt
+	r.CGroupID = cgroupID
+	r.AllowedEntries = len(allowed)
+	b.receipt = r
+	return r, nil
+}
+func (b *workloadPolicyTestBackend) RemoveDefaultDenyPolicy(cgroupID uint64) error {
+	b.removed = cgroupID
+	return nil
+}
+func (b *workloadPolicyTestBackend) RemoveDefaultDenyPolicyWithReceipt(receipt WorkloadPolicyReceipt) error {
+	if receipt.CGroupID != b.receipt.CGroupID || receipt.Generation != b.receipt.Generation || receipt.AllowedEntries != b.receipt.AllowedEntries || receipt.ExpectedProgramIDs != b.receipt.ExpectedProgramIDs || receipt.ObservedProgramIDs != b.receipt.ObservedProgramIDs {
+		return errors.New("workload policy receipt differs from active fake generation")
+	}
+	b.removed = receipt.CGroupID
+	return nil
+}
+func (b *workloadPolicyTestBackend) VerifyWorkloadPolicyReceipt(receipt WorkloadPolicyReceipt) error {
+	if receipt.CGroupID != b.receipt.CGroupID || receipt.Generation != b.receipt.Generation || receipt.AllowedEntries != b.receipt.AllowedEntries || receipt.ExpectedProgramIDs != b.receipt.ExpectedProgramIDs || receipt.ObservedProgramIDs != b.receipt.ObservedProgramIDs {
+		return errors.New("workload policy receipt differs from active fake generation")
+	}
+	return nil
+}
+
+func TestWorkloadPolicyReceiptBindsIdentityAndExactHookReadback(t *testing.T) {
+	var ids [5]uint32
+	for i := range ids {
+		ids[i] = uint32(i + 1)
+	}
+	r := WorkloadPolicyReceipt{Binary: "/usr/sbin/nginx", PolicySHA256: strings.Repeat("a", 64), FloorDigest: strings.Repeat("b", 64), CGroupID: 9, Generation: 11, AllowedEntries: 1, ExpectedProgramIDs: ids, ObservedProgramIDs: ids}
+	if !r.Verified() {
+		t.Fatal("valid exact receipt rejected")
+	}
+	for name, mutate := range map[string]func(*WorkloadPolicyReceipt){
+		"missing binary":        func(r *WorkloadPolicyReceipt) { r.Binary = "" },
+		"missing policy digest": func(r *WorkloadPolicyReceipt) { r.PolicySHA256 = "" },
+		"uppercase digest":      func(r *WorkloadPolicyReceipt) { r.FloorDigest = strings.Repeat("A", 64) },
+		"missing floor":         func(r *WorkloadPolicyReceipt) { r.FloorDigest = "" },
+		"zero cgroup":           func(r *WorkloadPolicyReceipt) { r.CGroupID = 0 },
+		"zero generation":       func(r *WorkloadPolicyReceipt) { r.Generation = 0 },
+		"wrong hook readback":   func(r *WorkloadPolicyReceipt) { r.ObservedProgramIDs[1]++ },
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := r
+			mutate(&changed)
+			if changed.Verified() {
+				t.Fatal("invalid workload policy receipt accepted")
+			}
+		})
+	}
+}
+
+func TestGuardWorkloadPolicyInstallAndRemoveRequireExactVerifiedReceipt(t *testing.T) {
+	var ids [5]uint32
+	for i := range ids {
+		ids[i] = uint32(i + 1)
+	}
+	b := &workloadPolicyTestBackend{observeBackend: newObserveBackend(ModeEnforce), receipt: DefaultDenyPolicyReceipt{Generation: 3, PolicyActive: true, ExpectedProgramIDs: ids, ObservedProgramIDs: ids}}
+	g := NewGuard(b, nil, ModeEnforce).(*guard)
+	policyHash, floorHash := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	receipt, err := g.InstallWorkloadPolicy("/usr/sbin/nginx", policyHash, floorHash, 73, []Endpoint{{IP: netip.MustParseAddr("198.51.100.10"), Protocol: 6, Port: 443}})
+	if err != nil || !receipt.Verified() || receipt.CGroupID != 73 || receipt.Binary != "/usr/sbin/nginx" || receipt.PolicySHA256 != policyHash || receipt.FloorDigest != floorHash || receipt.AllowedEntries != 1 {
+		t.Fatalf("install receipt=%+v err=%v", receipt, err)
+	}
+	if err := g.VerifyWorkloadPolicy(receipt); err != nil {
+		t.Fatalf("exact active receipt failed verify: %v", err)
+	}
+	bad := receipt
+	bad.Generation++
+	if err := g.VerifyWorkloadPolicy(bad); err == nil {
+		t.Fatal("backend accepted a stale workload policy generation")
+	}
+	if err := g.RemoveWorkloadPolicy(bad); err == nil {
+		t.Fatal("removed a different/unverified policy receipt")
+	}
+	if b.removed != 0 {
+		t.Fatal("backend removal ran for an invalid receipt")
+	}
+	if err := g.RemoveWorkloadPolicy(receipt); err != nil || b.removed != 73 {
+		t.Fatalf("exact receipt removal failed: removed=%d err=%v", b.removed, err)
+	}
+	legacy := NewGuard(unverifiedDefaultDenyBackend{observeBackend: newObserveBackend(ModeEnforce)}, nil, ModeEnforce).(*guard)
+	if err := legacy.RemoveWorkloadPolicy(receipt); !errors.Is(err, ErrEnforcementBackendUnavailable) {
+		t.Fatalf("backend without receipt-aware removal was accepted: %v", err)
+	}
+	if _, err := NewGuard(newObserveBackend(ModeObserve), nil, ModeObserve).(*guard).InstallWorkloadPolicy("/bin/x", policyHash, floorHash, 73, nil); !errors.Is(err, ErrEnforcementBackendUnavailable) {
+		t.Fatalf("non-enforce guard armed workload policy: %v", err)
 	}
 }
 

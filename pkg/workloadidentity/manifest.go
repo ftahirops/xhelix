@@ -45,19 +45,20 @@ type ProcessRef struct {
 }
 
 type Manifest struct {
-	Version          int          `json:"version"`
-	NodeID           string       `json:"node_id"`
-	BootID           string       `json:"boot_id"`
-	Scope            Scope        `json:"scope"`
-	Generation       uint64       `json:"generation"`
-	DeploymentDigest string       `json:"deployment_digest"`
-	Role             string       `json:"role"`
-	Action           string       `json:"action"` // bind or revoke
-	Sequence         uint64       `json:"sequence"`
-	PreviousHash     string       `json:"previous_hash,omitempty"`
-	IssuedAt         time.Time    `json:"issued_at"`
-	ExpiresAt        time.Time    `json:"expires_at"`
-	Processes        []ProcessRef `json:"processes"`
+	Version            int          `json:"version"`
+	NodeID             string       `json:"node_id"`
+	BootID             string       `json:"boot_id"`
+	Scope              Scope        `json:"scope"`
+	Generation         uint64       `json:"generation"`
+	DeploymentDigest   string       `json:"deployment_digest"`
+	Role               string       `json:"role"`
+	Action             string       `json:"action"` // bind or revoke
+	Sequence           uint64       `json:"sequence"`
+	PreviousHash       string       `json:"previous_hash,omitempty"`
+	IssuedAt           time.Time    `json:"issued_at"`
+	ExpiresAt          time.Time    `json:"expires_at"`
+	Processes          []ProcessRef `json:"processes"`
+	EgressPolicySHA256 string       `json:"egress_policy_sha256,omitempty"`
 }
 
 type SignedManifest struct {
@@ -98,7 +99,7 @@ func validDigest(d string) bool {
 }
 
 func (m Manifest) validate(at time.Time) error {
-	if m.Version != 1 || m.NodeID == "" || len(m.NodeID) > 128 || !validBootID(m.BootID) || m.Scope.validate() != nil || m.Generation == 0 || !validDigest(m.DeploymentDigest) || strings.TrimSpace(m.Role) == "" || len(m.Role) > 128 || m.Sequence == 0 {
+	if m.Version != 1 || m.NodeID == "" || len(m.NodeID) > 128 || !validBootID(m.BootID) || m.Scope.validate() != nil || m.Generation == 0 || !validDigest(m.DeploymentDigest) || strings.TrimSpace(m.Role) == "" || len(m.Role) > 128 || m.Sequence == 0 || (m.EgressPolicySHA256 != "" && !replicaProtocolHex(m.EgressPolicySHA256)) {
 		return fmt.Errorf("invalid workload manifest identity")
 	}
 	if m.Scope.Role != "" && m.Scope.Role != m.Role {

@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/egressguard"
+	"github.com/xhelix/xhelix/pkg/egresspolicy"
 	"github.com/xhelix/xhelix/pkg/secretrelease"
 	"github.com/xhelix/xhelix/pkg/workloadidentity"
 )
@@ -23,6 +25,58 @@ func nativeAdmissionRequest(t *testing.T) nativeLaunchAdmissionRequest {
 	}
 	m := manifest.Manifest
 	return nativeLaunchAdmissionRequest{Manifest: manifest, Binding: secretrelease.SignedConfinementBinding{Approval: secretrelease.ConfinementBindingApproval{Binding: secretrelease.ConfinementBinding{NodeID: m.NodeID, BootID: m.BootID, Scope: m.Scope, Generation: m.Generation, DeploymentDigest: m.DeploymentDigest, ManifestHash: workloadidentity.Hash(manifest), UID: 1001}, Process: m.Processes[0]}}}
+}
+
+func TestNativeLaunchRequiresExactPrearmedEgressReceipt(t *testing.T) {
+	req := nativeAdmissionRequest(t)
+	digest := strings.Repeat("b", 64)
+	floorDigest := strings.Repeat("c", 64)
+	req.Manifest.Manifest.EgressPolicySHA256 = digest
+	req.Binding.Approval.Binding.ManifestHash = workloadidentity.Hash(req.Manifest)
+	req.Binding.Approval.FloorDigest = floorDigest
+	receipt := egressguard.WorkloadPolicyReceipt{Binary: "/usr/sbin/app", PolicySHA256: digest, FloorDigest: floorDigest, CGroupID: 99, Generation: 9, AllowedEntries: 1, ExpectedProgramIDs: [5]uint32{1, 2, 3, 4, 5}, ObservedProgramIDs: [5]uint32{1, 2, 3, 4, 5}}
+	req.EgressPolicy = &receipt
+	if err := validateNativeLaunchManifest(req); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateNativeLaunchManifest(nativeLaunchAdmissionRequest{Manifest: req.Manifest, Binding: req.Binding}); err == nil {
+		t.Fatal("signed policy digest admitted without receipt")
+	}
+
+	scope := egresspolicy.WorkloadScope{Organization: "org", Tenant: "tenant", Application: "app", DeploymentDigest: req.Manifest.Manifest.DeploymentDigest, Generation: req.Manifest.Manifest.Generation, Role: "reader"}
+	runtime := &nativeReleaseRuntime{egressAdmissions: map[uint64]nativeEgressAdmission{99: {Receipt: receipt, Scope: scope}}}
+	if _, err := runtime.verifyNativeEgressAdmissionLocked(req); err != nil {
+		t.Fatal(err)
+	}
+	for name, mutate := range map[string]func(*nativeLaunchAdmissionRequest){
+		"wrong policy digest": func(r *nativeLaunchAdmissionRequest) {
+			r.Manifest.Manifest.EgressPolicySHA256 = strings.Repeat("d", 64)
+		},
+		"wrong cgroup": func(r *nativeLaunchAdmissionRequest) { r.Binding.Approval.Process.CgroupID++ },
+		"wrong floor":  func(r *nativeLaunchAdmissionRequest) { r.Binding.Approval.FloorDigest = strings.Repeat("e", 64) },
+		"forged receipt": func(r *nativeLaunchAdmissionRequest) {
+			copy := *r.EgressPolicy
+			copy.Generation++
+			r.EgressPolicy = &copy
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			candidate := req
+			candidate.Binding = req.Binding
+			copy := *req.EgressPolicy
+			candidate.EgressPolicy = &copy
+			mutate(&candidate)
+			if _, err := runtime.verifyNativeEgressAdmissionLocked(candidate); err == nil {
+				t.Fatal("mismatched egress receipt admitted")
+			}
+		})
+	}
+	if err := runtime.commitNativeEgressAdmissionLocked(req); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.egressAdmissions[99].ManifestHash != workloadidentity.Hash(req.Manifest) {
+		t.Fatal("egress receipt was not bound to committed manifest")
+	}
 }
 
 func TestNativeLaunchRequiresExactManifestProcessAndScope(t *testing.T) {

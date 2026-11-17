@@ -28,6 +28,16 @@ func validateApproval(cfg Config, req ApprovalRequest, a Approval, at time.Time)
 	if approval.Binding != expected {
 		return fmt.Errorf("binding exceeds independently signed role floor")
 	}
+	if req.EgressPolicy == nil {
+		if a.EgressPolicy != nil || m.EgressPolicySHA256 != "" {
+			return fmt.Errorf("workload manifest introduced an unprepared egress policy")
+		}
+	} else {
+		r := *req.EgressPolicy
+		if !r.Verified() || r.Binary != cfg.EgressPolicyBinary || r.CGroupID != req.Process.CgroupID || r.FloorDigest != approval.FloorDigest || !exactHex(r.PolicySHA256, 64) || m.EgressPolicySHA256 != r.PolicySHA256 || a.EgressPolicy == nil || *a.EgressPolicy != r {
+			return fmt.Errorf("signed workload intent does not bind the exact prearmed egress policy")
+		}
+	}
 	if cfg.WorkloadPolicy.Version != 1 || m.Version != 1 || m.NodeID != expected.NodeID || m.BootID != expected.BootID || m.Scope != expected.Scope || m.Role != expected.Scope.Role || m.Generation != expected.Generation || m.DeploymentDigest != expected.DeploymentDigest || m.Action != "bind" || m.Sequence == 0 || len(m.Processes) != 1 || m.Processes[0] != req.Process || (m.Sequence == 1 && m.PreviousHash != "") || (m.Sequence > 1 && !exactHex(m.PreviousHash, 64)) || m.ExpiresAt.Sub(m.IssuedAt) > 24*time.Hour || m.IssuedAt.IsZero() || at.Before(m.IssuedAt) || !at.Before(m.ExpiresAt) || m.ExpiresAt.After(floor.ExpiresAt) || expected.ManifestHash != workloadidentity.Hash(a.Manifest) {
 		return fmt.Errorf("signed workload intent differs from exact approved launch")
 	}

@@ -373,6 +373,59 @@ func requireEmptyCgroup(fd int) error {
 // removes policy state. Removing policy from a live workload would restore
 // the legacy default-allow behavior and is therefore refused.
 func (e *ebpfBackend) RemoveDefaultDenyPolicy(cgroupID uint64) error {
+	return e.removeDefaultDenyPolicy(cgroupID, nil)
+}
+
+// RemoveDefaultDenyPolicyWithReceipt refuses to remove a different active
+// kernel generation from the one bound to the caller's workload admission.
+func (e *ebpfBackend) RemoveDefaultDenyPolicyWithReceipt(receipt WorkloadPolicyReceipt) error {
+	if !receipt.Verified() {
+		return errors.New("egressguard: valid workload policy receipt required for removal")
+	}
+	return e.removeDefaultDenyPolicy(receipt.CGroupID, &receipt)
+}
+
+// VerifyWorkloadPolicyReceipt independently checks current map state and
+// effective hook ownership before an idempotent retry can be trusted.
+func (e *ebpfBackend) VerifyWorkloadPolicyReceipt(receipt WorkloadPolicyReceipt) error {
+	if !receipt.Verified() {
+		return errors.New("egressguard: valid workload policy receipt required")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.policies == nil || e.allows == nil || e.collection == nil || len(e.links[receipt.CGroupID]) != len(egressHooks) {
+		return errors.New("egressguard: active owned policy maps and hooks unavailable")
+	}
+	var current egressPolicyState
+	if err := e.policies.Lookup(receipt.CGroupID, &current); err != nil {
+		return fmt.Errorf("egressguard: read active policy state: %w", err)
+	}
+	local, ok := e.policyState[receipt.CGroupID]
+	if !ok || local != current || current.State != egressPolicyActive || current.Generation != receipt.Generation {
+		return errors.New("egressguard: active policy generation differs from workload receipt")
+	}
+	count, err := e.countAllowEntriesLocked(receipt.CGroupID, receipt.Generation)
+	if err != nil {
+		return err
+	}
+	if count != receipt.AllowedEntries {
+		return errors.New("egressguard: active allow tuple count differs from workload receipt")
+	}
+	expected, err := e.expectedProgramIDsLocked()
+	if err != nil {
+		return err
+	}
+	observed, err := e.observeHookProgramIDsLocked(receipt.CGroupID)
+	if err != nil {
+		return err
+	}
+	if expected != receipt.ExpectedProgramIDs || observed != receipt.ObservedProgramIDs || expected != observed {
+		return errors.New("egressguard: active hook ownership differs from workload receipt")
+	}
+	return nil
+}
+
+func (e *ebpfBackend) removeDefaultDenyPolicy(cgroupID uint64, receipt *WorkloadPolicyReceipt) error {
 	if cgroupID == 0 {
 		return errors.New("egressguard: nonzero cgroup ID required")
 	}
@@ -392,7 +445,61 @@ func (e *ebpfBackend) RemoveDefaultDenyPolicy(cgroupID uint64) error {
 	defer unix.Close(fd)
 	var current egressPolicyState
 	if err := e.policies.Lookup(cgroupID, &current); err != nil {
+		if receipt != nil && errors.Is(err, ebpf.ErrKeyNotExist) {
+			count, countErr := e.countAllowEntriesLocked(cgroupID, 0)
+			if countErr != nil {
+				return countErr
+			}
+			if count != 0 {
+				return errors.New("egressguard: policy row absent but generation allow tuples remain")
+			}
+			if _, stale := e.policyState[cgroupID]; stale {
+				return errors.New("egressguard: kernel policy row absent but local active state remains")
+			}
+			expected, expectedErr := e.expectedProgramIDsLocked()
+			if expectedErr != nil {
+				return expectedErr
+			}
+			observed, observedErr := e.observeHookProgramIDsLocked(cgroupID)
+			if observedErr != nil {
+				return observedErr
+			}
+			if expected != receipt.ExpectedProgramIDs {
+				return errors.New("egressguard: receipt program ownership differs from current backend")
+			}
+			if hasDenyEntriesForCgroup(e.entryExpiry, cgroupID) {
+				if observed != receipt.ObservedProgramIDs || observed != expected {
+					return errors.New("egressguard: retained deny hook differs from workload receipt")
+				}
+			} else if observed != [5]uint32{} {
+				return errors.New("egressguard: hooks remain after previously completed policy removal")
+			}
+			return nil
+		}
 		return fmt.Errorf("egressguard: read default-deny policy before removal: %w", err)
+	}
+	if receipt != nil {
+		if current.State != egressPolicyActive || current.Generation != receipt.Generation {
+			return errors.New("egressguard: active policy generation differs from workload receipt")
+		}
+		count, err := e.countAllowEntriesLocked(cgroupID, receipt.Generation)
+		if err != nil {
+			return err
+		}
+		if count != receipt.AllowedEntries {
+			return errors.New("egressguard: active allow tuple count differs from workload receipt")
+		}
+		expected, err := e.expectedProgramIDsLocked()
+		if err != nil {
+			return err
+		}
+		observed, err := e.observeHookProgramIDsLocked(cgroupID)
+		if err != nil {
+			return err
+		}
+		if expected != receipt.ExpectedProgramIDs || observed != receipt.ObservedProgramIDs || expected != observed {
+			return errors.New("egressguard: active hook ownership differs from workload receipt")
+		}
 	}
 	closed := current
 	closed.State = egressPolicyClosed
@@ -430,6 +537,26 @@ func (e *ebpfBackend) RemoveDefaultDenyPolicy(cgroupID uint64) error {
 	delete(e.policyState, cgroupID)
 	e.detachIfUnusedLocked(cgroupID)
 	return nil
+}
+
+func (e *ebpfBackend) countAllowEntriesLocked(cgroupID, generation uint64) (int, error) {
+	count := 0
+	iterator := e.allows.Iterate()
+	var key [48]byte
+	var value egressAllowValue
+	for iterator.Next(&key, &value) {
+		if binary.LittleEndian.Uint64(key[:8]) != cgroupID {
+			continue
+		}
+		if generation != 0 && value.Generation != generation {
+			return 0, errors.New("egressguard: allow tuple generation differs from workload receipt")
+		}
+		count++
+	}
+	if err := iterator.Err(); err != nil {
+		return 0, fmt.Errorf("egressguard: enumerate allow tuples: %w", err)
+	}
+	return count, nil
 }
 
 func hasDenyEntriesForCgroup(entries map[[48]byte]uint64, cgroupID uint64) bool {

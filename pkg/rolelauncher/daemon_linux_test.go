@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/egressguard"
 	"github.com/xhelix/xhelix/pkg/localapi"
 	"github.com/xhelix/xhelix/pkg/secretrelease"
 )
@@ -22,6 +23,121 @@ func daemonTestState(a Approval) secretrelease.ConfinementBindingState {
 	s := secretrelease.ConfinementBindingState{Version: 2, Instance: strings.Repeat("a", 64), NodeID: b.Binding.NodeID, BootID: b.Binding.BootID, Revision: b.ExpectedRevision + 1, Records: []secretrelease.ConfinementBindingRecord{{Admission: a.Binding, AdmittedRevision: b.ExpectedRevision + 1, AdmittedAt: time.Now().UTC()}}}
 	s.Hash = secretrelease.ConfinementBindingStateHash(s)
 	return s
+}
+
+func TestDaemonEgressCallbacksBindPrepareAndReleaseToProtectedDaemon(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("protected root daemon IPC requires root-owned test fixtures")
+	}
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "daemon.sock")
+	receipt := egressguard.WorkloadPolicyReceipt{Binary: "/opt/app/worker", PolicySHA256: strings.Repeat("9", 64), FloorDigest: strings.Repeat("a", 64), CGroupID: 99, Generation: 11, AllowedEntries: 2, ExpectedProgramIDs: [5]uint32{1, 2, 3, 4, 5}, ObservedProgramIDs: [5]uint32{1, 2, 3, 4, 5}}
+	var prepared, released atomic.Int32
+	server := localapi.NewServer(path, localapi.OptionAllowUIDs(0))
+	server.RegisterHandler("native.egress.prepare", func(_ context.Context, raw json.RawMessage) (any, error) {
+		var req struct {
+			Binary      string `json:"binary"`
+			FloorDigest string `json:"floor_digest"`
+			CGroupID    uint64 `json:"cgroup_id"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		if req.Binary != receipt.Binary || req.FloorDigest != receipt.FloorDigest || req.CGroupID != receipt.CGroupID {
+			return nil, errors.New("prepare request mismatch")
+		}
+		prepared.Add(1)
+		return receipt, nil
+	})
+	server.RegisterHandler("native.egress.release", func(_ context.Context, raw json.RawMessage) (any, error) {
+		var got egressguard.WorkloadPolicyReceipt
+		if err := json.Unmarshal(raw, &got); err != nil {
+			return nil, err
+		}
+		if got != receipt {
+			return nil, errors.New("release receipt mismatch")
+		}
+		released.Add(1)
+		return struct{}{}, nil
+	})
+	if err := server.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := server.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	prepare, release, err := NewDaemonEgressPolicyCallbacks(DaemonActivatorConfig{SocketPath: path, Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := prepare(context.Background(), receipt.Binary, receipt.FloorDigest, receipt.CGroupID)
+	if err != nil || got != receipt {
+		t.Fatalf("prepare receipt=%+v err=%v", got, err)
+	}
+	if err := release(context.Background(), got); err != nil {
+		t.Fatal(err)
+	}
+	if prepared.Load() != 1 || released.Load() != 1 {
+		t.Fatalf("RPC counts prepare=%d release=%d", prepared.Load(), released.Load())
+	}
+}
+
+func TestDaemonEgressPrepareRetriesUncertainAndMalformedReadback(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("protected root daemon IPC requires root-owned test fixtures")
+	}
+	for _, mode := range []string{"uncertain", "malformed"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Chmod(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "daemon.sock")
+			receipt := egressguard.WorkloadPolicyReceipt{Binary: "/opt/app/worker", PolicySHA256: strings.Repeat("9", 64), FloorDigest: strings.Repeat("a", 64), CGroupID: 99, Generation: 11, AllowedEntries: 2, ExpectedProgramIDs: [5]uint32{1, 2, 3, 4, 5}, ObservedProgramIDs: [5]uint32{1, 2, 3, 4, 5}}
+			var calls atomic.Int32
+			server := localapi.NewServer(path, localapi.OptionAllowUIDs(0))
+			server.RegisterHandler("native.egress.prepare", func(ctx context.Context, _ json.RawMessage) (any, error) {
+				n := calls.Add(1)
+				if mode == "uncertain" && n == 1 {
+					time.Sleep(150 * time.Millisecond)
+				}
+				if mode == "malformed" {
+					bad := receipt
+					bad.CGroupID++
+					return bad, nil
+				}
+				return receipt, nil
+			})
+			if err := server.Start(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := server.Stop(); err != nil {
+					t.Error(err)
+				}
+			})
+			prepare, _, err := NewDaemonEgressPolicyCallbacks(DaemonActivatorConfig{SocketPath: path, Timeout: 100 * time.Millisecond})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := prepare(context.Background(), receipt.Binary, receipt.FloorDigest, receipt.CGroupID)
+			if mode == "uncertain" {
+				if err != nil || got != receipt {
+					t.Fatalf("idempotent uncertain retry failed: %+v %v", got, err)
+				}
+				if calls.Load() != 2 {
+					t.Fatalf("uncertain prepare calls=%d", calls.Load())
+				}
+			} else if err == nil || !errors.Is(err, ErrDaemonActivationUncertain) || calls.Load() != 2 {
+				t.Fatalf("malformed receipt not retried and rejected: calls=%d err=%v", calls.Load(), err)
+			}
+		})
+	}
 }
 func daemonTestServer(t *testing.T, handler localapi.Handler) (string, *localapi.Server) {
 	t.Helper()

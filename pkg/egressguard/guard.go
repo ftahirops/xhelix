@@ -146,6 +146,55 @@ func (g *guard) Close() error {
 	return nil
 }
 
+// InstallWorkloadPolicy pre-arms exact default-deny tuples for a reserved,
+// empty workload cgroup. It deliberately stays outside Guard so generic event
+// enforcement callers cannot mistake a post-event deny for launch admission.
+func (g *guard) InstallWorkloadPolicy(binary, policySHA256, floorDigest string, cgroupID uint64, allowed []Endpoint) (WorkloadPolicyReceipt, error) {
+	if g == nil || g.Mode() != ModeEnforce {
+		return WorkloadPolicyReceipt{}, ErrEnforcementBackendUnavailable
+	}
+	if binary == "" || len(binary) > 4096 || !validLowerSHA256(policySHA256) || !validLowerSHA256(floorDigest) || cgroupID == 0 {
+		return WorkloadPolicyReceipt{}, errors.New("egressguard: exact workload policy identity required")
+	}
+	kernel, err := InstallDefaultDenyPolicy(g.backend, cgroupID, allowed)
+	if err != nil {
+		return WorkloadPolicyReceipt{}, err
+	}
+	receipt := WorkloadPolicyReceipt{Binary: binary, PolicySHA256: policySHA256, FloorDigest: floorDigest, CGroupID: cgroupID, Generation: kernel.Generation, AllowedEntries: kernel.AllowedEntries, ExpectedProgramIDs: kernel.ExpectedProgramIDs, ObservedProgramIDs: kernel.ObservedProgramIDs}
+	if !receipt.Verified() {
+		return WorkloadPolicyReceipt{}, errors.New("egressguard: workload policy receipt failed identity/readback validation")
+	}
+	return receipt, nil
+}
+
+// RemoveWorkloadPolicy removes only a receipt that proves an exact active
+// policy generation. The backend independently requires the cgroup to be empty
+// and verifies closure/removal before returning.
+func (g *guard) RemoveWorkloadPolicy(receipt WorkloadPolicyReceipt) error {
+	if g == nil || g.Mode() != ModeEnforce || !receipt.Verified() {
+		return ErrEnforcementBackendUnavailable
+	}
+	remover, ok := g.backend.(ReceiptAwareDefaultDenyPolicyBackend)
+	if !ok {
+		return ErrEnforcementBackendUnavailable
+	}
+	return remover.RemoveDefaultDenyPolicyWithReceipt(receipt)
+}
+
+// VerifyWorkloadPolicy rechecks active generation, tuple state and effective
+// hook ownership against the exact receipt. It is used for safe retries after
+// an earlier pre-arm response may have been lost.
+func (g *guard) VerifyWorkloadPolicy(receipt WorkloadPolicyReceipt) error {
+	if g == nil || g.Mode() != ModeEnforce || !receipt.Verified() {
+		return ErrEnforcementBackendUnavailable
+	}
+	verifier, ok := g.backend.(WorkloadPolicyVerificationBackend)
+	if !ok {
+		return ErrEnforcementBackendUnavailable
+	}
+	return verifier.VerifyWorkloadPolicyReceipt(receipt)
+}
+
 // IsUndeclaredPeerReason reports whether a decision reason represents an
 // external destination outside a role's configured upstream envelope. The
 // pipeline uses this narrow signal to promote secret-tainted lineages; other

@@ -201,6 +201,25 @@ func TestNativeAdmissionCanPairAnAlreadyActiveGenericIdentity(t *testing.T) {
 	}
 }
 
+func TestWorkloadManifestSignatureBindsEgressPolicyDigest(t *testing.T) {
+	r, cfg, key, boot := fixture(t)
+	digest := strings.Repeat("e", 64)
+	s := signed(t, key, Manifest{EgressPolicySHA256: digest, Processes: []ProcessRef{{PID: 2556, StartBootNS: 14, CgroupID: 99}}})
+	if err := verify(s, cfg.Policy, cfg.NodeID, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	changed := cloneSigned(s)
+	changed.Manifest.EgressPolicySHA256 = strings.Repeat("f", 64)
+	if Hash(changed) == Hash(s) || verify(changed, cfg.Policy, cfg.NodeID, time.Now()) == nil {
+		t.Fatal("egress policy digest was not signed into manifest identity")
+	}
+	e := event(2556, 14, 99, *boot-1)
+	r.ObserveAndEnrich(&e)
+	if _, err := r.Apply(s); err == nil {
+		t.Fatal("generic identity apply activated an egress-bound manifest without native admission")
+	}
+}
+
 func TestNativeAdmissionPrepareWriteFailuresRemainHidden(t *testing.T) {
 	for _, ambiguous := range []bool{false, true} {
 		name := "write-failed"

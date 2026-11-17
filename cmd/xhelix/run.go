@@ -4255,6 +4255,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			log.Info("egress policy engine disabled — no operator.pub at " + pubPath)
 		}
 	}
+	registerNativeEgressAdmissionAPI(apiSrv, nativeRelease, egressPolicyEng, foundation.EgressGuard)
 
 	// Phase TLS-L2 — opt-in TLS plaintext capture. Default DISABLED.
 	// Operator enables via cfg.TLSPlaintext.Enabled + per-binary

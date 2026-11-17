@@ -19,11 +19,37 @@ const maxCompiledDefaultDenyEndpoints = 2048
 // endpoint tuples the cgroup eBPF backend can enforce. It contains no
 // hostname, SNI, CIDR-range or metadata-based authorization semantics.
 type CompiledDefaultDeny struct {
-	Binary        string
-	Signer        string
-	PolicySHA256  string
-	WorkloadScope WorkloadScope
-	Allowed       []egressguard.Endpoint
+	Binary           string
+	ExecutableSHA256 string
+	Signer           string
+	PolicySHA256     string
+	WorkloadScope    WorkloadScope
+	Allowed          []egressguard.Endpoint
+}
+
+// CompileNativeDefaultDeny additionally binds the signed policy to the exact
+// executable digest approved by the native role floor. This is the only
+// compiler entrypoint suitable for pre-arming a launch cgroup.
+func (s *Store) CompileNativeDefaultDeny(binary string, expected WorkloadScope, executableSHA256 string) (CompiledDefaultDeny, error) {
+	if s == nil {
+		return CompiledDefaultDeny{}, errors.New("egress policy store unavailable")
+	}
+	if !validLowerSHA256(executableSHA256) {
+		return CompiledDefaultDeny{}, errors.New("native workload executable SHA-256 required")
+	}
+	sp := s.Get(binary)
+	if sp == nil {
+		return CompiledDefaultDeny{}, errors.New("signed egress policy not found")
+	}
+	compiled, err := CompileDefaultDeny(*sp, s.PublicKey(), expected)
+	if err != nil {
+		return CompiledDefaultDeny{}, err
+	}
+	if sp.Policy.ExecutableSHA256 != executableSHA256 {
+		return CompiledDefaultDeny{}, errors.New("signed egress policy executable digest differs from native role floor")
+	}
+	compiled.ExecutableSHA256 = sp.Policy.ExecutableSHA256
+	return compiled, nil
 }
 
 // CompileStoredDefaultDeny obtains an isolated policy snapshot from Store and
@@ -156,7 +182,7 @@ func CompileDefaultDeny(sp SignedPolicy, publicKey ed25519.PublicKey, expected W
 		return CompiledDefaultDeny{}, err
 	}
 	digest := sha256.Sum256(canonical)
-	return CompiledDefaultDeny{Binary: p.Binary, Signer: sp.Signer, PolicySHA256: hex.EncodeToString(digest[:]), WorkloadScope: *p.WorkloadScope, Allowed: endpoints}, nil
+	return CompiledDefaultDeny{Binary: p.Binary, ExecutableSHA256: p.ExecutableSHA256, Signer: sp.Signer, PolicySHA256: hex.EncodeToString(digest[:]), WorkloadScope: *p.WorkloadScope, Allowed: endpoints}, nil
 }
 
 func validateKernelRuleSemantics(rule Rule) error {

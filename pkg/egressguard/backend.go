@@ -105,6 +105,40 @@ type DefaultDenyPolicyReceipt struct {
 	ObservedProgramIDs [5]uint32
 }
 
+// WorkloadPolicyReceipt binds a kernel-verified default-deny generation to the
+// signed policy, independently approved role floor, executable identity and
+// exclusive cgroup reservation selected by the caller.
+type WorkloadPolicyReceipt struct {
+	Binary             string    `json:"binary"`
+	PolicySHA256       string    `json:"policy_sha256"`
+	FloorDigest        string    `json:"floor_digest"`
+	CGroupID           uint64    `json:"cgroup_id"`
+	Generation         uint64    `json:"generation"`
+	AllowedEntries     int       `json:"allowed_entries"`
+	ExpectedProgramIDs [5]uint32 `json:"expected_program_ids"`
+	ObservedProgramIDs [5]uint32 `json:"observed_program_ids"`
+}
+
+// Verified requires the exact effective hook set and complete identity binding.
+// The hashes are lowercase SHA-256 hex without a prefix.
+func (r WorkloadPolicyReceipt) Verified() bool {
+	return r.Binary != "" && len(r.Binary) <= 4096 && validLowerSHA256(r.PolicySHA256) && validLowerSHA256(r.FloorDigest) &&
+		r.CGroupID != 0 && r.Generation != 0 && r.AllowedEntries >= 0 && nonzeroProgramIDs(r.ExpectedProgramIDs) &&
+		r.ExpectedProgramIDs == r.ObservedProgramIDs
+}
+
+func validLowerSHA256(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, c := range value {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func (r DefaultDenyPolicyReceipt) Verified() bool {
 	if r.CGroupID == 0 || r.Generation == 0 || !r.PolicyActive || r.AllowedEntries < 0 {
 		return false
@@ -119,6 +153,18 @@ func (r DefaultDenyPolicyReceipt) Verified() bool {
 type DefaultDenyPolicyBackend interface {
 	InstallDefaultDenyPolicy(cgroupID uint64, allowed []Endpoint) (DefaultDenyPolicyReceipt, error)
 	RemoveDefaultDenyPolicy(cgroupID uint64) error
+}
+
+// ReceiptAwareDefaultDenyPolicyBackend verifies the active kernel generation
+// against the exact previously issued workload receipt before removal.
+type ReceiptAwareDefaultDenyPolicyBackend interface {
+	RemoveDefaultDenyPolicyWithReceipt(WorkloadPolicyReceipt) error
+}
+
+// WorkloadPolicyVerificationBackend performs a fresh kernel readback of a
+// workload-policy receipt before an idempotent prepare can return success.
+type WorkloadPolicyVerificationBackend interface {
+	VerifyWorkloadPolicyReceipt(WorkloadPolicyReceipt) error
 }
 
 // InstallDefaultDenyPolicy refuses to translate policy installation into a

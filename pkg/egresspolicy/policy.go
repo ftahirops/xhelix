@@ -63,12 +63,16 @@ var (
 
 // Policy is the per-binary rule set the operator signs.
 type Policy struct {
-	SchemaVersion int       `yaml:"schema_version" json:"schema_version"`
-	Binary        string    `yaml:"binary"         json:"binary"`
-	Mode          Mode      `yaml:"mode"           json:"mode"`
-	SignedAt      time.Time `yaml:"signed_at"      json:"signed_at"`
-	Signer        string    `yaml:"signer"         json:"signer"`
-	Comment       string    `yaml:"comment,omitempty" json:"comment,omitempty"`
+	SchemaVersion int    `yaml:"schema_version" json:"schema_version"`
+	Binary        string `yaml:"binary"         json:"binary"`
+	// ExecutableSHA256 binds native pre-armed policies to the exact image the
+	// independently approved workload role will execute. Legacy policies may
+	// omit it; native launch compilation requires an exact match.
+	ExecutableSHA256 string    `yaml:"executable_sha256,omitempty" json:"executable_sha256,omitempty"`
+	Mode             Mode      `yaml:"mode"           json:"mode"`
+	SignedAt         time.Time `yaml:"signed_at"      json:"signed_at"`
+	Signer           string    `yaml:"signer"         json:"signer"`
+	Comment          string    `yaml:"comment,omitempty" json:"comment,omitempty"`
 
 	// Allow rules. Evaluated in declaration order; first match wins
 	// for ALLOW. Empty for ModeAllowAny / ModeObserve.
@@ -199,6 +203,9 @@ func (p Policy) Validate() error {
 	if p.Binary == "" {
 		return errors.New("binary is required")
 	}
+	if p.ExecutableSHA256 != "" && !validLowerSHA256(p.ExecutableSHA256) {
+		return errors.New("executable_sha256 must be lowercase SHA-256 hex")
+	}
 	switch p.Mode {
 	case ModeObserve, ModeAllowAny, ModeDenyDefault, ModeTorOnly:
 	default:
@@ -218,6 +225,18 @@ func (p Policy) Validate() error {
 		}
 	}
 	return nil
+}
+
+func validLowerSHA256(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, c := range value {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 func validScopeValue(v string) bool {

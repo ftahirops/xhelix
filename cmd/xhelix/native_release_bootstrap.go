@@ -189,6 +189,8 @@ type nativeReleaseRuntime struct {
 	closeOriginStore     func(context.Context, nativeReleaseOriginStore) error
 	lock                 chan struct{}
 	mu                   sync.Mutex
+	egressMu             sync.Mutex
+	egressAdmissions     map[uint64]nativeEgressAdmission
 	closing, closed      bool
 	stage                int
 	closeErrors          error

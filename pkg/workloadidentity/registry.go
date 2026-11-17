@@ -353,6 +353,9 @@ func (r *Registry) apply(s SignedManifest, admission *NativeAdmission, commit bo
 		return Entry{}, err
 	}
 	m := s.Manifest
+	if admission == nil && m.EgressPolicySHA256 != "" {
+		return Entry{}, fmt.Errorf("signed egress policy identity requires native admission")
+	}
 	if m.BootID != r.cfg.BootID {
 		return Entry{}, fmt.Errorf("manifest targets a different boot")
 	}

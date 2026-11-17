@@ -35,6 +35,7 @@ type Process struct {
 	watchdogDone     chan struct{}
 	watchdogErr      error
 	closeLock        chan struct{}
+	releaseEgress    func(context.Context) error
 	closed           atomic.Bool
 	monitorDone      chan struct{}
 	supervisionFault atomic.Pointer[supervisionFailure]
@@ -148,6 +149,14 @@ func (p *Process) closeOwned(ctx context.Context) error {
 			return ctx.Err()
 		case <-p.watchdogDone:
 		}
+	}
+	if p.releaseEgress != nil {
+		if err := p.releaseEgress(ctx); err != nil {
+			// Keep the flocked cgroup and callback after an uncertain RPC. A later
+			// Close(ctx) retries exact release; do not publish the group for reuse.
+			return fmt.Errorf("release verified egress policy while retaining cgroup custody: %w", err)
+		}
+		p.releaseEgress = nil
 	}
 	p.closed.Store(true)
 	pidErr := unix.Close(p.pidfd)

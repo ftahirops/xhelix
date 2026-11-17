@@ -21,6 +21,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/xhelix/xhelix/pkg/egressguard"
 	"github.com/xhelix/xhelix/pkg/runtimecontext"
 	"github.com/xhelix/xhelix/pkg/secretrelease"
 	"github.com/xhelix/xhelix/pkg/taskprobe"
@@ -34,6 +35,13 @@ func validateConfig(cfg Config) error {
 	}
 	if cfg.Timeout < 100*time.Millisecond || cfg.Timeout > 10*time.Second || cfg.Approve == nil || cfg.Activate == nil || cfg.Probe == nil {
 		return fmt.Errorf("bounded launch and independent approval/activation dependencies required")
+	}
+	if cfg.EgressPolicyBinary == "" {
+		if cfg.PrepareEgress != nil || cfg.ReleaseEgress != nil {
+			return fmt.Errorf("egress callbacks require an explicit signed policy binary")
+		}
+	} else if len(cfg.EgressPolicyBinary) > 4096 || strings.TrimSpace(cfg.EgressPolicyBinary) != cfg.EgressPolicyBinary || strings.ContainsAny(cfg.EgressPolicyBinary, "\x00\r\n") || cfg.PrepareEgress == nil || cfg.ReleaseEgress == nil {
+		return fmt.Errorf("bounded signed egress policy and paired prearm/release callbacks required")
 	}
 	v := reflect.ValueOf(cfg.Probe)
 	if v.Kind() == reflect.Pointer && v.IsNil() {
@@ -185,6 +193,31 @@ func Launch(parent context.Context, cfg Config) (result *Process, err error) {
 			group.Close()
 		}
 	}()
+	var egressReceipt *egressguard.WorkloadPolicyReceipt
+	egressTransferred := false
+	if cfg.EgressPolicyBinary != "" {
+		floorDigest := secretrelease.ConfinementRoleFloorDigest(cfg.Floor.Floor)
+		receipt, prepareErr := cfg.PrepareEgress(ctx, cfg.EgressPolicyBinary, floorDigest, cfg.CgroupID)
+		if prepareErr != nil {
+			return nil, fmt.Errorf("prearm signed workload egress policy: %w", prepareErr)
+		}
+		if !receipt.Verified() || receipt.Binary != cfg.EgressPolicyBinary || receipt.FloorDigest != floorDigest || receipt.CGroupID != cfg.CgroupID || !exactHex(receipt.PolicySHA256, 64) {
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), cfg.Timeout)
+			cleanupErr := cfg.ReleaseEgress(cleanupCtx, receipt)
+			cleanupCancel()
+			return nil, errors.Join(fmt.Errorf("daemon returned a mismatched or unverified egress admission receipt"), cleanupErr)
+		}
+		egressReceipt = &receipt
+		defer func() {
+			if egressTransferred {
+				return
+			}
+			cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), cfg.Timeout)
+			cleanupErr := cfg.ReleaseEgress(cleanupCtx, *egressReceipt)
+			cleanupCancel()
+			err = errors.Join(err, cleanupErr)
+		}()
+	}
 	observer, err := secretrelease.NewPeerObserver(cfg.HostNamespaces)
 	if err != nil {
 		return nil, err
@@ -248,6 +281,11 @@ func Launch(parent context.Context, cfg Config) (result *Process, err error) {
 	errorWrite.Close()
 	process := &Process{watchdogPIDfd: -1, PID: uint32(cmd.Process.Pid), cmd: cmd, pidfd: pidfd, group: group, done: make(chan struct{}), closeLock: make(chan struct{}, 1)}
 	groupOwned = false
+	if egressReceipt != nil {
+		frozenReceipt := *egressReceipt
+		process.releaseEgress = func(releaseCtx context.Context) error { return cfg.ReleaseEgress(releaseCtx, frozenReceipt) }
+		egressTransferred = true
+	}
 	go func() { process.waitErr = cmd.Wait(); close(process.done) }()
 	defer func() {
 		if err != nil {
@@ -318,7 +356,7 @@ func Launch(parent context.Context, cfg Config) (result *Process, err error) {
 	if err = validateMeasurement(sample, process.PID, floor.Role.UID, cfg.CgroupID, 0, after); err != nil {
 		return nil, err
 	}
-	request := ApprovalRequest{Floor: cfg.Floor, Process: workloadidentity.ProcessRef{PID: process.PID, StartBootNS: sample.StartBootNS, CgroupID: sample.CgroupID}, StartTicks: parked.StartTicks, SessionNonce: session}
+	request := ApprovalRequest{Floor: cfg.Floor, Process: workloadidentity.ProcessRef{PID: process.PID, StartBootNS: sample.StartBootNS, CgroupID: sample.CgroupID}, StartTicks: parked.StartTicks, SessionNonce: session, EgressPolicy: cloneEgressReceipt(egressReceipt)}
 	approval, err := cfg.Approve(ctx, request)
 	if err != nil {
 		return nil, fmt.Errorf("independent launch approval: %w", err)
@@ -326,6 +364,8 @@ func Launch(parent context.Context, cfg Config) (result *Process, err error) {
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
+	approval.EgressPolicy = cloneEgressReceipt(egressReceipt)
+	request.EgressPolicy = cloneEgressReceipt(egressReceipt)
 	approvalRaw, err := json.Marshal(approval)
 	if err != nil || len(approvalRaw) > 64<<10 {
 		return nil, fmt.Errorf("bounded independent launch approval required")

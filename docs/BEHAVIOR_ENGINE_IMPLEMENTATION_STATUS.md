@@ -3393,3 +3393,24 @@ An identity already activated by the generic identity API can also be paired
 with its exact native binding through a hidden pending transaction; its prior
 active identity remains unchanged until the paired commit. No deployment or
 running service was changed.
+
+### Pre-arm signed workload egress policy before native process launch (2026-11-17)
+
+Native launch now requires the exact signed default-deny egress policy to be
+compiled against the installed role floor and executable digest, then installed
+in the dedicated empty cgroup before the helper process starts. The policy
+digest is part of the signed workload manifest. A backend receipt binds the
+policy, role floor, cgroup generation, allow tuple count, and observed hook
+program IDs; admission checks that receipt alongside workload identity and
+confinement. Exact retries read back the active maps and hooks. Release occurs
+only after the process is stopped and the cgroup is verified empty, and uses
+the exact receipt/generation.
+
+The complete `go test -race -count=1 ./...`, `go vet ./...`, static CGO-free
+daemon build, and `git diff --check` pass. This is in-process pre-arm and
+readback protection only: eBPF maps/hooks and the daemon's receipt registry are
+not pinned or reconstructed after a daemon crash/restart, and no disposable
+kernel test has proven packet-path denial or restart custody. Missing or
+uncertain state must therefore not be described as crash-safe enforcement.
+Egress admission maturity remains partial; no deployment or running service
+was changed.

@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/egressguard"
 	"github.com/xhelix/xhelix/pkg/localapi"
 	"github.com/xhelix/xhelix/pkg/secretrelease"
 	"github.com/xhelix/xhelix/pkg/workloadidentity"
@@ -104,9 +105,10 @@ func NewDaemonActivator(cfg DaemonActivatorConfig) (func(context.Context, Approv
 		}
 		var state secretrelease.ConfinementBindingState
 		request := struct {
-			Manifest workloadidentity.SignedManifest        `json:"manifest"`
-			Binding  secretrelease.SignedConfinementBinding `json:"binding"`
-		}{frozen.Manifest, frozen.Binding}
+			Manifest     workloadidentity.SignedManifest        `json:"manifest"`
+			Binding      secretrelease.SignedConfinementBinding `json:"binding"`
+			EgressPolicy *egressguard.WorkloadPolicyReceipt     `json:"egress_policy,omitempty"`
+		}{frozen.Manifest, frozen.Binding, frozen.EgressPolicy}
 		if err = client.CallContext(ctx, "native.confinement.admit", request, &state); err != nil {
 			if errors.Is(err, localapi.ErrCallUncertain) {
 				return errors.Join(ErrDaemonActivationUncertain, err)
@@ -136,7 +138,114 @@ func validateDaemonApproval(a Approval) error {
 	if a.Manifest.Signer == "" || len(a.Manifest.Signer) > 128 || a.Binding.Signer == "" || len(a.Binding.Signer) > 128 {
 		return fmt.Errorf("explicit independent signing identities required")
 	}
+	if a.EgressPolicy == nil {
+		if m.EgressPolicySHA256 != "" {
+			return fmt.Errorf("manifest names an egress policy without a prearm receipt")
+		}
+	} else if !a.EgressPolicy.Verified() || a.EgressPolicy.CGroupID != b.Process.CgroupID || a.EgressPolicy.FloorDigest != b.FloorDigest || m.EgressPolicySHA256 != a.EgressPolicy.PolicySHA256 {
+		return fmt.Errorf("egress policy receipt differs from signed workload manifest or launch binding")
+	}
 	return nil
+}
+
+// NewDaemonEgressPolicyCallbacks returns prepare/release callbacks for the
+// protected root daemon. Prepare runs while the exclusive cgroup is empty;
+// release is called only after the launcher has confirmed that it is empty.
+func NewDaemonEgressPolicyCallbacks(cfg DaemonActivatorConfig) (
+	func(context.Context, string, string, uint64) (egressguard.WorkloadPolicyReceipt, error),
+	func(context.Context, egressguard.WorkloadPolicyReceipt) error,
+	error,
+) {
+	if err := validateDaemonActivatorConfig(cfg); err != nil {
+		return nil, nil, err
+	}
+	if cfg.Timeout == 0 {
+		cfg.Timeout = 5 * time.Second
+	}
+	prepare := func(ctx context.Context, binary, floorDigest string, cgroupID uint64) (egressguard.WorkloadPolicyReceipt, error) {
+		if ctx == nil || binary == "" || len(binary) > 4096 || !exactHex(floorDigest, 64) || cgroupID == 0 {
+			return egressguard.WorkloadPolicyReceipt{}, fmt.Errorf("bounded exact egress admission request required")
+		}
+		request := struct {
+			Binary      string `json:"binary"`
+			FloorDigest string `json:"floor_digest"`
+			CGroupID    uint64 `json:"cgroup_id"`
+		}{binary, floorDigest, cgroupID}
+		var receipt egressguard.WorkloadPolicyReceipt
+		var prepareErr error
+		for attempt := 0; attempt < 2; attempt++ {
+			receipt = egressguard.WorkloadPolicyReceipt{}
+			prepareErr = callProtectedDaemon(ctx, cfg, "native.egress.prepare", request, &receipt)
+			if prepareErr == nil && receipt.Verified() && receipt.Binary == binary && receipt.FloorDigest == floorDigest && receipt.CGroupID == cgroupID && exactHex(receipt.PolicySHA256, 64) {
+				return receipt, nil
+			}
+			if prepareErr != nil && !errors.Is(prepareErr, localapi.ErrCallUncertain) || ctx.Err() != nil {
+				break
+			}
+			// The daemon makes prepare idempotent by exact (cgroup, floor,
+			// policy) identity. Retry both response loss and malformed receipts
+			// to recover the provider's exact retained receipt before failing.
+		}
+		if prepareErr != nil {
+			if errors.Is(prepareErr, localapi.ErrCallUncertain) {
+				return egressguard.WorkloadPolicyReceipt{}, errors.Join(ErrDaemonActivationUncertain, prepareErr)
+			}
+			return egressguard.WorkloadPolicyReceipt{}, prepareErr
+		}
+		return egressguard.WorkloadPolicyReceipt{}, errors.Join(ErrDaemonActivationUncertain, fmt.Errorf("daemon returned no matching verified egress receipt"))
+	}
+	release := func(ctx context.Context, receipt egressguard.WorkloadPolicyReceipt) error {
+		if ctx == nil || !receipt.Verified() {
+			return fmt.Errorf("verified egress policy receipt and context required for release")
+		}
+		if err := callProtectedDaemon(ctx, cfg, "native.egress.release", receipt, &struct{}{}); err != nil {
+			if errors.Is(err, localapi.ErrCallUncertain) {
+				return errors.Join(ErrDaemonActivationUncertain, err)
+			}
+			return err
+		}
+		return nil
+	}
+	return prepare, release, nil
+}
+
+func validateDaemonActivatorConfig(cfg DaemonActivatorConfig) error {
+	if cfg.ExpectedDaemonUID != 0 || !filepath.IsAbs(cfg.SocketPath) || filepath.Clean(cfg.SocketPath) != cfg.SocketPath || len(cfg.SocketPath) > 100 || len(filepath.Base(cfg.SocketPath)) > 64 || strings.ContainsAny(cfg.SocketPath, "\x00\r\n") {
+		return fmt.Errorf("explicit protected root daemon socket required")
+	}
+	if cfg.Timeout == 0 {
+		cfg.Timeout = 5 * time.Second
+	}
+	if cfg.Timeout < 100*time.Millisecond || cfg.Timeout > 10*time.Second {
+		return fmt.Errorf("bounded daemon activation timeout required")
+	}
+	return nil
+}
+
+func callProtectedDaemon(ctx context.Context, cfg DaemonActivatorConfig, method string, request, response any) error {
+	if ctx == nil {
+		return fmt.Errorf("daemon request context required")
+	}
+	callCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	defer cancel()
+	socket, err := openDaemonSocket(cfg.SocketPath)
+	if err != nil {
+		return err
+	}
+	defer socket.close()
+	client, err := localapi.DialContext(callCtx, "/proc/self/fd/"+strconv.Itoa(socket.directory)+"/"+socket.name)
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+	uid, err := client.PeerUID()
+	if err != nil || uid != cfg.ExpectedDaemonUID {
+		return fmt.Errorf("daemon kernel peer UID differs from independently configured root")
+	}
+	if err := socket.revalidate(); err != nil {
+		return err
+	}
+	return client.CallContext(callCtx, method, request, response)
 }
 func verifyDaemonActivationState(state secretrelease.ConfinementBindingState, a Approval) error {
 	if err := secretrelease.ValidateConfinementBindingStateSnapshot(state); err != nil {

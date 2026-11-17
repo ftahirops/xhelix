@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"net/netip"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -106,6 +107,59 @@ func TestCompileDefaultDenyCanCompileEmptyClosedAllowlist(t *testing.T) {
 	}
 	if len(compiled.Allowed) != 0 {
 		t.Fatalf("empty allow policy compiled endpoints: %+v", compiled.Allowed)
+	}
+}
+
+func TestCompileNativeDefaultDenyRequiresSignedExecutableDigest(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := WorkloadScope{Organization: "org", Tenant: "tenant-a", Application: "shop", DeploymentDigest: "sha256:abc", Generation: 2, Role: "frontend"}
+	exe := strings.Repeat("d", 64)
+	policy := Policy{SchemaVersion: SchemaVersion, Binary: "/srv/shop/bin/frontend", ExecutableSHA256: exe, Mode: ModeDenyDefault, WorkloadScope: &scope}
+	sp, err := Sign(policy, "operator", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(t.TempDir(), pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.VerifyAndSave(sp); err != nil {
+		t.Fatal(err)
+	}
+	compiled, err := store.CompileNativeDefaultDeny(policy.Binary, scope, exe)
+	if err != nil || compiled.ExecutableSHA256 != exe || compiled.Binary != policy.Binary {
+		t.Fatalf("native compilation=%+v err=%v", compiled, err)
+	}
+	if _, err := store.CompileNativeDefaultDeny(policy.Binary, scope, strings.Repeat("e", 64)); err == nil {
+		t.Fatal("native compiler accepted a policy for another executable")
+	}
+	if _, err := store.CompileNativeDefaultDeny(policy.Binary, scope, "bad"); err == nil {
+		t.Fatal("native compiler accepted an invalid executable hash")
+	}
+
+	missing, err := Sign(Policy{SchemaVersion: SchemaVersion, Binary: "/srv/shop/bin/worker", Mode: ModeDenyDefault, WorkloadScope: &scope}, "operator", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.VerifyAndSave(missing); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CompileNativeDefaultDeny(missing.Policy.Binary, scope, exe); err == nil {
+		t.Fatal("native compiler accepted a policy without signed executable identity")
+	}
+}
+
+func TestExecutableSHA256Validation(t *testing.T) {
+	base := Policy{SchemaVersion: SchemaVersion, Binary: "/bin/app", Mode: ModeDenyDefault, WorkloadScope: &WorkloadScope{Organization: "org", Tenant: "tenant", Application: "app", DeploymentDigest: "sha256:x", Generation: 1, Role: "web"}}
+	for _, value := range []string{strings.Repeat("A", 64), strings.Repeat("z", 64), "abcd"} {
+		p := base
+		p.ExecutableSHA256 = value
+		if err := p.Validate(); err == nil {
+			t.Fatalf("invalid executable hash accepted: %q", value)
+		}
 	}
 }
 
