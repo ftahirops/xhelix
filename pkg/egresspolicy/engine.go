@@ -53,8 +53,12 @@ func (e *Engine) Decide(req Request) Decision {
 	if e.store == nil {
 		return Decision{Action: ActionObserve, Mode: e.defaultMode, Reason: "store nil"}
 	}
-	sp := e.store.getForEvaluation(req.Binary)
+	sp, invalid := e.store.lookupForEvaluation(req.Binary)
 	if sp == nil {
+		if invalid {
+			return Decision{Action: ActionDeny, Mode: ModeDenyDefault, PolicyID: req.Binary,
+				Reason: "matching signed policy is corrupt, missing, or unavailable"}
+		}
 		return Decision{Action: ActionObserve, Mode: e.defaultMode, Reason: "no policy"}
 	}
 	p := sp.Policy

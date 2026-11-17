@@ -23,6 +23,7 @@ type Store struct {
 	publicKey ed25519.PublicKey
 	mu        sync.RWMutex
 	policies  map[string]SignedPolicy // key = Policy.Binary
+	invalid   map[string]string       // policy filename => fail-closed load state
 }
 
 // NewStore creates a Store rooted at dir. The directory does not need
@@ -40,6 +41,7 @@ func NewStore(dir string, pub ed25519.PublicKey) (*Store, error) {
 		dir:       dir,
 		publicKey: pub,
 		policies:  map[string]SignedPolicy{},
+		invalid:   map[string]string{},
 	}, nil
 }
 
@@ -51,13 +53,37 @@ func (s *Store) Reload() (int, error) {
 	if err != nil {
 		if os.IsNotExist(err) {
 			s.mu.Lock()
+			invalid := make(map[string]string, len(s.invalid)+len(s.policies))
+			for filename, reason := range s.invalid {
+				invalid[filename] = reason
+			}
+			for _, sp := range s.policies {
+				invalid[sanitizeBinary(sp.Policy.Binary)+".yaml"] = "previously loaded policy directory is unavailable"
+			}
 			s.policies = map[string]SignedPolicy{}
+			s.invalid = invalid
 			s.mu.Unlock()
+			if len(invalid) != 0 {
+				return 0, errors.New("previously loaded signed policy directory is unavailable")
+			}
 			return 0, nil
 		}
+		s.mu.Lock()
+		invalid := make(map[string]string, len(s.invalid)+len(s.policies))
+		for filename, reason := range s.invalid {
+			invalid[filename] = reason
+		}
+		for _, sp := range s.policies {
+			invalid[sanitizeBinary(sp.Policy.Binary)+".yaml"] = "previously loaded policy directory could not be read"
+		}
+		s.policies = map[string]SignedPolicy{}
+		s.invalid = invalid
+		s.mu.Unlock()
 		return 0, fmt.Errorf("read dir: %w", err)
 	}
 	loaded := map[string]SignedPolicy{}
+	invalid := map[string]string{}
+	present := map[string]bool{}
 	var firstErr error
 	for _, e := range entries {
 		if e.IsDir() {
@@ -67,6 +93,7 @@ func (s *Store) Reload() (int, error) {
 		if !strings.HasSuffix(name, ".yaml") {
 			continue
 		}
+		present[name] = true
 		// Skip the operator public key file (well-known name).
 		if name == "operator.pub" || name == "operator.pub.yaml" {
 			continue
@@ -74,28 +101,61 @@ func (s *Store) Reload() (int, error) {
 		path := filepath.Join(s.dir, name)
 		sp, err := loadSignedFile(path)
 		if err != nil {
+			invalid[name] = "signed policy could not be parsed"
 			if firstErr == nil {
 				firstErr = fmt.Errorf("%s: %w", name, err)
 			}
 			continue
 		}
 		if err := Verify(sp, s.publicKey); err != nil {
+			invalid[name] = "signed policy signature or schema is invalid"
+			if sp.Policy.Binary != "" {
+				invalid[sanitizeBinary(sp.Policy.Binary)+".yaml"] = "matching signed policy signature or schema is invalid"
+			}
 			if firstErr == nil {
 				firstErr = fmt.Errorf("%s: verify: %w", name, err)
+			}
+			continue
+		}
+		if name != sanitizeBinary(sp.Policy.Binary)+".yaml" {
+			invalid[name] = "signed policy filename does not match its binary identity"
+			invalid[sanitizeBinary(sp.Policy.Binary)+".yaml"] = "matching signed policy filename is inconsistent"
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s: signed policy filename does not match binary identity", name)
 			}
 			continue
 		}
 		loaded[sp.Policy.Binary] = sp
 	}
 	s.mu.Lock()
+	for filename, reason := range s.invalid {
+		if !present[filename] {
+			if _, exists := invalid[filename]; !exists {
+				invalid[filename] = reason
+				if firstErr == nil {
+					firstErr = fmt.Errorf("%s: previously invalid signed policy remains unavailable", filename)
+				}
+			}
+		}
+	}
+	for _, previous := range s.policies {
+		filename := sanitizeBinary(previous.Policy.Binary) + ".yaml"
+		if !present[filename] {
+			invalid[filename] = "previously loaded signed policy disappeared"
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%s: previously loaded signed policy disappeared", filename)
+			}
+		}
+	}
 	s.policies = loaded
+	s.invalid = invalid
 	s.mu.Unlock()
 	return len(loaded), firstErr
 }
 
-// Get returns the policy for a binary, or nil if absent. Nil means
-// "no policy — use default observe mode". Both full path and basename
-// are checked (in that order).
+// Get returns a deep-copied valid policy for a binary, or nil if none is
+// loaded. Use InvalidForEvaluation to distinguish no policy from a matching
+// file that failed verification. Both full path and basename are checked.
 func (s *Store) Get(binary string) *SignedPolicy {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -113,24 +173,50 @@ func (s *Store) Get(binary string) *SignedPolicy {
 	return nil
 }
 
-// getForEvaluation returns an immutable internal snapshot. Policies are only
-// replaced as whole values under the store lock; this avoids allocating deep
-// copies on every network event while public inspection APIs remain isolated.
-func (s *Store) getForEvaluation(binary string) *SignedPolicy {
+// lookupForEvaluation returns an immutable internal snapshot and invalid-state
+// bit under one read lock. Policies are only replaced as whole values; this
+// avoids allocating deep copies or taking a second lock on each network event.
+func (s *Store) lookupForEvaluation(binary string) (*SignedPolicy, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if _, bad := s.invalid[sanitizeBinary(binary)+".yaml"]; bad {
+		return nil, true
+	}
 	if sp, ok := s.policies[binary]; ok {
 		copy := sp
-		return &copy
+		return &copy, false
 	}
 	base := filepath.Base(binary)
 	if base != binary {
+		if _, bad := s.invalid[sanitizeBinary(base)+".yaml"]; bad {
+			return nil, true
+		}
 		if sp, ok := s.policies[base]; ok {
 			copy := sp
-			return &copy
+			return &copy, false
 		}
 	}
-	return nil
+	return nil, false
+}
+
+// InvalidForEvaluation reports a matching policy artifact that failed reload
+// or disappeared after it was previously loaded. A known-invalid signed policy
+// must not collapse to the no-policy observe default.
+func (s *Store) InvalidForEvaluation(binary string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if _, ok := s.invalid[sanitizeBinary(binary)+".yaml"]; ok {
+		return true
+	}
+	base := filepath.Base(binary)
+	if base != binary {
+		_, ok := s.invalid[sanitizeBinary(base)+".yaml"]
+		return ok
+	}
+	return false
 }
 
 // All returns a snapshot of all loaded policies (for review CLI).
@@ -168,6 +254,7 @@ func (s *Store) Save(sp SignedPolicy) error {
 	}
 	s.mu.Lock()
 	s.policies[sp.Policy.Binary] = cloneSignedPolicy(sp)
+	delete(s.invalid, sanitizeBinary(sp.Policy.Binary)+".yaml")
 	s.mu.Unlock()
 	return nil
 }
@@ -187,6 +274,7 @@ func (s *Store) Delete(binary string) error {
 	}
 	s.mu.Lock()
 	delete(s.policies, binary)
+	delete(s.invalid, sanitizeBinary(binary)+".yaml")
 	s.mu.Unlock()
 	return nil
 }

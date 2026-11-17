@@ -3257,3 +3257,22 @@ empty dedicated cgroup belongs to the exact signed application generation;
 the policy hook/map state also remains nonpersistent across daemon crashes.
 This closes a policy translation gap, not the XGenStack deployment integration
 or durable enforcement lifecycle. No live policy or service was changed.
+
+### Invalid signed egress policy fails closed in the evaluator (2026-11-17)
+
+The egress-policy store now retains invalid-file state for malformed, tampered,
+misnamed, unreadable or unexpectedly missing policy artifacts. A matching
+binary receives an explicit deny verdict instead of falling through to the
+engine's default observe mode. A verified reinstall clears the invalid state;
+the documented explicit policy-delete operation still returns to default
+mode. Tests cover corruption on first load, tampering after a valid load,
+out-of-band deletion after load, recovery by verified reinstall and deliberate
+deletion. Race tests passed for egresspolicy, pipeline and daemon; focused vet
+and `git diff --check` passed.
+
+The store has no durable inventory of policies that were removed before a
+daemon restart, so deletion of a policy file while the daemon is down cannot
+be distinguished from an application that never had a policy. The default
+observe behavior for genuinely unconfigured binaries remains. A signed,
+durable policy inventory/revocation protocol and an XGenStack-owned workload
+policy requirement are still needed for that boundary.

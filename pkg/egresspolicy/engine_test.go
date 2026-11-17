@@ -377,6 +377,83 @@ func TestStoreReloadAfterDelete(t *testing.T) {
 	}
 }
 
+func TestCorruptOrUnexpectedlyMissingPolicyDoesNotBecomeObserve(t *testing.T) {
+	p := Policy{SchemaVersion: SchemaVersion, Binary: "/usr/bin/curl", Mode: ModeDenyDefault,
+		Allow: []Rule{{DestCIDR: "198.51.100.4/32", Ports: []uint16{443}, Protocols: []string{"tcp"}}}}
+	s, priv := newTestStoreWithPolicy(t, p)
+	engine := New(s, ModeObserve)
+	req := Request{Binary: p.Binary, UID: 1000, DestIP: net.ParseIP("198.51.100.4"), DestPort: 443, Protocol: "tcp"}
+	if got := engine.Decide(req); got.Action != ActionAllow {
+		t.Fatalf("valid signed policy decision=%+v", got)
+	}
+	path := filepath.Join(s.dir, sanitizeBinary(p.Binary)+".yaml")
+	if err := os.WriteFile(path, []byte("policy: [broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Reload(); err == nil {
+		t.Fatal("corrupt policy reload should report an error")
+	}
+	if got := engine.Decide(req); got.Action != ActionDeny || !strings.Contains(got.Reason, "signed policy is corrupt") {
+		t.Fatalf("corrupt signed policy fell back to observe: %+v", got)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Reload(); err == nil {
+		t.Fatal("removing a previously invalid policy should retain an error state")
+	}
+	if got := engine.Decide(req); got.Action != ActionDeny {
+		t.Fatalf("deleting corrupt policy cleared fail-closed state: %+v", got)
+	}
+	sp, err := Sign(p, "operator-test", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.VerifyAndSave(sp); err != nil {
+		t.Fatal(err)
+	}
+	if got := engine.Decide(req); got.Action != ActionAllow {
+		t.Fatalf("valid re-install did not recover policy: %+v", got)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Reload(); err == nil {
+		t.Fatal("unexpected policy disappearance should report an error")
+	}
+	if got := engine.Decide(req); got.Action != ActionDeny || !strings.Contains(got.Reason, "signed policy is corrupt") {
+		t.Fatalf("unexpectedly missing signed policy fell back to observe: %+v", got)
+	}
+	if err := s.Delete(p.Binary); err != nil {
+		t.Fatal(err)
+	}
+	if got := engine.Decide(req); got.Action != ActionObserve {
+		t.Fatalf("explicit policy deletion should use documented default mode: %+v", got)
+	}
+}
+
+func TestFirstLoadCorruptNamedPolicyFailsClosedForMatchingBinary(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	store, err := NewStore(dir, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, sanitizeBinary("/usr/bin/curl")+".yaml"), []byte("not: [yaml"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Reload(); err == nil {
+		t.Fatal("first load of malformed policy should report an error")
+	}
+	decision := New(store, ModeObserve).Decide(Request{Binary: "/usr/bin/curl"})
+	if decision.Action != ActionDeny {
+		t.Fatalf("first-load corrupt policy fell back to observe: %+v", decision)
+	}
+}
+
 func TestStoreWatcherStops(t *testing.T) {
 	s, _ := newTestStoreWithPolicy(t, samplePolicy())
 	ctx, cancel := context.WithCancel(context.Background())
