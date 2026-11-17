@@ -277,6 +277,9 @@ func (a *liveEgressApplier) Commit() error {
 					rollbackErr = clearErr
 				}
 			}
+			if rollbackErr != nil {
+				a.recoveryErr = rollbackErr
+			}
 			return withEgressRollback(fmt.Errorf("write %s: %w", unit, err), rollbackErr)
 		}
 		changed = true
@@ -295,6 +298,9 @@ func (a *liveEgressApplier) Commit() error {
 				if clearErr := a.removeJournal(); clearErr != nil {
 					rollbackErr = clearErr
 				}
+			}
+			if rollbackErr != nil {
+				a.recoveryErr = rollbackErr
 			}
 			return withEgressRollback(fmt.Errorf("daemon-reload: %w", err), rollbackErr)
 		}

@@ -147,6 +147,9 @@ func TestLiveApplierReportsRollbackReloadFailure(t *testing.T) {
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("failed first activation left an allowlist file behind: %v", err)
 	}
+	if err := a.Apply("nginx.service", []string{"198.51.100.4/32"}); err == nil {
+		t.Fatal("new updates were admitted while rollback recovery was unresolved")
+	}
 	if err := a.Commit(); err != nil {
 		t.Fatalf("staged policy could not be retried after rollback failure: %v", err)
 	}
