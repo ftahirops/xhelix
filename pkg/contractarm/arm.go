@@ -1,9 +1,11 @@
 package contractarm
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -55,6 +57,10 @@ type Armorer struct {
 	// Production defaults invoke apparmor_parser directly.
 	AppArmorLoad   func(path string) error
 	AppArmorUnload func(path string) error
+	// AppArmorLoaded reads the kernel's loaded-profile state. It is required
+	// during resumable service recovery so an interrupted unload is not blindly
+	// issued a second time.
+	AppArmorLoaded func(name string) (bool, error)
 	Now            func() time.Time
 	// SettleDelay is how long to wait between is-active polls after a
 	// restart before declaring a service failed. Default 1s; set 0 in tests.
@@ -598,8 +604,21 @@ func (a *Armorer) recoverServiceRecoveryLocked(intent *serviceRecoveryIntent) er
 		} else if err != nil {
 			return err
 		}
-		if err := a.unloadAppArmor(path); err != nil {
-			return fmt.Errorf("unload service recovery AppArmor profile %s: %w", profile, err)
+		loaded, err := a.appArmorProfileLoaded(profile)
+		if err != nil {
+			return fmt.Errorf("read loaded AppArmor state for %s: %w", profile, err)
+		}
+		if loaded {
+			if err := a.unloadAppArmor(path); err != nil {
+				return fmt.Errorf("unload service recovery AppArmor profile %s: %w", profile, err)
+			}
+			loaded, err = a.appArmorProfileLoaded(profile)
+			if err != nil {
+				return fmt.Errorf("verify AppArmor unload for %s: %w", profile, err)
+			}
+			if loaded {
+				return fmt.Errorf("AppArmor profile %s remains loaded after unload", profile)
+			}
 		}
 		if err := removeManagedFile(path); err != nil {
 			return fmt.Errorf("remove service recovery AppArmor profile %s: %w", profile, err)
@@ -681,6 +700,51 @@ func (a *Armorer) beginServiceRecoveryLocked(app string, units []string) error {
 		return fmt.Errorf("persist service recovery intent: %w", err)
 	}
 	return a.recoverServiceRecoveryLocked(&intent)
+}
+
+func (a *Armorer) appArmorProfileLoaded(name string) (bool, error) {
+	if !validAppArmorName(name) {
+		return false, fmt.Errorf("invalid AppArmor profile name")
+	}
+	if a.AppArmorLoaded != nil {
+		return a.AppArmorLoaded(name)
+	}
+	f, err := os.Open("/sys/kernel/security/apparmor/profiles")
+	if err != nil {
+		return false, fmt.Errorf("open AppArmor profile state: %w", err)
+	}
+	defer f.Close()
+	return appArmorProfileLoadedIn(f, name)
+}
+
+func appArmorProfileLoadedIn(source io.Reader, name string) (bool, error) {
+	if !validAppArmorName(name) {
+		return false, fmt.Errorf("invalid AppArmor profile name")
+	}
+	reader := bufio.NewReaderSize(io.LimitReader(source, (4<<20)+1), 4096)
+	var consumed int
+	for {
+		line, readErr := reader.ReadSlice('\n')
+		consumed += len(line)
+		if consumed > 4<<20 {
+			return false, fmt.Errorf("AppArmor profile state exceeds read limit")
+		}
+		if readErr == bufio.ErrBufferFull {
+			return false, fmt.Errorf("AppArmor profile state line exceeds read limit")
+		}
+		state := strings.TrimSpace(string(line))
+		state = strings.TrimSuffix(state, " (enforce)")
+		state = strings.TrimSuffix(state, " (complain)")
+		if state == name {
+			return true, nil
+		}
+		if readErr == io.EOF {
+			return false, nil
+		}
+		if readErr != nil {
+			return false, readErr
+		}
+	}
 }
 
 func (a *Armorer) recoveryTarget(root, rel string) (string, error) {

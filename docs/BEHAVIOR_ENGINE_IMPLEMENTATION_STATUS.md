@@ -2854,7 +2854,10 @@ for pending recovery before issuing a restart.
 Fake-runner regressions cover daemon-reload failure, restart failure, retry
 through `Recover`, and refusal to write a new policy while recovery remains
 blocked. `go test -race ./pkg/contractarm` passes. B09/L05 remain partial: no
-real systemd/AppArmor loaded-state or restart qualification was performed, and
-an interruption between successful AppArmor unload and file removal may repeat
-the unload call on recovery. The recovery intent is locally durable; it is not
-independently anchored or a complete cross-surface rollback transaction.
+real systemd/AppArmor loaded-state or restart qualification was performed. The
+AppArmor state reader is bounded and exact-matches the profile name; recovery
+fails closed if readback is unavailable, skips an already-completed unload, and
+verifies removal from kernel state before deleting the profile file. Regressions
+cover interrupted-unload recovery and failure when loaded state cannot be read.
+The recovery intent is locally durable; it is not independently anchored or a
+complete cross-surface rollback transaction.

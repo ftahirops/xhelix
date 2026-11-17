@@ -13,6 +13,32 @@ import (
 	"github.com/xhelix/xhelix/pkg/prevent/apparmor"
 )
 
+func TestAppArmorProfileLoadedReadbackMatchesExactKernelEntry(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		body string
+		want bool
+	}{
+		{name: "enforce", body: "other (enforce)\nxhelix.nginx (enforce)\n", want: true},
+		{name: "complain", body: "xhelix.nginx (complain)\n", want: true},
+		{name: "prefix is not exact", body: "xhelix.nginx-extra (enforce)\n", want: false},
+		{name: "missing", body: "other (enforce)\n", want: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := appArmorProfileLoadedIn(strings.NewReader(tt.body), "xhelix.nginx")
+			if err != nil || got != tt.want {
+				t.Fatalf("loaded=%v err=%v want=%v", got, err, tt.want)
+			}
+		})
+	}
+	if _, err := appArmorProfileLoadedIn(strings.NewReader("xhelix.nginx (enforce)\n"), "../nginx"); err == nil {
+		t.Fatal("invalid profile selector was accepted")
+	}
+	if _, err := appArmorProfileLoadedIn(strings.NewReader(strings.Repeat("x", 4097)), "xhelix.nginx"); err == nil {
+		t.Fatal("oversized profile-state line was accepted")
+	}
+}
+
 // TestDropInDir_JailsUnitTraversal proves a malicious unit name cannot
 // escape the systemd dir.
 func TestDropInDir_JailsUnitTraversal(t *testing.T) {
@@ -600,6 +626,7 @@ func TestRestartAndVerify_RestartFailureRetainsRecoveryIntentUntilRetry(t *testi
 		t.Fatal(err)
 	}
 	var unloads int
+	profileLoaded := true
 	a := &Armorer{
 		SystemdDir: systemdDir, ApparmorDir: aaDir, SettleDelay: 0, SettleTries: 1,
 		Runner: func(args ...string) error {
@@ -612,7 +639,8 @@ func TestRestartAndVerify_RestartFailureRetainsRecoveryIntentUntilRetry(t *testi
 				return nil
 			}
 		},
-		AppArmorUnload: func(string) error { unloads++; return nil },
+		AppArmorUnload: func(string) error { unloads++; profileLoaded = false; return nil },
+		AppArmorLoaded: func(string) (bool, error) { return profileLoaded, nil },
 	}
 	_, err := a.RestartAndVerify("app", []string{"broken.service"})
 	if err == nil || !strings.Contains(err.Error(), "restart broken.service") {
@@ -638,6 +666,98 @@ func TestRestartAndVerify_RestartFailureRetainsRecoveryIntentUntilRetry(t *testi
 	}
 }
 
+func TestServiceRecoverySkipsRepeatedAppArmorUnloadWhenKernelReportsAbsent(t *testing.T) {
+	systemdDir, aaDir := t.TempDir(), t.TempDir()
+	dropIn := filepath.Join(systemdDir, "broken.service.d", DropInName("app"))
+	profile := filepath.Join(aaDir, "xhelix.nginx")
+	if err := os.MkdirAll(filepath.Dir(dropIn), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dropIn, []byte("[Service]\nAppArmorProfile=xhelix.nginx\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(profile, []byte("profile body"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	intent := serviceRecoveryIntent{App: "app", Units: []serviceRecoveryUnit{{Unit: "broken.service"}}, Profiles: []string{"xhelix.nginx"}}
+	unloads := 0
+	a := &Armorer{
+		SystemdDir: systemdDir, ApparmorDir: aaDir,
+		Runner: func(...string) error { return nil },
+		AppArmorLoaded: func(name string) (bool, error) {
+			if name != "xhelix.nginx" {
+				t.Fatalf("unexpected AppArmor profile query: %s", name)
+			}
+			return false, nil // prior attempt unloaded it before interruption.
+		},
+		AppArmorUnload: func(string) error { unloads++; return errors_New("must not unload twice") },
+	}
+	if err := a.writeServiceRecoveryIntent(intent); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Recover(); err != nil {
+		t.Fatalf("recovery did not resume from kernel loaded-state evidence: %v", err)
+	}
+	if unloads != 0 {
+		t.Fatalf("recovery repeated an already-completed AppArmor unload %d times", unloads)
+	}
+	for _, path := range []string{dropIn, profile, a.journalPath()} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("recovery left %s: %v", path, err)
+		}
+	}
+}
+
+func TestServiceRecoveryFailsClosedWhenAppArmorStateCannotBeRead(t *testing.T) {
+	systemdDir, aaDir := t.TempDir(), t.TempDir()
+	dropIn := filepath.Join(systemdDir, "broken.service.d", DropInName("app"))
+	profile := filepath.Join(aaDir, "xhelix.nginx")
+	if err := os.MkdirAll(filepath.Dir(dropIn), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dropIn, []byte("[Service]\nAppArmorProfile=xhelix.nginx\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(profile, []byte("profile body"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	loaded, allowRead := true, false
+	var unloads, systemdCalls int
+	a := &Armorer{
+		SystemdDir: systemdDir, ApparmorDir: aaDir,
+		Runner: func(...string) error { systemdCalls++; return nil },
+		AppArmorLoaded: func(string) (bool, error) {
+			if !allowRead {
+				return false, errors_New("injected securityfs read failure")
+			}
+			return loaded, nil
+		},
+		AppArmorUnload: func(string) error { unloads++; loaded = false; return nil },
+	}
+	intent := serviceRecoveryIntent{App: "app", Units: []serviceRecoveryUnit{{Unit: "broken.service"}}, Profiles: []string{"xhelix.nginx"}}
+	if err := a.writeServiceRecoveryIntent(intent); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Recover(); err == nil {
+		t.Fatal("recovery proceeded without AppArmor loaded-state evidence")
+	}
+	for _, path := range []string{dropIn, profile, a.journalPath()} {
+		if _, err := os.Lstat(path); err != nil {
+			t.Fatalf("failed readback changed or cleared %s: %v", path, err)
+		}
+	}
+	if unloads != 0 || systemdCalls != 0 {
+		t.Fatalf("enforcement mutation proceeded before loaded-state readback: unloads=%d systemd=%d", unloads, systemdCalls)
+	}
+	allowRead = true
+	if err := a.Recover(); err != nil {
+		t.Fatalf("recovery did not resume after state readback became available: %v", err)
+	}
+	if unloads != 1 {
+		t.Fatalf("expected one verified unload, got %d", unloads)
+	}
+}
+
 func TestRestartAndVerify_DaemonReloadFailureRetainsUnarmedRecoveryIntent(t *testing.T) {
 	systemdDir, aaDir := t.TempDir(), t.TempDir()
 	dropinPath := filepath.Join(systemdDir, "broken.service.d", DropInName("app"))
@@ -654,6 +774,7 @@ func TestRestartAndVerify_DaemonReloadFailureRetainsUnarmedRecoveryIntent(t *tes
 		t.Fatal(err)
 	}
 	var reloads, loads int
+	profileLoaded := true
 	failReload := true
 	a := &Armorer{
 		SystemdDir: systemdDir, ApparmorDir: aaDir, SettleDelay: 0, SettleTries: 1,
@@ -672,7 +793,8 @@ func TestRestartAndVerify_DaemonReloadFailureRetainsUnarmedRecoveryIntent(t *tes
 			}
 			return nil
 		},
-		AppArmorUnload: func(string) error { return nil },
+		AppArmorUnload: func(string) error { profileLoaded = false; return nil },
+		AppArmorLoaded: func(string) (bool, error) { return profileLoaded, nil },
 		AppArmorLoad: func(path string) error {
 			loads++
 			got, err := os.ReadFile(path)
