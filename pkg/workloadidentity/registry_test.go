@@ -176,6 +176,31 @@ func TestNativeAdmissionRemainsHiddenAcrossRestartUntilCommit(t *testing.T) {
 	}
 }
 
+func TestNativeAdmissionCanPairAnAlreadyActiveGenericIdentity(t *testing.T) {
+	r, _, key, boot := fixture(t)
+	e := event(2456, 13, 99, *boot-1)
+	r.ObserveAndEnrich(&e)
+	s := signed(t, key, Manifest{Processes: []ProcessRef{{PID: 2456, StartBootNS: 13, CgroupID: 99}}})
+	if _, err := r.Apply(s); err != nil {
+		t.Fatal(err)
+	}
+	digest := strings.Repeat("d", 64)
+	pending, err := r.PrepareNativeAdmission(s, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Status().Entries) != 1 || r.NativeAdmissionCommitted(pending.TransactionID) {
+		t.Fatal("pairing changed active identity before native commit")
+	}
+	entry, err := r.CommitNativeAdmission(s, pending.TransactionID, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.NativeAdmissionTransaction != pending.TransactionID || entry.NativeAdmissionBindingDigest != digest || !r.NativeAdmissionCommitted(pending.TransactionID) {
+		t.Fatal("existing identity did not receive the native admission transaction")
+	}
+}
+
 func TestNativeAdmissionPrepareWriteFailuresRemainHidden(t *testing.T) {
 	for _, ambiguous := range []bool{false, true} {
 		name := "write-failed"

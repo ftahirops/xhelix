@@ -362,16 +362,16 @@ func (r *Registry) apply(s SignedManifest, admission *NativeAdmission, commit bo
 	}
 	old, exists := r.state.Entries[key]
 	if exists && Hash(old.Signed) == Hash(s) {
-		if admission == nil && old.NativeAdmissionTransaction != "" {
+		if admission == nil {
 			return cloneEntry(old), nil
 		}
 		if admission != nil && old.NativeAdmissionTransaction == admission.TransactionID && old.NativeAdmissionBindingDigest == admission.BindingDigest {
 			return cloneEntry(old), nil
 		}
-		if admission == nil {
-			return cloneEntry(old), nil
+		if old.NativeAdmissionTransaction != "" || admission.TransactionID == "" || admission.BindingDigest == "" {
+			return Entry{}, fmt.Errorf("manifest already active under a different native admission")
 		}
-		return Entry{}, fmt.Errorf("manifest already active outside this native admission")
+		return r.bindExistingNativeEntryLocked(key, old, s, *admission, commit)
 	}
 	if admission != nil {
 		pending, ok := r.state.PendingAdmissions[key]
@@ -483,6 +483,66 @@ func (r *Registry) apply(s SignedManifest, admission *NativeAdmission, commit bo
 		return Entry{}, nil
 	}
 	return cloneEntry(entry), nil
+}
+
+func (r *Registry) bindExistingNativeEntryLocked(key string, old Entry, signed SignedManifest, admission NativeAdmission, commit bool) (Entry, error) {
+	pending, exists := r.state.PendingAdmissions[key]
+	if commit {
+		if !exists || pending.TransactionID != admission.TransactionID || pending.BindingDigest != admission.BindingDigest || Hash(pending.Signed) != Hash(signed) {
+			return Entry{}, fmt.Errorf("matching prepared native admission required")
+		}
+	} else if exists {
+		if pending.TransactionID == admission.TransactionID && pending.BindingDigest == admission.BindingDigest && Hash(pending.Signed) == Hash(signed) {
+			return cloneEntry(old), nil
+		}
+		return Entry{}, fmt.Errorf("different native admission already pending for scope")
+	}
+	next := cloneRegistryState(r.state, r.cfg.BootID)
+	next.Revision++
+	if next.Revision == 0 {
+		return Entry{}, fmt.Errorf("identity revision exhausted")
+	}
+	if commit {
+		old.NativeAdmissionTransaction = admission.TransactionID
+		old.NativeAdmissionBindingDigest = admission.BindingDigest
+		next.Entries[key] = old
+		delete(next.PendingAdmissions, key)
+	} else {
+		boot, err := r.bootNow()
+		if err != nil {
+			return Entry{}, err
+		}
+		admission.Signed = cloneSigned(signed)
+		admission.PreparedAt = r.now().UTC()
+		admission.PreparedBootNS = boot
+		next.PendingAdmissions[key] = cloneNativeAdmission(admission)
+	}
+	if err := r.save(next); err != nil {
+		r.stateErr = err
+		return Entry{}, err
+	}
+	r.state = next
+	if commit {
+		r.nativeAdmissionIDs.Store(admission.TransactionID, struct{}{})
+		return cloneEntry(old), nil
+	}
+	return cloneEntry(old), nil
+}
+
+func cloneRegistryState(state diskState, bootID string) diskState {
+	next := diskState{Version: state.Version, Revision: state.Revision, Entries: make(map[string]Entry, len(state.Entries)), ReplicaModes: cloneLegacyReplicaFences(state.ReplicaModes), PendingAdmissions: make(map[string]NativeAdmission, len(state.PendingAdmissions))}
+	for key, entry := range state.Entries {
+		next.Entries[key] = cloneEntry(entry)
+	}
+	for key, pending := range state.PendingAdmissions {
+		next.PendingAdmissions[key] = cloneNativeAdmission(pending)
+	}
+	for _, owner := range state.Owners {
+		if owner.BootID == bootID {
+			next.Owners = append(next.Owners, owner)
+		}
+	}
+	return next
 }
 
 func cloneEntry(e Entry) Entry { e.Signed = cloneSigned(e.Signed); return e }

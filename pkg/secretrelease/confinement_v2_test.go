@@ -129,6 +129,37 @@ func TestNativeAdmissionBindingIsHiddenUntilRegistryCommitAndReplayIsIdempotent(
 		t.Fatalf("committed native binding missing: %+v", state.Records)
 	}
 }
+
+func TestSignedRetirementReleasesBindingStateAfterOrphanedNativeAdmission(t *testing.T) {
+	f := measuredConfinement(t)
+	s := f.approve(t)
+	digest := ConfinementBindingDigest(s)
+	tx := workloadidentity.NativeAdmissionTransactionID(s.Approval.Binding.ManifestHash, digest)
+	f.c.SetNativeAdmissionCommitCheck(func(string) bool { return false })
+	if err := f.c.ApplyBindingForNativeAdmission(context.Background(), s, tx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.c.BindingState(); err == nil {
+		t.Fatal("uncommitted binding unexpectedly visible")
+	}
+	state := f.c.bindingState
+	a := s.Approval
+	now := time.Now().UTC()
+	retirement, err := SignConfinementRetirement(ConfinementRetirement{Version: 2, NodeID: f.cfg.NodeID, BootID: f.cfg.BootID, FloorDigest: a.FloorDigest, Process: a.Process, SessionNonce: a.SessionNonce, ExpectedRevision: state.Revision, ExpectedHash: state.Hash, Reason: "retire uncommitted native admission", IssuedAt: now, ExpiresAt: now.Add(time.Minute)}, "deployer", f.bindingKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.c.RetireBinding(context.Background(), retirement); err != nil {
+		t.Fatal(err)
+	}
+	visible, err := f.c.BindingState()
+	if err != nil {
+		t.Fatalf("retired orphan still blocks binding state: %v", err)
+	}
+	if len(visible.Records) != 1 || visible.Records[0].Retirement == nil {
+		t.Fatal("orphan retirement missing from public history")
+	}
+}
 func TestMeasuredConfinementKnownRoleFloorPrecedesManifestAndPID(t *testing.T) {
 	f := measuredConfinement(t)
 	if _, err := f.c.BindingState(); err != nil {

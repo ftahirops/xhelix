@@ -147,7 +147,7 @@ func (c *AppArmorConfinement) BindingStateContext(ctx context.Context) (Confinem
 		return ConfinementBindingState{}, err
 	}
 	for _, record := range c.bindingState.Records {
-		if record.AdmissionTransaction != "" && (c.nativeAdmissionCommitted == nil || !c.nativeAdmissionCommitted(record.AdmissionTransaction)) {
+		if record.Retirement == nil && record.AdmissionTransaction != "" && (c.nativeAdmissionCommitted == nil || !c.nativeAdmissionCommitted(record.AdmissionTransaction)) {
 			return ConfinementBindingState{}, fmt.Errorf("native launch admission transaction is pending registry commit")
 		}
 	}

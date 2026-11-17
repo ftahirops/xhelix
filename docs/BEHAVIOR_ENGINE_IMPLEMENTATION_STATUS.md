@@ -3385,7 +3385,11 @@ registry prepare failure before write and after a committed write reports an
 error, provider visibility gating, exact binding replay, and the normal target
 package suite. The recoverable transaction is fail-closed when either store
 reports an ambiguous durability error; commit-stage and provider-write failure
-injection across the full cross-store restart matrix remains open. A binding orphan
-can remain in append-only provider history and block binding-state publication
-until an authorized retry commits the matching registry intent; this is a
-known availability limitation. No deployment or running service was changed.
+injection across the full cross-store restart matrix remains open. A binding
+orphan can remain in append-only provider history. A separately signed
+retirement now withdraws it and restores binding-state publication, although
+the retained record still consumes capacity until explicit archive/provisioning.
+An identity already activated by the generic identity API can also be paired
+with its exact native binding through a hidden pending transaction; its prior
+active identity remains unchanged until the paired commit. No deployment or
+running service was changed.
