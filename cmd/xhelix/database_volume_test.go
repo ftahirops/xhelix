@@ -21,7 +21,7 @@ func TestAllowedResourceExtractionReachesAlertPathWithoutConnectionEvents(t *tes
 	var alerts []model.Alert
 	resource := model.DatabaseMeasurement{System: "postgres", Database: "shop", Principal: "orders_reader", Object: "orders", Verb: "SELECT", RowsKind: "consumed"}
 	for i, rows := range []uint64{80, 120, 80, 120, 10000} {
-		w := &baseline.Window{Binary: "runtime-adapter:orders", Subject: &baseline.Subject{Organization: "org", Application: "shop", Tenant: "tenant", Version: "v1", Generation: 1, Module: "orders", Workflow: "GET /orders", AuthenticatedIntent: true, Fidelity: "adapter_reported"}, Hour: now.Add(time.Duration(i) * time.Hour), RuntimeCoverage: &baseline.RuntimeCoverage{Version: 1, Completed: 1}, DatabaseUsage: map[string]*baseline.DatabaseUsage{resource.ResourceKey(): {Resource: resource, Results: 1, Rows: rows, UnknownBytes: 1}}}
+		w := &baseline.Window{Binary: "runtime-adapter:orders", Subject: &baseline.Subject{Organization: "org", Application: "shop", Tenant: "tenant", Version: "v1", Generation: 1, Module: "orders", Workflow: "GET /orders", AuthenticatedIntent: true, Fidelity: "adapter_reported"}, Hour: now.Add(time.Duration(i) * time.Hour), Events: 1, RuntimeCoverage: &baseline.RuntimeCoverage{Version: 2, Completed: 1, SuccessfulEnds: 1}, DatabaseUsage: map[string]*baseline.DatabaseUsage{resource.ResourceKey(): {Resource: resource, Results: 1, Rows: rows, UnknownBytes: 1}}}
 		scoreOneWindow(log, scorer, nil, w, func(a model.Alert) { alerts = append(alerts, a) }, d)
 	}
 	found := 0

@@ -2779,8 +2779,9 @@ actually occurred in that hour. A multi-hour execution can still qualify its
 touched windows as clean for learning, but contributes one execution to the
 workflow support threshold, at its end hour, rather than one per touched hour.
 Pre-seal and post-seal workflow support now consume the end count. Legacy v1
-windows remain eligible for clean-window learning but cannot establish measured
-workflow support. Review readiness now includes the same minimum workflow
+windows remain available for comparison against an existing baseline, but are
+score-only: their weaker lifecycle evidence cannot train any normal candidate
+feature or support counter, nor seed one during historical rebuild. Review readiness now includes the same minimum workflow
 support gate enforced at seal time, so an under-supported candidate is visibly
 blocked before signing. Invalid v2 end counts are not admitted.
 
@@ -2798,6 +2799,19 @@ unobserved critical workflows; adapter workflow labels remain assertions;
 startup/reload/migration/outage/rare-workflow completeness is unproven.
 Previously sealed approvals are not retroactively requalified by this schema
 change.
+
+### Keep legacy runtime coverage score-only (2026-11-17)
+
+V1 runtime adapter windows can still be compared against an existing baseline
+and surface novel syscalls. They no longer train candidate feature sets,
+support counters, workflow support, or historical baseline rebuilds. The
+scorer distinguishes validity for comparison from eligibility to change
+expectations; incomplete or malformed evidence remains separately marked.
+Regression coverage exercises live novelty without baseline mutation and
+historical replay that excludes v1 windows from admission support. Existing
+database-volume fixtures now use v2 evidence where they intend to qualify for
+learning. `go test -race ./pkg/baseline -count=1` passes. This does not
+retroactively requalify sealed approvals.
 
 ### Enforce post-seal replay cap before profile allocation (2026-11-17)
 

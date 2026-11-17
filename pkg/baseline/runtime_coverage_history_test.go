@@ -36,7 +36,7 @@ func TestPostApprovalCoverageBudgetDoesNotAllocateOverflowProfiles(t *testing.T)
 }
 
 func TestRuntimeHistoryAndProposalRequireCompletedLifecycleEvidence(t *testing.T) {
-	for _, mode := range []string{"complete", "pending", "legacy", "rejected"} {
+	for _, mode := range []string{"complete", "pending", "legacy", "rejected", "v1-complete"} {
 		t.Run(mode, func(t *testing.T) {
 			s, cfg, _, req := proposalFixture(t)
 			var windows []Window
@@ -62,6 +62,8 @@ func TestRuntimeHistoryAndProposalRequireCompletedLifecycleEvidence(t *testing.T
 						w.RuntimeCoverage = nil
 					case "rejected":
 						w.RuntimeCoverage = &RuntimeCoverage{Version: 1, Completed: 1, Rejected: true}
+					case "v1-complete":
+						w.RuntimeCoverage = &RuntimeCoverage{Version: 1, Completed: 1}
 					}
 				}
 				windows = append(windows, *w)

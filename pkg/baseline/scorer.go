@@ -507,7 +507,7 @@ func (s *Scorer) loadFileInto(path string, into map[string]*binaryBaseline, meta
 	// windows were persisted out of order. Metadata is counted exactly once.
 	if metadataOnly {
 		err := walkHistory(path, func(w Window) {
-			if w.Binary == "" || s.cfg.IgnoreBinaries[w.Binary] || !s.subjectLearningAllowed(w.Subject) || w.LearningExcluded || s.windowNegativeAllowed(&w) != nil || !s.windowPolicyEligible(&w) || runtimeEvidenceIncomplete(&w) || s.learningWindowAllowed(w.Subject, w.Hour) != nil {
+			if w.Binary == "" || s.cfg.IgnoreBinaries[w.Binary] || !s.subjectLearningAllowed(w.Subject) || w.LearningExcluded || s.windowNegativeAllowed(&w) != nil || !s.windowPolicyEligible(&w) || runtimeLearningEvidenceIncomplete(&w) || s.learningWindowAllowed(w.Subject, w.Hour) != nil {
 				return
 			}
 			profile, ok := boundedProfileKey(&w, s.cfg.MaxStateKeyBytes)
@@ -690,7 +690,7 @@ func (s *Scorer) Score(w *Window, now time.Time) *Verdict {
 	}
 	b, hasBaseline := s.baselines[profileKey]
 	runtimeIncomplete := runtimeEvidenceIncomplete(w)
-	frozen := s.evidenceBlocked || s.windowNegativeAllowed(w) != nil || !s.windowPolicyEligible(w) || w.LearningExcluded || runtimeIncomplete || s.learningIncidentLocked(w.Subject, w.Hour, w.Hour.Add(time.Hour)) != nil
+	frozen := s.evidenceBlocked || s.windowNegativeAllowed(w) != nil || !s.windowPolicyEligible(w) || w.LearningExcluded || runtimeLearningEvidenceIncomplete(w) || s.learningIncidentLocked(w.Subject, w.Hour, w.Hour.Add(time.Hour)) != nil
 	if frozen && !hasBaseline {
 		return &Verdict{ReferenceUnavailable: true, EvidenceIncomplete: runtimeIncomplete, LearningFrozen: true, ProfileID: ProfileKey(w), Subject: cloneSubject(w.Subject), Binary: w.Binary, Hour: w.Hour}
 	}

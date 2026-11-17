@@ -26,7 +26,7 @@ func queuedDatabaseDetector(t *testing.T) (*baseline.DatabaseVolumeDetector, bas
 	now := time.Now().UTC().Truncate(time.Hour)
 	resource := model.DatabaseMeasurement{System: "postgres", Database: "shop", Principal: "reader", Object: "orders", Verb: "SELECT", RowsKind: "consumed"}
 	window := func(hour int, rows uint64) *baseline.Window {
-		return &baseline.Window{Binary: "runtime-adapter:orders", Subject: &baseline.Subject{Organization: "org", Application: "shop", Tenant: "t", Version: "v", Generation: 1, Module: "orders", Workflow: "GET /orders", Fidelity: "adapter_reported", AuthenticatedIntent: true}, Hour: now.Add(time.Duration(hour) * time.Hour), RuntimeCoverage: &baseline.RuntimeCoverage{Version: 1, Completed: 1}, DatabaseUsage: map[string]*baseline.DatabaseUsage{resource.ResourceKey(): {Resource: resource, Results: 1, Rows: rows, UnknownBytes: 1}}}
+		return &baseline.Window{Binary: "runtime-adapter:orders", Subject: &baseline.Subject{Organization: "org", Application: "shop", Tenant: "t", Version: "v", Generation: 1, Module: "orders", Workflow: "GET /orders", Fidelity: "adapter_reported", AuthenticatedIntent: true}, Hour: now.Add(time.Duration(hour) * time.Hour), Events: 1, RuntimeCoverage: &baseline.RuntimeCoverage{Version: 2, Completed: 1, SuccessfulEnds: 1}, DatabaseUsage: map[string]*baseline.DatabaseUsage{resource.ResourceKey(): {Resource: resource, Results: 1, Rows: rows, UnknownBytes: 1}}}
 	}
 	for i, v := range []uint64{80, 120, 80, 120} {
 		if _, err := d.Observe(window(i, v), true); err != nil {

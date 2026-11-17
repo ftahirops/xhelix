@@ -159,8 +159,24 @@ func runtimeEvidenceIncomplete(w *Window) bool {
 	c := w.RuntimeCoverage
 	return c == nil || (c.Version != 1 && c.Version != 2) || c.Pending != 0 || c.Rejected || c.Completed == 0
 }
+
+// runtimeLearningEvidenceIncomplete is deliberately stricter than the
+// scoring check above. Version 1 records can still be scored against an
+// existing baseline, but do not contain the successful-end accounting needed
+// to establish that an adapter observation window is complete enough to
+// change expected behavior. Keep them visible; make them score-only.
+func runtimeLearningEvidenceIncomplete(w *Window) bool {
+	if runtimeEvidenceIncomplete(w) {
+		return true
+	}
+	if w != nil && w.RuntimeCoverage != nil && w.RuntimeCoverage.Version == 1 {
+		return true
+	}
+	return false
+}
+
 func windowEvidenceEligible(w *Window) bool {
-	return w != nil && !w.Incomplete && !w.LearningExcluded && evidenceCoverageValid(w) && !runtimeEvidenceIncomplete(w)
+	return w != nil && !w.Incomplete && !w.LearningExcluded && evidenceCoverageValid(w) && !runtimeLearningEvidenceIncomplete(w)
 }
 
 // observeRuntime runs with a.mu. A received begin opens bounded state; loss,

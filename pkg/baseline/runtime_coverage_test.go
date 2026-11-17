@@ -222,6 +222,22 @@ func TestRuntimeCoverageGatesLearningWithoutHidingNovelOperations(t *testing.T) 
 	if _, ok := s.baselines[ProfileKey(clean)].syscalls["unexpected"]; ok {
 		t.Fatal("partial execution trained permissions")
 	}
+	// Completed v1 records lack successful-end evidence. Preserve their
+	// observations for comparison, but do not let them expand any baseline.
+	legacyComplete := *clean
+	legacyComplete.Hour = now.Add(3 * time.Hour)
+	legacyComplete.RuntimeCoverage = &RuntimeCoverage{Version: 1, Completed: 1}
+	legacyComplete.Syscalls = map[string]uint64{"legacy-only": 1}
+	v = s.Score(&legacyComplete, legacyComplete.Hour)
+	if v == nil || !v.LearningFrozen || len(v.NewSyscalls) != 1 || v.NewSyscalls[0] != "legacy-only" {
+		t.Fatal("completed v1 observation was not score-only", v)
+	}
+	if b := s.baselines[ProfileKey(clean)]; b.totalWindows != before {
+		t.Fatal("completed v1 observation inflated baseline support")
+	}
+	if _, ok := s.baselines[ProfileKey(clean)].syscalls["legacy-only"]; ok {
+		t.Fatal("completed v1 observation trained permissions")
+	}
 	// Legacy runtime history without lifecycle markers is ineligible too.
 	legacy := *clean
 	legacy.RuntimeCoverage = nil
@@ -230,17 +246,27 @@ func TestRuntimeCoverageGatesLearningWithoutHidingNovelOperations(t *testing.T) 
 	}
 }
 
+func TestCompletedRuntimeCoverageV1IsScoreOnlyEvidence(t *testing.T) {
+	w := &Window{Binary: "runtime-adapter:go", Subject: &Subject{Application: "app", Fidelity: "adapter_reported"}, Events: 2, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: 1}}
+	if windowEvidenceEligible(w) {
+		t.Fatal("v1 runtime evidence admitted for learning")
+	}
+	if runtimeEvidenceIncomplete(w) {
+		t.Fatal("valid v1 observation should remain available for scoring")
+	}
+}
+
 func TestRuntimeRateScoringContinuesWithoutLearningPendingWindow(t *testing.T) {
 	d := NewRateDetector(RateConfig{MinHistory: 2, MinAbsoluteEvents: 20, SigmaThreshold: 2})
 	now := time.Now().UTC().Truncate(time.Hour)
-	w := &Window{Binary: "runtime-adapter:go", Subject: &Subject{Application: "app", Fidelity: "adapter_reported"}, Hour: now, Events: 10, RuntimeCoverage: &RuntimeCoverage{Version: 1, Completed: 1}}
+	w := &Window{Binary: "runtime-adapter:go", Subject: &Subject{Application: "app", Fidelity: "adapter_reported"}, Hour: now, Events: 10, RuntimeCoverage: &RuntimeCoverage{Version: 2, Completed: 1, SuccessfulEnds: 1}}
 	d.Observe(w)
 	w.Hour = w.Hour.Add(time.Hour)
 	d.Observe(w)
 	for i := 0; i < 4; i++ {
 		w.Hour = w.Hour.Add(time.Hour)
 		w.Events = 100
-		w.RuntimeCoverage = &RuntimeCoverage{Version: 1, Pending: 1}
+		w.RuntimeCoverage = &RuntimeCoverage{Version: 2, Pending: 1}
 		if d.Observe(w) == nil {
 			t.Fatal("pending spike went undetected")
 		}
