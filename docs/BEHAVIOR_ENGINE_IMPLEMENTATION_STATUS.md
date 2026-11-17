@@ -3321,3 +3321,18 @@ does not connect the policy compiler to XGenStack's actual application launch
 transaction, bind a policy to a reserved cgroup before first execution, or
 preserve BPF hook/map custody through daemon failure. E06 and E07 remain
 partial. No live policy, service or deployment was changed.
+
+### Score retained evidence from incomplete windows (2026-11-17)
+
+The scorer previously returned immediately for every `Window.Incomplete`,
+which hid retained novelty whenever aggregation hit a key/cardinality limit.
+It now compares retained endpoints, children, file writes and syscalls against
+an existing profile, marks any returned finding incomplete and frozen, and
+leaves baseline features and support counters untouched. Incomplete evidence
+still blocks candidate review/promotion globally. A window without an existing
+reference remains reference-unavailable and cannot seed one. Regression
+coverage confirms a novel syscall remains visible without baseline mutation
+and that review remains blocked. Focused race tests, the complete baseline
+race package, `go vet ./pkg/baseline`, and `git diff --check` pass. This
+improves visibility for retained positive evidence; it cannot recover features
+dropped before scoring.

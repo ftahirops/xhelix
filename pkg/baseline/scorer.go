@@ -685,14 +685,16 @@ func (s *Scorer) Score(w *Window, now time.Time) *Verdict {
 		return &Verdict{EvidenceIncomplete: true, LearningFrozen: true, Subject: cloneSubject(w.Subject), Binary: w.Binary, Hour: w.Hour}
 	}
 	if w.Incomplete {
+		// Truncated windows cannot train or establish approval evidence, but
+		// retained observations can still prove a deviation from an existing
+		// expectation. Keep those positive observations visible for scoring.
 		s.evidenceBlocked = true
-		return &Verdict{EvidenceIncomplete: true, Binary: w.Binary, ProfileID: ProfileKey(w), Subject: cloneSubject(w.Subject), Hour: w.Hour}
 	}
 	b, hasBaseline := s.baselines[profileKey]
 	runtimeIncomplete := runtimeEvidenceIncomplete(w)
-	frozen := s.evidenceBlocked || s.windowNegativeAllowed(w) != nil || !s.windowPolicyEligible(w) || w.LearningExcluded || runtimeLearningEvidenceIncomplete(w) || s.learningIncidentLocked(w.Subject, w.Hour, w.Hour.Add(time.Hour)) != nil
+	frozen := s.evidenceBlocked || w.Incomplete || s.windowNegativeAllowed(w) != nil || !s.windowPolicyEligible(w) || w.LearningExcluded || runtimeLearningEvidenceIncomplete(w) || s.learningIncidentLocked(w.Subject, w.Hour, w.Hour.Add(time.Hour)) != nil
 	if frozen && !hasBaseline {
-		return &Verdict{ReferenceUnavailable: true, EvidenceIncomplete: runtimeIncomplete, LearningFrozen: true, ProfileID: ProfileKey(w), Subject: cloneSubject(w.Subject), Binary: w.Binary, Hour: w.Hour}
+		return &Verdict{ReferenceUnavailable: true, EvidenceIncomplete: w.Incomplete || runtimeIncomplete, LearningFrozen: true, ProfileID: ProfileKey(w), Subject: cloneSubject(w.Subject), Binary: w.Binary, Hour: w.Hour}
 	}
 
 	// Without a baseline we can't score. We DO update the in-memory
@@ -700,7 +702,7 @@ func (s *Scorer) Score(w *Window, now time.Time) *Verdict {
 	// just saw — but we don't score this very first window for a
 	// binary, since by definition every feature is "new".
 	if !hasBaseline && (s.approvedRevision != 0 || s.approvalBlocked) {
-		return &Verdict{Unprofiled: true, ProfileID: ProfileKey(w), Subject: cloneSubject(w.Subject), Binary: w.Binary, Hour: w.Hour, NewEndpoints: setDiff(scoringEndpoints(w), nil), NewChildren: setDiff(w.Children, nil), NewFileWrites: setDiff(w.FileWrites, nil), NewSyscalls: setDiff(w.Syscalls, nil)}
+		return &Verdict{Unprofiled: true, EvidenceIncomplete: w.Incomplete, LearningFrozen: w.Incomplete, ProfileID: ProfileKey(w), Subject: cloneSubject(w.Subject), Binary: w.Binary, Hour: w.Hour, NewEndpoints: setDiff(scoringEndpoints(w), nil), NewChildren: setDiff(w.Children, nil), NewFileWrites: setDiff(w.FileWrites, nil), NewSyscalls: setDiff(w.Syscalls, nil)}
 	}
 	if !hasBaseline {
 		if len(s.baselines) >= s.cfg.MaxProfiles {
@@ -795,7 +797,7 @@ func (s *Scorer) Score(w *Window, now time.Time) *Verdict {
 	}
 
 	v := &Verdict{
-		EvidenceIncomplete: runtimeIncomplete,
+		EvidenceIncomplete: w.Incomplete || runtimeIncomplete,
 		LearningFrozen:     frozen,
 		ProfileID:          ProfileKey(w), Subject: cloneSubject(w.Subject),
 		Binary:          w.Binary,

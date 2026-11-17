@@ -32,6 +32,35 @@ func TestAggregationBoundsExposeLossAndPreventApproval(t *testing.T) {
 	}
 }
 
+func TestIncompleteWindowStillReportsRetainedNoveltyWithoutLearning(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	s := NewScorer(ScorerConfig{BaselineDir: t.TempDir(), WarmupHours: 1, HysteresisN: 1, MinFeatureClasses: 1})
+	base := &Window{Binary: "app", Hour: now, Events: 10, Syscalls: map[string]uint64{"read": 10}}
+	if v := s.Score(base, now); v != nil {
+		t.Fatalf("first observation unexpectedly scored: %+v", v)
+	}
+	steady := &Window{Binary: "app", Hour: now.Add(time.Hour), Events: 10, Syscalls: map[string]uint64{"read": 10}}
+	if v := s.Score(steady, steady.Hour); v != nil {
+		t.Fatalf("steady warmup observation unexpectedly scored: %+v", v)
+	}
+	b := s.baselines["app"]
+	if b == nil {
+		t.Fatal("expected warm baseline")
+	}
+	beforeWindows, beforeEvents := b.totalWindows, b.totalEvents
+	partial := &Window{Binary: "app", Hour: now.Add(2 * time.Hour), Events: 4, Incomplete: true, Syscalls: map[string]uint64{"connect": 1}}
+	v := s.Score(partial, partial.Hour)
+	if v == nil || !v.EvidenceIncomplete || !v.LearningFrozen || len(v.NewSyscalls) != 1 || v.NewSyscalls[0] != "connect" {
+		t.Fatalf("retained anomaly from incomplete window was hidden: %+v", v)
+	}
+	if _, ok := b.syscalls["connect"]; ok || b.totalWindows != beforeWindows || b.totalEvents != beforeEvents {
+		t.Fatalf("incomplete window changed approved candidate expectations: %+v", b)
+	}
+	if !s.evidenceBlocked || s.Review().Ready {
+		t.Fatal("incomplete window did not block review and promotion")
+	}
+}
+
 func TestWindowBudgetIncludesQueuedWindows(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Hour)
 	a := NewAggregator(Config{KeepHours: 1, MaxWindows: 2, MaxBytes: 8192})
