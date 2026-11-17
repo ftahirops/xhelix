@@ -6,6 +6,8 @@ import (
 	"context"
 	"testing"
 	"time"
+
+	"github.com/xhelix/xhelix/pkg/model"
 )
 
 // Real protected registry/ledger transactions, with explicitly synthetic kernel
@@ -41,6 +43,38 @@ func observeReplicaTestEvent(r *Registry, b SignedLifetimeBindingV2, at uint64) 
 	e.UID = p.UID
 	e.KernelIdentity.BootID = p.Target.BootID
 	r.ObserveAndEnrich(&e)
+}
+
+func TestReplicaBehaviorAttributionRequiresJoinedFreshKernelEvent(t *testing.T) {
+	f, r, clock := observedReplicaFixture(t, true)
+	binding := f.bind(1)
+	f.lease(binding, nil, f.now.Add(10*time.Minute))
+	*clock++
+	p := binding.Payload
+	e := event(p.Process.PID, p.Process.StartBootNS, p.Process.CgroupID, *clock)
+	e.Time = time.Now().UTC()
+	e.UID = p.UID
+	e.KernelIdentity.BootID = p.Target.BootID
+	e.Tags["request_id"] = "untrusted-request-label"
+	e.Tags["module_id"] = "untrusted-module-label"
+	e.Tags["replica_binding_id"] = "forged"
+	e.Tags["replica_role_epoch"] = "999"
+	r.ObserveAndEnrichBehavior(context.Background(), &e)
+
+	assessment := model.AssessAttribution(e)
+	if e.Workload == nil || !assessment.Learnable || assessment.CheckLearning() != nil {
+		t.Fatalf("joined native replica process not attributed: status=%v assessment=%+v", e.Tags, assessment)
+	}
+	proof := e.Workload.NativeReplica
+	if proof == nil || proof.BindingID != p.BindingID || proof.RoleEpoch != p.RoleEpoch || proof.ProcessStartBootNS != p.Process.StartBootNS || proof.ValidatedAtBootNS < proof.EventBootNS {
+		t.Fatalf("native replica proof did not bind the observed lifetime: %+v", proof)
+	}
+	if e.Tags["app_identity_source"] != "native_replica_intent" || e.Tags["workload_identity_status"] != "authenticated_replica_process" || e.Tags["workload_manifest_hash"] != "" {
+		t.Fatalf("replica intent was mislabeled as legacy manifest or left unverified: %v", e.Tags)
+	}
+	if e.Tags["request_context_verified"] != "" || e.Execution != nil {
+		t.Fatal("kernel replica binding inferred request context")
+	}
 }
 
 func TestObservedReplicaSameRoleSiblingIndependenceAndRetirement(t *testing.T) {

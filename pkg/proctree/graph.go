@@ -401,8 +401,7 @@ func (g *Graph) BindWorkload(id ProcessIdentity, cgroupID uint64, workload *mode
 	if !ok || n == nil || n.Identity != id || n.CGroupID != cgroupID {
 		return false
 	}
-	copyWorkload := *workload
-	n.Workload = &copyWorkload
+	n.Workload = model.CloneWorkloadContext(workload)
 	return true
 }
 
@@ -416,8 +415,7 @@ func (g *Graph) WorkloadOfProcess(id ProcessIdentity, cgroupID uint64) (*model.W
 	if !ok || n == nil || n.Identity != id || n.CGroupID != cgroupID || n.Workload == nil || !n.Workload.Authenticated {
 		return nil, false
 	}
-	copyWorkload := *n.Workload
-	return &copyWorkload, true
+	return model.CloneWorkloadContext(n.Workload), true
 }
 
 // OnExit removes a pid; its children are reparented to PID 1 (true

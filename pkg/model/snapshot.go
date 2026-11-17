@@ -16,8 +16,7 @@ func (e Event) Snapshot() (Event, error) {
 		out.KernelIdentity = &k
 	}
 	if e.Workload != nil {
-		w := *e.Workload
-		out.Workload = &w
+		out.Workload = CloneWorkloadContext(e.Workload)
 	}
 	if e.Tags != nil {
 		out.Tags = make(map[string]string, len(e.Tags))

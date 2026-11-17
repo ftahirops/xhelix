@@ -31,7 +31,11 @@ type Subject struct {
 func SubjectFromEvent(e model.Event) *Subject {
 	assessment := model.AssessAttribution(e)
 	if w := e.Workload; w != nil && w.Authenticated {
-		subject := &Subject{AuthenticatedIntent: true, Organization: w.Organization, Tenant: w.Tenant, Application: w.Application, Version: w.DeploymentDigest, Generation: w.Generation, Role: w.Role, BindingRole: w.BindingRole, IdentitySource: "signed_intent", Fidelity: assessment.Fidelity, AttributionConfidence: assessment.Confidence}
+		identitySource := "signed_intent"
+		if w.NativeReplica != nil {
+			identitySource = "native_replica_lifetime"
+		}
+		subject := &Subject{AuthenticatedIntent: true, Organization: w.Organization, Tenant: w.Tenant, Application: w.Application, Version: w.DeploymentDigest, Generation: w.Generation, Role: w.Role, BindingRole: w.BindingRole, IdentitySource: identitySource, Fidelity: assessment.Fidelity, AttributionConfidence: assessment.Confidence}
 		// A kernel observation establishes process scope, not request/script labels.
 		if x := e.Execution; x != nil && x.Authenticated {
 			subject.Module = x.Module
@@ -50,7 +54,7 @@ func SubjectFromEvent(e model.Event) *Subject {
 // AuthenticatedSubject accepts the scope recorded by the trusted collector. It
 // does not turn adapter-reported module identity into independent attestation.
 func AuthenticatedSubject(s *Subject) bool {
-	if s == nil || !s.AuthenticatedIntent || s.Organization == "" || s.Tenant == "" || s.Application == "" || s.Version == "" || s.Generation == 0 || s.Role == "" || s.IdentitySource != "signed_intent" {
+	if s == nil || !s.AuthenticatedIntent || s.Organization == "" || s.Tenant == "" || s.Application == "" || s.Version == "" || s.Generation == 0 || s.Role == "" || (s.IdentitySource != "signed_intent" && s.IdentitySource != "native_replica_lifetime") {
 		return false
 	}
 	switch s.Fidelity {

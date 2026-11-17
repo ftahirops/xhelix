@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"time"
+
+	"github.com/xhelix/xhelix/pkg/model"
 )
 
 // ObservedReplicaProcess joins current signed replica intent to a fresh trusted
@@ -11,17 +13,18 @@ import (
 // permission. Native callers must also retain/recheck the actual sending pidfd,
 // confinement/origin, health, incident, ownership and final I/O boundaries.
 type ObservedReplicaProcess struct {
-	NodeID           string                            `json:"node_id"`
-	BootID           string                            `json:"boot_id"`
-	RegistryRevision uint64                            `json:"registry_revision"`
-	LedgerInstance   string                            `json:"ledger_instance"`
-	LedgerRevision   uint64                            `json:"ledger_revision"`
-	MigrationDigest  string                            `json:"migration_digest"`
-	Observation      Observation                       `json:"observation"`
-	Binding          SignedLifetimeBindingV2           `json:"binding"`
-	Generation       SignedGenerationApprovalV2        `json:"generation"`
-	Lease            SignedReplicaAuthorizationLeaseV3 `json:"lease"`
-	RoleLeaseDigest  string                            `json:"role_lease_digest"`
+	NodeID            string                            `json:"node_id"`
+	BootID            string                            `json:"boot_id"`
+	RegistryRevision  uint64                            `json:"registry_revision"`
+	LedgerInstance    string                            `json:"ledger_instance"`
+	LedgerRevision    uint64                            `json:"ledger_revision"`
+	MigrationDigest   string                            `json:"migration_digest"`
+	Observation       Observation                       `json:"observation"`
+	Binding           SignedLifetimeBindingV2           `json:"binding"`
+	Generation        SignedGenerationApprovalV2        `json:"generation"`
+	Lease             SignedReplicaAuthorizationLeaseV3 `json:"lease"`
+	RoleLeaseDigest   string                            `json:"role_lease_digest"`
+	ValidatedAtBootNS uint64                            `json:"validated_at_boot_ns"`
 }
 
 func (r *Registry) replicaModeJoinedLocked(ledger *ReplicaStore, target ReplicaTarget) (string, error) {
@@ -89,7 +92,36 @@ func (r *Registry) AttachReplicaLedger(ctx context.Context, ledger *ReplicaStore
 // the synchronous callback. The callback must honor cancellation and must not
 // re-enter/close either owner. New replica retirements can cancel it concurrently.
 func (r *Registry) WithObservedReplica(ctx context.Context, boot string, pid, uid uint32, notBeforeBootNS uint64, admit func(context.Context, ObservedReplicaProcess) error) error {
-	if r == nil || ctx == nil || pid <= 1 || notBeforeBootNS == 0 || admit == nil {
+	return r.withObservedReplica(ctx, boot, pid, uid, notBeforeBootNS, nil, admit)
+}
+
+// WithObservedReplicaEvent resolves the exact kernel event just recorded by
+// ObserveAndEnrich. Unlike WithObservedReplica, it has no external pin-time
+// condition; it requires the registry's latest trusted observation to exactly
+// match the event, then performs the same fresh intent/lease checks.
+func (r *Registry) WithObservedReplicaEvent(ctx context.Context, e model.Event, admit func(context.Context, ObservedReplicaProcess) error) error {
+	if r == nil || e.KernelIdentity == nil || !e.KernelIdentity.Observed || e.PID <= 1 || e.UID == 0 || e.CGroupID == 0 || e.Time.IsZero() {
+		return fmt.Errorf("trusted kernel event identity required")
+	}
+	// Most host processes are not replica-owned. Use the immutable ownership
+	// projection to reject them before locking or checking ledger custody on
+	// the hot event path. Full authority is always revalidated below.
+	r.mu.RLock()
+	ledger := r.replicaLedger
+	r.mu.RUnlock()
+	if ledger == nil || !ledger.observesReplicaPID(e.PID) {
+		return fmt.Errorf("process is not tracked as a native replica lifetime")
+	}
+	expected := &Observation{
+		UID:        e.UID,
+		ProcessRef: ProcessRef{PID: e.PID, StartBootNS: e.KernelIdentity.StartBootNS, CgroupID: e.CGroupID},
+		BootID:     e.KernelIdentity.BootID, EventBootNS: e.KernelIdentity.EventBootNS,
+	}
+	return r.withObservedReplica(ctx, expected.BootID, e.PID, e.UID, 0, expected, admit)
+}
+
+func (r *Registry) withObservedReplica(ctx context.Context, boot string, pid, uid uint32, notBeforeBootNS uint64, expected *Observation, admit func(context.Context, ObservedReplicaProcess) error) error {
+	if r == nil || ctx == nil || pid <= 1 || admit == nil || (expected == nil && notBeforeBootNS == 0) {
 		return fmt.Errorf("actual replica peer observation and callback required")
 	}
 	tick := time.NewTicker(time.Millisecond)
@@ -116,7 +148,8 @@ func (r *Registry) WithObservedReplica(ctx context.Context, boot string, pid, ui
 	}
 	now, err := r.bootNow()
 	o, ok := r.nativeObserved[pid]
-	if err != nil || !ok || o.Ambiguous || o.UID != uid || o.EventBootNS <= notBeforeBootNS || now < o.EventBootNS || now-o.EventBootNS > uint64(30*time.Second) {
+	if err != nil || !ok || o.Ambiguous || o.UID != uid || now < o.EventBootNS || now-o.EventBootNS > uint64(30*time.Second) ||
+		(expected == nil && o.EventBootNS <= notBeforeBootNS) || (expected != nil && (o.ProcessRef != expected.ProcessRef || o.BootID != expected.BootID || o.EventBootNS != expected.EventBootNS || o.UID != expected.UID)) {
 		return fmt.Errorf("fresh unambiguous post-pin replica kernel identity required")
 	}
 	ledger := r.replicaLedger
@@ -173,7 +206,7 @@ func (r *Registry) WithObservedReplica(ctx context.Context, boot string, pid, ui
 	// Clone only this bounded binding/generation/lease, not the entire history.
 	generation := ledger.view.generations[p.GenerationDigest]
 	generation.Payload.CgroupIDs = append([]uint64(nil), generation.Payload.CgroupIDs...)
-	view := ObservedReplicaProcess{NodeID: r.cfg.NodeID, BootID: boot, RegistryRevision: r.state.Revision, LedgerInstance: ledger.state.Instance, LedgerRevision: ledger.state.Revision, MigrationDigest: mode, Observation: o, Binding: binding.Initial, Generation: generation, Lease: *binding.Lease, RoleLeaseDigest: roleLease}
+	view := ObservedReplicaProcess{NodeID: r.cfg.NodeID, BootID: boot, RegistryRevision: r.state.Revision, LedgerInstance: ledger.state.Instance, LedgerRevision: ledger.state.Revision, MigrationDigest: mode, Observation: o, Binding: binding.Initial, Generation: generation, Lease: *binding.Lease, RoleLeaseDigest: roleLease, ValidatedAtBootNS: now}
 	ledger.mu.Unlock()
 	locked = false
 	// AfterFunc wakes Done; direct source checks keep revocation synchronous

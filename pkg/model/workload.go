@@ -25,4 +25,22 @@ type WorkloadContext struct {
 	BindingRole  string `json:"binding_role,omitempty"`
 	ManifestHash string `json:"manifest_hash"`
 	Signer       string `json:"signer"`
+	// NativeReplica is populated only by the trusted replica identity join.
+	// Its presence in JSON/tags supplies no authentication or permission.
+	NativeReplica *NativeReplicaIdentity `json:"native_replica,omitempty"`
+}
+
+// CloneWorkloadContext returns a detached copy of workload metadata. Nested
+// proof pointers are copied because events cross asynchronous queues and
+// retained process graphs.
+func CloneWorkloadContext(w *WorkloadContext) *WorkloadContext {
+	if w == nil {
+		return nil
+	}
+	out := *w
+	if w.NativeReplica != nil {
+		proof := *w.NativeReplica
+		out.NativeReplica = &proof
+	}
+	return &out
 }

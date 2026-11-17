@@ -32,12 +32,29 @@ func AssessAttribution(e Event) AttributionAssessment {
 		return out
 	}
 	out.SourceIntegrity = "authenticated_deployment"
-	if w.Organization == "" || w.Tenant == "" || w.Application == "" || w.DeploymentDigest == "" || w.Generation == 0 || w.Role == "" || w.Signer == "" || !attributionHash(w.ManifestHash) {
+	if w.Organization == "" || w.Tenant == "" || w.Application == "" || w.DeploymentDigest == "" || w.Generation == 0 || w.Role == "" || w.Signer == "" || w.NativeReplica == nil && !attributionHash(w.ManifestHash) {
 		out.Reason = "incomplete_workload_scope"
 		return out
 	}
 	if e.PID <= 1 || e.CGroupID == 0 || e.Time.IsZero() {
 		out.Reason = "process_binding_unavailable"
+		return out
+	}
+	if w.NativeReplica != nil {
+		if !nativeReplicaMatchesEvent(w.NativeReplica, w, e) {
+			out.Reason = "native_replica_identity_mismatch"
+			return out
+		}
+		out.Fidelity = "process_observed"
+		out.Confidence = "process_bound"
+		out.ScopeComplete = true
+		if e.Execution != nil && e.Execution.Authenticated {
+			out.Reason = "native_replica_runtime_context_unsupported"
+			return out
+		}
+		out.qualified = true
+		out.Learnable = true
+		out.Reason = ""
 		return out
 	}
 	if x := e.Execution; x != nil && x.Authenticated {

@@ -3082,3 +3082,36 @@ at `verify` without taint promotion. The following checks pass:
 `git diff --check`.
 After both changes, repository-wide `go test -race -count=1 -p 2 ./...` and
 `go vet ./...` also pass.
+
+### Native replica process attribution enters behavior analysis (2026-11-17)
+
+The general pipeline now resolves process-only workload scope for native
+replica lifetimes after the legacy manifest registry reports the process as
+unbound. Resolution requires the exact current trusted kernel event, fresh
+PID/UID/cgroup/start-time observation, joined registry and replica-ledger
+state, and valid generation, lifetime, lease, role-lease and migration
+authority. A typed `NativeReplicaIdentity` retains those proof anchors
+separately from legacy manifest hashes; deserialized JSON or tags cannot
+recreate the internal authenticated/observed bits. The proof expires from the
+event's boot-time observation after 30 seconds. Non-replica PIDs are rejected
+using the bounded immutable ownership projection before the full ledger join,
+and the context-aware lock/borrow wait budget is 50 ms. Custody validation and
+filesystem calls are not hard real-time bounded.
+
+Baseline subject identity now distinguishes native replica intent from legacy
+signed manifests while grouping same-application sibling lifetimes together;
+binding IDs remain in the per-event proof rather than widening profile
+cardinality. Process-tree retention and event snapshots deep-copy the nested
+proof. Kernel events do not receive request, job or module labels from tags.
+An authenticated runtime context on this path remains explicitly
+nonlearnable until a separate versioned runtime-to-replica join is built.
+
+Regressions cover exact registry/ledger/kernel binding, forged request/module
+and replica tags, per-sibling baseline identity, proof tampering/mismatch,
+serialization authority loss, unsupported runtime context, and nested proof
+copy isolation. The following checks pass:
+`go test -race ./pkg/model ./pkg/proctree ./pkg/workloadidentity ./pkg/baseline ./pkg/pipeline -count=1`, matching `go vet` for those packages, and `git diff --check`. This verifies unit-level process attribution;
+native replica runtime request/job attribution, full pipeline behavior against
+a running native replica, performance under event load, and production/kernel
+qualification remain open. No acceptance row is promoted and no service or
+deployment was changed.

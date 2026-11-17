@@ -508,7 +508,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 		ev.Execution = nil
 		delete(ev.Tags, "runtime_contract_violation")
 		if p.Workloads != nil {
-			p.Workloads.ObserveAndEnrich(&ev)
+			p.Workloads.ObserveAndEnrichBehavior(ctx, &ev)
 		} else {
 			ev.Workload = nil
 			delete(ev.Tags, "workload_identity_verified")

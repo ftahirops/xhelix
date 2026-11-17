@@ -1,6 +1,7 @@
 package baseline
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -25,6 +26,40 @@ func TestAuthenticatedGenerationNamespaceCannotBeClaimedByRawTags(t *testing.T) 
 	other.Generation++
 	if ProfileKey(&Window{Binary: "nginx", Subject: &other}) == ProfileKey(&Window{Binary: "nginx", Subject: verified}) {
 		t.Fatal("new generation inherited old profile")
+	}
+}
+
+func TestNativeReplicaSubjectsShareApplicationScopeButKeepProofDistinct(t *testing.T) {
+	const boot = "01234567-89ab-cdef-0123-456789abcdef"
+	makeEvent := func(pid uint32, cgroup uint64, binding string) model.Event {
+		e := model.Event{Image: "worker", PID: pid, UID: 10001, CGroupID: cgroup, Time: time.Now().UTC(), Tags: map[string]string{}}
+		e.KernelIdentity = &model.KernelIdentity{Observed: true, BootID: boot, StartBootNS: 10, EventBootNS: 20}
+		digest := strings.Repeat("a", 64)
+		e.Workload = &model.WorkloadContext{
+			Authenticated: true, Organization: "org", Tenant: "tenant", Application: "shop",
+			DeploymentDigest: "sha256:" + digest, Generation: 4, Role: "worker", BindingRole: "worker", Signer: "binding-authority",
+			NativeReplica: &model.NativeReplicaIdentity{
+				Version: 2, NodeID: "node", BootID: boot, Organization: "org", Tenant: "tenant", Application: "shop", Role: "worker",
+				DeploymentDigest: "sha256:" + digest, Generation: 4, RoleEpoch: 2, BindingID: binding,
+				GenerationApprovalDigest: strings.Repeat("b", 64), LifetimeAdmissionDigest: strings.Repeat("c", 64),
+				LeaseDigest: strings.Repeat("d", 64), MigrationDigest: strings.Repeat("e", 64), RoleLeaseDigest: strings.Repeat("f", 64),
+				LedgerInstance: strings.Repeat("1", 64), LedgerRevision: 9, RegistryRevision: 7,
+				PID: pid, UID: 10001, CGroupID: cgroup, ProcessStartBootNS: 10, EventBootNS: 20, ValidatedAtBootNS: 30,
+			},
+		}
+		return e
+	}
+	a := makeEvent(101, 501, strings.Repeat("2", 64))
+	b := makeEvent(102, 502, strings.Repeat("3", 64))
+	sa, sb := SubjectFromEvent(a), SubjectFromEvent(b)
+	if !AuthenticatedSubject(sa) || !AuthenticatedSubject(sb) || sa.IdentitySource != "native_replica_lifetime" {
+		t.Fatalf("native replica process scope not accepted: A=%+v B=%+v", sa, sb)
+	}
+	if ProfileKey(&Window{Binary: a.Image, Subject: sa}) != ProfileKey(&Window{Binary: b.Image, Subject: sb}) {
+		t.Fatal("sibling lifetimes of the same workload were split by process binding identity")
+	}
+	if a.Workload.NativeReplica.BindingID == b.Workload.NativeReplica.BindingID {
+		t.Fatal("test did not retain independent lifetime proofs")
 	}
 }
 

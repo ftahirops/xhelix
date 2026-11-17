@@ -79,11 +79,21 @@ func TestGraphWorkloadBindingIsExactGenerationOnly(t *testing.T) {
 	g := New(0)
 	parent := generation("boot", 70, 100, 5)
 	child := generation("boot", 71, 200, 5)
-	workload := &model.WorkloadContext{Authenticated: true}
+	workload := &model.WorkloadContext{Authenticated: true, NativeReplica: &model.NativeReplicaIdentity{BindingID: "proof-a"}}
 	g.OnSpawn(Node{PID: 70, Identity: parent, CGroupID: 4})
 	g.OnSpawn(Node{PID: 71, PPID: 70, Identity: child, CGroupID: 4})
 	if !g.BindWorkload(parent, 4, workload) {
 		t.Fatal("exact workload bind rejected")
+	}
+	workload.NativeReplica.BindingID = "caller-mutated"
+	stored, ok := g.WorkloadOfProcess(parent, 4)
+	if !ok || stored.NativeReplica.BindingID != "proof-a" {
+		t.Fatal("graph retained caller-owned nested identity proof")
+	}
+	stored.NativeReplica.BindingID = "reader-mutated"
+	storedAgain, ok := g.WorkloadOfProcess(parent, 4)
+	if !ok || storedAgain.NativeReplica.BindingID != "proof-a" {
+		t.Fatal("graph exposed retained nested identity proof")
 	}
 	if _, ok := g.WorkloadOfProcess(child, 4); ok {
 		t.Fatal("authenticated workload inherited by child")
