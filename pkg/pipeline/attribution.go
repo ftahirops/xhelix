@@ -6,6 +6,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/lineage"
 	"github.com/xhelix/xhelix/pkg/model"
 	"github.com/xhelix/xhelix/pkg/proctree"
+	"github.com/xhelix/xhelix/pkg/secrettaint"
 	"github.com/xhelix/xhelix/pkg/source"
 )
 
@@ -42,6 +43,27 @@ func sourceAnchorIDFromEvent(e model.Event) uint64 {
 
 func processIdentity(e model.Event) (proctree.ProcessIdentity, bool) {
 	return proctree.IdentityFromEvent(e)
+}
+
+func secretProcessGeneration(e model.Event) (secrettaint.ProcessGeneration, bool) {
+	k := e.KernelIdentity
+	if e.PID == 0 || e.CGroupID == 0 || k == nil || !k.Observed || k.BootID == "" || k.StartBootNS == 0 || k.EventBootNS < k.StartBootNS {
+		return secrettaint.ProcessGeneration{}, false
+	}
+	return secrettaint.ProcessGeneration{
+		BootID: k.BootID, PID: e.PID, StartBootNS: k.StartBootNS,
+		PIDNamespaceID: k.PIDNamespaceID, CGroupID: e.CGroupID,
+	}, true
+}
+
+func secretTaintStateForEvent(store secrettaint.Store, generation secrettaint.ProcessGeneration, observed bool, lineageID uint64) (secrettaint.TaintState, []secrettaint.SecretClass) {
+	if store == nil {
+		return secrettaint.TaintClean, nil
+	}
+	if generationStore, ok := store.(secrettaint.GenerationStore); ok {
+		return generationStore.StateForGeneration(generation, observed, lineageID), generationStore.ClassesForGeneration(generation, observed, lineageID)
+	}
+	return store.StateForLineage(lineageID), store.ClassesForLineage(lineageID)
 }
 
 func (p *Pipeline) sourceOfProcessEvent(e model.Event) (lineage.LineageID, source.CausalSet) {

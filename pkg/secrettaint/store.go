@@ -3,6 +3,7 @@ package secrettaint
 import (
 	"errors"
 	"log/slog"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -12,28 +13,39 @@ const DefaultMaxLineages = 16384
 
 // memStore is the in-memory Store implementation. Per-lineage entries
 // live in a map protected by RWMutex.
-//
-// State persistence is in-memory only. Daemon restart loses taint state;
-// durable taint recovery remains an open requirement.
 type memStore struct {
-	admissionMu       sync.RWMutex
-	mu                sync.RWMutex
-	entries           map[uint64]*entry
-	maxAge            time.Duration
-	maxEntries        int
-	admissionAttempts uint64
-	droppedAdmissions uint64
-	overflowUntil     time.Time
-	overflowPermanent bool
+	admissionMu               sync.RWMutex
+	mu                        sync.RWMutex
+	entries                   map[uint64]*entry
+	maxAge                    time.Duration
+	maxEntries                int
+	maxGenerationAssociations int
+	generationAssociations    int
+	admissionAttempts         uint64
+	droppedAdmissions         uint64
+	overflowUntil             time.Time
+	overflowPermanent         bool
+	generations               map[ProcessGeneration]*generationEntry
+	lineageGenerations        map[uint64]map[ProcessGeneration]struct{}
+	durable                   *generationDB
+	currentBootID             string
+	startupBootNS             uint64
+	persistenceErr            error
+	touchesWithoutGeneration  uint64
 }
 
 // Stats is a bounded snapshot of secret-lineage tracking coverage.
 type Stats struct {
-	TrackedLineages   int
-	MaxLineages       int
-	AdmissionAttempts uint64
-	DroppedAdmissions uint64
-	OverflowActive    bool
+	TrackedLineages             int
+	MaxLineages                 int
+	AdmissionAttempts           uint64
+	DroppedAdmissions           uint64
+	OverflowActive              bool
+	TrackedGenerations          int
+	GenerationAssociations      int
+	MaxGenerationAssociations   int
+	GenerationPersistenceFailed bool
+	TouchesWithoutGeneration    uint64
 }
 
 type entry struct {
@@ -41,6 +53,12 @@ type entry struct {
 	classes  map[SecretClass]struct{}
 	lastSeen time.Time
 	history  []historyRecord
+}
+
+type generationEntry struct {
+	state    TaintState
+	classes  map[SecretClass]struct{}
+	lastSeen uint64 // CLOCK_BOOTTIME nanoseconds, stable within current boot
 }
 
 type historyRecord struct {
@@ -61,11 +79,16 @@ func NewStore(maxAge time.Duration) Store {
 func NewStoreWithCapacity(maxAge time.Duration, maxEntries int) Store {
 	if maxEntries <= 0 {
 		maxEntries = DefaultMaxLineages
+	} else if maxEntries > DefaultMaxLineages {
+		maxEntries = DefaultMaxLineages
 	}
 	return &memStore{
-		entries:    make(map[uint64]*entry),
-		maxAge:     maxAge,
-		maxEntries: maxEntries,
+		entries:                   make(map[uint64]*entry),
+		maxAge:                    maxAge,
+		maxEntries:                maxEntries,
+		maxGenerationAssociations: maxEntries * 4,
+		generations:               make(map[ProcessGeneration]*generationEntry),
+		lineageGenerations:        make(map[uint64]map[ProcessGeneration]struct{}),
 	}
 }
 
@@ -74,6 +97,63 @@ func (s *memStore) ObserveTouch(t Touch) bool {
 	defer s.admissionMu.RUnlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.observeTouchLocked(t)
+}
+
+func (s *memStore) ObserveTouchForGeneration(t Touch, generation ProcessGeneration) bool {
+	s.admissionMu.RLock()
+	defer s.admissionMu.RUnlock()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.observeTouchLocked(t) {
+		return false
+	}
+	if !generation.valid() {
+		if s.durable != nil {
+			s.touchesWithoutGeneration++
+			s.noteDroppedAdmission(time.Now().UTC())
+			return false
+		}
+		return true
+	}
+	if s.currentBootID != "" && generation.BootID != s.currentBootID {
+		s.persistenceErr = errors.New("secret-taint generation boot identity mismatch")
+		return false
+	}
+	e := s.generations[generation]
+	if e == nil {
+		if len(s.generations) >= s.maxEntries {
+			s.noteDroppedAdmission(time.Now().UTC())
+			return false
+		}
+		e = &generationEntry{state: TaintClean, classes: make(map[SecretClass]struct{})}
+	}
+	if e.state == TaintClean {
+		e.state = TaintSecretTouched
+	}
+	e.classes[t.SecretClass] = struct{}{}
+	if s.durable != nil {
+		now, err := secretBootNS()
+		if err != nil {
+			s.persistenceErr = err
+			return false
+		}
+		e.lastSeen = now
+		if err := s.durable.put(generation, e); err != nil {
+			s.persistenceErr = err
+			return false
+		}
+	} else {
+		e.lastSeen = uint64(time.Now().UnixNano())
+	}
+	s.generations[generation] = e
+	if t.LineageID != 0 && !s.bindLineageGenerationLocked(t.LineageID, generation) {
+		return false
+	}
+	return true
+}
+
+func (s *memStore) observeTouchLocked(t Touch) bool {
 	s.admissionAttempts++
 	if t.LineageID == 0 || !validClass(t.SecretClass) {
 		s.droppedAdmissions++
@@ -103,6 +183,9 @@ func (s *memStore) StateForLineage(lineage uint64) TaintState {
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
+	if s.persistenceErr != nil {
+		return TaintTrackingOverflow
+	}
 	e, ok := s.entries[lineage]
 	if !ok {
 		if s.overflowActiveLocked(time.Now().UTC()) {
@@ -111,6 +194,172 @@ func (s *memStore) StateForLineage(lineage uint64) TaintState {
 		return TaintClean
 	}
 	return e.state
+}
+
+func (s *memStore) StateForGeneration(generation ProcessGeneration, observed bool, lineage uint64) TaintState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.persistenceErr != nil {
+		return TaintTrackingOverflow
+	}
+	if observed && generation.valid() {
+		if state := s.generations[generation]; state != nil {
+			if lineage != 0 && !s.attachGenerationToLineageLocked(generation, lineage, state) {
+				return TaintTrackingOverflow
+			}
+			return state.state
+		}
+		if s.overflowActiveLocked(time.Now().UTC()) {
+			return TaintTrackingOverflow
+		}
+		if s.durable == nil {
+			if e := s.entries[lineage]; e != nil {
+				return e.state
+			}
+			return TaintClean
+		}
+		if generation.BootID != s.currentBootID {
+			return TaintTrackingOverflow
+		}
+		if generation.StartBootNS < s.startupBootNS {
+			return s.recordUnmatchedGenerationLocked(generation, lineage)
+		}
+		if e := s.entries[lineage]; e != nil {
+			if e.state != TaintClean {
+				if !s.attachGenerationToLineageLocked(generation, lineage, nil) {
+					return TaintTrackingOverflow
+				}
+				return e.state
+			}
+		}
+		return TaintClean
+	}
+	if s.durable != nil {
+		return TaintTrackingOverflow
+	}
+	if e := s.entries[lineage]; e != nil {
+		return e.state
+	}
+	if s.overflowActiveLocked(time.Now().UTC()) {
+		return TaintTrackingOverflow
+	}
+	return TaintClean
+}
+
+func (s *memStore) attachGenerationToLineageLocked(generation ProcessGeneration, lineage uint64, source *generationEntry) bool {
+	if lineage == 0 {
+		return true
+	}
+	lineageEntry := s.entries[lineage]
+	if source == nil {
+		if lineageEntry == nil || lineageEntry.state == TaintClean {
+			return true
+		}
+		now, err := secretBootNS()
+		if err != nil {
+			s.persistenceErr = err
+			return false
+		}
+		source = &generationEntry{state: lineageEntry.state, classes: make(map[SecretClass]struct{}, len(lineageEntry.classes)), lastSeen: now}
+		for class := range lineageEntry.classes {
+			source.classes[class] = struct{}{}
+		}
+	}
+	if lineageEntry == nil {
+		if len(s.entries) >= s.maxEntries {
+			s.noteDroppedAdmission(time.Now().UTC())
+			return false
+		}
+		lineageEntry = &entry{state: source.state, classes: make(map[SecretClass]struct{}, len(source.classes)), lastSeen: time.Now().UTC()}
+		for class := range source.classes {
+			lineageEntry.classes[class] = struct{}{}
+		}
+		lineageEntry.appendHistory(lineageEntry.lastSeen, "restore", "matched exact process generation")
+		s.entries[lineage] = lineageEntry
+	} else {
+		if source.state > lineageEntry.state {
+			lineageEntry.state = source.state
+		}
+		for class := range source.classes {
+			lineageEntry.classes[class] = struct{}{}
+		}
+	}
+	if !s.bindLineageGenerationLocked(lineage, generation) {
+		return false
+	}
+	if state := s.generations[generation]; state != nil {
+		if lineageEntry.state > state.state {
+			state.state = lineageEntry.state
+		}
+		for class := range lineageEntry.classes {
+			state.classes[class] = struct{}{}
+		}
+		if now, err := secretBootNS(); err == nil && now > state.lastSeen {
+			state.lastSeen = now
+		}
+		if s.durable != nil {
+			if err := s.durable.put(generation, state); err != nil {
+				s.persistenceErr = err
+				return false
+			}
+		}
+		return true
+	}
+	if len(s.generations) >= s.maxEntries {
+		s.noteDroppedAdmission(time.Now().UTC())
+		return false
+	}
+	state := &generationEntry{state: lineageEntry.state, classes: make(map[SecretClass]struct{}, len(lineageEntry.classes))}
+	for class := range lineageEntry.classes {
+		state.classes[class] = struct{}{}
+	}
+	now, err := secretBootNS()
+	if err != nil {
+		s.persistenceErr = err
+		return false
+	}
+	state.lastSeen = now
+	if s.durable != nil {
+		if err := s.durable.put(generation, state); err != nil {
+			s.persistenceErr = err
+			return false
+		}
+	}
+	s.generations[generation] = state
+	return true
+}
+
+func (s *memStore) recordUnmatchedGenerationLocked(generation ProcessGeneration, lineage uint64) TaintState {
+	if !s.attachGenerationToLineageLocked(generation, lineage, &generationEntry{state: TaintTrackingOverflow, classes: make(map[SecretClass]struct{})}) {
+		return TaintTrackingOverflow
+	}
+	return TaintTrackingOverflow
+}
+
+func (s *memStore) ClassesForGeneration(generation ProcessGeneration, observed bool, lineage uint64) []SecretClass {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if observed && generation.valid() {
+		if e := s.generations[generation]; e != nil {
+			return sortedClasses(e.classes)
+		}
+	}
+	if e := s.entries[lineage]; e != nil {
+		return sortedClasses(e.classes)
+	}
+	return nil
+}
+
+func sortedClasses(classes map[SecretClass]struct{}) []SecretClass {
+	if len(classes) == 0 {
+		return nil
+	}
+	out := make([]SecretClass, 0, len(classes))
+	for class := range classes {
+		out = append(out, class)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	return out
 }
 
 func (s *memStore) ClassesForLineage(lineage uint64) []SecretClass {
@@ -146,6 +395,7 @@ func (s *memStore) PromoteOutboundRestricted(lineage uint64, at time.Time, reaso
 	e.state = TaintOutboundRestricted
 	e.lastSeen = time.Now().UTC()
 	e.appendHistory(at, "promote", "outbound_restricted: "+reason)
+	s.persistLineageGenerationLocked(lineage)
 	slog.Info("secrettaint promote",
 		"lineage", lineage, "state", e.state.String(), "reason", reason)
 }
@@ -166,6 +416,7 @@ func (s *memStore) PromoteContainmentRequired(lineage uint64, at time.Time, reas
 	e.state = TaintContainmentRequired
 	e.lastSeen = time.Now().UTC()
 	e.appendHistory(at, "promote", "containment_required: "+reason)
+	s.persistLineageGenerationLocked(lineage)
 	slog.Warn("secrettaint containment required",
 		"lineage", lineage, "reason", reason)
 }
@@ -200,6 +451,7 @@ func (s *memStore) InheritFromParent(parentLineage, childLineage uint64) {
 	now := time.Now().UTC()
 	child.lastSeen = now
 	child.appendHistory(now, "inherit", "from parent lineage")
+	s.persistLineageGenerationLocked(childLineage)
 }
 
 // WithAdmissionBarrier holds secret-taint admission stable while fn performs
@@ -225,6 +477,12 @@ func (s *memStore) ForgetLineage(lineage uint64, reason ForgetReason) bool {
 		return false
 	}
 	wasTainted := e.state != TaintClean
+	for generation := range s.lineageGenerations[lineage] {
+		if !s.deleteGenerationLocked(generation) {
+			return false
+		}
+	}
+	delete(s.lineageGenerations, lineage)
 	delete(s.entries, lineage)
 	slog.Info("secrettaint forget",
 		"lineage", lineage,
@@ -232,6 +490,94 @@ func (s *memStore) ForgetLineage(lineage uint64, reason ForgetReason) bool {
 		"was_state", e.state.String(),
 		"classes", len(e.classes))
 	return wasTainted
+}
+
+func (s *memStore) ForgetGeneration(generation ProcessGeneration) bool {
+	if !generation.valid() {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.deleteGenerationLocked(generation)
+}
+
+func (s *memStore) deleteGenerationLocked(generation ProcessGeneration) bool {
+	e, ok := s.generations[generation]
+	if !ok {
+		return false
+	}
+	if s.durable != nil {
+		if err := s.durable.delete(generation); err != nil {
+			s.persistenceErr = err
+			return false
+		}
+	}
+	delete(s.generations, generation)
+	for lineage, generations := range s.lineageGenerations {
+		if _, ok := generations[generation]; ok {
+			delete(generations, generation)
+			s.generationAssociations--
+			if len(generations) == 0 {
+				delete(s.lineageGenerations, lineage)
+				delete(s.entries, lineage)
+			}
+		}
+	}
+	return e != nil
+}
+
+func (s *memStore) persistLineageGenerationLocked(lineage uint64) {
+	if s.durable == nil || s.persistenceErr != nil {
+		return
+	}
+	generations := s.lineageGenerations[lineage]
+	if len(generations) == 0 {
+		return
+	}
+	lineageEntry := s.entries[lineage]
+	if lineageEntry == nil {
+		return
+	}
+	for generation := range generations {
+		e := s.generations[generation]
+		if e == nil {
+			continue
+		}
+		if lineageEntry.state > e.state {
+			e.state = lineageEntry.state
+		}
+		for class := range lineageEntry.classes {
+			e.classes[class] = struct{}{}
+		}
+		if now, err := secretBootNS(); err == nil && now > e.lastSeen {
+			e.lastSeen = now
+		}
+		if err := s.durable.put(generation, e); err != nil {
+			s.persistenceErr = err
+			return
+		}
+	}
+}
+
+func (s *memStore) bindLineageGenerationLocked(lineage uint64, generation ProcessGeneration) bool {
+	if lineage == 0 || !generation.valid() {
+		return true
+	}
+	set := s.lineageGenerations[lineage]
+	if _, exists := set[generation]; exists {
+		return true
+	}
+	if s.generationAssociations >= s.maxGenerationAssociations {
+		s.noteDroppedAdmission(time.Now().UTC())
+		return false
+	}
+	if set == nil {
+		set = make(map[ProcessGeneration]struct{})
+		s.lineageGenerations[lineage] = set
+	}
+	set[generation] = struct{}{}
+	s.generationAssociations++
+	return true
 }
 
 func (s *memStore) Size() int {
@@ -247,7 +593,10 @@ func (s *memStore) Stats() Stats {
 	return Stats{
 		TrackedLineages: len(s.entries), MaxLineages: s.maxEntries,
 		AdmissionAttempts: s.admissionAttempts, DroppedAdmissions: s.droppedAdmissions,
-		OverflowActive: s.overflowActiveLocked(now),
+		OverflowActive:     s.overflowActiveLocked(now) || s.persistenceErr != nil,
+		TrackedGenerations: len(s.generations), GenerationPersistenceFailed: s.persistenceErr != nil,
+		GenerationAssociations: s.generationAssociations, MaxGenerationAssociations: s.maxGenerationAssociations,
+		TouchesWithoutGeneration: s.touchesWithoutGeneration,
 	}
 }
 
@@ -263,6 +612,8 @@ func (s *memStore) Sweep(now time.Time) int {
 	n := 0
 	for lineage, e := range s.entries {
 		if e.lastSeen.Before(cutoff) {
+			s.generationAssociations -= len(s.lineageGenerations[lineage])
+			delete(s.lineageGenerations, lineage)
 			delete(s.entries, lineage)
 			n++
 			slog.Info("secrettaint forget",
@@ -274,6 +625,32 @@ func (s *memStore) Sweep(now time.Time) int {
 	}
 	if !s.overflowPermanent && !s.overflowUntil.IsZero() && !now.Before(s.overflowUntil) {
 		s.overflowUntil = time.Time{}
+	}
+	if s.durable != nil && s.persistenceErr == nil {
+		nowBoot, err := secretBootNS()
+		if err != nil {
+			s.persistenceErr = err
+			return n
+		}
+		for generation, e := range s.generations {
+			if e.state != TaintTrackingOverflow && nowBoot >= e.lastSeen && nowBoot-e.lastSeen > uint64(s.maxAge) {
+				oldState, oldSeen := e.state, e.lastSeen
+				e.state, e.lastSeen = TaintTrackingOverflow, nowBoot
+				if err := s.durable.put(generation, e); err != nil {
+					e.state, e.lastSeen = oldState, oldSeen
+					s.persistenceErr = err
+					continue
+				}
+				for lineage := range s.lineageGenerations {
+					if _, ok := s.lineageGenerations[lineage][generation]; ok {
+						if lineageEntry := s.entries[lineage]; lineageEntry != nil {
+							lineageEntry.state = TaintTrackingOverflow
+						}
+					}
+				}
+				n++
+			}
+		}
 	}
 	return n
 }
@@ -305,6 +682,13 @@ func (s *memStore) getOrCreate(lineage uint64) *entry {
 
 func (s *memStore) noteDroppedAdmission(now time.Time) {
 	s.droppedAdmissions++
+	if s.durable != nil {
+		// A dropped exact generation may remain alive beyond the ordinary
+		// TTL. Keep unknown generations uncertain for this daemon lifetime;
+		// the next startup boundary will fence any surviving process again.
+		s.overflowPermanent = true
+		return
+	}
 	if s.maxAge <= 0 {
 		s.overflowPermanent = true
 		return

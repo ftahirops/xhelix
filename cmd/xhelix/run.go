@@ -4333,6 +4333,11 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			return true, nil
 		}
 	}
+	if generationStore, ok := foundation.SecretTaint.(secrettaint.GenerationStore); ok {
+		if err := generationStore.SetStartupBoundary(); err != nil {
+			return fmt.Errorf("set secret-taint observation boundary: %w", err)
+		}
+	}
 	dispatchTask := lifecycle.StartTask(ctx, func(dispatchCtx context.Context) {
 		dispatch(dispatchCtx, log, events, bus, apiSrv, hot, ruleEngine, corrEngine,
 			yaraScanner, intelMgr, mlDetector,

@@ -1741,15 +1741,22 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	// land in different taint buckets merely because only the egress event
 	// carried source_anchor_id.
 	if p.SecretTaint != nil {
+		generation, generationObserved := secretProcessGeneration(ev)
 		if class, isSecret := secrettaint.ClassifyEvent(ev); isSecret {
 			lineage := secretTaintLineageID(p, ev)
-			tracked := p.SecretTaint.ObserveTouch(secrettaint.Touch{
+			touch := secrettaint.Touch{
 				PID:         ev.PID,
 				LineageID:   lineage,
 				SecretClass: class,
 				Path:        ev.Tags["path"],
 				At:          ev.Time,
-			})
+			}
+			var tracked bool
+			if generationStore, ok := p.SecretTaint.(secrettaint.GenerationStore); ok {
+				tracked = generationStore.ObserveTouchForGeneration(touch, generation)
+			} else {
+				tracked = p.SecretTaint.ObserveTouch(touch)
+			}
 			if ev.Tags == nil {
 				ev.Tags = map[string]string{}
 			}
@@ -1759,20 +1766,23 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 				excludeSecretLearning(&ev, "secret-taint lineage could not be retained")
 			}
 		}
-		// Stamp current taint state on every event from a tainted lineage.
-		if lineage := secretTaintLineageID(p, ev); lineage != 0 {
-			if state := p.SecretTaint.StateForLineage(lineage); state != secrettaint.TaintClean {
-				if ev.Tags == nil {
-					ev.Tags = map[string]string{}
-				}
-				ev.Tags["secret_taint"] = state.String()
-				if state == secrettaint.TaintTrackingOverflow {
-					excludeSecretLearning(&ev, "secret-taint lineage coverage is uncertain after bounded-store overflow")
-				}
+		// Stamp exact generation state. In durable mode a pre-existing process
+		// whose generation has no journal record is uncertainty, not clean.
+		lineage := secretTaintLineageID(p, ev)
+		state, _ := secretTaintStateForEvent(p.SecretTaint, generation, generationObserved, lineage)
+		if state != secrettaint.TaintClean {
+			if ev.Tags == nil {
+				ev.Tags = map[string]string{}
+			}
+			ev.Tags["secret_taint"] = state.String()
+			if state == secrettaint.TaintTrackingOverflow {
+				excludeSecretLearning(&ev, "secret-taint process generation is untracked or restart reconciliation is uncertain")
 			}
 		}
 		if isProcessLeaderExitEvent(ev) {
-			if processLineage := processGenerationLineageID(ev); processLineage != 0 {
+			if generationStore, ok := p.SecretTaint.(secrettaint.GenerationStore); ok && generationObserved {
+				generationStore.ForgetGeneration(generation)
+			} else if processLineage := processGenerationLineageID(ev); processLineage != 0 {
 				p.SecretTaint.ForgetLineage(processLineage, secrettaint.ForgetLineageExit)
 			}
 		}
@@ -2846,10 +2856,11 @@ func (p *Pipeline) evaluateBRP(ev model.Event) {
 				vin.AssetClass = ev.Tags["asset_class"]
 				vin.SecretTaint = ev.Tags["secret_taint"]
 				if p.SecretTaint != nil {
-					if lineage := secretTaintLineageID(p, ev); lineage != 0 {
-						for _, c := range p.SecretTaint.ClassesForLineage(lineage) {
-							vin.SecretClasses = append(vin.SecretClasses, string(c))
-						}
+					lineage := secretTaintLineageID(p, ev)
+					generation, observed := secretProcessGeneration(ev)
+					_, classes := secretTaintStateForEvent(p.SecretTaint, generation, observed, lineage)
+					for _, c := range classes {
+						vin.SecretClasses = append(vin.SecretClasses, string(c))
 					}
 				}
 				// TargetApp: for exec/spawn use the target image basename;

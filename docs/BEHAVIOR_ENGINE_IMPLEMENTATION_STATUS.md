@@ -2996,3 +2996,47 @@ race tests, vet and `git diff --check` are run for the affected packages.
 A successful `daemon-reload` is not independent readback of effective kernel
 filters, nor proof of active-connection behavior or first-effect prevention.
 No live egress setting was changed.
+
+## Durable secret taint by observed process generation
+
+Secret-taint state is now persisted in a bounded SQLite journal under the
+daemon state directory. Rows contain only kernel-observed boot ID, PID, exact
+`start_boottime`, cgroup ID, optional PID namespace ID, taint state, secret
+class labels, boottime, and a SHA-256 integrity checksum; secret paths, request
+content, and secret values are excluded. The journal uses SQLite full
+synchronous commits, a single-writer connection, daemon-owned mode-0600 file
+and non-group/world-writable parent checks, schema/version validation, a
+16,384-row cap, and a 16 MiB retained-row cap. In-memory lineage-to-generation
+associations have a separate cap of four times the configured row count (at
+most 65,536); saturation is visible overflow and blocks learning. Failure to
+open or validate the journal stops foundation startup rather than falling back
+to clean in-memory state.
+
+Startup loads only current-boot records. A taint row is reattached only when an
+event carries matching kernel-observed boot/PID/start-time identity and a
+nonzero cgroup ID. The unknown-generation fence advances immediately before
+event dispatch starts, after configured sensors have started. A pre-boundary
+generation without an exact row, a missing/untrusted generation, persistence
+failure, or store-capacity loss is tagged `tracking_overflow` and excluded from
+learning. Old-boot rows are removed because those process generations cannot
+survive reboot. Taint/lineage relationships use a set of process generations
+per shared source anchor; an exact process exit removes only that generation.
+Lineage-wide promotions persist to each currently bound generation.
+
+TTL expiry does not turn a still-live process clean: its durable generation
+record becomes a sticky `tracking_overflow` tombstone, cleared only by an exact
+observed process-generation exit. The event path lazily matches exact persisted
+records rather than claiming a complete startup process inventory. This is
+deliberately conservative: older long-lived processes without prior exact
+taint rows remain uncertain until they exit, and missing kernel/cgroup identity
+cannot be rebound. The journal is local integrity-checked state, not remote
+attestation against compromise of the daemon's state owner. It does not add
+module/request attribution or new enforcement actions.
+
+Regression coverage includes exact-generation restore, restriction promotion
+across a second restart, PID/start-time and boot mismatch, missing identity,
+shared-anchor child inheritance and parent-exit isolation, sticky TTL
+uncertainty across restart, association-capacity saturation, corrupt-journal
+rejection, and unsafe file mode rejection. `go test -race ./pkg/secrettaint ./pkg/pipeline ./cmd/xhelix -count=1`,
+`go vet ./pkg/secrettaint ./pkg/pipeline ./cmd/xhelix`, and `git diff --check`
+pass. No host policy or running service was changed.

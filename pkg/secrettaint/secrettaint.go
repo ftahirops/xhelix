@@ -24,6 +24,7 @@
 package secrettaint
 
 import (
+	"strings"
 	"time"
 )
 
@@ -100,6 +101,33 @@ type Touch struct {
 	SecretClass SecretClass
 	Path        string // optional; useful for audit
 	At          time.Time
+}
+
+// ProcessGeneration is the stable kernel-observed identity used to carry
+// secret taint across daemon restarts. PID alone is never sufficient.
+// PIDNamespaceID is optional because current sensors do not always report it;
+// boot, PID, exact task start_boottime and cgroup identity remain mandatory.
+type ProcessGeneration struct {
+	BootID         string
+	PID            uint32
+	StartBootNS    uint64
+	PIDNamespaceID uint64
+	CGroupID       uint64
+}
+
+func (g ProcessGeneration) valid() bool {
+	return g.BootID != "" && len(g.BootID) <= 128 && !strings.ContainsAny(g.BootID, "\x00\r\n") && g.PID != 0 && g.StartBootNS != 0 && g.CGroupID != 0
+}
+
+// GenerationStore is implemented by stores that preserve generation-scoped
+// secret taint. Implementations must return tracking_overflow when a durable
+// state cannot be matched to a trustworthy observed process generation.
+type GenerationStore interface {
+	SetStartupBoundary() error
+	ObserveTouchForGeneration(Touch, ProcessGeneration) bool
+	StateForGeneration(ProcessGeneration, bool, uint64) TaintState
+	ClassesForGeneration(ProcessGeneration, bool, uint64) []SecretClass
+	ForgetGeneration(ProcessGeneration) bool
 }
 
 // ForgetReason is the audited reason for clearing taint on a lineage.

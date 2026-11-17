@@ -2,12 +2,16 @@ package pipeline
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/lineage"
 	"github.com/xhelix/xhelix/pkg/model"
 	"github.com/xhelix/xhelix/pkg/proctree"
+	"github.com/xhelix/xhelix/pkg/runtimecontext"
 	"github.com/xhelix/xhelix/pkg/secrettaint"
 )
 
@@ -38,6 +42,116 @@ func TestSecretTaint_TouchStampsTags(t *testing.T) {
 	}
 	if state := st.StateForLineage(55); state != secrettaint.TaintSecretTouched {
 		t.Errorf("store state=%s, want secret_touched", state)
+	}
+}
+
+func TestSecretTaintPersistentGenerationSurvivesRestartAndFencesMismatch(t *testing.T) {
+	bootRaw, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot := strings.TrimSpace(string(bootRaw))
+	path := filepath.Join(t.TempDir(), "secret-taint.sqlite")
+	store, err := secrettaint.NewPersistentStore(path, 24*time.Hour, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &Pipeline{SecretTaint: store}
+	secretRead := model.NewEvent("ebpf.file", model.SeverityInfo)
+	secretRead.PID, secretRead.CGroupID = 8181, 99
+	secretRead.KernelIdentity = &model.KernelIdentity{Observed: true, BootID: boot, StartBootNS: 100, EventBootNS: 120, PIDNamespaceID: 3}
+	secretRead.Tags["kind"], secretRead.Tags["mode"], secretRead.Tags["path"] = "file_open", "read", "/etc/shadow"
+	p.Handle(context.Background(), secretRead)
+	if secretRead.Tags["secret_taint"] != "secret_touched" {
+		t.Fatalf("secret-touch event did not retain taint: %#v", secretRead.Tags)
+	}
+	if err := secrettaint.AsMemStore(store).Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted, err := secrettaint.NewPersistentStore(path, 24*time.Hour, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer secrettaint.AsMemStore(restarted).Close()
+	p = &Pipeline{SecretTaint: restarted}
+	egress := model.NewEvent("ebpf.net", model.SeverityInfo)
+	egress.PID, egress.CGroupID = secretRead.PID, secretRead.CGroupID
+	egress.KernelIdentity = secretRead.KernelIdentity
+	egress.Tags["kind"], egress.Tags["dst_ip"] = "net_connect", "203.0.113.7"
+	p.Handle(context.Background(), egress)
+	if egress.Tags["secret_taint"] != "secret_touched" {
+		t.Fatalf("exact generation did not recover secret-taint after restart: %#v", egress.Tags)
+	}
+
+	reused := model.NewEvent("ebpf.net", model.SeverityInfo)
+	reused.PID, reused.CGroupID = secretRead.PID, secretRead.CGroupID
+	reused.KernelIdentity = &model.KernelIdentity{Observed: true, BootID: boot, StartBootNS: 101, EventBootNS: 130, PIDNamespaceID: 3}
+	reused.Tags["kind"] = "net_connect"
+	p.Handle(context.Background(), reused)
+	if reused.Tags["secret_taint"] != "tracking_overflow" || reused.Tags["learnable"] != "false" || reused.Tags["learning_exclusion"] == "" {
+		t.Fatalf("unmatched pre-start process generation was treated as clean: %#v", reused.Tags)
+	}
+
+	unknown := model.NewEvent("ebpf.net", model.SeverityInfo)
+	unknown.PID, unknown.CGroupID = secretRead.PID, secretRead.CGroupID
+	unknown.Tags["kind"] = "net_connect"
+	p.Handle(context.Background(), unknown)
+	if unknown.Tags["secret_taint"] != "tracking_overflow" || unknown.Tags["learnable"] != "false" {
+		t.Fatalf("missing kernel process identity was treated as clean: %#v", unknown.Tags)
+	}
+}
+
+func TestSecretTaintPersistentParentExitPreservesChildSharedAnchor(t *testing.T) {
+	bootRaw, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot := strings.TrimSpace(string(bootRaw))
+	path := filepath.Join(t.TempDir(), "secret-taint.sqlite")
+	store, err := secrettaint.NewPersistentStore(path, 24*time.Hour, 16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer secrettaint.AsMemStore(store).Close()
+	boundary, err := runtimecontext.BootNS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &Pipeline{SecretTaint: store}
+	parent := model.NewEvent("ebpf.file", model.SeverityInfo)
+	parent.PID, parent.CGroupID = 8120, 91
+	parent.KernelIdentity = &model.KernelIdentity{Observed: true, BootID: boot, StartBootNS: boundary - 100, EventBootNS: boundary + 10}
+	parent.Tags["source_anchor_id"] = "77"
+	parent.Tags["kind"], parent.Tags["mode"], parent.Tags["path"] = "file_open", "read", "/etc/shadow"
+	p.Handle(context.Background(), parent)
+	if parent.Tags["secret_taint"] != "secret_touched" {
+		t.Fatalf("parent touch failed: %#v", parent.Tags)
+	}
+
+	child := model.NewEvent("ebpf.net", model.SeverityInfo)
+	child.PID, child.CGroupID = 8121, 91
+	child.KernelIdentity = &model.KernelIdentity{Observed: true, BootID: boot, StartBootNS: boundary + 1, EventBootNS: boundary + 20}
+	child.Tags["source_anchor_id"] = "77"
+	child.Tags["kind"] = "net_connect"
+	p.Handle(context.Background(), child)
+	if child.Tags["secret_taint"] != "secret_touched" {
+		t.Fatalf("child did not inherit shared-anchor state: %#v", child.Tags)
+	}
+
+	exit := model.NewEvent("ebpf.exit", model.SeverityInfo)
+	exit.PID, exit.TID, exit.CGroupID = parent.PID, parent.PID, parent.CGroupID
+	exit.KernelIdentity = parent.KernelIdentity
+	p.Handle(context.Background(), exit)
+
+	childAgain := model.NewEvent("ebpf.net", model.SeverityInfo)
+	childAgain.PID, childAgain.CGroupID = child.PID, child.CGroupID
+	childAgain.KernelIdentity = child.KernelIdentity
+	childAgain.Tags["source_anchor_id"] = "77"
+	childAgain.Tags["kind"] = "net_connect"
+	p.Handle(context.Background(), childAgain)
+	if childAgain.Tags["secret_taint"] != "secret_touched" {
+		t.Fatalf("parent exit erased child generation taint: %#v", childAgain.Tags)
 	}
 }
 

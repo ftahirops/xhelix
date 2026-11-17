@@ -91,18 +91,11 @@ func TestFoundationConstructorUnavailableStores(t *testing.T) {
 	parent, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	fc, err := newFoundationContext(parent, stateDir)
-	if err != nil {
-		t.Fatal(err)
+	if err == nil {
+		fc.Stop()
+		t.Fatal("constructor silently accepted an unavailable durable secret-taint store")
 	}
-	defer fc.Stop()
-	if fc.SourceStore != nil || fc.ColdStore != nil || fc.LongWindow != nil {
-		t.Fatal("unexpected persistent stores")
-	}
-	fc.Stop()
 	if parent.Err() != nil {
 		t.Fatal("Stop canceled constructor parent")
-	}
-	if fc.background.Go("late", func(context.Context) {}) {
-		t.Fatal("constructor workers were not stopped")
 	}
 }

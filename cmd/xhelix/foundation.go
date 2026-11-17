@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -456,11 +457,17 @@ func newFoundationContext(parent context.Context, stateDir string, sharedResourc
 		}
 	}
 
-	// Secret-taint store (Phase B.2). TTL and entry capacity jointly bound
-	// retention; saturation is surfaced as unknown lineage state and blocks
-	// baseline sealing through the telemetry-loss gate.
-	fc.SecretTaint = secrettaint.NewStore(24 * time.Hour)
-	slog.Info("secrettaint store ready", "ttl", "24h", "max_lineages", secrettaint.DefaultMaxLineages)
+	// Secret-taint state is durable by exact kernel-observed process
+	// generation. A process predating this daemon without a matching persisted
+	// generation remains tracking_overflow; PID-only or lineage-only recovery
+	// is never treated as clean.
+	secretTaint, err := secrettaint.NewPersistentStore(filepath.Join(stateDir, "secret-taint.sqlite"), 24*time.Hour, secrettaint.DefaultMaxLineages)
+	if err != nil {
+		fc.Stop()
+		return nil, fmt.Errorf("open durable secret-taint store: %w", err)
+	}
+	fc.SecretTaint = secretTaint
+	slog.Info("secrettaint store ready", "ttl", "24h", "max_lineages", secrettaint.DefaultMaxLineages, "durable_generations", true)
 	fc.background.Go("sweep-secret-taint", fc.sweepSecretTaint)
 
 	// Egressguard (Phase C.2). Default mode = OBSERVE at foundation
@@ -1045,6 +1052,9 @@ func (fc *foundationContext) stop() {
 	}
 	if fc.ContractPropose != nil {
 		_ = fc.ContractPropose.Close()
+	}
+	if mem := secrettaint.AsMemStore(fc.SecretTaint); mem != nil {
+		_ = mem.Close()
 	}
 }
 
