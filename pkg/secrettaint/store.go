@@ -2,22 +2,36 @@ package secrettaint
 
 import (
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 )
 
+const DefaultMaxLineages = 16384
+
 // memStore is the in-memory Store implementation. Per-lineage entries
 // live in a map protected by RWMutex.
 //
-// State persistence: in-memory only. Daemon restart loses taint state.
-// This is intentional — restart implies operator intervention; incidents
-// already emitted are recorded in the forensic chain. A future enhancement
-// may add a short-lived durable journal for restart recovery, but it's
-// not in Phase B.2 scope.
+// State persistence is in-memory only. Daemon restart loses taint state;
+// durable taint recovery remains an open requirement.
 type memStore struct {
-	mu      sync.RWMutex
-	entries map[uint64]*entry
-	maxAge  time.Duration
+	mu                sync.RWMutex
+	entries           map[uint64]*entry
+	maxAge            time.Duration
+	maxEntries        int
+	admissionAttempts uint64
+	droppedAdmissions uint64
+	overflowUntil     time.Time
+	overflowPermanent bool
+}
+
+// Stats is a bounded snapshot of secret-lineage tracking coverage.
+type Stats struct {
+	TrackedLineages   int
+	MaxLineages       int
+	AdmissionAttempts uint64
+	DroppedAdmissions uint64
+	OverflowActive    bool
 }
 
 type entry struct {
@@ -37,25 +51,46 @@ type historyRecord struct {
 // maxAge<=0 disables TTL pruning (taint persists until process exit or
 // operator override). Recommended: 12-24h for typical workloads.
 func NewStore(maxAge time.Duration) Store {
+	return NewStoreWithCapacity(maxAge, DefaultMaxLineages)
+}
+
+// NewStoreWithCapacity creates a bounded store. A non-positive capacity uses
+// the production default rather than disabling the safety limit.
+func NewStoreWithCapacity(maxAge time.Duration, maxEntries int) Store {
+	if maxEntries <= 0 {
+		maxEntries = DefaultMaxLineages
+	}
 	return &memStore{
-		entries: make(map[uint64]*entry),
-		maxAge:  maxAge,
+		entries:    make(map[uint64]*entry),
+		maxAge:     maxAge,
+		maxEntries: maxEntries,
 	}
 }
 
-func (s *memStore) ObserveTouch(t Touch) {
-	if t.LineageID == 0 {
-		return
-	}
+func (s *memStore) ObserveTouch(t Touch) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	e := s.getOrCreate(t.LineageID)
+	s.admissionAttempts++
+	if t.LineageID == 0 || !validClass(t.SecretClass) {
+		s.droppedAdmissions++
+		return false
+	}
+	now := time.Now().UTC()
+	e, ok := s.entries[t.LineageID]
+	if !ok {
+		if len(s.entries) >= s.maxEntries {
+			s.noteDroppedAdmission(now)
+			return false
+		}
+		e = s.getOrCreate(t.LineageID)
+	}
 	if e.state == TaintClean {
 		e.state = TaintSecretTouched
 	}
 	e.classes[t.SecretClass] = struct{}{}
-	e.lastSeen = t.At
+	e.lastSeen = now
 	e.appendHistory(t.At, "touch", string(t.SecretClass))
+	return true
 }
 
 func (s *memStore) StateForLineage(lineage uint64) TaintState {
@@ -66,6 +101,9 @@ func (s *memStore) StateForLineage(lineage uint64) TaintState {
 	defer s.mu.RUnlock()
 	e, ok := s.entries[lineage]
 	if !ok {
+		if s.overflowActiveLocked(time.Now().UTC()) {
+			return TaintTrackingOverflow
+		}
 		return TaintClean
 	}
 	return e.state
@@ -102,7 +140,7 @@ func (s *memStore) PromoteOutboundRestricted(lineage uint64, at time.Time, reaso
 		return
 	}
 	e.state = TaintOutboundRestricted
-	e.lastSeen = at
+	e.lastSeen = time.Now().UTC()
 	e.appendHistory(at, "promote", "outbound_restricted: "+reason)
 	slog.Info("secrettaint promote",
 		"lineage", lineage, "state", e.state.String(), "reason", reason)
@@ -122,7 +160,7 @@ func (s *memStore) PromoteContainmentRequired(lineage uint64, at time.Time, reas
 		return
 	}
 	e.state = TaintContainmentRequired
-	e.lastSeen = at
+	e.lastSeen = time.Now().UTC()
 	e.appendHistory(at, "promote", "containment_required: "+reason)
 	slog.Warn("secrettaint containment required",
 		"lineage", lineage, "reason", reason)
@@ -138,7 +176,15 @@ func (s *memStore) InheritFromParent(parentLineage, childLineage uint64) {
 	if !ok || parent.state == TaintClean {
 		return
 	}
-	child := s.getOrCreate(childLineage)
+	s.admissionAttempts++
+	child, ok := s.entries[childLineage]
+	if !ok {
+		if len(s.entries) >= s.maxEntries {
+			s.noteDroppedAdmission(time.Now().UTC())
+			return
+		}
+		child = s.getOrCreate(childLineage)
+	}
 	if child.state < parent.state {
 		child.state = parent.state
 	}
@@ -176,6 +222,17 @@ func (s *memStore) Size() int {
 	return len(s.entries)
 }
 
+func (s *memStore) Stats() Stats {
+	now := time.Now().UTC()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return Stats{
+		TrackedLineages: len(s.entries), MaxLineages: s.maxEntries,
+		AdmissionAttempts: s.admissionAttempts, DroppedAdmissions: s.droppedAdmissions,
+		OverflowActive: s.overflowActiveLocked(now),
+	}
+}
+
 // Sweep clears entries older than maxAge. Returns count reclaimed.
 // Caller should run periodically (e.g. hourly).
 func (s *memStore) Sweep(now time.Time) int {
@@ -196,6 +253,9 @@ func (s *memStore) Sweep(now time.Time) int {
 				"was_state", e.state.String(),
 				"age", now.Sub(e.lastSeen).String())
 		}
+	}
+	if !s.overflowPermanent && !s.overflowUntil.IsZero() && !now.Before(s.overflowUntil) {
+		s.overflowUntil = time.Time{}
 	}
 	return n
 }
@@ -225,9 +285,39 @@ func (s *memStore) getOrCreate(lineage uint64) *entry {
 	return e
 }
 
+func (s *memStore) noteDroppedAdmission(now time.Time) {
+	s.droppedAdmissions++
+	if s.maxAge <= 0 {
+		s.overflowPermanent = true
+		return
+	}
+	until := now.Add(s.maxAge)
+	if until.After(s.overflowUntil) {
+		s.overflowUntil = until
+	}
+}
+
+func (s *memStore) overflowActiveLocked(now time.Time) bool {
+	return s.overflowPermanent || !s.overflowUntil.IsZero() && now.Before(s.overflowUntil)
+}
+
+func validClass(class SecretClass) bool {
+	switch class {
+	case SecretEnv, SecretProcEnviron, SecretCloudCreds, SecretKubeToken,
+		SecretGitToken, SecretAPIKey, SecretBrowserSession, SecretSecretFile,
+		SecretMetadata, SecretSessionStore, SecretWorkloadIdentity, SecretToken:
+		return true
+	default:
+		return false
+	}
+}
+
 const historyMax = 16
 
 func (e *entry) appendHistory(at time.Time, kind, detail string) {
+	if len(detail) > 256 {
+		detail = strings.ToValidUTF8(detail[:256], "�")
+	}
 	e.history = append(e.history, historyRecord{at: at, kind: kind, detail: detail})
 	if len(e.history) > historyMax {
 		e.history = e.history[len(e.history)-historyMax:]

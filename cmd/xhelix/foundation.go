@@ -456,11 +456,11 @@ func newFoundationContext(parent context.Context, stateDir string, sharedResourc
 		}
 	}
 
-	// Secret-taint store (Phase B.2). 24h TTL — long enough for legit
-	// long-running sessions, short enough that abandoned tainted
-	// lineages don't accumulate. Operator can override later if needed.
+	// Secret-taint store (Phase B.2). TTL and entry capacity jointly bound
+	// retention; saturation is surfaced as unknown lineage state and blocks
+	// baseline sealing through the telemetry-loss gate.
 	fc.SecretTaint = secrettaint.NewStore(24 * time.Hour)
-	slog.Info("secrettaint store ready", "ttl", "24h")
+	slog.Info("secrettaint store ready", "ttl", "24h", "max_lineages", secrettaint.DefaultMaxLineages)
 	fc.background.Go("sweep-secret-taint", fc.sweepSecretTaint)
 
 	// Egressguard (Phase C.2). Default mode = OBSERVE at foundation

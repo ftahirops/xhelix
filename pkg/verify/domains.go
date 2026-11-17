@@ -267,6 +267,9 @@ func (SecretContext) Score(in Input) (float64, string) {
 	case "secret_touched":
 		score += 1.0
 		reasons = append(reasons, "lineage touched secrets")
+	case "tracking_overflow":
+		score += 2.5
+		reasons = append(reasons, "secret-taint lineage coverage is uncertain")
 	case "outbound_restricted":
 		score += 2.5
 		reasons = append(reasons, "lineage outbound-restricted")

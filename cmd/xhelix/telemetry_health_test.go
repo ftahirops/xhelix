@@ -10,6 +10,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/alert"
 	"github.com/xhelix/xhelix/pkg/baseline"
 	"github.com/xhelix/xhelix/pkg/model"
+	"github.com/xhelix/xhelix/pkg/secrettaint"
 	"github.com/xhelix/xhelix/pkg/telemetryhealth"
 )
 
@@ -73,6 +74,23 @@ func TestRuntimeAbandonmentSurfacesAsQualifiedEvidenceLoss(t *testing.T) {
 	if !found {
 		t.Fatal("runtime evidence loss not surfaced")
 	}
+}
+
+func TestSecretTaintAdmissionLossAppearsInHealthCounters(t *testing.T) {
+	store := secrettaint.NewStoreWithCapacity(0, 1)
+	store.ObserveTouch(secrettaint.Touch{LineageID: 1, SecretClass: secrettaint.SecretMetadata})
+	store.ObserveTouch(secrettaint.Touch{LineageID: 2, SecretClass: secrettaint.SecretCloudCreds})
+	foundation := &foundationContext{SecretTaint: store}
+	counters := runtimeLossCounters(nil, nil, nil, foundation)
+	for _, counter := range counters {
+		if counter.Name == "secret-taint:lineages" {
+			if counter.Total != 2 || counter.Lost != 1 || counter.QueueDepth != 1 || counter.QueueCapacity != 1 {
+				t.Fatalf("secret-taint capacity/loss evidence incorrect: %+v", counter)
+			}
+			return
+		}
+	}
+	t.Fatal("secret-taint loss counter missing")
 }
 
 func TestRateDetectorStaleWindowsAreVisibleInHealth(t *testing.T) {

@@ -1738,18 +1738,20 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	if p.SecretTaint != nil {
 		if class, isSecret := secrettaint.ClassifyEvent(ev); isSecret {
 			lineage := lineageIDFromEvent(ev)
-			if lineage != 0 {
-				p.SecretTaint.ObserveTouch(secrettaint.Touch{
-					PID:         ev.PID,
-					LineageID:   lineage,
-					SecretClass: class,
-					Path:        ev.Tags["path"],
-					At:          ev.Time,
-				})
-				if ev.Tags == nil {
-					ev.Tags = map[string]string{}
-				}
-				ev.Tags["secret_class"] = string(class)
+			tracked := p.SecretTaint.ObserveTouch(secrettaint.Touch{
+				PID:         ev.PID,
+				LineageID:   lineage,
+				SecretClass: class,
+				Path:        ev.Tags["path"],
+				At:          ev.Time,
+			})
+			if ev.Tags == nil {
+				ev.Tags = map[string]string{}
+			}
+			ev.Tags["secret_class"] = string(class)
+			if !tracked {
+				ev.Tags["secret_taint"] = secrettaint.TaintTrackingOverflow.String()
+				excludeSecretLearning(&ev, "secret-taint lineage could not be retained")
 			}
 		}
 		// Stamp current taint state on every event from a tainted lineage.
@@ -1759,6 +1761,9 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 					ev.Tags = map[string]string{}
 				}
 				ev.Tags["secret_taint"] = state.String()
+				if state == secrettaint.TaintTrackingOverflow {
+					excludeSecretLearning(&ev, "secret-taint lineage coverage is uncertain after bounded-store overflow")
+				}
 			}
 		}
 	}
@@ -2081,6 +2086,19 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	// Nil-safe.
 	if p.IncidentGraph != nil {
 		p.observeIncident(ev)
+	}
+}
+
+func excludeSecretLearning(ev *model.Event, reason string) {
+	if ev == nil {
+		return
+	}
+	if ev.Tags == nil {
+		ev.Tags = map[string]string{}
+	}
+	ev.Tags["learnable"] = "false"
+	if ev.Tags["learning_exclusion"] == "" {
+		ev.Tags["learning_exclusion"] = reason
 	}
 }
 

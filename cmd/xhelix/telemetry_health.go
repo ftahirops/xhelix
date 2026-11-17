@@ -10,6 +10,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/alert"
 	"github.com/xhelix/xhelix/pkg/baseline"
 	"github.com/xhelix/xhelix/pkg/model"
+	"github.com/xhelix/xhelix/pkg/secrettaint"
 	"github.com/xhelix/xhelix/pkg/store"
 	"github.com/xhelix/xhelix/pkg/telemetryhealth"
 	"github.com/xhelix/xhelix/sensors"
@@ -49,6 +50,14 @@ func runtimeLossCounters(members []sensors.Sensor, bus *alert.Bus, hot *store.Ho
 		if foundation.EAC != nil {
 			s := foundation.EAC.Stats()
 			out = append(out, telemetryhealth.Counter{Name: "admission", Total: s.Admitted, Lost: s.Drops, QueueDepth: s.BufferSize})
+		}
+		if mem := secrettaint.AsMemStore(foundation.SecretTaint); mem != nil {
+			s := mem.Stats()
+			out = append(out, telemetryhealth.Counter{
+				Name: "secret-taint:lineages", Total: s.AdmissionAttempts,
+				Lost: s.DroppedAdmissions, QueueDepth: s.TrackedLineages,
+				QueueCapacity: s.MaxLineages,
+			})
 		}
 	}
 	for _, aggregator := range aggregators {

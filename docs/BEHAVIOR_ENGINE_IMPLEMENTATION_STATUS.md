@@ -2746,3 +2746,27 @@ or encrypted protocol is observable.
 `git diff --check` pass. Runtime attachment qualification across supported
 kernels and TLS implementations remains open; L01 and the applicable TLS
 coverage acceptance rows remain partial.
+
+### Bound secret-lineage state and surface attribution loss (2026-11-16)
+
+The in-memory secret-taint store now caps retained lineages at 16,384, accepts
+only enumerated secret classes, keeps history at 16 records per lineage, and
+limits history detail to 256 bytes. TTL uses local receipt time rather than
+event-provided timestamps. Saturation records admission loss and makes
+otherwise untracked lineages report `tracking_overflow` until the configured
+maximum taint lifetime expires. A secret touch with no usable lineage is
+explicitly tagged `tracking_overflow` and excluded from learning without
+globally tainting unrelated lineages. Any uncertain lineage is marked
+nonlearnable; the verifier gives this state an explicit uncertainty score.
+
+Daemon telemetry exposes secret-taint admission attempts, drops, occupancy and
+capacity. The existing baseline-seal gate rejects recorded admission loss.
+These changes bound and expose state loss; they do not independently prevent
+network effects for an uncertain lineage. Taint remains in-memory only, custom
+secret discovery and provider truth are incomplete, and a clean recording
+window/reset workflow remains open.
+
+Focused race tests cover saturation, uncertainty duration, missing identity,
+invalid class rejection, pipeline learning exclusion, verifier scoring, and
+health-counter reporting. `go test -race ./pkg/secrettaint ./pkg/pipeline ./pkg/verify ./cmd/xhelix`, targeted `go vet`, and `git diff --check` pass.
+J01 and G01 remain partial.

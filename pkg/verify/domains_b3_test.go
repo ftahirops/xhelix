@@ -39,6 +39,13 @@ func TestSecretContext_ContainmentRequiredHigh(t *testing.T) {
 	}
 }
 
+func TestSecretContext_TrackingOverflowIsExplicitRisk(t *testing.T) {
+	score, reason := SecretContext{}.Score(Input{SecretTaint: "tracking_overflow"})
+	if score != 2.5 || !strings.Contains(reason, "coverage is uncertain") {
+		t.Fatalf("tracking uncertainty score=(%v,%q), want explicit 2.5 risk", score, reason)
+	}
+}
+
 func TestSecretContext_MetadataClassBoost(t *testing.T) {
 	// secret_touched (1.0) + metadata class (2.0) = 3.0
 	s, _ := SecretContext{}.Score(Input{
@@ -144,9 +151,9 @@ func TestAssetContext_UnknownClassIsZero(t *testing.T) {
 // TestB3_FullChainPromotion exercises the canonical secret-theft chain
 // through the verifier engine end-to-end:
 //
-//   1. lineage touched metadata (secret_taint=secret_touched, class=metadata)
-//   2. now attempts net_connect to a novel external destination
-//   3. target is an external_api_peer (asset class)
+//  1. lineage touched metadata (secret_taint=secret_touched, class=metadata)
+//  2. now attempts net_connect to a novel external destination
+//  3. target is an external_api_peer (asset class)
 //
 // Expected: combined score >= HighThreshold (4.0) → OutcomePromote.
 func TestB3_FullChainPromotion(t *testing.T) {

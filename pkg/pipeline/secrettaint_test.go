@@ -39,6 +39,49 @@ func TestSecretTaint_TouchStampsTags(t *testing.T) {
 	}
 }
 
+func TestSecretTaint_OverflowAndMissingLineageAreExplicitAndNonlearnable(t *testing.T) {
+	st := secrettaint.NewStoreWithCapacity(time.Hour, 1)
+	if !st.ObserveTouch(secrettaint.Touch{LineageID: 1, SecretClass: secrettaint.SecretMetadata, At: time.Now().UTC()}) {
+		t.Fatal("failed to fill test store")
+	}
+	p := &Pipeline{SecretTaint: st}
+
+	unknownLineage := model.NewEvent("ebpf.file", model.SeverityInfo)
+	unknownLineage.PID = 222
+	unknownLineage.Tags["kind"] = "file_open"
+	unknownLineage.Tags["mode"] = "read"
+	unknownLineage.Tags["path"] = "/etc/shadow"
+	unknownLineage.Tags["source_anchor_id"] = "2"
+	p.Handle(context.Background(), unknownLineage)
+	if unknownLineage.Tags["secret_taint"] != "tracking_overflow" || unknownLineage.Tags["learnable"] != "false" || unknownLineage.Tags["learning_exclusion"] == "" {
+		t.Fatalf("overflowed secret lineage was not made explicit and nonlearnable: %#v", unknownLineage.Tags)
+	}
+
+	missingLineage := model.NewEvent("ebpf.file", model.SeverityInfo)
+	missingLineage.PID = 333
+	missingLineage.Tags["kind"] = "file_open"
+	missingLineage.Tags["mode"] = "read"
+	missingLineage.Tags["path"] = "/etc/shadow"
+	p.Handle(context.Background(), missingLineage)
+	if missingLineage.Tags["secret_taint"] != "tracking_overflow" || missingLineage.Tags["learnable"] != "false" || missingLineage.Tags["learning_exclusion"] == "" {
+		t.Fatalf("secret touch without lineage was not explicitly unlearnable: %#v", missingLineage.Tags)
+	}
+}
+
+func TestSecretTaint_OverflowStatePropagatesToUntrackedLineages(t *testing.T) {
+	st := secrettaint.NewStoreWithCapacity(0, 1)
+	st.ObserveTouch(secrettaint.Touch{LineageID: 1, SecretClass: secrettaint.SecretMetadata})
+	st.ObserveTouch(secrettaint.Touch{LineageID: 2, SecretClass: secrettaint.SecretCloudCreds})
+	p := &Pipeline{SecretTaint: st}
+	ev := model.NewEvent("ebpf.net", model.SeverityInfo)
+	ev.PID = 444
+	ev.Tags["source_anchor_id"] = "3"
+	p.Handle(context.Background(), ev)
+	if ev.Tags["secret_taint"] != "tracking_overflow" || ev.Tags["learnable"] != "false" {
+		t.Fatalf("uncertain lineage was represented as clean/learnable: %#v", ev.Tags)
+	}
+}
+
 func TestSecretTaint_SubsequentEventCarriesTaint(t *testing.T) {
 	st := secrettaint.NewStore(0)
 	p := &Pipeline{SecretTaint: st}

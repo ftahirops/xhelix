@@ -67,6 +67,10 @@ const (
 	// (e.g. secret + outbound + persistence). Default action: response
 	// engine freezes the lineage; operator review required to release.
 	TaintContainmentRequired
+	// TaintTrackingOverflow means secret lineage coverage was lost because
+	// the bounded store could not retain this lineage. It is uncertainty,
+	// never evidence that the lineage is clean.
+	TaintTrackingOverflow
 )
 
 // String returns the canonical short token used in event tags + logs.
@@ -80,6 +84,8 @@ func (t TaintState) String() string {
 		return "outbound_restricted"
 	case TaintContainmentRequired:
 		return "containment_required"
+	case TaintTrackingOverflow:
+		return "tracking_overflow"
 	}
 	return "unknown"
 }
@@ -136,7 +142,9 @@ type Store interface {
 	// was clean, it transitions to TaintSecretTouched. If already in a
 	// higher state (OutboundRestricted, ContainmentRequired), the touch
 	// is appended to the class set but the state does not regress.
-	ObserveTouch(Touch)
+	// ObserveTouch returns false when the touch could not be associated with
+	// a retained lineage. Callers must surface the resulting uncertainty.
+	ObserveTouch(Touch) bool
 
 	// StateForLineage returns the current TaintState for the lineage.
 	// Returns TaintClean if the lineage has never been touched or has

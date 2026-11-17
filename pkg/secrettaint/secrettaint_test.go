@@ -1,6 +1,7 @@
 package secrettaint
 
 import (
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -157,6 +158,59 @@ func TestStore_SizeTracking(t *testing.T) {
 	}
 }
 
+func TestStore_CapacityLossBecomesExplicitUntilSafeExpiry(t *testing.T) {
+	s := NewStoreWithCapacity(time.Hour, 1).(*memStore)
+	now := time.Now().UTC()
+	if !s.ObserveTouch(Touch{LineageID: 1, SecretClass: SecretMetadata, At: now}) {
+		t.Fatal("first lineage was not admitted")
+	}
+	if s.ObserveTouch(Touch{LineageID: 2, SecretClass: SecretCloudCreds, At: now}) {
+		t.Fatal("over-capacity lineage was admitted")
+	}
+	if got := s.StateForLineage(2); got != TaintTrackingOverflow {
+		t.Fatalf("unretained lineage state = %s, want tracking_overflow", got)
+	}
+	stats := s.Stats()
+	if stats.TrackedLineages != 1 || stats.MaxLineages != 1 || stats.AdmissionAttempts != 2 || stats.DroppedAdmissions != 1 || !stats.OverflowActive {
+		t.Fatalf("unexpected bounded-store stats: %+v", stats)
+	}
+
+	// Forgetting a retained lineage does not erase uncertainty for the
+	// dropped one before the configured maximum observation lifetime.
+	s.ForgetLineage(1, ForgetLineageExit)
+	if got := s.StateForLineage(2); got != TaintTrackingOverflow {
+		t.Fatalf("overflow uncertainty cleared early: %s", got)
+	}
+	s.Sweep(now.Add(2 * time.Hour))
+	if got := s.StateForLineage(2); got != TaintClean {
+		t.Fatalf("expired overflow did not recover: %s", got)
+	}
+}
+
+func TestStore_MissingLineageIsCountedWithoutGlobalOverflow(t *testing.T) {
+	s := NewStoreWithCapacity(time.Hour, 1).(*memStore)
+	if s.ObserveTouch(Touch{SecretClass: SecretMetadata, At: time.Now().UTC()}) {
+		t.Fatal("touch without lineage was admitted")
+	}
+	if got := s.StateForLineage(99); got != TaintClean {
+		t.Fatalf("unrelated lineage became globally uncertain: %s", got)
+	}
+	stats := s.Stats()
+	if stats.DroppedAdmissions != 1 || stats.OverflowActive {
+		t.Fatalf("missing-lineage evidence accounting incorrect: %+v", stats)
+	}
+}
+
+func TestStore_RejectsUnboundedSecretClassValues(t *testing.T) {
+	s := NewStoreWithCapacity(time.Hour, 4).(*memStore)
+	if s.ObserveTouch(Touch{LineageID: 1, SecretClass: SecretClass(strings.Repeat("x", 1<<20))}) {
+		t.Fatal("unknown class was retained")
+	}
+	if s.Size() != 0 || s.Stats().DroppedAdmissions != 1 {
+		t.Fatalf("invalid class affected store bounds: size=%d stats=%+v", s.Size(), s.Stats())
+	}
+}
+
 func TestStore_ConcurrentSafe(t *testing.T) {
 	s := NewStore(0)
 	const N = 100
@@ -180,11 +234,14 @@ func TestStore_ConcurrentSafe(t *testing.T) {
 
 func TestStore_Sweep(t *testing.T) {
 	s := NewStore(1 * time.Hour).(*memStore)
-	old := time.Now().UTC().Add(-2 * time.Hour)
-	young := time.Now().UTC()
-	s.ObserveTouch(Touch{LineageID: 1, SecretClass: SecretMetadata, At: old})
-	s.ObserveTouch(Touch{LineageID: 2, SecretClass: SecretCloudCreds, At: young})
-	reclaimed := s.Sweep(time.Now().UTC())
+	now := time.Now().UTC()
+	s.ObserveTouch(Touch{LineageID: 1, SecretClass: SecretMetadata, At: now.Add(-2 * time.Hour)})
+	s.ObserveTouch(Touch{LineageID: 2, SecretClass: SecretCloudCreds, At: now})
+	// Expiry is based on receipt time, not event-supplied timestamps.
+	s.mu.Lock()
+	s.entries[1].lastSeen = now.Add(-2 * time.Hour)
+	s.mu.Unlock()
+	reclaimed := s.Sweep(now)
 	if reclaimed != 1 {
 		t.Errorf("sweep reclaimed %d, want 1", reclaimed)
 	}
