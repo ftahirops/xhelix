@@ -3150,9 +3150,12 @@ versions and invalid bounds. Handoff target scope is accepted only on a signed
 receiver translates these fields into the existing grant-checked handoff path
 after validating the source against current native replica identity. V2 never
 falls back to V1. The V2 Unix-packet client test covers exact target/token
-serialization and token acknowledgement; positive V2 receiver-to-pipeline
-handoff acceptance and cross-process native workload fixtures remain to be
-verified.
+serialization and token acknowledgement. A Linux integration-style receiver
+test now builds a protected native replica ledger, registers two distinct
+process bindings, accepts source and target V2 reports through fresh registry
+joins, verifies inherited causal context, and rejects replay of the one-use
+token. Its kernel-observation records are synthetic test inputs; it does not
+exercise live eBPF collection or prove runtime module integrity.
 
 The receiver now routes V2 reports through a 50 ms context budget and joins each
 report to a fresh (30 second maximum age), unambiguous kernel-observed native
@@ -3188,15 +3191,16 @@ anti-rollback assurance remain open.
 
 Focused regression coverage checks strict V2 codecs and independent V1 wire
 compatibility, V2 client serialization with grant-scoped handoff, V2 receiver
-dispatch refusing a legacy-only identity, model receipt/lifetime binding,
+dispatch refusing a legacy-only identity, native-ledger cross-process V2
+handoff and replay rejection, model receipt/lifetime binding,
 process-report-to-kernel-observation joins, current-registry revalidation before
 learning, and exact remote receipt waits. `go test -race ./pkg/model
 ./pkg/workloadidentity ./pkg/runtimecontext ./pkg/pipeline ./pkg/chainmirror
 -count=1`, matching `go vet` for those five packages, and `git diff --check`
-pass. This is package/unit evidence; the positive receiver-to-pipeline test
-using a complete native replica fixture, supported-kernel testing,
-transport/pipeline load measurements, and independent runtime module
-attestation remain open. No service, host policy or deployment was changed.
+pass. This is package/unit evidence; the native fixture uses synthetic kernel
+observations. Live supported-kernel testing, transport/pipeline load
+measurements, and independent runtime module attestation remain open. No
+service, host policy or deployment was changed.
 
 ### Behavior approval waits for exact remote chain receipt (2026-11-17)
 
