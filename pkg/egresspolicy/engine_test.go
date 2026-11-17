@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/xhelix/xhelix/pkg/model"
@@ -522,8 +523,29 @@ func TestCorruptPolicyInventoryFailsClosedForAllEvaluations(t *testing.T) {
 func TestRemovedPolicyDirectoryCannotEraseInventoryWhileStopped(t *testing.T) {
 	p := Policy{SchemaVersion: SchemaVersion, Binary: "/usr/bin/curl", Mode: ModeDenyDefault,
 		Allow: []Rule{{DestCIDR: "198.51.100.4/32", Ports: []uint16{443}, Protocols: []string{"tcp"}}}}
-	s, _ := newTestStoreWithPolicy(t, p)
-	dir, pub := s.Dir(), s.PublicKey()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	s, err := NewStore(dir, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := p
+	other.Binary = "/usr/bin/worker"
+	for _, policy := range []Policy{p, other} {
+		sp, signErr := Sign(policy, "operator-test", priv)
+		if signErr != nil {
+			t.Fatal(signErr)
+		}
+		if saveErr := s.VerifyAndSave(sp); saveErr != nil {
+			t.Fatal(saveErr)
+		}
+	}
+	if _, err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.RemoveAll(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -537,6 +559,20 @@ func TestRemovedPolicyDirectoryCannotEraseInventoryWhileStopped(t *testing.T) {
 	decision := New(restarted, ModeObserve).Decide(Request{Binary: p.Binary})
 	if decision.Action != ActionDeny {
 		t.Fatalf("removed directory did not fail closed: %+v", decision)
+	}
+	first, _ := Sign(p, "operator-test", priv)
+	if err := restarted.VerifyAndSave(first); err == nil {
+		t.Fatal("restoring one of two missing policies cleared the global inventory hold")
+	}
+	if got := New(restarted, ModeObserve).Decide(Request{Binary: p.Binary}); got.Action != ActionDeny {
+		t.Fatalf("partial inventory restore enabled policy evaluation: %+v", got)
+	}
+	second, _ := Sign(other, "operator-test", priv)
+	if err := restarted.VerifyAndSave(second); err != nil {
+		t.Fatalf("complete inventory restore failed: %v", err)
+	}
+	if got := New(restarted, ModeObserve).Decide(Request{Binary: p.Binary, DestIP: net.ParseIP("198.51.100.4"), DestPort: 443, Protocol: "tcp"}); got.Action != ActionAllow {
+		t.Fatalf("restored policy cache omitted first policy: %+v", got)
 	}
 }
 
@@ -567,6 +603,105 @@ func TestValidlySignedOutOfBandPolicyReplacementFailsClosed(t *testing.T) {
 	decision := New(reopened, ModeObserve).Decide(Request{Binary: p.Binary, DestIP: net.ParseIP("203.0.113.9"), DestPort: 443, Protocol: "tcp"})
 	if decision.Action != ActionDeny {
 		t.Fatalf("out-of-band replacement did not fail closed: %+v", decision)
+	}
+}
+
+func TestPolicyInventorySerializesSeparateStoreInstances(t *testing.T) {
+	p := Policy{SchemaVersion: SchemaVersion, Binary: "/usr/bin/curl", Mode: ModeDenyDefault,
+		Allow: []Rule{{DestCIDR: "198.51.100.4/32", Ports: []uint16{443}, Protocols: []string{"tcp"}}}}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp, err := Sign(p, "operator-test", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	stores := make([]*Store, 4)
+	for i := range stores {
+		stores[i], err = NewStore(dir, pub)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	var wg sync.WaitGroup
+	errCh := make(chan error, 4)
+	for i := range stores {
+		store := stores[i]
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			for n := 0; n < 12; n++ {
+				if i == 0 {
+					if e := store.VerifyAndSave(sp); e != nil {
+						errCh <- e
+						return
+					}
+				} else if _, e := store.Reload(); e != nil {
+					errCh <- e
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	final, err := NewStore(dir, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := final.Reload(); err != nil || n != 1 {
+		t.Fatalf("final reload=(%d,%v)", n, err)
+	}
+	if _, err := os.Stat(policyIndexPath(dir)); err != nil {
+		t.Fatalf("durable inventory missing: %v", err)
+	}
+}
+
+func TestPolicyInventoryLockFailureFailsClosed(t *testing.T) {
+	p := Policy{SchemaVersion: SchemaVersion, Binary: "/usr/bin/curl", Mode: ModeDenyDefault,
+		Allow: []Rule{{DestCIDR: "198.51.100.4/32", Ports: []uint16{443}, Protocols: []string{"tcp"}}}}
+	s, _ := newTestStoreWithPolicy(t, p)
+	lockPath := policyIndexPath(s.Dir()) + ".lock"
+	if err := os.Remove(lockPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(t.TempDir(), "attacker-lock"), lockPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Reload(); err == nil {
+		t.Fatal("symlinked policy inventory lock was accepted")
+	}
+	decision := New(s, ModeObserve).Decide(Request{Binary: p.Binary, DestIP: net.ParseIP("198.51.100.4"), DestPort: 443, Protocol: "tcp"})
+	if decision.Action != ActionDeny {
+		t.Fatalf("lock failure left stale allow policy active: %+v", decision)
+	}
+}
+
+func TestStoreOwnsItsVerificationKeyAndSaveSnapshot(t *testing.T) {
+	p := Policy{SchemaVersion: SchemaVersion, Binary: "/usr/bin/curl", Mode: ModeDenyDefault,
+		Allow: []Rule{{DestCIDR: "198.51.100.4/32", Ports: []uint16{443}, Protocols: []string{"tcp"}}}}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(t.TempDir(), pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub[0] ^= 0xff
+	sp, err := Sign(p, "operator-test", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(sp); err != nil {
+		t.Fatalf("caller mutation changed store trust key: %v", err)
+	}
+	if n, err := store.Reload(); err != nil || n != 1 {
+		t.Fatalf("reload after key alias mutation=(%d,%v)", n, err)
 	}
 }
 

@@ -27,6 +27,7 @@ import (
 type Store struct {
 	dir       string
 	publicKey ed25519.PublicKey
+	opMu      sync.Mutex // serializes local reload/save/delete transactions
 	mu        sync.RWMutex
 	policies  map[string]SignedPolicy // key = Policy.Binary
 	invalid   map[string]string       // policy filename => fail-closed load state
@@ -41,6 +42,48 @@ const policyIndexLimit = 1 << 20
 // entire policy directory while the daemon is stopped cannot erase the only
 // record that a binary had a reviewed policy.
 func policyIndexPath(dir string) string { return filepath.Clean(dir) + policyIndexName }
+
+func lockPolicyIndex(dir string) (*os.File, error) {
+	path := policyIndexPath(dir) + ".lock"
+	parent := filepath.Dir(path)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	owner, ownerOK := st.Sys().(*syscall.Stat_t)
+	if !st.Mode().IsRegular() || st.Mode().Perm()&0o077 != 0 || !ownerOK || owner.Uid != uint32(os.Geteuid()) {
+		f.Close()
+		return nil, errors.New("policy inventory lock is not a private regular file")
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+func unlockPolicyIndex(f *os.File) error {
+	if f == nil {
+		return nil
+	}
+	unlockErr := syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return errors.Join(unlockErr, f.Close())
+}
+
+func (s *Store) blockAll(reason string) {
+	s.mu.Lock()
+	s.indexErr = reason
+	s.policies = map[string]SignedPolicy{}
+	s.mu.Unlock()
+}
 
 type policyIndexEntry struct {
 	Name   string `json:"name"`
@@ -198,6 +241,27 @@ func loadSignedFileWithDigest(path string) (SignedPolicy, string, error) {
 	return sp, hex.EncodeToString(sum[:]), nil
 }
 
+func loadVerifiedPolicyInventory(dir string, index map[string]string, publicKey ed25519.PublicKey) (map[string]SignedPolicy, error) {
+	loaded := make(map[string]SignedPolicy, len(index))
+	for name, expectedDigest := range index {
+		sp, digest, err := loadSignedFileWithDigest(filepath.Join(dir, name))
+		if err != nil {
+			return nil, fmt.Errorf("inventory entry %s unavailable: %w", name, err)
+		}
+		if digest != expectedDigest {
+			return nil, fmt.Errorf("inventory entry %s digest mismatch", name)
+		}
+		if err := Verify(sp, publicKey); err != nil {
+			return nil, fmt.Errorf("inventory entry %s signature invalid: %w", name, err)
+		}
+		if name != sanitizeBinary(sp.Policy.Binary)+".yaml" {
+			return nil, fmt.Errorf("inventory entry %s policy identity mismatch", name)
+		}
+		loaded[sp.Policy.Binary] = sp
+	}
+	return loaded, nil
+}
+
 // NewStore creates a Store rooted at dir. The directory does not need
 // to exist; an absent directory is treated as "no policies loaded yet".
 // pub must be a valid ed25519 public key — without one we cannot verify
@@ -211,7 +275,7 @@ func NewStore(dir string, pub ed25519.PublicKey) (*Store, error) {
 	}
 	return &Store{
 		dir:       dir,
-		publicKey: pub,
+		publicKey: append(ed25519.PublicKey(nil), pub...),
 		policies:  map[string]SignedPolicy{},
 		invalid:   map[string]string{},
 		index:     map[string]string{},
@@ -222,6 +286,14 @@ func NewStore(dir string, pub ed25519.PublicKey) (*Store, error) {
 // error encountered (later policies are still loaded). A missing dir
 // is not an error — it just means no policies.
 func (s *Store) Reload() (int, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	lock, lockErr := lockPolicyIndex(s.dir)
+	if lockErr != nil {
+		s.blockAll("policy inventory lock is unavailable")
+		return 0, fmt.Errorf("lock policy inventory: %w", lockErr)
+	}
+	defer unlockPolicyIndex(lock)
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -473,6 +545,7 @@ func (s *Store) All() []SignedPolicy {
 // <sanitized-binary>.yaml. Keeping an unverified entry in the hot cache would
 // turn a persistence helper into an authorization bypass.
 func (s *Store) Save(sp SignedPolicy) error {
+	sp = cloneSignedPolicy(sp)
 	if sp.Policy.Binary == "" {
 		return errors.New("policy.binary is required")
 	}
@@ -482,6 +555,14 @@ func (s *Store) Save(sp SignedPolicy) error {
 	if err := os.MkdirAll(s.dir, 0o755); err != nil {
 		return fmt.Errorf("mkdir %s: %w", s.dir, err)
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	lock, err := lockPolicyIndex(s.dir)
+	if err != nil {
+		s.blockAll("policy inventory lock is unavailable")
+		return fmt.Errorf("lock policy inventory: %w", err)
+	}
+	defer unlockPolicyIndex(lock)
 	data, err := yaml.Marshal(sp)
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
@@ -498,6 +579,8 @@ func (s *Store) Save(sp SignedPolicy) error {
 		s.index = diskIndex
 	}
 	if err := atomicPolicyFile(path, data, 0o644); err != nil {
+		s.indexErr = "policy file write outcome is uncertain"
+		s.policies = map[string]SignedPolicy{}
 		return fmt.Errorf("write %s: %w", path, err)
 	}
 	digest := sha256.Sum256(data)
@@ -507,9 +590,17 @@ func (s *Store) Save(sp SignedPolicy) error {
 		delete(s.policies, sp.Policy.Binary)
 		return fmt.Errorf("persist verified policy inventory: %w", err)
 	}
+	loaded, verifyErr := loadVerifiedPolicyInventory(s.dir, s.index, s.publicKey)
+	if verifyErr != nil {
+		s.indexErr = "one or more inventoried policies remain unavailable or changed"
+		s.policies = map[string]SignedPolicy{}
+		return fmt.Errorf("verify complete policy inventory after save: %w", verifyErr)
+	}
 	s.indexErr = ""
-	s.policies[sp.Policy.Binary] = cloneSignedPolicy(sp)
-	delete(s.invalid, sanitizeBinary(sp.Policy.Binary)+".yaml")
+	s.policies = loaded
+	for _, policy := range loaded {
+		delete(s.invalid, sanitizeBinary(policy.Policy.Binary)+".yaml")
+	}
 	return nil
 }
 
@@ -525,6 +616,14 @@ func (s *Store) Delete(binary string) error {
 	if strings.TrimSpace(binary) == "" {
 		return errors.New("policy binary is required")
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	lock, err := lockPolicyIndex(s.dir)
+	if err != nil {
+		s.blockAll("policy inventory lock is unavailable")
+		return fmt.Errorf("lock policy inventory: %w", err)
+	}
+	defer unlockPolicyIndex(lock)
 	path := filepath.Join(s.dir, sanitizeBinary(binary)+".yaml")
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -536,8 +635,18 @@ func (s *Store) Delete(binary string) error {
 	if hasIndex {
 		s.index = diskIndex
 	}
+	removed := false
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove %s: %w", path, err)
+	} else if err == nil {
+		removed = true
+	}
+	if removed {
+		if err := syncDirectory(s.dir); err != nil {
+			s.indexErr = "policy deletion durability is uncertain"
+			s.policies = map[string]SignedPolicy{}
+			return fmt.Errorf("sync policy directory after delete: %w", err)
+		}
 	}
 	delete(s.policies, binary)
 	delete(s.invalid, sanitizeBinary(binary)+".yaml")
@@ -548,7 +657,17 @@ func (s *Store) Delete(binary string) error {
 			return fmt.Errorf("persist policy inventory deletion: %w", err)
 		}
 	}
+	loaded, verifyErr := loadVerifiedPolicyInventory(s.dir, s.index, s.publicKey)
+	if verifyErr != nil {
+		s.indexErr = "one or more inventoried policies remain unavailable or changed"
+		s.policies = map[string]SignedPolicy{}
+		return fmt.Errorf("verify complete policy inventory after deletion: %w", verifyErr)
+	}
 	s.indexErr = ""
+	s.policies = loaded
+	for _, policy := range loaded {
+		delete(s.invalid, sanitizeBinary(policy.Policy.Binary)+".yaml")
+	}
 	return nil
 }
 
@@ -578,7 +697,11 @@ func atomicPolicyFile(path string, data []byte, mode os.FileMode) error {
 	if err := os.Rename(name, path); err != nil {
 		return err
 	}
-	d, err := os.Open(dir)
+	return syncDirectory(dir)
+}
+
+func syncDirectory(path string) error {
+	d, err := os.Open(path)
 	if err != nil {
 		return err
 	}

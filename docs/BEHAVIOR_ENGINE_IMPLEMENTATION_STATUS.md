@@ -3286,9 +3286,18 @@ are also now written with atomic replacement and synchronization.
 Race regressions cover restart after a policy file disappears, deletion of the
 whole policy directory while stopped, inventory corruption, a different but
 validly signed out-of-band replacement, verified reinstall, and explicit
-deletion across restart. Policy bytes are hashed and parsed from the same
-opened no-follow file descriptor, preventing a replacement race between the
-inventory check and signature verification. `go test -race ./pkg/egresspolicy ./pkg/pipeline
+deletion across restart. A cross-process lock serializes reload/save/delete
+transactions, including CLI rescans against daemon updates. Policy bytes are
+hashed and parsed from the same opened no-follow file descriptor, preventing a
+replacement race between the inventory check and signature verification.
+Lock-file failure and uncertain policy writes/deletes clear cached allow
+policies; deletion syncs the policy directory before committing the inventory
+change. Repairing only one of multiple missing policies does not clear a
+global inventory hold; a verified save reloads all inventory entries before
+restoring evaluation. The store also owns its verification-key bytes and
+snapshots caller-supplied signed policies before verifying and persisting
+them.
+`go test -race ./pkg/egresspolicy ./pkg/pipeline
 ./cmd/xhelix -count=1`, focused `go vet`, and `git diff --check` pass.
 
 This inventory is checksummed local filesystem state. It is not signed by an
