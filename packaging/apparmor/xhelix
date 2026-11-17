@@ -38,6 +38,7 @@
   /run/xhelix-runtime/** rw,
 
   # BPF FS pin path.
+  /sys/fs/bpf/ rw,
   /sys/fs/bpf/xhelix/ rw,
   /sys/fs/bpf/xhelix/** rwk,
 

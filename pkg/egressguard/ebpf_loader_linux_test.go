@@ -9,18 +9,16 @@ import (
 	"path/filepath"
 	"syscall"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
 
-func TestEBPFBackendCloseRefusesRegisteredDefaultDenyPolicy(t *testing.T) {
+func TestEBPFBackendCloseReleasesProcessResourcesForPinnedCustody(t *testing.T) {
 	e := newEBPFBackend(ModeEnforce)
 	e.policyState[17] = egressPolicyState{Generation: 3, State: egressPolicyActive}
-	if err := e.Close(); err == nil {
-		t.Fatal("backend close detached policy hooks without explicit empty-cgroup policy removal")
-	}
-	if _, ok := e.policyState[17]; !ok {
-		t.Fatal("failed close discarded default-deny lifecycle state")
+	if err := e.Close(); err != nil {
+		t.Fatalf("backend close refused to release process fds for pinned policy custody: %v", err)
 	}
 }
 
@@ -57,6 +55,38 @@ func TestEncodeEndpointKeyABIv6(t *testing.T) {
 	}
 	if binary.LittleEndian.Uint32(key[44:48]) != 0 {
 		t.Fatalf("tail padding must be zero: %x", key[44:48])
+	}
+}
+
+func TestPinnedTupleValidationRejectsCorruptMapState(t *testing.T) {
+	valid, err := encodeEndpointKey(42, Endpoint{IP: netip.MustParseAddr("2001:db8::8"), Protocol: 17, Port: 53})
+	if err != nil || !validEncodedEndpointKey(valid) {
+		t.Fatal("valid IPv6 tuple rejected", err)
+	}
+	for name, mutate := range map[string]func(*[48]byte){
+		"missing cgroup":       func(k *[48]byte) { binary.LittleEndian.PutUint64(k[:8], 0) },
+		"unsupported protocol": func(k *[48]byte) { binary.LittleEndian.PutUint32(k[12:16], 1) },
+		"zero port":            func(k *[48]byte) { k[16], k[17] = 0, 0 },
+		"padding corruption":   func(k *[48]byte) { k[20] = 1 },
+		"invalid family":       func(k *[48]byte) { binary.LittleEndian.PutUint32(k[8:12], 99) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			candidate := valid
+			mutate(&candidate)
+			if validEncodedEndpointKey(candidate) {
+				t.Fatal("corrupt pinned tuple accepted")
+			}
+		})
+	}
+}
+
+func TestPinnedDenyExpiryIsBootMonotonicAndBounded(t *testing.T) {
+	now := uint64(10 * time.Hour)
+	if !validPinnedDenyExpiry(now, now+uint64(time.Hour)) || !validPinnedDenyExpiry(now, now-1) {
+		t.Fatal("valid future or expired same-boot monotonic deadline rejected")
+	}
+	if validPinnedDenyExpiry(now, 0) || validPinnedDenyExpiry(now, now+uint64(24*time.Hour)+1) {
+		t.Fatal("zero or overlong persistent deny deadline accepted")
 	}
 }
 

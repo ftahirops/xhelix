@@ -6,9 +6,13 @@ mount -t proc proc /proc || exec /bin/busybox poweroff -f
 case " $(cat /proc/cmdline) " in *' xhelix_vm_egressguard=1 '*) ;; *) echo 'REFUSED: missing VM token'; exec /bin/busybox poweroff -f ;; esac
 mount -t sysfs sysfs /sys || exec /bin/busybox poweroff -f
 mount -t devtmpfs devtmpfs /dev || exec /bin/busybox poweroff -f
+mkdir -p /sys/fs/bpf || exec /bin/busybox poweroff -f
+mount -t bpf bpffs /sys/fs/bpf || exec /bin/busybox poweroff -f
 mkdir -p /run /tmp /sys/fs/cgroup
 mount -t tmpfs tmpfs /run || exec /bin/busybox poweroff -f
 mount -t tmpfs tmpfs /tmp || exec /bin/busybox poweroff -f
+mkdir -p /run/xhelix-runtime
+chmod 0755 /run/xhelix-runtime
 mount -t cgroup2 cgroup2 /sys/fs/cgroup || exec /bin/busybox poweroff -f
 ifconfig lo up || exec /bin/busybox poweroff -f
 /usr/local/bin/vm-egressguard

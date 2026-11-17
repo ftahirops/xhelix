@@ -28,6 +28,12 @@ type Backend interface {
 	SetMode(Mode)
 }
 
+// ReconcileBackend rebuilds and verifies persisted enforcement custody before
+// the daemon reports an enforcing backend ready.
+type ReconcileBackend interface {
+	Reconcile() error
+}
+
 // ReadbackStatus describes state observed independently after backend
 // submission. A successful map update or syscall is only submission evidence;
 // it is never an Installed/Removed readback by itself.

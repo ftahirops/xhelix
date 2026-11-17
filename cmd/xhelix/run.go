@@ -619,6 +619,16 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				log.Warn("close egressguard backend", "err", err)
 			}
 		}()
+		if foundation.EgressGuard.Mode() == egressguard.ModeEnforce && foundation.EgressGuard.BackendName() != "observe" {
+			reconciler, ok := foundation.EgressGuard.(interface{ Reconcile() error })
+			if !ok {
+				return fmt.Errorf("configured enforcing egress backend cannot reconcile persisted kernel custody")
+			}
+			if err := reconciler.Reconcile(); err != nil {
+				return fmt.Errorf("reconcile configured egress enforcement before daemon readiness: %w", err)
+			}
+			log.Info("configured egress enforcement custody reconciled", "backend", foundation.EgressGuard.BackendName())
+		}
 	}
 
 	// Bus pump

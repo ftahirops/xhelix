@@ -146,6 +146,19 @@ func (g *guard) Close() error {
 	return nil
 }
 
+// Reconcile verifies persisted kernel custody before this guard is used for
+// enforcement. Backends without persistent state need no startup work.
+func (g *guard) Reconcile() error {
+	if g == nil || g.Mode() != ModeEnforce {
+		return nil
+	}
+	reconciler, ok := g.backend.(ReconcileBackend)
+	if !ok {
+		return errors.New("egressguard: enforcing backend cannot reconcile kernel custody")
+	}
+	return reconciler.Reconcile()
+}
+
 // InstallWorkloadPolicy pre-arms exact default-deny tuples for a reserved,
 // empty workload cgroup. It deliberately stays outside Guard so generic event
 // enforcement callers cannot mistake a post-event deny for launch admission.

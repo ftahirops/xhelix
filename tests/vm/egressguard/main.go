@@ -28,6 +28,50 @@ func must(err error) {
 	}
 }
 
+func installPersistentPolicyChild() {
+	if os.Getenv("XHELIX_EGRESSGUARD_INSTALLER") != "1" {
+		return
+	}
+	root := os.Getenv("XHELIX_EGRESSGUARD_ROOT")
+	cgroupID, err := strconv.ParseUint(os.Getenv("XHELIX_EGRESSGUARD_CGROUP"), 10, 64)
+	must(err)
+	tcpPort, err := strconv.ParseUint(os.Getenv("XHELIX_EGRESSGUARD_TCP_ALLOW"), 10, 16)
+	must(err)
+	udpPort, err := strconv.ParseUint(os.Getenv("XHELIX_EGRESSGUARD_UDP_ALLOW"), 10, 16)
+	must(err)
+	tcp6Port, err := strconv.ParseUint(os.Getenv("XHELIX_EGRESSGUARD_TCP6_ALLOW"), 10, 16)
+	must(err)
+	udp6Port, err := strconv.ParseUint(os.Getenv("XHELIX_EGRESSGUARD_UDP6_ALLOW"), 10, 16)
+	must(err)
+	backend, name := egressguard.SelectBackendWithDedicatedRoot(egressguard.ModeEnforce, root)
+	if name != "ebpf-cgroup-connect" {
+		panic("child did not select production eBPF backend: " + name)
+	}
+	policy, ok := backend.(egressguard.DefaultDenyPolicyBackend)
+	if !ok {
+		panic("production backend lacks pre-armed policy API")
+	}
+	allowed := []egressguard.Endpoint{
+		{IP: netip.MustParseAddr("127.0.0.1"), Protocol: 6, Port: uint16(tcpPort)},
+		{IP: netip.MustParseAddr("127.0.0.1"), Protocol: 17, Port: uint16(udpPort)},
+	}
+	if tcp6Port != 0 {
+		allowed = append(allowed, egressguard.Endpoint{IP: netip.IPv6Loopback(), Protocol: 6, Port: uint16(tcp6Port)})
+	}
+	if udp6Port != 0 {
+		allowed = append(allowed, egressguard.Endpoint{IP: netip.IPv6Loopback(), Protocol: 17, Port: uint16(udp6Port)})
+	}
+	receipt, err := policy.InstallDefaultDenyPolicy(cgroupID, allowed)
+	must(err)
+	if !receipt.Verified() {
+		panic("child did not receive verified active-policy receipt")
+	}
+	fmt.Printf("EGRESSGUARD_CHILD_RECEIPT=%d\n", receipt.Generation)
+	// Deliberately skip Close: process exit must drop every userspace FD while
+	// the kernel pins continue enforcing the policy for the restart test.
+	os.Exit(0)
+}
+
 func listenTCP(network, host string) (net.Listener, uint16) {
 	l, err := net.Listen(network, net.JoinHostPort(host, "0"))
 	must(err)
@@ -228,6 +272,7 @@ func assertUDPReceived(receiver *net.UDPConn, expected, label string) {
 }
 
 func main() {
+	installPersistentPolicyChild()
 	if fdText := os.Getenv("XHELIX_EGRESSGUARD_INHERITED_FD"); fdText != "" {
 		fd, err := strconv.Atoi(fdText)
 		must(err)
@@ -341,8 +386,48 @@ func main() {
 	if udp6Err == nil {
 		prearmedAllowed = append(prearmedAllowed, egressguard.Endpoint{IP: netip.IPv6Loopback(), Protocol: 17, Port: allowUDP6Port})
 	}
+	// Install from a short-lived child process, then reopen all pinned maps and
+	// links in this process. This models daemon death, not an orderly Close.
+	must(closer.Close())
+	childEnv := append(os.Environ(),
+		"XHELIX_EGRESSGUARD_INSTALLER=1",
+		"XHELIX_EGRESSGUARD_ROOT="+root,
+		"XHELIX_EGRESSGUARD_CGROUP="+strconv.FormatUint(uint64(prearmedStat.Ino), 10),
+		"XHELIX_EGRESSGUARD_TCP_ALLOW="+strconv.Itoa(int(allowTCPPort)),
+		"XHELIX_EGRESSGUARD_UDP_ALLOW="+strconv.Itoa(int(allowUDPPort)),
+	)
+	if tcp6Err == nil {
+		childEnv = append(childEnv, "XHELIX_EGRESSGUARD_TCP6_ALLOW="+strconv.Itoa(int(allowTCP6Port)))
+	}
+	if udp6Err == nil {
+		childEnv = append(childEnv, "XHELIX_EGRESSGUARD_UDP6_ALLOW="+strconv.Itoa(int(allowUDP6Port)))
+	}
+	installer := exec.Command(os.Args[0])
+	installer.Env = childEnv
+	childOutput, err := installer.CombinedOutput()
+	must(err)
+	childReceipt := strings.TrimSpace(string(childOutput))
+	if !strings.HasPrefix(childReceipt, "EGRESSGUARD_CHILD_RECEIPT=") {
+		panic("policy installer child did not report a receipt: " + childReceipt)
+	}
+	childGeneration, err := strconv.ParseUint(strings.TrimPrefix(childReceipt, "EGRESSGUARD_CHILD_RECEIPT="), 10, 64)
+	must(err)
+	backend, name = egressguard.SelectBackendWithDedicatedRoot(egressguard.ModeEnforce, root)
+	if name != "ebpf-cgroup-connect" {
+		panic("reopened production backend did not select eBPF: " + name)
+	}
+	if err := backend.(interface{ Reconcile() error }).Reconcile(); err != nil {
+		panic("pinned egress custody failed restart reconciliation: " + err.Error())
+	}
+	guard = egressguard.NewGuard(backend, nil, egressguard.ModeEnforce)
+	closer = guard.(interface{ Close() error })
+	readbackBackend = backend.(egressguard.ReadbackBackend)
+	fmt.Printf("EGRESSGUARD_DAEMON_DEATH_REOPEN=PASS generation=%d\n", childGeneration)
 	policyReceipt, err := egressguard.InstallDefaultDenyPolicy(backend, uint64(prearmedStat.Ino), prearmedAllowed)
 	must(err)
+	if policyReceipt.Generation != childGeneration {
+		panic(fmt.Sprintf("daemon restart changed active policy generation: child=%d reopened=%d", childGeneration, policyReceipt.Generation))
+	}
 	if !policyReceipt.Verified() || policyReceipt.AllowedEntries != len(prearmedAllowed) {
 		panic(fmt.Sprintf("pre-armed default-deny receipt did not verify: %+v", policyReceipt))
 	}

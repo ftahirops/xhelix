@@ -34,7 +34,9 @@ ProtectHome=read-only
 PrivateTmp=true
 RuntimeDirectory=xhelix-runtime
 RuntimeDirectoryMode=0755
-ReadWritePaths=/var/lib/xhelix /var/log/xhelix /run/xhelix /run/xhelix-runtime
+# The BPF mount is needed only for scoped Xhelix-owned pins. AppArmor further
+# restricts access to /sys/fs/bpf/xhelix/**.
+ReadWritePaths=/var/lib/xhelix /var/log/xhelix /run/xhelix /run/xhelix-runtime /sys/fs/bpf
 LockPersonality=true
 RestrictRealtime=true
 SystemCallArchitectures=native

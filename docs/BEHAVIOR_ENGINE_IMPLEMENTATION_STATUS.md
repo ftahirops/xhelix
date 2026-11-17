@@ -3414,3 +3414,42 @@ kernel test has proven packet-path denial or restart custody. Missing or
 uncertain state must therefore not be described as crash-safe enforcement.
 Egress admission maturity remains partial; no deployment or running service
 was changed.
+
+### Same-boot eBPF egress custody and startup reconciliation (2026-11-17)
+
+Enforcement now requires bpffs and a private root-owned runtime lock. Its maps
+are pinned under a kernel-boot-ID namespace; all five per-cgroup hook links are
+pinned under deterministic cgroup/hook names. Deny expiries are stored as
+same-boot monotonic deadlines and reconstructed from the pinned map. On daemon
+startup, the enforcing backend reopens compatible maps and links, validates
+bounded map state, re-resolves each cgroup under the configured dedicated
+root, and compares effective hook program IDs with the pinned link owners
+before startup proceeds. Unknown, incomplete or mismatched pins fail closed
+and are preserved. The signed policy install can resume a matching CLOSED
+generation after interruption, and an exact ACTIVE policy retry verifies its
+allow tuples and live hooks. Orderly daemon close releases file descriptors
+while leaving active pins in place. The Debian systemd/AppArmor templates now
+allow the required scoped bpffs access and use the existing private runtime
+directory for the inter-daemon lock.
+
+Verification passed: full `go test -race -count=1 -p 2 ./...`, `go vet ./...`,
+`make static-check` (all 13 binaries static), and `make vm-egressguard
+CLANG=clang`. The disposable KVM guest used kernel
+`6.8.0-147-generic`, no network or host disk/share, and unprivileged QEMU with
+no capabilities. A child process installed the production ELF policy and
+exited without calling `Close`; the parent reopened the pinned maps/hooks,
+reconciled them, and received the same active generation. The guest then
+verified first-effect TCP/UDP denial, exact allowed IPv4/IPv6 tuples, raw UDP,
+an established inherited TCP socket, descendant cgroup scope, readbacks and
+cleanup. The runner recorded `GUEST_VERDICT=PASS` and
+`XHELIX_VM_EGRESSGUARD_RESULT=PASS`.
+
+This proves same-boot process-exit custody and packet behavior on that one
+guest kernel; it does not prove behavior across host reboot, every supported
+kernel/distro, or the installed systemd/AppArmor service. A matching CLOSED
+generation is resumable when all five hook pins and staged map state are
+present; earlier or partial activation states fail closed for operator
+recovery. Receipt and workload-process lifecycle metadata remain memory-only,
+and interrupted retirement with partially removed pins can require operator
+recovery. E06, E07, L02 and L06 remain partial. No host service, host policy or
+deployment was changed.
