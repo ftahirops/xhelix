@@ -11,6 +11,7 @@ import (
 	"io"
 	"log/slog"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -149,5 +150,48 @@ func TestDurableDatabaseAlertAcknowledgementDoesNotReleaseLearningIncident(t *te
 	state, _ = control.IncidentState()
 	if state.Revision != revision {
 		t.Fatal("empty replay changed incident revision")
+	}
+}
+
+func TestDatabaseQueryShapeNoveltyUsesDurableAlertAndIncidentPath(t *testing.T) {
+	cfg := baseline.DatabaseVolumeConfig{Path: filepath.Join(t.TempDir(), "db-shapes.json"), WarmupHours: 1, MinRows: 100}
+	d, err := baseline.OpenDatabaseVolumeDetector(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	now := time.Now().UTC().Truncate(time.Hour)
+	shapeA, shapeB := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	makeWindow := func(hour time.Time, shape string) *baseline.Window {
+		resource := model.DatabaseMeasurement{System: "postgres", Database: "shop", Principal: "reader", Object: "orders", Verb: "SELECT", RowsKind: "consumed", StatementShape: shape}
+		return &baseline.Window{
+			Binary: "runtime-adapter:orders", Subject: &baseline.Subject{Organization: "org", Application: "shop", Tenant: "t", Version: "v", Generation: 1, Module: "orders", Workflow: "GET /orders", Fidelity: "adapter_reported", AuthenticatedIntent: true},
+			Hour: hour, Events: 1, RuntimeCoverage: &baseline.RuntimeCoverage{Version: 2, Completed: 1, SuccessfulEnds: 1},
+			DatabaseUsage: map[string]*baseline.DatabaseUsage{resource.ResourceKey(): {Resource: resource, Results: 1, Rows: 1, UnknownBytes: 1}},
+		}
+	}
+	if verdicts, err := d.Observe(makeWindow(now, shapeA), true); err != nil || len(verdicts) != 0 {
+		t.Fatalf("shape training failed: %+v %v", verdicts, err)
+	}
+	verdicts, err := d.Observe(makeWindow(now.Add(time.Hour), shapeB), false)
+	if err != nil || len(verdicts) != 1 || verdicts[0].Detection != "query_shape_novelty" {
+		t.Fatalf("new SQL shape did not produce the expected verdict: %+v %v", verdicts, err)
+	}
+	inbox, err := alert.OpenDurableJournal(alert.DurableConfig{Path: filepath.Join(t.TempDir(), "alerts.sqlite")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inbox.Close()
+	control := baseline.NewScorer(baseline.ScorerConfig{BaselineDir: t.TempDir(), ApprovalTarget: "node"})
+	var emitted model.Alert
+	if err := deliverDatabaseAlerts(context.Background(), d, inbox, func(a model.Alert) { emitted = a }, verdicts, control); err != nil {
+		t.Fatal(err)
+	}
+	if inbox.Stats().Records != 1 || emitted.RuleID != "baseline.database_shape.novelty" || emitted.Event.Tags["db_query_fingerprint"] != "sql1:"+shapeB {
+		t.Fatalf("query-shape signal did not reach the durable alert path: inbox=%+v alert=%+v", inbox.Stats(), emitted)
+	}
+	incidents, err := control.IncidentState()
+	if err != nil || len(incidents.Records) != 1 || incidents.Records[0].DetectedRule != "baseline.database_shape.novelty" {
+		t.Fatalf("query-shape signal did not create its learning restriction: %+v %v", incidents, err)
 	}
 }

@@ -191,7 +191,7 @@ func TestDatabaseVolumeV2MigrationWarmsFastWindowFailClosed(t *testing.T) {
 	}
 
 	migrated := volumeDetector(t, cfg)
-	if migrated.state.Version != 3 || !migrated.state.FastNotBefore.After(time.Now().UTC()) {
+	if migrated.state.Version != 4 || !migrated.state.FastNotBefore.After(time.Now().UTC()) {
 		t.Fatalf("legacy checkpoint did not establish a conservative fast warmup: %+v", migrated.state)
 	}
 	at := time.Now().UTC()

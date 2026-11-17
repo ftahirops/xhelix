@@ -54,16 +54,18 @@ type databaseVolumeTrack struct {
 	Buckets             []databaseBucket
 }
 type databaseVolumeState struct {
-	Version       int
-	Calibration   databaseCalibration
-	Revision      uint64
-	Tracks        map[string]*databaseVolumeTrack
-	Digest        string
-	Pending       map[string]DatabaseVolumeVerdict `json:",omitempty"`
-	FastTracks    map[string]*databaseFastTrack    `json:"fast_tracks,omitempty"`
-	FastSeen      map[string]time.Time             `json:"fast_seen,omitempty"`
-	FastNotBefore time.Time                        `json:"fast_not_before,omitempty"`
-	FastSequence  uint64                           `json:"fast_sequence,omitempty"`
+	Version         int
+	Calibration     databaseCalibration
+	Revision        uint64
+	Tracks          map[string]*databaseVolumeTrack
+	Digest          string
+	Pending         map[string]DatabaseVolumeVerdict  `json:",omitempty"`
+	FastTracks      map[string]*databaseFastTrack     `json:"fast_tracks,omitempty"`
+	FastSeen        map[string]time.Time              `json:"fast_seen,omitempty"`
+	FastNotBefore   time.Time                         `json:"fast_not_before,omitempty"`
+	FastSequence    uint64                            `json:"fast_sequence,omitempty"`
+	ShapeReferences map[string]databaseShapeReference `json:"shape_references,omitempty"`
+	ShapeAlerts     map[string]databaseShapeReference `json:"shape_alerts,omitempty"`
 }
 type DatabaseVolumeDetector struct {
 	mu                   sync.Mutex
@@ -115,6 +117,7 @@ type databaseFastSeen struct {
 	At time.Time
 }
 type DatabaseVolumeVerdict struct {
+	Detection   string `json:"detection,omitempty"`
 	ProfileID   string
 	Binary      string
 	Subject     *Subject
@@ -134,6 +137,8 @@ type DatabaseVolumeVerdict struct {
 type DatabaseVolumeStats struct {
 	Profiles, Warmed int
 	Pending          int
+	ShapeReferences  int
+	ShapeAlerts      int
 	Dropped          uint64
 	FastProfiles     int
 	FastDropped      uint64
@@ -169,7 +174,7 @@ func OpenDatabaseVolumeDetector(cfg DatabaseVolumeConfig) (*DatabaseVolumeDetect
 	if cfg.WarmupHours > 168 || cfg.RollingHours > 168 || cfg.MaxProfiles > 8192 || cfg.MaxBytes > 64<<20 || cfg.Sigma <= 0 || math.IsNaN(cfg.Sigma) || math.IsInf(cfg.Sigma, 0) {
 		return nil, fmt.Errorf("invalid database-volume configuration")
 	}
-	d := &DatabaseVolumeDetector{cfg: cfg, state: databaseVolumeState{Version: 3, Calibration: databaseCalibration{cfg.WarmupHours, cfg.RollingHours, cfg.Sigma, cfg.MinRows, cfg.MinBytes}, Tracks: map[string]*databaseVolumeTrack{}, FastTracks: map[string]*databaseFastTrack{}, FastSeen: map[string]time.Time{}}, fastTracks: map[string]*databaseFastTrack{}, fastSeen: map[string]time.Time{}}
+	d := &DatabaseVolumeDetector{cfg: cfg, state: databaseVolumeState{Version: 4, Calibration: databaseCalibration{cfg.WarmupHours, cfg.RollingHours, cfg.Sigma, cfg.MinRows, cfg.MinBytes}, Tracks: map[string]*databaseVolumeTrack{}, FastTracks: map[string]*databaseFastTrack{}, FastSeen: map[string]time.Time{}, ShapeReferences: map[string]databaseShapeReference{}, ShapeAlerts: map[string]databaseShapeReference{}}, fastTracks: map[string]*databaseFastTrack{}, fastSeen: map[string]time.Time{}}
 	d.stateBytes = 1024
 	if cfg.Path == "" {
 		return d, nil
@@ -258,11 +263,52 @@ func OpenDatabaseVolumeDetector(cfg DatabaseVolumeConfig) (*DatabaseVolumeDetect
 		}
 		raw = migrated
 	}
+	if loaded.Version < 4 {
+		if loaded.Revision == ^uint64(0) {
+			unlock()
+			return nil, fmt.Errorf("database-volume revision exhausted during shape-state migration")
+		}
+		loaded.ShapeReferences = map[string]databaseShapeReference{}
+		loaded.ShapeAlerts = map[string]databaseShapeReference{}
+		for _, track := range loaded.Tracks {
+			if track.Resource.StatementShape == "" || track.Resource.Scope != "" {
+				continue
+			}
+			ref := databaseShapeReference{ProfileID: track.ProfileID, Binary: track.Binary, Subject: cloneSubject(track.Subject), Resource: track.Resource}
+			loaded.ShapeReferences[databaseShapeReferenceKey(ref.ProfileID, ref.Resource)] = ref
+		}
+		if len(loaded.ShapeReferences) > cfg.MaxProfiles {
+			unlock()
+			return nil, fmt.Errorf("database-volume shape migration exceeds profile capacity")
+		}
+		loaded.Version = 4
+		loaded.Revision++
+		loaded.Digest = databaseStateDigest(loaded)
+		migrated, marshalErr := json.Marshal(loaded)
+		if marshalErr != nil || len(migrated) > cfg.MaxBytes {
+			unlock()
+			if marshalErr != nil {
+				return nil, marshalErr
+			}
+			return nil, fmt.Errorf("database-volume shape-state migration exceeds byte budget")
+		}
+		if err := replaceDurable(cfg.Path, migrated); err != nil {
+			unlock()
+			return nil, err
+		}
+		raw = migrated
+	}
 	if loaded.FastTracks == nil {
 		loaded.FastTracks = map[string]*databaseFastTrack{}
 	}
 	if loaded.FastSeen == nil {
 		loaded.FastSeen = map[string]time.Time{}
+	}
+	if loaded.ShapeReferences == nil {
+		loaded.ShapeReferences = map[string]databaseShapeReference{}
+	}
+	if loaded.ShapeAlerts == nil {
+		loaded.ShapeAlerts = map[string]databaseShapeReference{}
 	}
 	if !d.initialized {
 		if err := replaceDurable(cfg.Path+".initialized", []byte(databaseVolumeMarker)); err != nil {
@@ -333,7 +379,7 @@ func validDatabaseResource(r model.DatabaseMeasurement) bool {
 	return r.RowsKind == "" || r.RowsKind == "consumed" || r.RowsKind == "affected"
 }
 func (d *DatabaseVolumeDetector) validateState(s databaseVolumeState) error {
-	if (s.Version != 1 && s.Version != 2 && s.Version != 3) || (s.Version == 1 && len(s.Pending) != 0) || len(s.Pending) > 4096 || s.Calibration != d.state.Calibration || s.Revision == 0 || s.Digest != databaseStateDigest(s) || s.Tracks == nil || len(s.Tracks) > d.cfg.MaxProfiles {
+	if (s.Version < 1 || s.Version > 4) || (s.Version == 1 && len(s.Pending) != 0) || len(s.Pending) > 4096 || s.Calibration != d.state.Calibration || s.Revision == 0 || s.Digest != databaseStateDigest(s) || s.Tracks == nil || len(s.Tracks) > d.cfg.MaxProfiles {
 		return fmt.Errorf("invalid database-volume checkpoint")
 	}
 	if s.Version >= 3 {
@@ -358,6 +404,21 @@ func (d *DatabaseVolumeDetector) validateState(s databaseVolumeState) error {
 		for id, at := range s.FastSeen {
 			if len(id) != 64 || at.IsZero() || !validFastOperationID(id) {
 				return fmt.Errorf("invalid database-volume fast replay checkpoint")
+			}
+		}
+	}
+	if s.Version >= 4 {
+		if len(s.ShapeReferences) > d.cfg.MaxProfiles || len(s.ShapeAlerts) > d.cfg.MaxProfiles {
+			return fmt.Errorf("invalid database query-shape checkpoint capacity")
+		}
+		for key, ref := range s.ShapeReferences {
+			if !validDatabaseShapeReference(key, ref) {
+				return fmt.Errorf("invalid database query-shape reference")
+			}
+		}
+		for key, ref := range s.ShapeAlerts {
+			if _, ok := s.ShapeReferences[key]; ok || !validDatabaseShapeReference(key, ref) {
+				return fmt.Errorf("invalid database query-shape alert dedupe state")
 			}
 		}
 	}
@@ -399,12 +460,15 @@ func (d *DatabaseVolumeDetector) Observe(w *Window, allowLearning bool) ([]Datab
 	if d.closed {
 		return nil, fmt.Errorf("database-volume detector closed")
 	}
+	if d.blocked != nil {
+		return nil, d.blocked
+	}
 	if !qualifiedDatabaseSubject(w.Subject) || len(w.DatabaseUsage) > 4096 || len(ProfileKey(w)) > 16384 || !w.Hour.After(time.Unix(0, 0)) || !w.Hour.Equal(w.Hour.Truncate(time.Hour)) {
 		return nil, fmt.Errorf("qualified database observation required")
 	}
 	canLearn := allowLearning && windowEvidenceEligible(w) && d.blocked == nil
 	next := d.state
-	next.Version = 3
+	next.Version = 4
 	next.FastSequence = d.fastSequence
 	next.FastTracks = cloneFastTracks(d.fastTracks)
 	next.FastSeen = cloneFastSeen(d.fastSeen)
@@ -416,6 +480,8 @@ func (d *DatabaseVolumeDetector) Observe(w *Window, allowLearning bool) ([]Datab
 	for key, t := range d.state.Tracks {
 		next.Tracks[key] = t
 	}
+	next.ShapeReferences = cloneDatabaseShapeReferences(d.state.ShapeReferences)
+	next.ShapeAlerts = cloneDatabaseShapeReferences(d.state.ShapeAlerts)
 	var verdicts []DatabaseVolumeVerdict
 	// Add one derived database/principal/verb aggregate alongside exact object
 	// resources. This catches extraction distributed across many individually
@@ -481,6 +547,33 @@ func (d *DatabaseVolumeDetector) Observe(w *Window, allowLearning bool) ([]Datab
 		u := usage[resourceKey]
 		if u == nil || u.Results == 0 || !validDatabaseResource(u.Resource) || resourceKey != u.Resource.ResourceKey() || len(resourceKey) > 4096 || u.UnknownRows > u.Results || u.UnknownBytes > u.Results || u.PartialResults > u.Results || u.ErrorResults > u.Results {
 			return nil, fmt.Errorf("invalid database usage")
+		}
+		if u.Resource.Scope == "" && u.Resource.StatementShape != "" {
+			shapeKey := databaseShapeReferenceKey(ProfileKey(w), u.Resource)
+			if _, known := next.ShapeReferences[shapeKey]; !known {
+				ref := databaseShapeReference{ProfileID: ProfileKey(w), Binary: w.Binary, Subject: cloneSubject(w.Subject), Resource: u.Resource}
+				if canLearn && u.PartialResults == 0 && u.ErrorResults == 0 {
+					if len(next.ShapeReferences) >= d.cfg.MaxProfiles {
+						d.dropped++
+						d.blocked = fmt.Errorf("database query-shape reference capacity exceeded")
+						return verdicts, d.blocked
+					}
+					next.ShapeReferences[shapeKey] = ref
+					delete(next.ShapeAlerts, shapeKey)
+					changed = true
+				} else if databaseShapeParentKnown(next, ref.ProfileID, ref.Resource) {
+					if _, alerted := next.ShapeAlerts[shapeKey]; !alerted {
+						if len(next.ShapeAlerts) >= d.cfg.MaxProfiles {
+							d.dropped++
+							d.blocked = fmt.Errorf("database query-shape alert dedup capacity exceeded")
+							return verdicts, d.blocked
+						}
+						next.ShapeAlerts[shapeKey] = ref
+						verdicts = append(verdicts, newDatabaseShapeVerdict(ref.ProfileID, ref.Binary, ref.Subject, ref.Resource, w.Hour))
+						changed = true
+					}
+				}
+			}
 		}
 		for _, metric := range []string{"rows", "bytes"} {
 			if metric == "rows" && u.Resource.RowsKind == "" {
@@ -552,22 +645,6 @@ func (d *DatabaseVolumeDetector) Observe(w *Window, allowLearning bool) ([]Datab
 				}
 				if bestSigma > 0 {
 					verdicts = append(verdicts, best)
-					id := best.DeliveryID()
-					if _, exists := next.Pending[id]; !exists {
-						if len(next.Pending) >= 4096 {
-							d.dropped++
-							d.blocked = fmt.Errorf("database-volume alert outbox full")
-							return verdicts, d.blocked
-						}
-						outboxRaw, _ := json.Marshal(best)
-						nextBytes += len(id) + len(outboxRaw) + 6
-						if nextBytes > d.cfg.MaxBytes {
-							d.dropped++
-							d.blocked = fmt.Errorf("database-volume alert outbox byte budget exceeded")
-							return verdicts, d.blocked
-						}
-						next.Pending[id] = cloneDatabaseVerdict(best)
-					}
 				}
 			} else if learn {
 				t.Samples++
@@ -596,6 +673,26 @@ func (d *DatabaseVolumeDetector) Observe(w *Window, allowLearning bool) ([]Datab
 			next.Tracks[key] = &t
 			changed = true
 		}
+	}
+	for _, verdict := range verdicts {
+		id := verdict.DeliveryID()
+		if _, exists := next.Pending[id]; exists {
+			continue
+		}
+		if len(next.Pending) >= 4096 {
+			d.dropped++
+			d.blocked = fmt.Errorf("database-volume alert outbox full")
+			return verdicts, d.blocked
+		}
+		outboxRaw, _ := json.Marshal(verdict)
+		nextBytes += len(id) + len(outboxRaw) + 6
+		if nextBytes > d.cfg.MaxBytes {
+			d.dropped++
+			d.blocked = fmt.Errorf("database-volume alert outbox byte budget exceeded")
+			return verdicts, d.blocked
+		}
+		next.Pending[id] = cloneDatabaseVerdict(verdict)
+		changed = true
 	}
 	if d.blocked != nil {
 		return verdicts, d.blocked
@@ -644,7 +741,7 @@ func (d *DatabaseVolumeDetector) Observe(w *Window, allowLearning bool) ([]Datab
 func (d *DatabaseVolumeDetector) Stats() DatabaseVolumeStats {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	s := DatabaseVolumeStats{Profiles: len(d.state.Tracks), Pending: len(d.state.Pending), Dropped: d.dropped, FastProfiles: len(d.fastTracks), FastDropped: d.fastDropped, FastRejected: d.fastRejected, FastDuplicates: d.fastDuplicates, FastDegraded: d.fastDegraded, Blocked: d.blocked != nil, Revision: d.state.Revision}
+	s := DatabaseVolumeStats{Profiles: len(d.state.Tracks), Pending: len(d.state.Pending), ShapeReferences: len(d.state.ShapeReferences), ShapeAlerts: len(d.state.ShapeAlerts), Dropped: d.dropped, FastProfiles: len(d.fastTracks), FastDropped: d.fastDropped, FastRejected: d.fastRejected, FastDuplicates: d.fastDuplicates, FastDegraded: d.fastDegraded, Blocked: d.blocked != nil, Revision: d.state.Revision}
 	for _, t := range d.state.Tracks {
 		if t.Samples >= d.cfg.WarmupHours {
 			s.Warmed++

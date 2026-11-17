@@ -13,12 +13,14 @@ import (
 const maxDetectedEvidence = 64
 
 func detectedRule(rule string) bool {
-	return rule == "runtime.module_sensitive_access" || rule == "baseline.database_volume"
+	return rule == "runtime.module_sensitive_access" || rule == "baseline.database_volume" || rule == "baseline.database_shape.novelty"
 }
 func validDetectedEvidence(rule, id string) bool {
 	prefix := "runtime-report:"
 	if rule == "baseline.database_volume" {
 		prefix = "database-volume:"
+	} else if rule == "baseline.database_shape.novelty" {
+		prefix = "database-shape:"
 	}
 	if !strings.HasPrefix(id, prefix) {
 		return false
@@ -169,6 +171,10 @@ func (s *Scorer) RestrictDatabaseVolume(v DatabaseVolumeVerdict) (string, error)
 	if !validDatabaseVerdict(v) {
 		return "", fmt.Errorf("valid database volume verdict required")
 	}
-	r, err := s.RestrictDetectedBehavior(v.Subject, "baseline.database_volume", "database-volume:"+v.DeliveryID(), v.Hour)
+	rule, evidence := "baseline.database_volume", "database-volume:"
+	if v.Detection == databaseShapeNovelty {
+		rule, evidence = "baseline.database_shape.novelty", "database-shape:"
+	}
+	r, err := s.RestrictDetectedBehavior(v.Subject, rule, evidence+v.DeliveryID(), v.Hour)
 	return r.ID, err
 }

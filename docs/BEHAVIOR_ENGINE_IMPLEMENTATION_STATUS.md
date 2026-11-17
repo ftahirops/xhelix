@@ -3336,3 +3336,29 @@ and that review remains blocked. Focused race tests, the complete baseline
 race package, `go vet ./pkg/baseline`, and `git diff --check` pass. This
 improves visibility for retained positive evidence; it cannot recover features
 dropped before scoring.
+
+### Detect first-seen database query shapes (2026-11-17)
+
+Added a query-shape reference inventory separate from row/byte expectations and
+approved database permissions. Clean, source-admitted windows may add a
+normalized fingerprint to the bounded detector reference set; frozen or
+incomplete windows cannot teach it. A later first-seen shape is reported only
+when the same exact workload profile and database/resource identity already
+has a shape reference, avoiding cross-module or cross-tenant borrowing. The
+detect-only verdict contains the SHA-256 fingerprint, not SQL text or values,
+and travels through the existing durable alert outbox and scoped learning
+restriction path. Stable per-profile/resource/shape dedupe avoids repeating an
+alert on every hour; dedupe state and references are checksummed and persisted.
+The checkpoint advances to schema v4 and migrates v1-v3 state, deriving
+references from retained shape-specific tracks where available. Reference and
+alert-dedupe cardinality share the configured profile cap, and byte-budget or
+capacity failure blocks the detector rather than silently evicting history.
+
+Race regressions cover low-volume new-shape novelty, known-shape behavior,
+profile scoping, missing fingerprint handling, unchanged volume expectations,
+durable restart/outbox dedupe, alert delivery and learning restriction, and
+capacity failure. F01 remains partial: query-shape observations are not
+independently audited by the database provider; the reference set is a
+statistical detector state, not a reviewed SQL permission contract; SDK and
+provider coverage remain incomplete. No database or running service was
+modified.

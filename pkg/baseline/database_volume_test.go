@@ -1,7 +1,9 @@
 package baseline
 
 import (
+	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +14,17 @@ import (
 func databaseWindow(hour time.Time, rows uint64) *Window {
 	resource := model.DatabaseMeasurement{System: "postgres", Database: "shop", Principal: "orders_reader", Object: "orders", Verb: "SELECT", RowsKind: "consumed"}
 	return &Window{Binary: "runtime-adapter:orders-go", Subject: &Subject{Application: "shop", Tenant: "a", Organization: "org", Generation: 1, Version: "release", Role: "web", IdentitySource: "signed_intent", AttributionConfidence: "reported_context", Module: "orders", Workflow: "GET /orders", Fidelity: "adapter_reported", AuthenticatedIntent: true}, Hour: hour, Events: 1, RuntimeCoverage: &RuntimeCoverage{Version: 2, Completed: 1, SuccessfulEnds: 1}, DatabaseUsage: map[string]*DatabaseUsage{resource.ResourceKey(): {Resource: resource, Results: 1, Rows: rows, UnknownBytes: 1}}}
+}
+func databaseWindowWithShape(hour time.Time, rows uint64, shape string) *Window {
+	w := databaseWindow(hour, rows)
+	for _, usage := range w.DatabaseUsage {
+		resource := usage.Resource
+		resource.StatementShape = shape
+		usage.Resource = resource
+		w.DatabaseUsage = map[string]*DatabaseUsage{resource.ResourceKey(): usage}
+		break
+	}
+	return w
 }
 func volumeDetector(t *testing.T, cfg DatabaseVolumeConfig) *DatabaseVolumeDetector {
 	t.Helper()
@@ -184,6 +197,140 @@ func TestDatabaseVolumeBoundsAndNoBytesWithoutByteEvidence(t *testing.T) {
 	tiny := volumeDetector(t, DatabaseVolumeConfig{MaxBytes: 128})
 	if _, err := tiny.Observe(w, true); err == nil || !tiny.Stats().Blocked || tiny.Stats().Revision != 0 {
 		t.Fatal("byte budget failed open", tiny.Stats())
+	}
+}
+
+func TestDatabaseQueryShapeNoveltyIsBoundedDetectOnlyAndDurable(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	cfg := DatabaseVolumeConfig{Path: t.TempDir() + "/database.json", WarmupHours: 2, MaxProfiles: 8, MinRows: 100}
+	d := volumeDetector(t, cfg)
+	shapeA, shapeB := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	for i, rows := range []uint64{80, 120} {
+		if verdicts, err := d.Observe(databaseWindowWithShape(now.Add(time.Duration(i)*time.Hour), rows, shapeA), true); err != nil || len(verdicts) != 0 {
+			t.Fatalf("shape reference warmup: verdicts=%+v err=%v", verdicts, err)
+		}
+	}
+	trackCount := len(d.state.Tracks)
+	for _, track := range d.state.Tracks {
+		if track.Mean != 100 || track.Samples != 2 {
+			t.Fatalf("unexpected volume expectation: %+v", track)
+		}
+	}
+	verdicts, err := d.Observe(databaseWindowWithShape(now.Add(2*time.Hour), 1, shapeB), false)
+	if err != nil || len(verdicts) != 1 || verdicts[0].Detection != databaseShapeNovelty || verdicts[0].Resource.StatementShape != shapeB {
+		t.Fatalf("low-volume new query shape was not detected: verdicts=%+v err=%v", verdicts, err)
+	}
+	alert := verdicts[0].Alert()
+	if alert.RuleID != "baseline.database_shape.novelty" || alert.Event.Tags["db_query_fingerprint"] != "sql1:"+shapeB || strings.Contains(alert.Reason, shapeB) || !validDatabaseVerdict(verdicts[0]) {
+		t.Fatalf("shape alert is invalid or leaks a fingerprint into prose: %+v", alert)
+	}
+	if len(d.state.Tracks) != trackCount || len(d.state.ShapeReferences) != 1 {
+		t.Fatal("detect-only shape changed reference/model cardinality")
+	}
+	for _, ref := range d.state.ShapeReferences {
+		if ref.Resource.StatementShape != shapeA {
+			t.Fatal("detect-only shape entered the learned reference set", ref)
+		}
+	}
+	for _, track := range d.state.Tracks {
+		if track.Mean != 100 || track.Samples != 2 {
+			t.Fatal("new shape changed the volume model", track)
+		}
+	}
+	if len(d.PendingAlerts(10)) != 1 {
+		t.Fatal("query-shape anomaly was not persisted to the alert outbox")
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := volumeDetector(t, cfg)
+	if reopened.state.Version != 4 || len(reopened.PendingAlerts(10)) != 1 || len(reopened.state.ShapeAlerts) != 1 {
+		t.Fatal("query-shape alert/dedup state did not survive restart")
+	}
+	if err := reopened.AcknowledgeAlert(verdicts[0].DeliveryID()); err != nil {
+		t.Fatal(err)
+	}
+	if repeat, err := reopened.Observe(databaseWindowWithShape(now.Add(3*time.Hour), 1, shapeB), false); err != nil || len(repeat) != 0 {
+		t.Fatalf("same novel shape repeated alerts after durable acknowledgement: %+v %v", repeat, err)
+	}
+	if known, err := reopened.Observe(databaseWindowWithShape(now.Add(4*time.Hour), 1, shapeA), false); err != nil || len(known) != 0 {
+		t.Fatalf("known shape was reported as novel: %+v %v", known, err)
+	}
+	unknownScope := databaseWindowWithShape(now.Add(5*time.Hour), 1, shapeB)
+	unknownScope.Subject.Module = "new-module"
+	if absent, err := reopened.Observe(unknownScope, false); err != nil || len(absent) != 0 {
+		t.Fatalf("unprofiled module borrowed another module's shape reference: %+v %v", absent, err)
+	}
+	withoutFingerprint := databaseWindow(now.Add(6*time.Hour), 1)
+	if absent, err := reopened.Observe(withoutFingerprint, false); err != nil || len(absent) != 0 {
+		t.Fatalf("missing query fingerprint was treated as novel: %+v %v", absent, err)
+	}
+}
+
+func TestDatabaseQueryShapeReferenceCapacityFailsClosed(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	d := volumeDetector(t, DatabaseVolumeConfig{WarmupHours: 1, MaxProfiles: 1, MinRows: 100})
+	if _, err := d.Observe(databaseWindowWithShape(now, 1, strings.Repeat("a", 64)), true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Observe(databaseWindowWithShape(now.Add(time.Hour), 1, strings.Repeat("b", 64)), true); err == nil || !d.Stats().Blocked {
+		t.Fatal("shape-reference overflow was admitted or hidden", err, d.Stats())
+	}
+}
+
+func TestDatabaseQueryShapeV3CheckpointMigrationRecoversRetainedShapes(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	cfg := DatabaseVolumeConfig{Path: filepath.Join(t.TempDir(), "database.json"), WarmupHours: 1}
+	d := volumeDetector(t, cfg)
+	shape := strings.Repeat("c", 64)
+	if _, err := d.Observe(databaseWindowWithShape(now, 1, shape), true); err != nil {
+		t.Fatal(err)
+	}
+	legacy := d.state
+	legacy.Version = 3
+	legacy.ShapeReferences = nil
+	legacy.ShapeAlerts = nil
+	legacy.Revision++
+	legacy.Digest = databaseStateDigest(legacy)
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := replaceDurable(cfg.Path, raw); err != nil {
+		t.Fatal(err)
+	}
+	reopened := volumeDetector(t, cfg)
+	if reopened.state.Version != 4 || len(reopened.state.ShapeReferences) != 1 {
+		t.Fatalf("v3 query-shape history was not migrated: version=%d refs=%d", reopened.state.Version, len(reopened.state.ShapeReferences))
+	}
+	for _, ref := range reopened.state.ShapeReferences {
+		if ref.Resource.StatementShape != shape {
+			t.Fatalf("migration restored the wrong shape: %+v", ref)
+		}
+	}
+}
+
+func TestDatabaseQueryShapeNoveltyCreatesScopedLearningRestriction(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Hour)
+	d := volumeDetector(t, DatabaseVolumeConfig{WarmupHours: 1, MinRows: 100})
+	shapeA, shapeB := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	if _, err := d.Observe(databaseWindowWithShape(now, 1, shapeA), true); err != nil {
+		t.Fatal(err)
+	}
+	verdicts, err := d.Observe(databaseWindowWithShape(now.Add(time.Hour), 1, shapeB), false)
+	if err != nil || len(verdicts) != 1 || verdicts[0].Detection != databaseShapeNovelty {
+		t.Fatalf("shape novelty not produced: %+v %v", verdicts, err)
+	}
+	s := NewScorer(ScorerConfig{BaselineDir: t.TempDir()})
+	if _, err := s.RestrictDatabaseVolume(verdicts[0]); err != nil {
+		t.Fatal("shape novelty failed to persist its learning restriction", err)
+	}
+	state, err := s.IncidentState()
+	if err != nil || len(state.Records) != 1 || state.Records[0].DetectedRule != "baseline.database_shape.novelty" || state.Records[0].Actor != "detector:baseline.database_shape.novelty" {
+		t.Fatalf("shape incident scope/identity invalid: %+v %v", state, err)
 	}
 }
 func TestDatabaseUsageCountsOnlyTerminalResultsAndKeepsUnknownExplicit(t *testing.T) {

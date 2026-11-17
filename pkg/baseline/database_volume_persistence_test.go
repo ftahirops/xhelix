@@ -146,7 +146,7 @@ func TestLegacyDatabaseModelRetainsExpectationAndAdoptsVersionedOutbox(t *testin
 	}
 	reopened := volumeDetector(t, cfg)
 	alerts, err := reopened.Observe(databaseWindow(now.Add(4*time.Hour), 10000), true)
-	if err != nil || len(alerts) != 1 || reopened.Stats().Pending != 1 || reopened.state.Version != 3 {
+	if err != nil || len(alerts) != 1 || reopened.Stats().Pending != 1 || reopened.state.Version != 4 {
 		t.Fatal("legacy reference lost or outbox not adopted", alerts, err)
 	}
 }

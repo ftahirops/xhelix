@@ -360,7 +360,7 @@ func (d *DatabaseVolumeDetector) persistFastVerdictsLocked(verdicts []DatabaseVo
 
 func (d *DatabaseVolumeDetector) fastCheckpointCandidate(verdicts []DatabaseVolumeVerdict, updates map[string]*databaseVolumeTrack, fastUpdates map[string]*databaseFastTrack, operationID string, now time.Time, sequence uint64) (databaseVolumeState, error) {
 	next := d.state
-	next.Version = 3
+	next.Version = 4
 	next.FastSequence = sequence
 	next.FastTracks = cloneFastTracks(d.fastTracks)
 	for key, fast := range fastUpdates {

@@ -14,6 +14,9 @@ import (
 )
 
 func (v DatabaseVolumeVerdict) DeliveryID() string {
+	if v.Detection == databaseShapeNovelty {
+		return databaseShapeReferenceKey(v.ProfileID, v.Resource)
+	}
 	domain := "xhelix.database-volume.alert.v1\x00"
 	key := []string{v.ProfileID, v.Resource.ResourceKey(), v.Metric, v.Hour.UTC().Format(time.RFC3339Nano)}
 	if v.Granularity == "rolling_15m" {
@@ -29,8 +32,14 @@ func cloneDatabaseVerdict(v DatabaseVolumeVerdict) DatabaseVolumeVerdict {
 	return v
 }
 func validDatabaseVerdict(v DatabaseVolumeVerdict) bool {
-	valid := qualifiedDatabaseSubject(v.Subject) && validDatabaseResource(v.Resource) && v.ProfileID == ProfileKey(&Window{Binary: v.Binary, Subject: v.Subject}) && len(v.ProfileID) <= 16384 && len(v.Binary) > 0 && (v.Metric == "rows" || v.Metric == "bytes") && v.Hour.After(time.Unix(0, 0)) && v.Hour.Equal(v.Hour.Truncate(time.Hour)) && v.Hours > 0 && v.Hours <= 168 && v.Samples > 0 && v.Samples <= 168 && v.Observed >= 0 && v.Expected >= 0 && v.SigmaAbove > 0 && !math.IsNaN(v.Observed) && !math.IsInf(v.Observed, 0) && !math.IsNaN(v.Expected) && !math.IsInf(v.Expected, 0) && !math.IsNaN(v.SigmaAbove) && !math.IsInf(v.SigmaAbove, 0)
+	valid := qualifiedDatabaseSubject(v.Subject) && validDatabaseResource(v.Resource) && v.ProfileID == ProfileKey(&Window{Binary: v.Binary, Subject: v.Subject}) && len(v.ProfileID) <= 16384 && len(v.Binary) > 0 && v.Hour.After(time.Unix(0, 0)) && v.Hour.Equal(v.Hour.Truncate(time.Hour))
 	if !valid {
+		return false
+	}
+	if v.Detection == databaseShapeNovelty {
+		return v.Resource.Scope == "" && v.Resource.StatementShape != "" && v.Metric == "" && v.Granularity == "" && v.WindowStart.IsZero() && v.ObservedAt.IsZero() && v.Hours == 0 && v.Samples == 0 && v.Observed == 0 && v.Expected == 0 && v.SigmaAbove == 0 && !v.LowerBound && databaseShapeReferenceKey(v.ProfileID, v.Resource) != ""
+	}
+	if v.Detection != "" || (v.Metric != "rows" && v.Metric != "bytes") || v.Hours <= 0 || v.Hours > 168 || v.Samples <= 0 || v.Samples > 168 || v.Observed < 0 || v.Expected < 0 || v.SigmaAbove <= 0 || math.IsNaN(v.Observed) || math.IsInf(v.Observed, 0) || math.IsNaN(v.Expected) || math.IsInf(v.Expected, 0) || math.IsNaN(v.SigmaAbove) || math.IsInf(v.SigmaAbove, 0) {
 		return false
 	}
 	if v.Granularity == "" {
@@ -42,7 +51,11 @@ func validDatabaseVerdict(v DatabaseVolumeVerdict) bool {
 // Alert is stable across restart/replay. The full 256-bit DeliveryID is the
 // durable inbox key; the timestamped ULID is the compatible display/event ID.
 func (v DatabaseVolumeVerdict) Alert() model.Alert {
-	ev := model.NewEvent("baseline.database-volume", model.SeverityHigh)
+	sensor := "baseline.database-volume"
+	if v.Detection == databaseShapeNovelty {
+		sensor = "baseline.database-shape"
+	}
+	ev := model.NewEvent(sensor, model.SeverityHigh)
 	digest, _ := hex.DecodeString(v.DeliveryID())
 	var id ulid.ULID
 	timestamp := v.Hour
@@ -61,8 +74,13 @@ func (v DatabaseVolumeVerdict) Alert() model.Alert {
 	ev.Tags["db_system"], ev.Tags["db_name"], ev.Tags["db_principal"], ev.Tags["db_object"], ev.Tags["db_verb"] = v.Resource.System, v.Resource.Database, v.Resource.Principal, v.Resource.Object, v.Resource.Verb
 	ev.Tags["db_scope"] = v.Resource.Scope
 	ev.Tags["db_rows_kind"] = v.Resource.RowsKind
-	ev.Tags["metric"], ev.Tags["observed"], ev.Tags["expected"], ev.Tags["sigma_above"] = v.Metric, fmt.Sprintf("%.0f", v.Observed), fmt.Sprintf("%.2f", v.Expected), fmt.Sprintf("%.2f", v.SigmaAbove)
-	ev.Tags["observed_hours"], ev.Tags["lower_bound"] = fmt.Sprint(v.Hours), fmt.Sprint(v.LowerBound)
+	if v.Detection == databaseShapeNovelty {
+		ev.Tags["detection_kind"] = databaseShapeNovelty
+		ev.Tags["db_query_fingerprint"] = "sql1:" + v.Resource.StatementShape
+	} else {
+		ev.Tags["metric"], ev.Tags["observed"], ev.Tags["expected"], ev.Tags["sigma_above"] = v.Metric, fmt.Sprintf("%.0f", v.Observed), fmt.Sprintf("%.2f", v.Expected), fmt.Sprintf("%.2f", v.SigmaAbove)
+		ev.Tags["observed_hours"], ev.Tags["lower_bound"] = fmt.Sprint(v.Hours), fmt.Sprint(v.LowerBound)
+	}
 	if v.Granularity != "" {
 		ev.Tags["detection_granularity"] = v.Granularity
 		ev.Tags["window_start"] = v.WindowStart.UTC().Format(time.RFC3339)
@@ -72,6 +90,9 @@ func (v DatabaseVolumeVerdict) Alert() model.Alert {
 		ev.Tags["app_id"], ev.Tags["tenant_id"], ev.Tags["deployment_digest"], ev.Tags["module_id"], ev.Tags["workflow"] = v.Subject.Application, v.Subject.Tenant, v.Subject.Version, v.Subject.Module, v.Subject.Workflow
 	}
 	ev.Raw = cloneDatabaseVerdict(v)
+	if v.Detection == databaseShapeNovelty {
+		return model.Alert{Event: ev, RuleID: "baseline.database_shape.novelty", Class: 2, Mode: model.ModeDetect, Action: "log", Reason: fmt.Sprintf("A previously unseen normalized database query shape was observed for %s, database %s, object %s, verb %s; SQL text and values are not retained", v.Resource.Principal, v.Resource.Database, v.Resource.Object, v.Resource.Verb)}
+	}
 	resource := v.Resource.Object
 	if v.Resource.Scope == "database_aggregate_v1" {
 		resource = "all objects for principal " + v.Resource.Principal
@@ -140,7 +161,7 @@ func (d *DatabaseVolumeDetector) AcknowledgeAlerts(ids []string) error {
 		return fmt.Errorf("database-volume revision exhausted")
 	}
 	next := d.state
-	next.Version = 3
+	next.Version = 4
 	next.FastSequence = d.fastSequence
 	next.FastTracks = cloneFastTracks(d.fastTracks)
 	next.FastSeen = cloneFastSeen(d.fastSeen)
