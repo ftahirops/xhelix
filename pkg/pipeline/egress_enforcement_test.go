@@ -7,7 +7,88 @@ import (
 
 	"github.com/xhelix/xhelix/pkg/egressguard"
 	"github.com/xhelix/xhelix/pkg/model"
+	"github.com/xhelix/xhelix/pkg/secrettaint"
 )
+
+type promotionProfileLookup struct{}
+
+func (promotionProfileLookup) UpstreamHostsForRole(role string) []string {
+	if role == "api-worker" {
+		return []string{"api.example.test:443"}
+	}
+	return nil
+}
+
+type unavailablePromotionProfileLookup struct{ promotionProfileLookup }
+
+func (unavailablePromotionProfileLookup) ScopedPeerAuthorizationAvailable() bool { return false }
+
+func TestSecretTouchedNovelEgressPromotesAndDenies(t *testing.T) {
+	store := secrettaint.NewStore(time.Hour)
+	if !store.ObserveTouch(secrettaint.Touch{LineageID: 123, SecretClass: secrettaint.SecretAPIKey, At: time.Now()}) {
+		t.Fatal("could not seed secret-tainted lineage")
+	}
+	backend, _ := egressguard.SelectBackend(egressguard.ModeShadow)
+	guard := egressguard.NewGuard(backend, promotionProfileLookup{}, egressguard.ModeShadow)
+	var alerts []model.Alert
+	p := &Pipeline{
+		EgressGuard: guard,
+		SecretTaint: store,
+		Emit:        func(alert model.Alert) { alerts = append(alerts, alert) },
+	}
+	ev := model.NewEvent("ebpf.net", model.SeverityInfo)
+	ev.Time = time.Now().UTC()
+	ev.CGroupID = 123
+	ev.Tags["kind"] = "net_connect"
+	ev.Tags["outbound"] = "true"
+	ev.Tags["app_role"] = "api-worker"
+	ev.Tags["dst_ip"] = "203.0.113.8"
+	ev.Tags["dst_dns"] = "unlisted.example.test"
+	ev.Tags["dst_port"] = "443"
+	ev.Tags["protocol"] = "tcp"
+	p.Handle(context.Background(), ev)
+
+	if ev.Tags["secret_taint"] != "outbound_restricted" || ev.Tags["secret_taint_promotion"] != "secret_then_undeclared_peer" {
+		t.Fatalf("novel tainted egress did not persist promotion on event: %v", ev.Tags)
+	}
+	if got := store.StateForLineage(123); got != secrettaint.TaintOutboundRestricted {
+		t.Fatalf("taint store state=%s, want outbound_restricted", got)
+	}
+	if ev.Tags["egress_decision"] != "deny" {
+		t.Fatalf("promoted egress was not denied by guard: %v", ev.Tags)
+	}
+	if ev.Tags["egress_enforcement_state"] != "shadow_only" {
+		t.Fatalf("test unexpectedly claims active enforcement: %v", ev.Tags)
+	}
+	if len(alerts) != 1 || alerts[0].RuleID != "egressguard.shadow_deny" {
+		t.Fatalf("expected visible shadow deny alert, got %+v", alerts)
+	}
+}
+
+func TestSecretTouchedEgressWithMissingScopedAuthorizationDoesNotPromote(t *testing.T) {
+	store := secrettaint.NewStore(time.Hour)
+	store.ObserveTouch(secrettaint.Touch{LineageID: 124, SecretClass: secrettaint.SecretAPIKey, At: time.Now()})
+	backend, _ := egressguard.SelectBackend(egressguard.ModeShadow)
+	guard := egressguard.NewGuard(backend, unavailablePromotionProfileLookup{}, egressguard.ModeShadow)
+	p := &Pipeline{EgressGuard: guard, SecretTaint: store}
+	ev := model.NewEvent("ebpf.net", model.SeverityInfo)
+	ev.Time = time.Now().UTC()
+	ev.CGroupID = 124
+	ev.Tags["kind"] = "net_connect"
+	ev.Tags["app_role"] = "api-worker"
+	ev.Tags["dst_ip"] = "203.0.113.8"
+	ev.Tags["dst_dns"] = "unlisted.example.test"
+	ev.Tags["dst_port"] = "443"
+	ev.Tags["protocol"] = "tcp"
+	p.Handle(context.Background(), ev)
+
+	if ev.Tags["egress_decision"] != "verify" {
+		t.Fatalf("missing scoped authorization should remain verify: %v", ev.Tags)
+	}
+	if ev.Tags["secret_taint_promotion"] != "" || store.StateForLineage(124) != secrettaint.TaintSecretTouched {
+		t.Fatalf("uncertainty was incorrectly promoted as proven novel egress: tags=%v state=%s", ev.Tags, store.StateForLineage(124))
+	}
+}
 
 type readbackTestBackend struct {
 	mode egressguard.Mode

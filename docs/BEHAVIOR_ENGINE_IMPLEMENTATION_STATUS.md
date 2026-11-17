@@ -3061,6 +3061,24 @@ an end-to-end regression loads the shipped lateral-movement YAML and confirms
 that a same-cgroup secret-touch followed by outbound connect fires the rule.
 `go test -race ./pkg/correlator -count=1`, `go vet ./pkg/correlator`, and
 `git diff --check` pass. This restores detection/alerting for that sequence
-only; it does not prove the outbound connection is blocked, and it does not
-resolve the separate missing automatic promotion path from `secret_touched`
-to `outbound_restricted`.
+only; it does not prove the outbound connection is blocked. The following
+pipeline change adds a separate promotion and deny-decision path for
+profile-confirmed undeclared peers.
+
+The live pipeline now closes that promotion gap for one bounded signal: when
+the egress guard verifies that a `secret_touched` lineage is leaving its
+declared role peer envelope, the pipeline promotes the taint to
+`outbound_restricted`, stamps the transition, and re-runs the guard so the
+observed attempt receives a deny decision and subsequent matching attempts
+can be scoped by the configured enforcement backend. Other `verify` outcomes
+remain uncertainty and do not trigger promotion. A pipeline regression checks
+the stored promotion, event tags, deny decision and shadow alert. This remains
+post-observation: the asynchronous sensor cannot retroactively prevent the
+first connect, and no live kernel enforcement was exercised by the unit test.
+The negative regression confirms missing scoped-authorization evidence stays
+at `verify` without taint promotion. The following checks pass:
+`go test -race ./pkg/correlator ./pkg/pipeline ./pkg/egressguard -count=1`,
+`go vet ./pkg/correlator ./pkg/pipeline ./pkg/egressguard`, and
+`git diff --check`.
+After both changes, repository-wide `go test -race -count=1 -p 2 ./...` and
+`go vet ./...` also pass.

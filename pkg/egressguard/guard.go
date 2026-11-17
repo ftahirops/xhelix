@@ -146,6 +146,15 @@ func (g *guard) Close() error {
 	return nil
 }
 
+// IsUndeclaredPeerReason reports whether a decision reason represents an
+// external destination outside a role's configured upstream envelope. The
+// pipeline uses this narrow signal to promote secret-tainted lineages; other
+// verify outcomes (for example missing scoped authorization) are not treated
+// as proof that a destination is novel.
+func IsUndeclaredPeerReason(reason string) bool {
+	return strings.Contains(reason, " egress to undeclared ")
+}
+
 // Decide is the per-event verdict. Read-mostly; takes RLock.
 func (g *guard) Decide(r Request) (Decision, string) {
 	// (0) Policy + trust-zone override (Week 4). When the pipeline has

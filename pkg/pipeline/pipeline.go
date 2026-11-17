@@ -1892,6 +1892,20 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 			}
 		}
 		d, reason := p.EgressGuard.Decide(req)
+		// A secret-touched generation crossing its declared role-peer
+		// boundary is the concrete "secret then novel egress" transition.
+		// Promote the durable taint before the remaining pipeline stages so
+		// later events inherit the restriction and this event's guard decision
+		// is recomputed as a deny. Other verify reasons (missing identity or
+		// scoped authorization) are uncertainty, not proof of a novel peer.
+		if d == egressguard.EgressVerify && req.SecretTaint == "secret_touched" &&
+			egressguard.IsUndeclaredPeerReason(reason) && p.SecretTaint != nil && req.LineageID != 0 {
+			p.SecretTaint.PromoteOutboundRestricted(req.LineageID, ev.Time, reason)
+			req.SecretTaint = "outbound_restricted"
+			ev.Tags["secret_taint"] = req.SecretTaint
+			ev.Tags["secret_taint_promotion"] = "secret_then_undeclared_peer"
+			d, reason = p.EgressGuard.Decide(req)
+		}
 		ev.Tags["egress_decision"] = d.String()
 		ev.Tags["egress_reason"] = reason
 		if d == egressguard.EgressDeny {
