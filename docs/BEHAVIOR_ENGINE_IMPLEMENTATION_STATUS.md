@@ -2840,6 +2840,7 @@ complete event coverage, prevent all effects for uncertain lineage, or qualify
 production sealing under every concurrent daemon path. J01 and G01 remain
 partial.
 
+
 ### Keep service recovery intent through verified unarmed restart (2026-11-17)
 
 `RestartAndVerify` now writes a canonical mode-0600 v4 journal describing the
@@ -3229,3 +3230,30 @@ orderly close while policies remain, but that does not replace durable
 independent hook custody. No default-deny policy was installed on the host, and
 no running service or deployment was modified. E06, E07, L02 and L06 remain
 partial.
+
+### Signed egress policy to exact kernel tuple compiler (2026-11-17)
+
+Added a compiler that verifies the Ed25519 signature and exact workload scope
+before translating a `deny_default` policy to the eBPF backend's exact IP,
+protocol and port allowlist. Allowed rules must specify one host IP, port(s),
+and TCP/UDP protocol(s). Deny rules are applied to that finite tuple set.
+DNS/SNI, geography, ASN, broad allow CIDRs, implicit ports/protocols, UID or
+cgroup selectors, unsupported protocols and over-limit expansions are
+rejected rather than silently weakened. Empty allowlists remain valid and
+mean no permitted TCP/UDP tuples.
+
+The policy store now verifies signatures on `Save`, returns deep copies from
+public getters/listing, and copies its public key. The hot-path evaluator uses
+an immutable internal snapshot to avoid deep-copy allocations per network
+event. Regression tests cover valid IPv4/IPv6 compilation, deny precedence,
+scope/signature tampering, rejected broad/semantic rules, empty deny-all
+policy, and caller mutation isolation. `go test -race ./pkg/egresspolicy
+./pkg/pipeline ./cmd/xhelix -count=1`, matching focused `go vet`, and
+`git diff --check` pass.
+
+The compiler is not yet wired to a signed workload reservation and cgroup
+admission transaction. A trusted caller must still prove that the selected
+empty dedicated cgroup belongs to the exact signed application generation;
+the policy hook/map state also remains nonpersistent across daemon crashes.
+This closes a policy translation gap, not the XGenStack deployment integration
+or durable enforcement lifecycle. No live policy or service was changed.

@@ -53,7 +53,7 @@ func (e *Engine) Decide(req Request) Decision {
 	if e.store == nil {
 		return Decision{Action: ActionObserve, Mode: e.defaultMode, Reason: "store nil"}
 	}
-	sp := e.store.Get(req.Binary)
+	sp := e.store.getForEvaluation(req.Binary)
 	if sp == nil {
 		return Decision{Action: ActionObserve, Mode: e.defaultMode, Reason: "no policy"}
 	}

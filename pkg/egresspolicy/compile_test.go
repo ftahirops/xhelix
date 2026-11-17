@@ -1,0 +1,165 @@
+package egresspolicy
+
+import (
+	"crypto/ed25519"
+	"crypto/rand"
+	"net/netip"
+	"strconv"
+	"testing"
+)
+
+func TestCompileDefaultDenyProducesOnlyVerifiedExactTuples(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := WorkloadScope{Organization: "org", Tenant: "tenant-a", Application: "shop", DeploymentDigest: "sha256:abc", Generation: 3, Role: "frontend"}
+	sp, err := Sign(Policy{
+		SchemaVersion: SchemaVersion, Binary: "/usr/sbin/nginx", Mode: ModeDenyDefault,
+		WorkloadScope: &scope,
+		Allow: []Rule{
+			{DestCIDR: "198.51.100.4/32", Ports: []uint16{443}, Protocols: []string{"tcp", "udp"}},
+			{DestCIDR: "2001:db8::4/128", Ports: []uint16{8443}, Protocols: []string{"tcp"}},
+		},
+		Deny: []Rule{{DestCIDR: "198.51.100.4/32", Ports: []uint16{443}, Protocols: []string{"udp"}}},
+	}, "operator", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiled, err := CompileDefaultDeny(sp, pub, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if compiled.Binary != "/usr/sbin/nginx" || compiled.Signer != "operator" || compiled.PolicySHA256 == "" || compiled.WorkloadScope != scope {
+		t.Fatalf("compiled identity/digest mismatch: %+v", compiled)
+	}
+	want := []string{"198.51.100.4/6/443", "2001:db8::4/6/8443"}
+	if len(compiled.Allowed) != len(want) {
+		t.Fatalf("compiled endpoints=%+v want %v", compiled.Allowed, want)
+	}
+	for i, endpoint := range compiled.Allowed {
+		got := endpoint.IP.String() + "/" + strconv.Itoa(int(endpoint.Protocol)) + "/" + strconv.Itoa(int(endpoint.Port))
+		if got != want[i] {
+			t.Fatalf("endpoint[%d]=%s want %s", i, got, want[i])
+		}
+	}
+}
+
+func TestCompileDefaultDenyRejectsUnverifiableOrBroaderSemantics(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := WorkloadScope{Organization: "org", Tenant: "tenant-a", Application: "shop", DeploymentDigest: "sha256:abc", Generation: 3, Role: "frontend"}
+	base := Policy{SchemaVersion: SchemaVersion, Binary: "/usr/sbin/nginx", Mode: ModeDenyDefault, WorkloadScope: &scope, Allow: []Rule{{DestCIDR: "198.51.100.4/32", Ports: []uint16{443}, Protocols: []string{"tcp"}}}}
+	cases := map[string]func(*Policy){
+		"broad CIDR":           func(p *Policy) { p.Allow[0].DestCIDR = "198.51.100.0/24" },
+		"SNI semantics":        func(p *Policy) { p.Allow[0].SNI = "api.example.test" },
+		"DNS semantics":        func(p *Policy) { p.Allow[0].DNSName = "api.example.test" },
+		"implicit port":        func(p *Policy) { p.Allow[0].Ports = nil },
+		"implicit protocol":    func(p *Policy) { p.Allow[0].Protocols = nil },
+		"unsupported protocol": func(p *Policy) { p.Allow[0].Protocols = []string{"icmp"} },
+		"UID selector":         func(p *Policy) { p.OnlyUIDs = []uint32{1000} },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			p := base
+			p.Allow = append([]Rule(nil), base.Allow...)
+			mutate(&p)
+			sp, err := Sign(p, "operator", priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := CompileDefaultDeny(sp, pub, scope); err == nil {
+				t.Fatal("unsafe policy compiled to exact kernel tuples")
+			}
+		})
+	}
+	sp, err := Sign(base, "operator", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrong := scope
+	wrong.Tenant = "tenant-b"
+	if _, err := CompileDefaultDeny(sp, pub, wrong); err == nil {
+		t.Fatal("scope-mismatched signed policy compiled")
+	}
+	sp.Policy.Allow[0].Ports[0] = 8443
+	if _, err := CompileDefaultDeny(sp, pub, scope); err == nil {
+		t.Fatal("tampered signed policy compiled")
+	}
+}
+
+func TestCompileDefaultDenyCanCompileEmptyClosedAllowlist(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := WorkloadScope{Organization: "org", Tenant: "tenant-a", Application: "shop", DeploymentDigest: "sha256:abc", Generation: 1, Role: "worker"}
+	sp, err := Sign(Policy{SchemaVersion: SchemaVersion, Binary: "/usr/bin/worker", Mode: ModeDenyDefault, WorkloadScope: &scope}, "operator", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compiled, err := CompileDefaultDeny(sp, pub, scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(compiled.Allowed) != 0 {
+		t.Fatalf("empty allow policy compiled endpoints: %+v", compiled.Allowed)
+	}
+}
+
+func TestExactPrefixNormalizesMappedIPv4(t *testing.T) {
+	prefix, err := exactPrefix("::ffff:198.51.100.4/128")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prefix != netip.MustParsePrefix("198.51.100.4/32") {
+		t.Fatalf("mapped host prefix normalized to %s", prefix)
+	}
+}
+
+func TestStorePolicySnapshotsCannotMutateCachedAuthorization(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := WorkloadScope{Organization: "org", Tenant: "tenant-a", Application: "shop", DeploymentDigest: "sha256:abc", Generation: 3, Role: "frontend"}
+	sp, err := Sign(Policy{SchemaVersion: SchemaVersion, Binary: "/usr/sbin/nginx", Mode: ModeDenyDefault, WorkloadScope: &scope,
+		Allow: []Rule{{DestCIDR: "198.51.100.4/32", Ports: []uint16{443}, Protocols: []string{"tcp"}}}}, "operator", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewStore(t.TempDir(), pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered := sp
+	tampered.Policy.Allow = append([]Rule(nil), sp.Policy.Allow...)
+	tampered.Policy.Allow[0].Ports = []uint16{80}
+	if err := store.Save(tampered); err == nil {
+		t.Fatal("unverified policy entered the store through Save")
+	}
+	if store.Get(sp.Policy.Binary) != nil {
+		t.Fatal("failed unverified save changed cached policy")
+	}
+	if err := store.VerifyAndSave(sp); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := store.Get(sp.Policy.Binary)
+	snapshot.Policy.Allow[0].Ports[0] = 80
+	snapshot.Policy.WorkloadScope.Tenant = "tenant-b"
+	snapshot.Signature = "tampered"
+	all := store.All()
+	all[0].Policy.Allow[0].Protocols[0] = "udp"
+	key := store.PublicKey()
+	key[0] ^= 0xff
+	again := store.Get(sp.Policy.Binary)
+	if again.Policy.Allow[0].Ports[0] != 443 || again.Policy.Allow[0].Protocols[0] != "tcp" || again.Policy.WorkloadScope.Tenant != "tenant-a" || again.Signature != sp.Signature {
+		t.Fatalf("caller mutated cached signed policy: %+v", again)
+	}
+	compiled, err := store.CompileStoredDefaultDeny(sp.Policy.Binary, scope)
+	if err != nil || len(compiled.Allowed) != 1 || compiled.Allowed[0].Port != 443 {
+		t.Fatalf("stored signed policy failed verified compilation: %+v err=%v", compiled, err)
+	}
+}

@@ -100,12 +100,34 @@ func (s *Store) Get(binary string) *SignedPolicy {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	if sp, ok := s.policies[binary]; ok {
-		return &sp
+		copy := cloneSignedPolicy(sp)
+		return &copy
 	}
 	base := filepath.Base(binary)
 	if base != binary {
 		if sp, ok := s.policies[base]; ok {
-			return &sp
+			copy := cloneSignedPolicy(sp)
+			return &copy
+		}
+	}
+	return nil
+}
+
+// getForEvaluation returns an immutable internal snapshot. Policies are only
+// replaced as whole values under the store lock; this avoids allocating deep
+// copies on every network event while public inspection APIs remain isolated.
+func (s *Store) getForEvaluation(binary string) *SignedPolicy {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if sp, ok := s.policies[binary]; ok {
+		copy := sp
+		return &copy
+	}
+	base := filepath.Base(binary)
+	if base != binary {
+		if sp, ok := s.policies[base]; ok {
+			copy := sp
+			return &copy
 		}
 	}
 	return nil
@@ -118,17 +140,20 @@ func (s *Store) All() []SignedPolicy {
 	defer s.mu.RUnlock()
 	out := make([]SignedPolicy, 0, len(s.policies))
 	for _, sp := range s.policies {
-		out = append(out, sp)
+		out = append(out, cloneSignedPolicy(sp))
 	}
 	return out
 }
 
-// Save writes a SignedPolicy back to disk as <sanitized-binary>.yaml.
-// The caller is expected to have signed sp; Save does NOT re-verify
-// (use VerifyAndSave for that).
+// Save writes only a policy that verifies against this store's trust key to
+// <sanitized-binary>.yaml. Keeping an unverified entry in the hot cache would
+// turn a persistence helper into an authorization bypass.
 func (s *Store) Save(sp SignedPolicy) error {
 	if sp.Policy.Binary == "" {
 		return errors.New("policy.binary is required")
+	}
+	if err := Verify(sp, s.publicKey); err != nil {
+		return fmt.Errorf("verify: %w", err)
 	}
 	if err := os.MkdirAll(s.dir, 0o755); err != nil {
 		return fmt.Errorf("mkdir %s: %w", s.dir, err)
@@ -142,7 +167,7 @@ func (s *Store) Save(sp SignedPolicy) error {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
 	s.mu.Lock()
-	s.policies[sp.Policy.Binary] = sp
+	s.policies[sp.Policy.Binary] = cloneSignedPolicy(sp)
 	s.mu.Unlock()
 	return nil
 }
@@ -150,9 +175,6 @@ func (s *Store) Save(sp SignedPolicy) error {
 // VerifyAndSave verifies sp against the store's public key before
 // writing. Use this when accepting a policy from an external source.
 func (s *Store) VerifyAndSave(sp SignedPolicy) error {
-	if err := Verify(sp, s.publicKey); err != nil {
-		return fmt.Errorf("verify: %w", err)
-	}
 	return s.Save(sp)
 }
 
@@ -202,7 +224,36 @@ func (s *Store) StartWatcher(ctx context.Context) func() {
 
 // PublicKey returns the public key used to verify policies. Exposed so
 // the CLI can show it during keygen / inspect commands.
-func (s *Store) PublicKey() ed25519.PublicKey { return s.publicKey }
+func (s *Store) PublicKey() ed25519.PublicKey { return append(ed25519.PublicKey(nil), s.publicKey...) }
+
+func cloneSignedPolicy(sp SignedPolicy) SignedPolicy {
+	p := sp.Policy
+	p.OnlyUIDs = append([]uint32(nil), p.OnlyUIDs...)
+	p.OnlyCgroups = append([]string(nil), p.OnlyCgroups...)
+	p.ExceptUIDs = append([]uint32(nil), p.ExceptUIDs...)
+	p.ExceptCgroups = append([]string(nil), p.ExceptCgroups...)
+	p.Allow = cloneRules(p.Allow)
+	p.Deny = cloneRules(p.Deny)
+	if p.WorkloadScope != nil {
+		scope := *p.WorkloadScope
+		p.WorkloadScope = &scope
+	}
+	sp.Policy = p
+	return sp
+}
+
+func cloneRules(in []Rule) []Rule {
+	if in == nil {
+		return nil
+	}
+	out := make([]Rule, len(in))
+	copy(out, in)
+	for i := range out {
+		out[i].Ports = append([]uint16(nil), in[i].Ports...)
+		out[i].Protocols = append([]string(nil), in[i].Protocols...)
+	}
+	return out
+}
 
 // Dir returns the on-disk directory the store was initialised with.
 func (s *Store) Dir() string { return s.dir }
