@@ -88,3 +88,42 @@ func TestArtifactSHA_StableAcrossModeFlip(t *testing.T) {
 		t.Error("declaration drift must change the artifact hash (unsigned drift)")
 	}
 }
+
+func TestArtifactSHABindsDenyByDefaultEgressPolicy(t *testing.T) {
+	compile := func(s appregistry.Service) string {
+		return Compile(appregistry.App{Name: "shop", Services: []appregistry.Service{s}}, nil).ArtifactSHA
+	}
+	base := appregistry.Service{Name: "nginx", UnitName: "nginx.service"}
+	unenforced := compile(base)
+	locked := base
+	locked.EgressDefaultDeny = true
+	denyAll := compile(locked)
+	if denyAll == unenforced {
+		t.Fatal("enabling egress deny-by-default did not change the signed artifact")
+	}
+	withCIDR := locked
+	withCIDR.EgressAllowCIDRs = []string{"10.0.0.0/8", "192.0.2.0/24"}
+	cidrHash := compile(withCIDR)
+	if cidrHash == denyAll {
+		t.Fatal("changing the egress CIDR allowlist did not change the signed artifact")
+	}
+	reorderedCIDR := withCIDR
+	reorderedCIDR.EgressAllowCIDRs = []string{"192.0.2.0/24", "10.0.0.0/8"}
+	if compile(reorderedCIDR) != cidrHash {
+		t.Fatal("CIDR set ordering changed the signed artifact")
+	}
+	withFQDN := locked
+	withFQDN.EgressAllowFQDNs = []string{"api.example.test"}
+	fqdnHash := compile(withFQDN)
+	if fqdnHash == denyAll {
+		t.Fatal("changing the egress FQDN allowlist did not change the signed artifact")
+	}
+	withLiveRefresh := withFQDN
+	withLiveRefresh.EgressLive = true
+	if compile(withLiveRefresh) == fqdnHash {
+		t.Fatal("changing live egress refresh behavior did not change the signed artifact")
+	}
+	if compile(base) != unenforced {
+		t.Fatal("default-off legacy egress artifact hash changed")
+	}
+}

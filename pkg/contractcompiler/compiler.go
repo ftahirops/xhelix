@@ -66,6 +66,19 @@ func contentHash(cc CompiledContract) string {
 		writeSet(&b, "exec_deny", s.ExecDeny)
 		writeSet(&b, "deny_syscalls", s.DenySyscalls)
 		writeSet(&b, "write_deny", s.WriteDeny)
+		// Preserve historical hashes for services without egress lockdown.
+		// Once opted into deny-by-default, every declared allowlist and the
+		// refresh behavior is part of the signed policy artifact.
+		if s.EgressDefaultDeny {
+			b.WriteString("\x1fegress_default_deny:true")
+			writeSet(&b, "egress_allow_cidrs", s.EgressAllowCIDRs)
+			writeSet(&b, "egress_allow_fqdns", s.EgressAllowFQDNs)
+			if s.EgressLive {
+				b.WriteString("\x1fegress_live:true")
+			} else {
+				b.WriteString("\x1fegress_live:false")
+			}
+		}
 	}
 	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:])
@@ -173,9 +186,9 @@ func declaredBinaries(app appregistry.App) []string {
 // from the red zones — applies to every service kind.
 func redzoneFloorContract(policy *redzones.Policy) protectedsvc.ServiceContract {
 	return protectedsvc.ServiceContract{
-		DenyExecPaths: append([]string(nil), policy.ExecPaths...),
-		WriteRoots:    nil, // red zones are deny-roots; learning would set allow-roots
-		DenySyscalls:  append([]string(nil), policy.DenySyscalls...),
+		DenyExecPaths:  append([]string(nil), policy.ExecPaths...),
+		WriteRoots:     nil, // red zones are deny-roots; learning would set allow-roots
+		DenySyscalls:   append([]string(nil), policy.DenySyscalls...),
 		StrictReadOnly: false,
 	}
 }

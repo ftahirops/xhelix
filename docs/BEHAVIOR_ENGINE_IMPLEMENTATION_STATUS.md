@@ -2951,3 +2951,22 @@ after the full-suite run and passed a focused baseline race run. This closes the
 code path for an independently specified required workflow set, but not the
 trustworthiness/completeness of a real application's catalog, independent
 catalog signer operation, or live production coverage qualification.
+
+## Bind declared egress policy into signed contract identity
+
+The contract compiler's content hash previously excluded
+`EgressDefaultDeny`, the declared CIDR/FQDN allowlists, and `EgressLive`. That
+allowed those enforcement settings to change without changing the signed
+`ArtifactSHA`. The hash now includes all four policy dimensions whenever a
+service opts into deny-by-default egress, with order-independent sorted sets.
+Default-off services retain the legacy hash so existing signatures are not
+invalidated by empty egress fields. Regression coverage proves changes to the
+mode, CIDR set, FQDN set, and live-refresh bit change the artifact hash, while
+set reordering does not.
+
+Race tests pass for contractcompiler, contractsign, and the daemon; targeted vet
+and `git diff --check` pass. This binds the declared egress policy to signed
+contract identity. The runtime-resolved IP snapshot, live DNS transitions,
+effective systemd/cgroup policy readback, first-effect prevention and one-owner
+coordination remain separate acceptance gaps; no egress policy was installed
+or changed on a host.
