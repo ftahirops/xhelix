@@ -82,7 +82,7 @@ type ModuleRule struct {
 	RequireHTTPCompletion bool       `json:"require_http_completion,omitempty"`
 	Module                string     `json:"module"`
 	Workflows             []string   `json:"workflows"`
-	Databases             []Database `json:"databases"` // exact system/database/principal/object/verb
+	Databases             []Database `json:"databases"` // exact identity; optional exact statement-shape SHA-256
 	Secrets               []Secret   `json:"secrets"`   // exact ID/purpose/provider
 }
 type Grant struct {
@@ -264,8 +264,8 @@ func (o Operation) validate() error {
 			}
 		}
 		if d.StatementShape != "" {
-			if len(d.StatementShape) != 64 {
-				return fmt.Errorf("statement shape must be SHA-256")
+			if len(d.StatementShape) != 64 || d.StatementShape != strings.ToLower(d.StatementShape) {
+				return fmt.Errorf("statement shape must be canonical lowercase SHA-256")
 			}
 			if _, err := hex.DecodeString(d.StatementShape); err != nil {
 				return err

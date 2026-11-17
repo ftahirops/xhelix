@@ -155,6 +155,53 @@ func TestConcurrentContextsStaySeparateAndUnexpectedSecretIsDetected(t *testing.
 	}
 }
 
+func TestRuntimeDatabaseContractCanPinExactStatementShape(t *testing.T) {
+	base, key, ref, scope := runtimeFixture(t)
+	allowedShape := strings.Repeat("a", 64)
+	policy := base.policy
+	grant := policy.Signers["adapter"]
+	grant.Modules = []ModuleRule{{
+		Module: "orders", Workflows: []string{"GET /orders"},
+		Databases: []Database{{System: "postgres", Database: "app", Principal: "reader", Object: "orders", Verb: "SELECT", StatementShape: allowedShape}},
+	}}
+	policy.Signers["adapter"] = grant
+	receiver, err := NewReceiver(policy, base.workloads)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name  string
+		shape string
+		bad   bool
+	}{{"exact", allowedShape, false}, {"different", strings.Repeat("b", 64), true}, {"missing", "", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			session, hello, err := receiver.NewSession()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer session.Close()
+			cred := Credentials{PID: ref.PID, UID: uint32(os.Geteuid())}
+			ctx := Context{ID: strings.Repeat("c", 32), BeginSequence: 1, Kind: "request", Workflow: "GET /orders", Module: "orders"}
+			if _, err := session.Accept(frameFor(t, key, ref, scope, hello.Session, 1, "begin", ctx, nil), cred); err != nil {
+				t.Fatal(err)
+			}
+			op := Operation{Kind: "database", Outcome: "attempt", Database: &Database{System: "postgres", Database: "app", Principal: "reader", Object: "orders", Verb: "SELECT", StatementShape: tc.shape}}
+			event, err := session.Accept(frameFor(t, key, ref, scope, hello.Session, 2, "operation", ctx, &op), cred)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (event.Tags["runtime_contract_violation"] == "true") != tc.bad {
+				t.Fatalf("shape %q contract violation=%q, want bad=%v", tc.shape, event.Tags["runtime_contract_violation"], tc.bad)
+			}
+		})
+	}
+	grant.Modules[0].Databases[0].StatementShape = strings.Repeat("A", 64)
+	policy.Signers["adapter"] = grant
+	if _, err := NewReceiver(policy, base.workloads); err == nil {
+		t.Fatal("noncanonical uppercase database statement hash accepted")
+	}
+}
+
 func TestRuntimeReceiverStateUsesSharedInventoryAndReleasesOnEndAndClose(t *testing.T) {
 	base, key, ref, scope := runtimeFixture(t)
 	inventory := budget.NewInventory(4)

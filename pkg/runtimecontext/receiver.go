@@ -114,11 +114,14 @@ func clonePolicy(p Policy) (Policy, error) {
 				}
 			}
 			for _, d := range m.Databases {
-				if d.Rows != 0 || d.Bytes != 0 || d.RowsKnown || d.BytesKnown || d.RowsKind != "" || d.ResultState != "" || d.StatementShape != "" {
-					return Policy{}, fmt.Errorf("database contract rules express identity only, not count or shape constraints")
+				if d.Rows != 0 || d.Bytes != 0 || d.RowsKnown || d.BytesKnown || d.RowsKind != "" || d.ResultState != "" {
+					return Policy{}, fmt.Errorf("database contract rules cannot express result measurements")
 				}
 				if err := (Operation{Kind: "database", Outcome: "success", Database: &d}).validate(); err != nil {
 					return Policy{}, err
+				}
+				if d.StatementShape != "" && !replicaRuntimeHex(d.StatementShape, 64) {
+					return Policy{}, fmt.Errorf("database contract statement shape must be canonical SHA-256")
 				}
 			}
 			for _, s := range m.Secrets {
@@ -445,7 +448,7 @@ func (s *Session) acceptVerifiedFrame(f Frame, signer string, g Grant, workload 
 		if o.Database != nil {
 			d := o.Database
 			for _, a := range rule.Databases {
-				if a.System == d.System && a.Database == d.Database && a.Principal == d.Principal && a.Object == d.Object && a.Verb == d.Verb {
+				if a.System == d.System && a.Database == d.Database && a.Principal == d.Principal && a.Object == d.Object && a.Verb == d.Verb && (a.StatementShape == "" || a.StatementShape == d.StatementShape) {
 					allowed = true
 					break
 				}
