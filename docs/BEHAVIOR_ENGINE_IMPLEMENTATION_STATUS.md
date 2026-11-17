@@ -3270,9 +3270,31 @@ out-of-band deletion after load, recovery by verified reinstall and deliberate
 deletion. Race tests passed for egresspolicy, pipeline and daemon; focused vet
 and `git diff --check` passed.
 
-The store has no durable inventory of policies that were removed before a
-daemon restart, so deletion of a policy file while the daemon is down cannot
-be distinguished from an application that never had a policy. The default
-observe behavior for genuinely unconfigured binaries remains. A signed,
-durable policy inventory/revocation protocol and an XGenStack-owned workload
-policy requirement are still needed for that boundary.
+### Durable egress policy inventory (2026-11-17)
+
+The egress policy store now keeps a checksummed inventory beside the policy
+directory. It records each policy filename and exact file digest, is replaced
+atomically with file and directory synchronization, and survives deletion of
+the policy directory itself. A missing, changed, malformed or unreadable
+previously inventoried policy fails closed after restart. Corrupt or
+unavailable inventory blocks all egress policy evaluations instead of
+collapsing to the observe default. A verified `Save` replaces the recorded
+digest; the explicit `Delete` API removes the inventory entry so deliberate
+policy retirement remains distinguishable from disappearance. Policy files
+are also now written with atomic replacement and synchronization.
+
+Race regressions cover restart after a policy file disappears, deletion of the
+whole policy directory while stopped, inventory corruption, a different but
+validly signed out-of-band replacement, verified reinstall, and explicit
+deletion across restart. Policy bytes are hashed and parsed from the same
+opened no-follow file descriptor, preventing a replacement race between the
+inventory check and signature verification. `go test -race ./pkg/egresspolicy ./pkg/pipeline
+./cmd/xhelix -count=1`, focused `go vet`, and `git diff --check` pass.
+
+This inventory is checksummed local filesystem state. It is not signed by an
+independent authority, protected against restoration of an older complete
+filesystem snapshot, or reconciled with a remote policy controller. It also
+does not connect the policy compiler to XGenStack's actual application launch
+transaction, bind a policy to a reserved cgroup before first execution, or
+preserve BPF hook/map custody through daemon failure. E06 and E07 remain
+partial. No live policy, service or deployment was changed.

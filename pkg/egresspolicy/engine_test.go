@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/xhelix/xhelix/pkg/model"
+	"gopkg.in/yaml.v3"
 )
 
 func newTestStoreWithPolicy(t *testing.T, p Policy) (*Store, ed25519.PrivateKey) {
@@ -451,6 +452,121 @@ func TestFirstLoadCorruptNamedPolicyFailsClosedForMatchingBinary(t *testing.T) {
 	decision := New(store, ModeObserve).Decide(Request{Binary: "/usr/bin/curl"})
 	if decision.Action != ActionDeny {
 		t.Fatalf("first-load corrupt policy fell back to observe: %+v", decision)
+	}
+}
+
+func TestDurablePolicyInventorySurvivesRestartAndRequiresExplicitDelete(t *testing.T) {
+	p := Policy{SchemaVersion: SchemaVersion, Binary: "/usr/bin/curl", Mode: ModeDenyDefault,
+		Allow: []Rule{{DestCIDR: "198.51.100.4/32", Ports: []uint16{443}, Protocols: []string{"tcp"}}}}
+	s, priv := newTestStoreWithPolicy(t, p)
+	dir, pub := s.Dir(), s.PublicKey()
+	path := filepath.Join(dir, sanitizeBinary(p.Binary)+".yaml")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := NewStore(dir, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restarted.Reload(); err == nil {
+		t.Fatal("missing inventoried policy was accepted after restart")
+	}
+	req := Request{Binary: p.Binary, DestIP: net.ParseIP("198.51.100.4"), DestPort: 443, Protocol: "tcp"}
+	if got := New(restarted, ModeObserve).Decide(req); got.Action != ActionDeny {
+		t.Fatalf("missing inventoried policy fell back to observe after restart: %+v", got)
+	}
+	sp, err := Sign(p, "operator-test", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.VerifyAndSave(sp); err != nil {
+		t.Fatal(err)
+	}
+	if got := New(restarted, ModeObserve).Decide(req); got.Action != ActionAllow {
+		t.Fatalf("verified reinstall did not restore policy: %+v", got)
+	}
+	if err := restarted.Delete(p.Binary); err != nil {
+		t.Fatal(err)
+	}
+	afterDelete, err := NewStore(dir, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := afterDelete.Reload(); err != nil {
+		t.Fatalf("explicit deletion did not persist: %v", err)
+	}
+	if got := New(afterDelete, ModeObserve).Decide(req); got.Action != ActionObserve {
+		t.Fatalf("explicitly deleted policy did not return to default mode after restart: %+v", got)
+	}
+}
+
+func TestCorruptPolicyInventoryFailsClosedForAllEvaluations(t *testing.T) {
+	s, _ := newTestStoreWithPolicy(t, samplePolicy())
+	indexPath := policyIndexPath(s.Dir())
+	if err := os.WriteFile(indexPath, []byte(`{"version":1,"entries":[],"hash":"broken"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := NewStore(s.Dir(), s.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restarted.Reload(); err == nil {
+		t.Fatal("corrupt policy inventory was accepted")
+	}
+	decision := New(restarted, ModeObserve).Decide(Request{Binary: "/usr/bin/never-configured"})
+	if decision.Action != ActionDeny {
+		t.Fatalf("corrupt inventory did not fail closed globally: %+v", decision)
+	}
+}
+
+func TestRemovedPolicyDirectoryCannotEraseInventoryWhileStopped(t *testing.T) {
+	p := Policy{SchemaVersion: SchemaVersion, Binary: "/usr/bin/curl", Mode: ModeDenyDefault,
+		Allow: []Rule{{DestCIDR: "198.51.100.4/32", Ports: []uint16{443}, Protocols: []string{"tcp"}}}}
+	s, _ := newTestStoreWithPolicy(t, p)
+	dir, pub := s.Dir(), s.PublicKey()
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := NewStore(dir, pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restarted.Reload(); err == nil {
+		t.Fatal("removed policy directory erased external inventory")
+	}
+	decision := New(restarted, ModeObserve).Decide(Request{Binary: p.Binary})
+	if decision.Action != ActionDeny {
+		t.Fatalf("removed directory did not fail closed: %+v", decision)
+	}
+}
+
+func TestValidlySignedOutOfBandPolicyReplacementFailsClosed(t *testing.T) {
+	p := Policy{SchemaVersion: SchemaVersion, Binary: "/usr/bin/curl", Mode: ModeDenyDefault,
+		Allow: []Rule{{DestCIDR: "198.51.100.4/32", Ports: []uint16{443}, Protocols: []string{"tcp"}}}}
+	s, priv := newTestStoreWithPolicy(t, p)
+	replacement := p
+	replacement.Allow = []Rule{{DestCIDR: "203.0.113.9/32", Ports: []uint16{443}, Protocols: []string{"tcp"}}}
+	signed, err := Sign(replacement, "operator-test", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := yaml.Marshal(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(s.Dir(), sanitizeBinary(p.Binary)+".yaml"), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := NewStore(s.Dir(), s.PublicKey())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reopened.Reload(); err == nil {
+		t.Fatal("out-of-band signed replacement was accepted")
+	}
+	decision := New(reopened, ModeObserve).Decide(Request{Binary: p.Binary, DestIP: net.ParseIP("203.0.113.9"), DestPort: 443, Protocol: "tcp"})
+	if decision.Action != ActionDeny {
+		t.Fatalf("out-of-band replacement did not fail closed: %+v", decision)
 	}
 }
 
