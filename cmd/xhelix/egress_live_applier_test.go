@@ -256,3 +256,24 @@ func TestLiveApplierCorruptRecoveryJournalBlocksUpdates(t *testing.T) {
 		t.Fatalf("blocked recovery changed policy: %v", err)
 	}
 }
+
+func TestLiveApplierRejectsSymlinkedRecoveryDirectory(t *testing.T) {
+	root := t.TempDir()
+	actual := filepath.Join(root, "actual")
+	if err := os.Mkdir(actual, 0700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(root, "alias")
+	if err := os.Symlink(actual, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureEgressJournalDir(alias, false); err == nil || !strings.Contains(err.Error(), "symlink") {
+		t.Fatalf("symlinked recovery directory accepted: %v", err)
+	}
+}
+
+func TestLiveApplierRejectsRelativeRecoveryDirectory(t *testing.T) {
+	if err := ensureEgressJournalDir("relative/recovery", false); err == nil {
+		t.Fatal("relative recovery directory accepted")
+	}
+}

@@ -455,20 +455,39 @@ func (a *liveEgressApplier) removeJournal() error {
 }
 
 func ensureEgressJournalDir(dir string, create bool) error {
+	if !filepath.IsAbs(dir) {
+		return fmt.Errorf("egress journal directory must be an absolute path")
+	}
+	dir = filepath.Clean(dir)
 	if create {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err
 		}
 	}
+	current := string(filepath.Separator)
+	parts := strings.Split(strings.TrimPrefix(dir, current), current)
+	for _, part := range parts {
+		if part == "" {
+			continue
+		}
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if err != nil {
+			if os.IsNotExist(err) && !create {
+				return nil
+			}
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return fmt.Errorf("egress journal directory path contains a non-directory or symlink component")
+		}
+	}
 	info, err := os.Lstat(dir)
 	if err != nil {
-		if os.IsNotExist(err) && !create {
-			return nil
-		}
 		return err
 	}
 	stat, ok := info.Sys().(*syscall.Stat_t)
-	if !ok || !info.IsDir() || uint32(stat.Uid) != uint32(os.Geteuid()) || info.Mode().Perm()&0022 != 0 {
+	if !ok || uint32(stat.Uid) != uint32(os.Geteuid()) || info.Mode().Perm()&0022 != 0 {
 		return fmt.Errorf("egress journal directory must be owned by the daemon and not group/world writable")
 	}
 	return nil
