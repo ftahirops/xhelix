@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"crypto/ed25519"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,7 @@ import (
 
 	"github.com/xhelix/xhelix/pkg/egressguard"
 	"github.com/xhelix/xhelix/pkg/egresspolicy"
+	"github.com/xhelix/xhelix/pkg/localapi"
 	"github.com/xhelix/xhelix/pkg/secretrelease"
 	"github.com/xhelix/xhelix/pkg/workloadidentity"
 )
@@ -161,5 +164,116 @@ func TestNativeEgressAdmissionLedgerRejectsCorruptionAndResetsAcrossBoots(t *tes
 	}
 	if len(reopened.egressAdmissions) != 0 || reopened.egressBootID != bootB {
 		t.Fatal("stale boot-scoped admission ledger survived reboot")
+	}
+}
+
+type nativeEgressLifecycleGuard struct {
+	egressguard.Guard
+	removeErr error
+	removeFn  func() error
+	removed   int
+}
+
+func (*nativeEgressLifecycleGuard) InstallWorkloadPolicy(string, string, string, uint64, []egressguard.Endpoint) (egressguard.WorkloadPolicyReceipt, error) {
+	return egressguard.WorkloadPolicyReceipt{}, errors.New("not used")
+}
+func (*nativeEgressLifecycleGuard) VerifyWorkloadPolicy(egressguard.WorkloadPolicyReceipt) error {
+	return nil
+}
+func (g *nativeEgressLifecycleGuard) RemoveWorkloadPolicy(egressguard.WorkloadPolicyReceipt) error {
+	g.removed++
+	if g.removeFn != nil {
+		return g.removeFn()
+	}
+	return g.removeErr
+}
+
+func TestNativeEgressReleaseRetriesDurableReleasingStateAfterRestart(t *testing.T) {
+	stateDir := t.TempDir()
+	if err := os.Chmod(stateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const bootID = "01234567-89ab-cdef-0123-456789abcdef"
+	path := filepath.Join(stateDir, "admissions.json")
+	receipt := egressguard.WorkloadPolicyReceipt{
+		Binary: "/usr/sbin/app", PolicySHA256: strings.Repeat("a", 64), FloorDigest: strings.Repeat("b", 64),
+		CGroupID: 99, Generation: 4, AllowedEntries: 1,
+		ExpectedProgramIDs: [5]uint32{1, 2, 3, 4, 5}, ObservedProgramIDs: [5]uint32{1, 2, 3, 4, 5},
+	}
+	scope := egresspolicy.WorkloadScope{Organization: "org", Tenant: "tenant", Application: "app", DeploymentDigest: "sha256:" + strings.Repeat("c", 64), Generation: 8, Role: "reader"}
+	runtime := &nativeReleaseRuntime{}
+	if err := runtime.openEgressAdmissionLedger(path, bootID); err != nil {
+		t.Fatal(err)
+	}
+	runtime.egressAdmissions[receipt.CGroupID] = nativeEgressAdmission{Receipt: receipt, Scope: scope, BootID: bootID}
+	if err := runtime.persistEgressAdmissionsLocked(); err != nil {
+		t.Fatal(err)
+	}
+	callRelease := func(guard *nativeEgressLifecycleGuard) error {
+		t.Helper()
+		socket := filepath.Join(t.TempDir(), "native.sock")
+		server := localapi.NewServer(socket)
+		registerNativeEgressAdmissionAPI(server, runtime, nil, guard)
+		if err := server.Start(context.Background()); err != nil {
+			return err
+		}
+		client, err := localapi.Dial(socket)
+		if err != nil {
+			_ = server.Shutdown(context.Background())
+			return err
+		}
+		defer client.Close()
+		defer server.Shutdown(context.Background())
+		var response map[string]any
+		return client.Call("native.egress.release", receipt, &response)
+	}
+	firstGuard := &nativeEgressLifecycleGuard{removeErr: errors.New("simulated kernel removal failure")}
+	if err := callRelease(firstGuard); err == nil {
+		t.Fatal("failed kernel release reported success")
+	}
+	if firstGuard.removed != 1 || !runtime.egressAdmissions[receipt.CGroupID].Releasing {
+		t.Fatal("failed removal did not retain durable retry state")
+	}
+	reopened := &nativeReleaseRuntime{}
+	if err := reopened.openEgressAdmissionLedger(path, bootID); err != nil {
+		t.Fatal(err)
+	}
+	if !reopened.egressAdmissions[receipt.CGroupID].Releasing || reopened.egressAdmissions[receipt.CGroupID].Retired {
+		t.Fatal("releasing state did not survive daemon restart")
+	}
+	runtime = reopened
+	backupDir := stateDir + ".held"
+	secondGuard := &nativeEgressLifecycleGuard{removeFn: func() error {
+		if err := os.Rename(stateDir, backupDir); err != nil {
+			return err
+		}
+		return os.WriteFile(stateDir, []byte("block checkpoint persistence"), 0600)
+	}}
+	if err := callRelease(secondGuard); err == nil {
+		t.Fatal("checkpoint failure after kernel removal reported success")
+	}
+	if secondGuard.removed != 1 || !runtime.egressAdmissions[receipt.CGroupID].Retired || runtime.egressAdmissions[receipt.CGroupID].Releasing {
+		t.Fatal("successful kernel removal did not update in-memory retirement state")
+	}
+	if err := os.Remove(stateDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(backupDir, stateDir); err != nil {
+		t.Fatal(err)
+	}
+	reopened = &nativeReleaseRuntime{}
+	if err := reopened.openEgressAdmissionLedger(path, bootID); err != nil {
+		t.Fatal(err)
+	}
+	if !reopened.egressAdmissions[receipt.CGroupID].Releasing || reopened.egressAdmissions[receipt.CGroupID].Retired {
+		t.Fatal("pre-removal retry marker was not retained after post-removal checkpoint failure")
+	}
+	runtime = reopened
+	thirdGuard := &nativeEgressLifecycleGuard{}
+	if err := callRelease(thirdGuard); err != nil {
+		t.Fatal(err)
+	}
+	if thirdGuard.removed != 1 || !runtime.egressAdmissions[receipt.CGroupID].Retired || runtime.egressAdmissions[receipt.CGroupID].Releasing {
+		t.Fatal("idempotent removal retry did not durably retire the receipt")
 	}
 }

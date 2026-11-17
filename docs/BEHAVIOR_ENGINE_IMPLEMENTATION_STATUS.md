@@ -3477,13 +3477,22 @@ their ownership must still match the receipt. Focused checks passed:
 `git diff --check`. Regressions cover ledger reopen after binding, checksum
 tampering and stale-boot reset.
 
+After this change, the full repository race suite also passed:
+`go test -race -count=1 -p 2 ./...`.
+
+Release fault injection now covers kernel-removal failure and checkpoint
+failure after successful kernel removal. Reopening the runtime from the
+persisted `Releasing` state retries removal and commits `Retired`. The
+race-enabled targeted daemon test, `go vet ./cmd/xhelix`, and
+`git diff --check` pass. This reconstructs the runtime and API server in a
+test process; it is not an actual daemon kill or a BPF VM release test.
+
 The checkpoint checksum detects accidental corruption; it is not an
 independent signature or rollback-resistant root of trust. The record is
 protected by local filesystem ownership/mode and kernel receipt readback, but
 a privileged attacker able to rewrite both xhelix state and kernel state can
-forge a consistent local snapshot. The complete process/cgroup retirement
-transaction has not yet been exercised across forced daemon death at each
-write/removal boundary, and the VM packet test has not yet been rerun with the
-native API ledger path. Host reboot, distro/kernel matrix and packaged service
-verification remain open. E06, E07, L02 and L06 remain partial; no live host
-service or deployment was changed.
+forge a consistent local snapshot. Actual daemon death at each write/removal
+boundary has not been exercised, and the VM packet test has not yet been rerun
+with the native API ledger path. Host reboot, distro/kernel matrix and
+packaged service verification remain open. E06, E07, L02 and L06 remain
+partial; no live host service or deployment was changed.
