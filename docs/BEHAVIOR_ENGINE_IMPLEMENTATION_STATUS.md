@@ -2770,3 +2770,31 @@ Focused race tests cover saturation, uncertainty duration, missing identity,
 invalid class rejection, pipeline learning exclusion, verifier scoring, and
 health-counter reporting. `go test -race ./pkg/secrettaint ./pkg/pipeline ./pkg/verify ./cmd/xhelix`, targeted `go vet`, and `git diff --check` pass.
 J01 and G01 remain partial.
+
+### Bind secret-taint identity to process generation and seal admission (2026-11-17)
+
+Secret-taint lookups now use the same generation-checked process-tree source
+anchor for secret-touch and egress events when available. Event-local fallback
+identity is cgroup or a hash derived from kernel-observed boot ID, PID, process
+start time, and PID namespace; raw PID alone is no longer accepted. A verified
+leader exit forgets only its generation key. The pipeline does not synthesize
+process-tree source attribution from PID-only observations.
+
+The behavior seal API now requires a secret-taint admission barrier. Production
+sealing holds that barrier across the telemetry-loss health check and scorer
+commit, preventing concurrent secret touches or parent inheritance from
+changing the admission-loss state in that interval. Missing barriers fail
+closed. Regression coverage exercises parent-source/effect identity matching,
+PID reuse separation and exit cleanup, store barrier serialization, and loss
+blocking review/seal.
+
+Post-change focused race checks for `pkg/secrettaint`, `pkg/pipeline`,
+`pkg/proctree`, and `cmd/xhelix` pass. The repository-wide race suite completed
+successfully, but it started before the final attribution edits. Current-tree
+`go vet ./...`, `make build` (13 static binaries), and `git diff --check` pass.
+The process key is a 63-bit digest namespace, not a collision-free identity;
+explicit source anchors and cgroup IDs still depend on trustworthy upstream
+provenance. Taint remains memory-only, and this change does not establish
+complete event coverage, prevent all effects for uncertain lineage, or qualify
+production sealing under every concurrent daemon path. J01 and G01 remain
+partial.

@@ -1,11 +1,44 @@
 package pipeline
 
 import (
+	"strconv"
+
 	"github.com/xhelix/xhelix/pkg/lineage"
 	"github.com/xhelix/xhelix/pkg/model"
 	"github.com/xhelix/xhelix/pkg/proctree"
 	"github.com/xhelix/xhelix/pkg/source"
 )
+
+// secretTaintLineageID prefers the process-tree's generation-checked source
+// anchor when the event itself did not carry one. This keeps file/database
+// touches and later network events on the same taint key. The fallback only
+// uses cgroup identity or a kernel-observed process generation; raw PID alone
+// is never a taint identity.
+func secretTaintLineageID(p *Pipeline, e model.Event) uint64 {
+	if id := sourceAnchorIDFromEvent(e); id != 0 {
+		return id
+	}
+	if p != nil && p.ProcTree != nil {
+		if id, ok := processIdentity(e); ok && e.CGroupID != 0 {
+			primary, _ := p.ProcTree.SourceOfProcess(id, e.CGroupID)
+			if primary != 0 {
+				return uint64(primary)
+			}
+		}
+	}
+	return lineageIDFromEvent(e)
+}
+
+func sourceAnchorIDFromEvent(e model.Event) uint64 {
+	if e.Tags == nil || e.Tags["source_anchor_id"] == "" || e.Tags["source_anchor_id"] == "0" {
+		return 0
+	}
+	id, err := strconv.ParseUint(e.Tags["source_anchor_id"], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return id
+}
 
 func processIdentity(e model.Event) (proctree.ProcessIdentity, bool) {
 	return proctree.IdentityFromEvent(e)

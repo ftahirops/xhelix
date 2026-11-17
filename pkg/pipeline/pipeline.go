@@ -17,7 +17,9 @@ package pipeline
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -1401,17 +1403,18 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	// lookup. Empty when the PID has no attribution yet (e.g. pre-mint
 	// daemons), which is fine — the tag stays absent and downstream
 	// rules can branch on its presence.
-	if p.ProcTree != nil && ev.Sensor == "ebpf.net" &&
-		ev.Tags["kind"] == "net_connect" && ev.PID != 0 {
-		primary, cs := p.sourceOfProcessEvent(ev)
-		if primary != 0 {
-			if ev.Tags == nil {
-				ev.Tags = map[string]string{}
-			}
-			ev.Tags["source_anchor_id"] = fmt.Sprintf("%d", uint64(primary))
-			ev.Tags["source_set_hash"] = fmt.Sprintf("%016x", cs.Hash())
-			if cs.Ambiguous() {
-				ev.Tags["source_ambiguous"] = "true"
+	if p.ProcTree != nil && ev.Sensor == "ebpf.net" && ev.Tags["kind"] == "net_connect" {
+		if processID, ok := processIdentity(ev); ok && ev.CGroupID != 0 {
+			primary, cs := p.ProcTree.SourceOfProcess(processID, ev.CGroupID)
+			if primary != 0 {
+				if ev.Tags == nil {
+					ev.Tags = map[string]string{}
+				}
+				ev.Tags["source_anchor_id"] = fmt.Sprintf("%d", uint64(primary))
+				ev.Tags["source_set_hash"] = fmt.Sprintf("%016x", cs.Hash())
+				if cs.Ambiguous() {
+					ev.Tags["source_ambiguous"] = "true"
+				}
 			}
 		}
 	}
@@ -1733,11 +1736,13 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	//  2. Stamp `secret_class` + `secret_taint` tags on every event
 	//     whose lineage is already tainted.
 	//
-	// Parent→child inheritance happens via the proctree OnSpawn hook
-	// (wired separately at daemon startup); not duplicated here.
+	// Resolve the same generation-checked process-tree source used by
+	// outbound attribution so a secret read and a later egress event cannot
+	// land in different taint buckets merely because only the egress event
+	// carried source_anchor_id.
 	if p.SecretTaint != nil {
 		if class, isSecret := secrettaint.ClassifyEvent(ev); isSecret {
-			lineage := lineageIDFromEvent(ev)
+			lineage := secretTaintLineageID(p, ev)
 			tracked := p.SecretTaint.ObserveTouch(secrettaint.Touch{
 				PID:         ev.PID,
 				LineageID:   lineage,
@@ -1755,7 +1760,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 			}
 		}
 		// Stamp current taint state on every event from a tainted lineage.
-		if lineage := lineageIDFromEvent(ev); lineage != 0 {
+		if lineage := secretTaintLineageID(p, ev); lineage != 0 {
 			if state := p.SecretTaint.StateForLineage(lineage); state != secrettaint.TaintClean {
 				if ev.Tags == nil {
 					ev.Tags = map[string]string{}
@@ -1764,6 +1769,11 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 				if state == secrettaint.TaintTrackingOverflow {
 					excludeSecretLearning(&ev, "secret-taint lineage coverage is uncertain after bounded-store overflow")
 				}
+			}
+		}
+		if isProcessLeaderExitEvent(ev) {
+			if processLineage := processGenerationLineageID(ev); processLineage != 0 {
+				p.SecretTaint.ForgetLineage(processLineage, secrettaint.ForgetLineageExit)
 			}
 		}
 	}
@@ -1846,7 +1856,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 		ev.Tags != nil && ev.Tags["kind"] == "net_connect" {
 		req := egressguard.Request{
 			PID:         ev.PID,
-			LineageID:   lineageIDFromEvent(ev),
+			LineageID:   secretTaintLineageID(p, ev),
 			CGroupID:    ev.CGroupID,
 			AppName:     ev.Tags["app_name"],
 			AppRole:     ev.Tags["app_role"],
@@ -2836,7 +2846,7 @@ func (p *Pipeline) evaluateBRP(ev model.Event) {
 				vin.AssetClass = ev.Tags["asset_class"]
 				vin.SecretTaint = ev.Tags["secret_taint"]
 				if p.SecretTaint != nil {
-					if lineage := lineageIDFromEvent(ev); lineage != 0 {
+					if lineage := secretTaintLineageID(p, ev); lineage != 0 {
 						for _, c := range p.SecretTaint.ClassesForLineage(lineage) {
 							vin.SecretClasses = append(vin.SecretClasses, string(c))
 						}
@@ -2926,25 +2936,47 @@ func shouldPersistCold(ev model.Event) bool {
 	return true
 }
 
-// lineageIDFromEvent returns the lineage identifier for secret-taint
-// keying. Prefers source_anchor_id when present (provenance-stable);
-// falls back to cgroup_id (per-service stable); finally falls back to
-// pid (per-process; tainted at process-grain only).
+// lineageIDFromEvent returns the strongest event-local identity available:
+// source anchor, cgroup, then a hash of trusted process-generation identity.
+// Raw PID is not sufficient because PID reuse could transfer stale taint.
 //
 // Returns 0 if none of the above is available — taint cannot be
-// keyed without an identifier, and the caller will no-op.
+// keyed without trustworthy identity, and the caller must surface uncertainty.
 func lineageIDFromEvent(ev model.Event) uint64 {
-	if ev.Tags != nil {
-		if saStr := ev.Tags["source_anchor_id"]; saStr != "" && saStr != "0" {
-			if n, err := strconv.ParseUint(saStr, 10, 64); err == nil && n != 0 {
-				return n
-			}
-		}
+	if id := sourceAnchorIDFromEvent(ev); id != 0 {
+		return id
 	}
 	if ev.CGroupID != 0 {
 		return ev.CGroupID
 	}
-	return uint64(ev.PID)
+	return processGenerationLineageID(ev)
+}
+
+func isProcessLeaderExitEvent(ev model.Event) bool {
+	if ev.PID == 0 || ev.TID != 0 && ev.TID != ev.PID {
+		return false
+	}
+	return ev.Sensor == "ebpf.exit" || ev.Sensor == "ebpf.proc" && ev.Tags["kind"] == "proc_exit"
+}
+
+func processGenerationLineageID(ev model.Event) uint64 {
+	k := ev.KernelIdentity
+	if ev.PID == 0 || k == nil || !k.Observed || k.BootID == "" || len(k.BootID) > 64 ||
+		strings.ContainsRune(k.BootID, '\x00') || k.StartBootNS == 0 || k.EventBootNS < k.StartBootNS {
+		return 0
+	}
+	var identity [20]byte
+	binary.BigEndian.PutUint32(identity[0:4], ev.PID)
+	binary.BigEndian.PutUint64(identity[4:12], k.StartBootNS)
+	binary.BigEndian.PutUint64(identity[12:20], k.PIDNamespaceID)
+	input := append([]byte("xhelix.secret-taint.process.v1\x00"), []byte(k.BootID)...)
+	input = append(input, 0)
+	input = append(input, identity[:]...)
+	digest := sha256.Sum256(input)
+	// Reserve the high-bit namespace for process-generation keys. The
+	// remaining 63 bits are cryptographically derived from boot, PID, start
+	// generation, and namespace, making PID reuse a distinct identity.
+	return binary.BigEndian.Uint64(digest[:8])&((uint64(1)<<63)-1) | uint64(1)<<63
 }
 
 // isWriteActionString mirrors brp's internal isWriteAction. Kept here so

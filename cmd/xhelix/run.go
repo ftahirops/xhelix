@@ -3673,7 +3673,13 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			}
 		}
 		return nil
-	}, emit, learningControl)
+	}, emit, func(fn func() error) error {
+		secretTaint := secrettaint.AsMemStore(foundation.SecretTaint)
+		if secretTaint == nil {
+			return errors.New("secret-taint admission barrier unavailable")
+		}
+		return secretTaint.WithAdmissionBarrier(fn)
+	}, learningControl)
 	for _, key := range []string{"xgenstack_incident_bridge.enabled", "xgenstack_incident_bridge.socket_path", "xgenstack_incident_bridge.peer_uid"} {
 		cfgAudit.Witness(key, "xgenstack-incident-bridge")
 	}

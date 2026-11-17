@@ -1,6 +1,7 @@
 package secrettaint
 
 import (
+	"errors"
 	"log/slog"
 	"strings"
 	"sync"
@@ -15,6 +16,7 @@ const DefaultMaxLineages = 16384
 // State persistence is in-memory only. Daemon restart loses taint state;
 // durable taint recovery remains an open requirement.
 type memStore struct {
+	admissionMu       sync.RWMutex
 	mu                sync.RWMutex
 	entries           map[uint64]*entry
 	maxAge            time.Duration
@@ -68,6 +70,8 @@ func NewStoreWithCapacity(maxAge time.Duration, maxEntries int) Store {
 }
 
 func (s *memStore) ObserveTouch(t Touch) bool {
+	s.admissionMu.RLock()
+	defer s.admissionMu.RUnlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.admissionAttempts++
@@ -170,6 +174,8 @@ func (s *memStore) InheritFromParent(parentLineage, childLineage uint64) {
 	if parentLineage == 0 || childLineage == 0 || parentLineage == childLineage {
 		return
 	}
+	s.admissionMu.RLock()
+	defer s.admissionMu.RUnlock()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	parent, ok := s.entries[parentLineage]
@@ -194,6 +200,18 @@ func (s *memStore) InheritFromParent(parentLineage, childLineage uint64) {
 	now := time.Now().UTC()
 	child.lastSeen = now
 	child.appendHistory(now, "inherit", "from parent lineage")
+}
+
+// WithAdmissionBarrier holds secret-taint admission stable while fn performs
+// a health-gated baseline seal. No touch or inheritance can be admitted or
+// dropped between the loss snapshot and the seal commit.
+func (s *memStore) WithAdmissionBarrier(fn func() error) error {
+	if fn == nil {
+		return errors.New("secrettaint: nil admission barrier callback")
+	}
+	s.admissionMu.Lock()
+	defer s.admissionMu.Unlock()
+	return fn()
 }
 
 func (s *memStore) ForgetLineage(lineage uint64, reason ForgetReason) bool {

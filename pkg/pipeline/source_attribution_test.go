@@ -43,11 +43,14 @@ func TestSourceAttribution_EndToEnd(t *testing.T) {
 	// Pre-seed proctree with the sshd parent so the identity event
 	// has a real PID to attribute against.
 	const sshdPID uint32 = 100
-	pt.OnSpawn(proctree.Node{PID: sshdPID, PPID: 1, Comm: "sshd"})
+	sshdIdentity := proctree.ProcessIdentity{BootID: "test-boot", PID: sshdPID, StartBootNS: 100, PIDNamespaceID: 7}
+	pt.OnSpawn(proctree.Node{PID: sshdPID, PPID: 1, Comm: "sshd", Identity: sshdIdentity, CGroupID: 9})
 
 	// 1. PAM session_open carrying the sshd session leader's PID.
 	identityEv := model.NewEvent("identity.pam", model.SeverityInfo)
 	identityEv.PID = sshdPID
+	identityEv.CGroupID = 9
+	identityEv.KernelIdentity = &model.KernelIdentity{Observed: true, BootID: "test-boot", StartBootNS: 100, EventBootNS: 110, PIDNamespaceID: 7}
 	identityEv.UID = 1000
 	identityEv.Tags = map[string]string{
 		"service":  "pam",
@@ -72,7 +75,7 @@ func TestSourceAttribution_EndToEnd(t *testing.T) {
 	}
 
 	// 2. proctree must have attributed the anchor to PID 100.
-	primary, cs := pt.SourceOf(sshdPID)
+	primary, cs := pt.SourceOfProcess(sshdIdentity, 9)
 	if primary != want {
 		t.Errorf("PID %d PrimarySource = %d, want %d", sshdPID, primary, want)
 	}
@@ -87,10 +90,13 @@ func TestSourceAttribution_EndToEnd(t *testing.T) {
 	spawnEv.ParentPID = sshdPID
 	spawnEv.Comm = "bash"
 	spawnEv.UID = 1000
+	spawnEv.CGroupID = 9
+	spawnEv.KernelIdentity = &model.KernelIdentity{Observed: true, BootID: "test-boot", StartBootNS: 200, EventBootNS: 210, PIDNamespaceID: 7}
 	spawnEv.Tags = map[string]string{}
 	p.Handle(ctx, spawnEv)
 
-	primary2, cs2 := pt.SourceOf(shellPID)
+	shellIdentity := proctree.ProcessIdentity{BootID: "test-boot", PID: shellPID, StartBootNS: 200, PIDNamespaceID: 7}
+	primary2, cs2 := pt.SourceOfProcess(shellIdentity, 9)
 	if primary2 != want {
 		t.Errorf("child PID %d PrimarySource = %d, want inherited %d", shellPID, primary2, want)
 	}
@@ -108,10 +114,13 @@ func TestSourceAttribution_EndToEnd(t *testing.T) {
 	grandchildEv.ParentPID = shellPID
 	grandchildEv.Comm = "curl"
 	grandchildEv.UID = 1000
+	grandchildEv.CGroupID = 9
+	grandchildEv.KernelIdentity = &model.KernelIdentity{Observed: true, BootID: "test-boot", StartBootNS: 300, EventBootNS: 310, PIDNamespaceID: 7}
 	grandchildEv.Tags = map[string]string{}
 	p.Handle(ctx, grandchildEv)
 
-	primary3, _ := pt.SourceOf(grandchildPID)
+	grandchildIdentity := proctree.ProcessIdentity{BootID: "test-boot", PID: grandchildPID, StartBootNS: 300, PIDNamespaceID: 7}
+	primary3, _ := pt.SourceOfProcess(grandchildIdentity, 9)
 	if primary3 != want {
 		t.Errorf("grandchild PID %d PrimarySource = %d, want transitively-inherited %d", grandchildPID, primary3, want)
 	}
@@ -333,11 +342,14 @@ func TestSourceAttribution_NetConnectStamping(t *testing.T) {
 	p := &Pipeline{ProcTree: pt, SourceMinter: minter}
 
 	const sshdPID uint32 = 100
-	pt.OnSpawn(proctree.Node{PID: sshdPID, PPID: 1, Comm: "sshd"})
+	sshdIdentity := proctree.ProcessIdentity{BootID: "test-boot", PID: sshdPID, StartBootNS: 100, PIDNamespaceID: 7}
+	pt.OnSpawn(proctree.Node{PID: sshdPID, PPID: 1, Comm: "sshd", Identity: sshdIdentity, CGroupID: 9})
 
 	// Mint an anchor for sshdPID via PAM.
 	pamEv := model.NewEvent("identity.pam", model.SeverityInfo)
 	pamEv.PID = sshdPID
+	pamEv.CGroupID = 9
+	pamEv.KernelIdentity = &model.KernelIdentity{Observed: true, BootID: "test-boot", StartBootNS: 100, EventBootNS: 110, PIDNamespaceID: 7}
 	pamEv.Tags = map[string]string{
 		"service": "pam", "pam_type": "session_open", "user": "alice",
 	}
@@ -350,11 +362,15 @@ func TestSourceAttribution_NetConnectStamping(t *testing.T) {
 	spawnEv.PID = shellPID
 	spawnEv.ParentPID = sshdPID
 	spawnEv.Comm = "bash"
+	spawnEv.CGroupID = 9
+	spawnEv.KernelIdentity = &model.KernelIdentity{Observed: true, BootID: "test-boot", StartBootNS: 200, EventBootNS: 210, PIDNamespaceID: 7}
 	spawnEv.Tags = map[string]string{}
 	p.Handle(ctx, spawnEv)
 
 	netEv := model.NewEvent("ebpf.net", model.SeverityInfo)
 	netEv.PID = shellPID
+	netEv.CGroupID = 9
+	netEv.KernelIdentity = &model.KernelIdentity{Observed: true, BootID: "test-boot", StartBootNS: 200, EventBootNS: 220, PIDNamespaceID: 7}
 	netEv.Tags = map[string]string{
 		"kind":   "net_connect",
 		"dst_ip": "203.0.113.50",

@@ -39,7 +39,7 @@ func TestProposalAPIKeepsObservationSeparateFromSignedAdmission(t *testing.T) {
 	}
 	path := filepath.Join(t.TempDir(), "api.sock")
 	server := localapi.NewServer(path)
-	registerBehaviorBaselineAPI(server, s, func() error { return nil }, nil)
+	registerBehaviorBaselineAPI(server, s, func() error { return nil }, nil, func(fn func() error) error { return fn() })
 	if err := server.Start(context.Background()); err != nil {
 		t.Fatal(err)
 	}

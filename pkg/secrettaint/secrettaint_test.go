@@ -211,6 +211,41 @@ func TestStore_RejectsUnboundedSecretClassValues(t *testing.T) {
 	}
 }
 
+func TestStore_AdmissionBarrierSerializesCoverageSnapshot(t *testing.T) {
+	s := NewStoreWithCapacity(time.Hour, 1).(*memStore)
+	s.ObserveTouch(Touch{LineageID: 1, SecretClass: SecretMetadata})
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	barrierDone := make(chan error, 1)
+	go func() {
+		barrierDone <- s.WithAdmissionBarrier(func() error {
+			close(entered)
+			<-release
+			return nil
+		})
+	}()
+	<-entered
+	touchDone := make(chan bool, 1)
+	go func() {
+		touchDone <- s.ObserveTouch(Touch{LineageID: 2, SecretClass: SecretCloudCreds})
+	}()
+	select {
+	case <-touchDone:
+		t.Fatal("admission crossed the active seal barrier")
+	case <-time.After(10 * time.Millisecond):
+	}
+	close(release)
+	if err := <-barrierDone; err != nil {
+		t.Fatal(err)
+	}
+	if accepted := <-touchDone; accepted {
+		t.Fatal("over-capacity touch unexpectedly admitted after the barrier")
+	}
+	if s.Stats().DroppedAdmissions != 1 {
+		t.Fatalf("post-barrier loss was not recorded: %+v", s.Stats())
+	}
+}
+
 func TestStore_ConcurrentSafe(t *testing.T) {
 	s := NewStore(0)
 	const N = 100

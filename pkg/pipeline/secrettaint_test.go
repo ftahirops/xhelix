@@ -5,7 +5,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/lineage"
 	"github.com/xhelix/xhelix/pkg/model"
+	"github.com/xhelix/xhelix/pkg/proctree"
 	"github.com/xhelix/xhelix/pkg/secrettaint"
 )
 
@@ -79,6 +81,78 @@ func TestSecretTaint_OverflowStatePropagatesToUntrackedLineages(t *testing.T) {
 	p.Handle(context.Background(), ev)
 	if ev.Tags["secret_taint"] != "tracking_overflow" || ev.Tags["learnable"] != "false" {
 		t.Fatalf("uncertain lineage was represented as clean/learnable: %#v", ev.Tags)
+	}
+}
+
+func TestSecretTaint_UsesProcessTreeAnchorAcrossSecretReadAndChildEgress(t *testing.T) {
+	graph := proctree.New(32)
+	parentIdentity := proctree.ProcessIdentity{BootID: "boot-test", PID: 100, StartBootNS: 100, PIDNamespaceID: 7}
+	childIdentity := proctree.ProcessIdentity{BootID: "boot-test", PID: 200, StartBootNS: 200, PIDNamespaceID: 7}
+	if !graph.OnSpawn(proctree.Node{PID: 100, Identity: parentIdentity, CGroupID: 9}) {
+		t.Fatal("parent process admission failed")
+	}
+	if !graph.AttributeSourceProcess(parentIdentity, 9, lineage.LineageID(777)) {
+		t.Fatal("parent source attribution failed")
+	}
+	if !graph.OnSpawn(proctree.Node{PID: 200, PPID: 100, Identity: childIdentity, CGroupID: 9}) {
+		t.Fatal("child process admission failed")
+	}
+	store := secrettaint.NewStore(0)
+	p := &Pipeline{SecretTaint: store, ProcTree: graph}
+
+	secretRead := model.NewEvent("ebpf.file", model.SeverityInfo)
+	secretRead.PID = 100
+	secretRead.CGroupID = 9
+	secretRead.KernelIdentity = &model.KernelIdentity{Observed: true, BootID: "boot-test", StartBootNS: 100, EventBootNS: 120, PIDNamespaceID: 7}
+	secretRead.Tags["kind"] = "file_open"
+	secretRead.Tags["mode"] = "read"
+	secretRead.Tags["path"] = "/etc/shadow"
+	p.Handle(context.Background(), secretRead)
+	if got := store.StateForLineage(777); got != secrettaint.TaintSecretTouched {
+		t.Fatalf("secret read was not keyed to process-tree source: %s", got)
+	}
+
+	egress := model.NewEvent("ebpf.net", model.SeverityInfo)
+	egress.PID = 200
+	egress.CGroupID = 9
+	egress.KernelIdentity = &model.KernelIdentity{Observed: true, BootID: "boot-test", StartBootNS: 200, EventBootNS: 220, PIDNamespaceID: 7}
+	egress.Tags["kind"] = "net_connect"
+	egress.Tags["dst_ip"] = "203.0.113.9"
+	p.Handle(context.Background(), egress)
+	if egress.Tags["source_anchor_id"] != "777" || egress.Tags["secret_taint"] != "secret_touched" {
+		t.Fatalf("child egress did not recover inherited secret context: %#v", egress.Tags)
+	}
+}
+
+func TestSecretTaint_ProcessGenerationPreventsPIDReuseAndCleansOnExit(t *testing.T) {
+	first := model.NewEvent("procscrape", model.SeverityInfo)
+	first.PID = 333
+	first.KernelIdentity = &model.KernelIdentity{Observed: true, BootID: "boot-a", StartBootNS: 100, EventBootNS: 120}
+	firstKey := lineageIDFromEvent(first)
+	if firstKey == 0 || firstKey == uint64(first.PID) {
+		t.Fatalf("process-generation key is missing or raw PID: %d", firstKey)
+	}
+
+	store := secrettaint.NewStore(0)
+	p := &Pipeline{SecretTaint: store}
+	p.Handle(context.Background(), first)
+	if got := store.StateForLineage(firstKey); got != secrettaint.TaintSecretTouched {
+		t.Fatalf("secret touch was not retained for process generation: %s", got)
+	}
+
+	reused := first
+	reused.KernelIdentity = &model.KernelIdentity{Observed: true, BootID: "boot-a", StartBootNS: 200, EventBootNS: 220}
+	newKey := lineageIDFromEvent(reused)
+	if newKey == firstKey || store.StateForLineage(newKey) != secrettaint.TaintClean {
+		t.Fatalf("PID reuse inherited prior taint: old=%d new=%d state=%s", firstKey, newKey, store.StateForLineage(newKey))
+	}
+
+	exit := model.NewEvent("ebpf.exit", model.SeverityInfo)
+	exit.PID, exit.TID = first.PID, first.PID
+	exit.KernelIdentity = first.KernelIdentity
+	p.Handle(context.Background(), exit)
+	if got := store.StateForLineage(firstKey); got != secrettaint.TaintClean {
+		t.Fatalf("exited process-generation taint was retained: %s", got)
 	}
 }
 
