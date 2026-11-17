@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -69,17 +70,121 @@ func TestLiveApplierEmptyAfterNonEmptyIsLockdown(t *testing.T) {
 
 func TestLiveApplierForgetRemovesDropIn(t *testing.T) {
 	a, ran, dir := newTestApplier(t)
-	a.Apply("nginx.service", []string{"1.1.1.1/32"}); a.Commit()
+	a.Apply("nginx.service", []string{"1.1.1.1/32"})
+	a.Commit()
 	p := filepath.Join(dir, "nginx.service.d", "51-xhelix-egress-dynamic.conf")
 	if _, err := os.Stat(p); err != nil {
 		t.Fatal("setup: drop-in missing")
 	}
 	reloadsBefore := len(*ran)
-	a.Forget("nginx.service"); a.Commit()
+	a.Forget("nginx.service")
+	a.Commit()
 	if _, err := os.Stat(p); !os.IsNotExist(err) {
 		t.Error("Forget should delete the unit's dynamic drop-in")
 	}
 	if len(*ran) <= reloadsBefore || (*ran)[len(*ran)-1] != "daemon-reload" {
 		t.Errorf("Forget+Commit must trigger a daemon-reload; runner calls: %v", *ran)
+	}
+}
+
+func TestLiveApplierReloadFailureRestoresFilesAndRetainsRetry(t *testing.T) {
+	a, _, dir := newTestApplier(t)
+	path := filepath.Join(dir, "nginx.service.d", liveEgressDropIn)
+	previous := []byte("[Service]\nIPAddressAllow=192.0.2.1/32\n")
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, previous, 0644); err != nil {
+		t.Fatal(err)
+	}
+	reloads := 0
+	a.arm.Runner = func(args ...string) error {
+		reloads++
+		if reloads == 1 {
+			return fmt.Errorf("injected reload failure")
+		}
+		return nil
+	}
+	if err := a.Apply("nginx.service", []string{"203.0.113.9/32"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Commit(); err == nil {
+		t.Fatal("failed systemd reload was reported committed")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != string(previous) {
+		t.Fatalf("failed reload did not restore previous file: got=%q err=%v", got, err)
+	}
+	if reloads != 2 {
+		t.Fatalf("rollback should reload restored configuration, calls=%d", reloads)
+	}
+	if err := a.Commit(); err != nil {
+		t.Fatalf("staged update was not retryable: %v", err)
+	}
+	got, err = os.ReadFile(path)
+	if err != nil || !strings.Contains(string(got), "IPAddressAllow=203.0.113.9/32") {
+		t.Fatalf("retry did not install new allow-set: got=%q err=%v", got, err)
+	}
+}
+
+func TestLiveApplierReportsRollbackReloadFailure(t *testing.T) {
+	a, _, dir := newTestApplier(t)
+	reloads := 0
+	a.arm.Runner = func(...string) error {
+		reloads++
+		if reloads <= 2 {
+			return fmt.Errorf("injected reload failure %d", reloads)
+		}
+		return nil
+	}
+	if err := a.Apply("nginx.service", []string{"203.0.113.9/32"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Commit(); err == nil || !strings.Contains(err.Error(), "rollback failed") {
+		t.Fatalf("rollback reload failure was not reported: %v", err)
+	}
+	path := filepath.Join(dir, "nginx.service.d", liveEgressDropIn)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("failed first activation left an allowlist file behind: %v", err)
+	}
+	if err := a.Commit(); err != nil {
+		t.Fatalf("staged policy could not be retried after rollback failure: %v", err)
+	}
+}
+
+func TestLiveApplierRejectsInvalidUnitAndCIDR(t *testing.T) {
+	a, _, _ := newTestApplier(t)
+	if err := a.Apply("../outside.service", []string{"203.0.113.1/32"}); err == nil {
+		t.Fatal("unsafe unit accepted")
+	}
+	if err := a.Apply("nginx.service", []string{"203.0.113.1/32\nIPAddressDeny=any"}); err == nil {
+		t.Fatal("CIDR newline injection accepted")
+	}
+}
+
+func TestLiveApplierRecognizesExistingPolicyAfterRestart(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "nginx.service.d", liveEgressDropIn)
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("[Service]\nIPAddressAllow=203.0.113.1/32\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	var reloads int
+	arm := &contractarm.Armorer{SystemdDir: dir, Runner: func(...string) error { reloads++; return nil }}
+	a := newLiveEgressApplier(arm)
+	if err := a.Apply("nginx.service", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || !strings.Contains(string(got), "IPAddressAllow=\n") {
+		t.Fatalf("empty refresh did not revoke pre-existing dynamic allow-set: got=%q err=%v", got, err)
+	}
+	if reloads != 1 {
+		t.Fatalf("expected one reload, got %d", reloads)
 	}
 }

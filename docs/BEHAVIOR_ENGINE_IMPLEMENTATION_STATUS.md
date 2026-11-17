@@ -2970,3 +2970,26 @@ contract identity. The runtime-resolved IP snapshot, live DNS transitions,
 effective systemd/cgroup policy readback, first-effect prevention and one-owner
 coordination remain separate acceptance gaps; no egress policy was installed
 or changed on a host.
+
+## Retryable and rollback-aware live egress refresh
+
+The FQDN refresh loop previously cached a new allow-set before its batched
+`systemctl daemon-reload` succeeded. A failed reload could leave the disk policy
+changed while suppressing retries. Refresh state now advances only after
+`Commit` succeeds. The live applier stages updates/removals, validates systemd
+unit names and CIDR syntax, writes each drop-in through fsynced temp-file
+replacement, reloads once, and restores prior file contents/modes plus reloads
+the prior configuration when a write or reload fails. Failed desired changes
+remain staged for retry. Existing dynamic allowlists are detected after daemon
+restart so an empty DNS result can revoke stale permissions instead of being
+mistaken for a cold start. `Forget` now participates in the batch commit.
+
+Race regressions cover failed-commit retry, prior-file restoration, rollback
+reload failure reporting, staged retry, invalid unit/CIDR rejection,
+restart-time stale allowlist removal and existing batching/grace behavior.
+Focused race tests and vet pass for `pkg/egressrefresh` and `cmd/xhelix`;
+`git diff --check` passes.
+This remains process-lifetime rollback, not a crash-recovery journal. A
+successful `daemon-reload` is not independent readback of effective kernel
+filters, nor proof of active-connection behavior or first-effect prevention.
+No live egress setting was changed.

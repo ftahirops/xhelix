@@ -116,3 +116,41 @@ func TestRefreshCommitsOncePerPass(t *testing.T) {
 		t.Errorf("applies=%d commits=%d; want 2 applies, 1 commit", cc.applies, cc.commits)
 	}
 }
+
+type retryCommitApplier struct {
+	applyCalls  int
+	commitCalls int
+	failCommit  bool
+}
+
+func (a *retryCommitApplier) Apply(string, []string) error {
+	a.applyCalls++
+	return nil
+}
+
+func (a *retryCommitApplier) Commit() error {
+	a.commitCalls++
+	if a.failCommit {
+		return errors.New("reload failed")
+	}
+	return nil
+}
+
+func TestRefreshDoesNotCacheSetBeforeCommit(t *testing.T) {
+	src := fakeSource{units: []Unit{{Name: "nginx.service", StaticCIDRs: []string{"10.0.0.0/8"}}}}
+	app := &retryCommitApplier{failCommit: true}
+	r := New(src, fakeResolver{}, app, time.Hour)
+	r.RefreshOnce(context.Background(), t0)
+	if _, ok := r.lastSet["nginx.service"]; ok {
+		t.Fatal("failed commit was recorded as applied")
+	}
+	app.failCommit = false
+	r.RefreshOnce(context.Background(), t0.Add(time.Minute))
+	if app.applyCalls != 2 || app.commitCalls != 2 || r.lastSet["nginx.service"] == "" {
+		t.Fatalf("failed refresh was not retried: applies=%d commits=%d state=%v", app.applyCalls, app.commitCalls, r.lastSet)
+	}
+	r.RefreshOnce(context.Background(), t0.Add(2*time.Minute))
+	if app.applyCalls != 2 {
+		t.Fatalf("successfully committed set was redundantly reapplied: applies=%d", app.applyCalls)
+	}
+}

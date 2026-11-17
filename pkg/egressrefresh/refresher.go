@@ -67,6 +67,7 @@ func New(src UnitSource, res egressresolve.Resolver, applier Applier, grace time
 // are tolerated: a failed FQDN is simply not observed, so its prior IPs
 // persist in the grace window (never shrink on a transient failure).
 func (r *Refresher) RefreshOnce(ctx context.Context, now time.Time) {
+	committedSets := make(map[string]string)
 	for _, u := range r.src.Units() {
 		for _, fqdn := range u.FQDNs {
 			cidrs, err := egressresolve.ResolveCIDRs(ctx, r.res, []string{fqdn})
@@ -86,10 +87,14 @@ func (r *Refresher) RefreshOnce(ctx context.Context, now time.Time) {
 			slog.Default().Warn("egress refresh apply failed", "unit", u.Name, "err", err)
 			continue
 		}
-		r.lastSet[u.Name] = key
+		committedSets[u.Name] = key
 	}
 	if err := r.applier.Commit(); err != nil {
 		slog.Default().Warn("egress refresh commit failed", "err", err)
+		return
+	}
+	for unit, key := range committedSets {
+		r.lastSet[unit] = key
 	}
 }
 
