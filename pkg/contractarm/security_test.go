@@ -418,6 +418,7 @@ func TestRecover_AppArmorRestoreFailureKeepsJournalAndBlocksRearm(t *testing.T) 
 		SystemdDir: systemdDir, ApparmorDir: aaDir,
 		Runner:         func(...string) error { return nil },
 		AppArmorUnload: func(string) error { return errors_New("injected unload failure") },
+		AppArmorLoaded: func(string) (bool, error) { return true, nil },
 	}
 	entry, err := a.makeRecoveryEntry("apparmor", path, dropInSnapshot{})
 	if err != nil {
@@ -443,7 +444,11 @@ func TestRecover_AppArmorRestoreFailureKeepsJournalAndBlocksRearm(t *testing.T) 
 
 func TestRecover_AmbiguousMissingActivatedAppArmorFileFailsClosed(t *testing.T) {
 	aaDir, systemdDir := t.TempDir(), t.TempDir()
-	a := &Armorer{SystemdDir: systemdDir, ApparmorDir: aaDir, Runner: func(...string) error { return nil }}
+	a := &Armorer{
+		SystemdDir: systemdDir, ApparmorDir: aaDir,
+		Runner:         func(...string) error { return nil },
+		AppArmorLoaded: func(string) (bool, error) { return true, nil },
+	}
 	entry, err := a.makeRecoveryEntry("apparmor", filepath.Join(aaDir, "xhelix.nginx"), dropInSnapshot{})
 	if err != nil {
 		t.Fatal(err)
@@ -508,6 +513,7 @@ func TestDisarm_AppArmorAndDropInReloadFailureRestoresBothArtifacts(t *testing.T
 		t.Fatal(err)
 	}
 	var reloads int
+	profileLoaded := true
 	a := &Armorer{
 		SystemdDir: systemdDir, ApparmorDir: aaDir, Apparmor: true,
 		Runner: func(args ...string) error {
@@ -519,7 +525,8 @@ func TestDisarm_AppArmorAndDropInReloadFailureRestoresBothArtifacts(t *testing.T
 			}
 			return nil
 		},
-		AppArmorUnload: func(string) error { return nil },
+		AppArmorUnload: func(string) error { profileLoaded = false; return nil },
+		AppArmorLoaded: func(string) (bool, error) { return profileLoaded, nil },
 		AppArmorLoad: func(path string) error {
 			got, err := os.ReadFile(path)
 			if err != nil || string(got) != string(priorProfile) {
@@ -561,6 +568,7 @@ func TestDisarmUnits_RecoversInterruptedDropInAndAppArmorRemoval(t *testing.T) {
 		t.Fatal(err)
 	}
 	var loads, unloads, reloads int
+	profileLoaded := true
 	a := &Armorer{
 		SystemdDir: systemdDir, ApparmorDir: aaDir,
 		Runner: func(args ...string) error {
@@ -571,13 +579,15 @@ func TestDisarmUnits_RecoversInterruptedDropInAndAppArmorRemoval(t *testing.T) {
 		},
 		AppArmorLoad: func(path string) error {
 			loads++
+			profileLoaded = true
 			got, err := os.ReadFile(path)
 			if err != nil || string(got) != string(profile) {
 				return fmt.Errorf("recovery loaded wrong profile: %q err=%v", got, err)
 			}
 			return nil
 		},
-		AppArmorUnload: func(string) error { unloads++; return nil },
+		AppArmorUnload: func(string) error { unloads++; profileLoaded = false; return nil },
+		AppArmorLoaded: func(string) (bool, error) { return profileLoaded, nil },
 	}
 	dropSnapshot, _ := snapshotDropIn(dropinPath)
 	aaSnapshot, _ := snapshotDropIn(profilePath)
@@ -847,6 +857,69 @@ func TestServiceRecoveryFailsClosedWhenAppArmorStateCannotBeRead(t *testing.T) {
 	}
 	if unloads != 1 {
 		t.Fatalf("expected one verified unload, got %d", unloads)
+	}
+}
+
+func TestManagedProfileRemovalRequiresVerifiedKernelUnload(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		loadedNext bool
+		readErr    bool
+		wantErr    bool
+		wantUnload bool
+		wantRemove bool
+	}{
+		{name: "unload verified", wantUnload: true, wantRemove: true},
+		{name: "still loaded after unload", loadedNext: true, wantErr: true, wantUnload: true},
+		{name: "readback unavailable", readErr: true, wantErr: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			aaDir := t.TempDir()
+			path := filepath.Join(aaDir, "xhelix.nginx")
+			if err := os.WriteFile(path, []byte("profile body"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			reads, unloads := 0, 0
+			a := &Armorer{
+				ApparmorDir: aaDir,
+				AppArmorLoaded: func(string) (bool, error) {
+					reads++
+					if tt.readErr {
+						return false, errors_New("injected loaded-state read failure")
+					}
+					if reads == 1 {
+						return true, nil
+					}
+					return tt.loadedNext, nil
+				},
+				AppArmorUnload: func(string) error { unloads++; return nil },
+			}
+			err := a.unloadAndRemoveAppArmorProfile("xhelix.nginx", path)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("remove error=%v wantErr=%v", err, tt.wantErr)
+			}
+			wantUnloads := 0
+			if tt.wantUnload {
+				wantUnloads = 1
+			}
+			if unloads != wantUnloads {
+				t.Fatalf("unload count=%d want=%d", unloads, wantUnloads)
+			}
+			wantReads := 2
+			if tt.readErr {
+				wantReads = 1
+			}
+			if reads != wantReads {
+				t.Fatalf("loaded-state reads=%d want=%d", reads, wantReads)
+			}
+			_, statErr := os.Lstat(path)
+			if tt.wantRemove && !os.IsNotExist(statErr) {
+				t.Fatalf("verified unloaded profile remains: %v", statErr)
+			}
+			if !tt.wantRemove && statErr != nil {
+				t.Fatalf("profile removed without verified unload: %v", statErr)
+			}
+		})
 	}
 }
 

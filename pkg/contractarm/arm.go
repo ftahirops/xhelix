@@ -62,9 +62,8 @@ type Armorer struct {
 	// Production defaults invoke apparmor_parser directly.
 	AppArmorLoad   func(path string) error
 	AppArmorUnload func(path string) error
-	// AppArmorLoaded reads the kernel's loaded-profile state. It is required
-	// during resumable service recovery so an interrupted unload is not blindly
-	// issued a second time.
+	// AppArmorLoaded reads the kernel's loaded-profile state. Managed profile
+	// cleanup requires this readback before removal and after an unload.
 	AppArmorLoaded func(name string) (bool, error)
 	Now            func() time.Time
 	// SettleDelay is how long to wait between is-active polls after a
@@ -609,40 +608,8 @@ func (a *Armorer) recoverServiceRecoveryLocked(intent *serviceRecoveryIntent) er
 		if referenced {
 			continue
 		}
-		info, statErr := os.Lstat(path)
-		profileExists := statErr == nil
-		if statErr != nil && !os.IsNotExist(statErr) {
-			return statErr
-		}
-		if profileExists && !info.Mode().IsRegular() {
-			return fmt.Errorf("managed AppArmor profile is not a regular file")
-		}
-		// A missing policy file is not proof that the kernel profile was
-		// unloaded: another actor may have removed it after a crash. Always
-		// read kernel state before permitting recovery to continue.
-		loaded, err := a.appArmorProfileLoaded(profile)
-		if err != nil {
-			return fmt.Errorf("read loaded AppArmor state for %s: %w", profile, err)
-		}
-		if loaded && !profileExists {
-			return fmt.Errorf("AppArmor profile %s remains loaded but its managed policy file is missing", profile)
-		}
-		if loaded {
-			if err := a.unloadAppArmor(path); err != nil {
-				return fmt.Errorf("unload service recovery AppArmor profile %s: %w", profile, err)
-			}
-			loaded, err = a.appArmorProfileLoaded(profile)
-			if err != nil {
-				return fmt.Errorf("verify AppArmor unload for %s: %w", profile, err)
-			}
-			if loaded {
-				return fmt.Errorf("AppArmor profile %s remains loaded after unload", profile)
-			}
-		}
-		if profileExists {
-			if err := removeManagedFile(path); err != nil {
-				return fmt.Errorf("remove service recovery AppArmor profile %s: %w", profile, err)
-			}
+		if err := a.unloadAndRemoveAppArmorProfile(profile, path); err != nil {
+			return fmt.Errorf("service recovery AppArmor profile %s: %w", profile, err)
 		}
 	}
 	for _, path := range dropIns {
@@ -834,16 +801,13 @@ func (a *Armorer) restoreAppArmorEntry(target string, entry recoveryEntry) error
 		}
 		return nil
 	}
-	if entry.Applied {
-		if os.IsNotExist(err) {
-			return fmt.Errorf("profile disappeared after activation; loaded state is ambiguous")
-		}
-		if err := a.unloadAppArmor(target); err != nil {
-			return fmt.Errorf("unload interrupted profile: %w", err)
-		}
+	if err != nil && !os.IsNotExist(err) {
+		return err
 	}
-	if err == nil {
-		return removeManagedFile(target)
+	if entry.Applied || err == nil {
+		if err := a.unloadAndRemoveAppArmorProfile(filepath.Base(target), target); err != nil {
+			return fmt.Errorf("remove interrupted profile: %w", err)
+		}
 	}
 	return nil
 }
@@ -868,6 +832,40 @@ func removeManagedFile(path string) error {
 	}
 	defer dir.Close()
 	return dir.Sync()
+}
+
+func (a *Armorer) unloadAndRemoveAppArmorProfile(name, path string) error {
+	info, statErr := os.Lstat(path)
+	profileExists := statErr == nil
+	if statErr != nil && !os.IsNotExist(statErr) {
+		return statErr
+	}
+	if profileExists && !info.Mode().IsRegular() {
+		return fmt.Errorf("managed AppArmor profile is not a regular file")
+	}
+	loaded, err := a.appArmorProfileLoaded(name)
+	if err != nil {
+		return fmt.Errorf("read loaded AppArmor state for %s: %w", name, err)
+	}
+	if loaded {
+		if !profileExists {
+			return fmt.Errorf("AppArmor profile %s remains loaded but its managed policy file is missing", name)
+		}
+		if err := a.unloadAppArmor(path); err != nil {
+			return fmt.Errorf("unload AppArmor profile %s: %w", name, err)
+		}
+		loaded, err = a.appArmorProfileLoaded(name)
+		if err != nil {
+			return fmt.Errorf("verify AppArmor unload for %s: %w", name, err)
+		}
+		if loaded {
+			return fmt.Errorf("AppArmor profile %s remains loaded after unload", name)
+		}
+	}
+	if profileExists {
+		return removeManagedFile(path)
+	}
+	return nil
 }
 
 func (a *Armorer) clearRecoveryJournal() error {
@@ -1020,12 +1018,9 @@ func (a *Armorer) Disarm(app string, svcs []ServiceSpec) (ArmResult, error) {
 				if err := record("apparmor", aaPath, snapshot); err != nil {
 					return rollback(fmt.Errorf("contractarm: journal AppArmor profile before disarm: %w", err))
 				}
-				if err := a.unloadAppArmor(aaPath); err != nil {
-					return rollback(fmt.Errorf("contractarm: unload AppArmor profile: %w", err))
-				}
-				if err := removeManagedFile(aaPath); err != nil {
-					return rollback(fmt.Errorf("contractarm: remove AppArmor profile: %w", err))
-				}
+			}
+			if err := a.unloadAndRemoveAppArmorProfile(svc.AppArmor.Name, aaPath); err != nil {
+				return rollback(fmt.Errorf("contractarm: remove AppArmor profile: %w", err))
 			}
 		}
 		res.Services = append(res.Services, st)
@@ -1166,10 +1161,7 @@ func (a *Armorer) removeManagedUnitsLocked(app string, units []string) (int, err
 			if err := record("apparmor", profilePath, profileSnapshot); err != nil {
 				return rollback(fmt.Errorf("contractarm: journal AppArmor profile: %w", err))
 			}
-			if err := a.unloadAppArmor(profilePath); err != nil {
-				return rollback(fmt.Errorf("contractarm: unload AppArmor profile: %w", err))
-			}
-			if err := removeManagedFile(profilePath); err != nil {
+			if err := a.unloadAndRemoveAppArmorProfile(profileName, profilePath); err != nil {
 				return rollback(fmt.Errorf("contractarm: remove AppArmor profile: %w", err))
 			}
 			handledProfiles[profileName] = struct{}{}

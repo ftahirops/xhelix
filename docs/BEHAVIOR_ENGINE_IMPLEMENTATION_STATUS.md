@@ -2854,12 +2854,13 @@ for pending recovery before issuing a restart.
 Fake-runner regressions cover daemon-reload failure, restart failure, retry
 through `Recover`, and refusal to write a new policy while recovery remains
 blocked. `go test -race ./pkg/contractarm` passes. B09/L05 remain partial: no
-real systemd/AppArmor loaded-state or restart qualification was performed. The
-v3 `RestartAndVerify` recovery path uses a bounded exact-name AppArmor state
-reader, fails closed if readback is unavailable, skips an already-completed
-unload, verifies absence before deleting the profile file, and retains the
-intent when the file is missing but the profile remains loaded. Ordinary
-`Disarm` and `DisarmUnits` cleanup do not yet use kernel loaded-state readback.
-Regressions cover interrupted-unload recovery, unavailable readback and the
+real systemd/AppArmor loaded-state or restart qualification was performed. All managed AppArmor removal paths use a bounded exact-name kernel-state
+reader, fail closed if readback is unavailable, skip an already-completed
+unload, and verify absence before deleting an existing profile file. The v3
+`RestartAndVerify` recovery path also retains its intent when the file is
+missing but the profile remains loaded. Ordinary `Disarm` and `DisarmUnits`
+use the same verified unload helper; cleanup with an absent policy file and
+ambiguous loaded state fails closed. Regressions cover interrupted-unload
+recovery, readback failure, unload that remains loaded, and the
 missing-file/still-loaded case. The recovery intent is locally durable; it is
 not independently anchored or a complete cross-surface rollback transaction.
