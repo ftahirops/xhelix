@@ -3056,6 +3056,17 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		})
 		if nativeRelease != nil {
 			serviceStops = append(serviceStops, serviceStop{"native-release", nativeRelease.Close})
+			stateDir := cfg.Agent.StateDir
+			if stateDir == "" {
+				stateDir = "/var/lib/xhelix"
+			}
+			bootID, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+			if err != nil {
+				return fmt.Errorf("native egress receipt boot identity: %w", err)
+			}
+			if err := nativeRelease.openEgressAdmissionLedger(filepath.Join(stateDir, "native-egress-admissions.json"), strings.TrimSpace(string(bootID))); err != nil {
+				return fmt.Errorf("native egress receipt ledger: %w", err)
+			}
 		}
 		if err != nil {
 			return fmt.Errorf("native release initialization: %w", err)

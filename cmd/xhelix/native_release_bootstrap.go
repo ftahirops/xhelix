@@ -191,6 +191,8 @@ type nativeReleaseRuntime struct {
 	mu                   sync.Mutex
 	egressMu             sync.Mutex
 	egressAdmissions     map[uint64]nativeEgressAdmission
+	egressAdmissionPath  string
+	egressBootID         string
 	closing, closed      bool
 	stage                int
 	closeErrors          error

@@ -2,6 +2,8 @@ package main
 
 import (
 	"crypto/ed25519"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -44,7 +46,12 @@ func TestNativeLaunchRequiresExactPrearmedEgressReceipt(t *testing.T) {
 	}
 
 	scope := egresspolicy.WorkloadScope{Organization: "org", Tenant: "tenant", Application: "app", DeploymentDigest: req.Manifest.Manifest.DeploymentDigest, Generation: req.Manifest.Manifest.Generation, Role: "reader"}
-	runtime := &nativeReleaseRuntime{egressAdmissions: map[uint64]nativeEgressAdmission{99: {Receipt: receipt, Scope: scope}}}
+	ledgerDir := t.TempDir()
+	if err := os.Chmod(ledgerDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const bootID = "01234567-89ab-cdef-0123-456789abcdef"
+	runtime := &nativeReleaseRuntime{egressAdmissions: map[uint64]nativeEgressAdmission{99: {Receipt: receipt, Scope: scope, BootID: bootID}}, egressAdmissionPath: filepath.Join(ledgerDir, "admissions.json"), egressBootID: bootID}
 	if _, err := runtime.verifyNativeEgressAdmissionLocked(req); err != nil {
 		t.Fatal(err)
 	}
@@ -76,6 +83,13 @@ func TestNativeLaunchRequiresExactPrearmedEgressReceipt(t *testing.T) {
 	}
 	if runtime.egressAdmissions[99].ManifestHash != workloadidentity.Hash(req.Manifest) {
 		t.Fatal("egress receipt was not bound to committed manifest")
+	}
+	reopened := &nativeReleaseRuntime{}
+	if err := reopened.openEgressAdmissionLedger(runtime.egressAdmissionPath, bootID); err != nil {
+		t.Fatal(err)
+	}
+	if reopened.egressAdmissions[99] != runtime.egressAdmissions[99] {
+		t.Fatal("durable egress receipt did not survive runtime reopen")
 	}
 }
 

@@ -31,11 +31,13 @@ type nativeEgressPrepareRequest struct {
 }
 
 type nativeEgressAdmission struct {
-	Receipt      egressguard.WorkloadPolicyReceipt
-	Scope        egresspolicy.WorkloadScope
-	ManifestHash string
-	Process      workloadidentity.ProcessRef
-	Retired      bool
+	Receipt      egressguard.WorkloadPolicyReceipt `json:"receipt"`
+	Scope        egresspolicy.WorkloadScope        `json:"scope"`
+	ManifestHash string                            `json:"manifest_hash,omitempty"`
+	Process      workloadidentity.ProcessRef       `json:"process,omitempty"`
+	BootID       string                            `json:"boot_id"`
+	Releasing    bool                              `json:"releasing,omitempty"`
+	Retired      bool                              `json:"retired,omitempty"`
 }
 
 type nativeEgressPolicyInstaller interface {
@@ -89,7 +91,7 @@ func registerNativeEgressAdmissionAPI(server *localapi.Server, runtime *nativeRe
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		installer, supportsNativePolicy := guard.(nativeEgressPolicyInstaller)
-		if runtime == nil || engine == nil || engine.Store() == nil || !supportsNativePolicy || ctx.Err() != nil {
+		if runtime == nil || runtime.egressAdmissionPath == "" || engine == nil || engine.Store() == nil || !supportsNativePolicy || ctx.Err() != nil {
 			return nil, fmt.Errorf("native egress admission dependencies unavailable")
 		}
 		var req nativeEgressPrepareRequest
@@ -121,11 +123,14 @@ func registerNativeEgressAdmissionAPI(server *localapi.Server, runtime *nativeRe
 			runtime.egressAdmissions = make(map[uint64]nativeEgressAdmission)
 		}
 		if existing, exists := runtime.egressAdmissions[req.CGroupID]; exists {
-			if existing.Retired || existing.Receipt.Binary != req.Binary || existing.Receipt.FloorDigest != req.FloorDigest || existing.Receipt.PolicySHA256 != compiled.PolicySHA256 {
+			if existing.Retired || existing.Releasing || existing.Receipt.Binary != req.Binary || existing.Receipt.FloorDigest != req.FloorDigest || existing.Receipt.PolicySHA256 != compiled.PolicySHA256 {
 				return nil, fmt.Errorf("cgroup already has a different or retired native egress admission")
 			}
 			if err := installer.VerifyWorkloadPolicy(existing.Receipt); err != nil {
 				return nil, fmt.Errorf("exact pre-armed workload policy readback failed: %w", err)
+			}
+			if err := runtime.persistEgressAdmissionsLocked(); err != nil {
+				return nil, fmt.Errorf("persist exact pre-armed egress receipt: %w", err)
 			}
 			return existing.Receipt, nil
 		}
@@ -136,14 +141,17 @@ func registerNativeEgressAdmissionAPI(server *localapi.Server, runtime *nativeRe
 		if !receipt.Verified() || receipt.Binary != req.Binary || receipt.FloorDigest != req.FloorDigest || receipt.PolicySHA256 != compiled.PolicySHA256 || receipt.CGroupID != req.CGroupID {
 			return nil, fmt.Errorf("egress backend returned a mismatched or unverified workload policy receipt")
 		}
-		runtime.egressAdmissions[req.CGroupID] = nativeEgressAdmission{Receipt: receipt, Scope: expectedScope}
+		runtime.egressAdmissions[req.CGroupID] = nativeEgressAdmission{Receipt: receipt, Scope: expectedScope, BootID: runtime.egressBootID}
+		if err := runtime.persistEgressAdmissionsLocked(); err != nil {
+			return nil, fmt.Errorf("persist pre-armed egress receipt before launch: %w", err)
+		}
 		return receipt, nil
 	})
 	server.RegisterHandler("native.egress.release", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 		installer, supportsNativePolicy := guard.(nativeEgressPolicyInstaller)
-		if runtime == nil || !supportsNativePolicy {
+		if runtime == nil || runtime.egressAdmissionPath == "" || !supportsNativePolicy {
 			return nil, fmt.Errorf("native egress admission dependencies unavailable")
 		}
 		var receipt egressguard.WorkloadPolicyReceipt
@@ -162,11 +170,20 @@ func registerNativeEgressAdmissionAPI(server *localapi.Server, runtime *nativeRe
 		if admission.Retired {
 			return map[string]any{"retired": true, "receipt": receipt}, nil
 		}
+		admission.Releasing = true
+		runtime.egressAdmissions[receipt.CGroupID] = admission
+		if err := runtime.persistEgressAdmissionsLocked(); err != nil {
+			return nil, fmt.Errorf("persist pending egress release before kernel removal: %w", err)
+		}
 		if err := installer.RemoveWorkloadPolicy(receipt); err != nil {
 			return nil, fmt.Errorf("remove empty-cgroup workload egress policy: %w", err)
 		}
+		admission.Releasing = false
 		admission.Retired = true
 		runtime.egressAdmissions[receipt.CGroupID] = admission
+		if err := runtime.persistEgressAdmissionsLocked(); err != nil {
+			return nil, fmt.Errorf("persist completed egress release: %w", err)
+		}
 		return map[string]any{"retired": true, "receipt": receipt}, nil
 	})
 }
@@ -186,7 +203,7 @@ func (r *nativeReleaseRuntime) verifyNativeEgressAdmissionLocked(req nativeLaunc
 	}
 	want := egresspolicy.WorkloadScope{Organization: m.Scope.Organization, Tenant: m.Scope.Tenant, Application: m.Scope.Application, DeploymentDigest: m.DeploymentDigest, Generation: m.Generation, Role: m.Role}
 	admission, ok := r.egressAdmissions[receipt.CGroupID]
-	if !ok || admission.Retired || admission.Receipt != receipt || admission.Scope != want {
+	if !ok || admission.Retired || admission.Releasing || admission.Receipt != receipt || admission.Scope != want {
 		return nativeEgressAdmission{}, fmt.Errorf("pre-armed egress admission is missing, retired or scoped to another workload")
 	}
 	manifestHash := workloadidentity.Hash(req.Manifest)
@@ -202,12 +219,15 @@ func (r *nativeReleaseRuntime) commitNativeEgressAdmissionLocked(req nativeLaunc
 	}
 	receipt := *req.EgressPolicy
 	admission, ok := r.egressAdmissions[receipt.CGroupID]
-	if !ok || admission.Receipt != receipt || admission.Retired {
+	if !ok || admission.Receipt != receipt || admission.Retired || admission.Releasing {
 		return fmt.Errorf("native egress admission changed before identity commit")
 	}
 	admission.ManifestHash = workloadidentity.Hash(req.Manifest)
 	admission.Process = req.Binding.Approval.Process
 	r.egressAdmissions[receipt.CGroupID] = admission
+	if err := r.persistEgressAdmissionsLocked(); err != nil {
+		return fmt.Errorf("persist workload binding in egress receipt ledger: %w", err)
+	}
 	return nil
 }
 
@@ -318,11 +338,11 @@ func registerNativeLaunchAdmissionAPI(server *localapi.Server, runtime *nativeRe
 			}
 			return nil, err
 		}
+		if err := runtime.commitNativeEgressAdmissionLocked(req); err != nil {
+			return nil, fmt.Errorf("native confinement binding persisted; egress workload binding remains recoverable: %w", err)
+		}
 		if _, err := runtime.workloads.CommitNativeAdmission(req.Manifest, pending.TransactionID, bindingDigest); err != nil {
 			return nil, fmt.Errorf("native binding persisted; workload identity remains hidden pending registry commit: %w", err)
-		}
-		if err := runtime.commitNativeEgressAdmissionLocked(req); err != nil {
-			return nil, err
 		}
 		return provider.BindingStateContext(ctx)
 	})
