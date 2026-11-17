@@ -199,7 +199,7 @@ Recorder shapes now retain tenant, organization, deployment generation/digest, r
 
 Source health requires authenticated live connections and recent reports for all configured signers. Transport has frame/connection/context/policy bounds and conservative known-gap counters. Unexpected descriptor passing is rejected after closing received descriptors. Packaging source adds a separate runtime directory and Unix packet AppArmor allowance. Detailed protocol, configuration/policy templates and remaining trust boundaries are in `RUNTIME_ADAPTER_PROTOCOL.md`.
 
-Remaining acceptance work includes complete hourly runtime-learning lifecycle/coverage qualification (recorder guards alone do not retract already-flushed statistical windows), native database audit/proxy and secret-broker enforcement, partial/unknown volume semantics, cross-process/queue handoffs, non-Go adapters, instrumentation coverage proof, independent rollback/audit protection, real effect receipts, full XGenStack ownership/guardian/recovery integration and sustained-load/supported-kernel/adversarial qualification. Runtime keys in a compromised application can lie or omit operations. No production keys/configuration or running services were changed.
+Remaining acceptance work includes complete hourly runtime-learning lifecycle/coverage qualification (recorder guards alone do not retract already-flushed statistical windows), native database audit/proxy and secret-broker enforcement, partial/unknown volume semantics, queue/retry/dead-letter handoffs, non-Go adapters, instrumentation coverage proof, independent rollback/audit protection, real effect receipts, full XGenStack ownership/guardian/recovery integration and sustained-load/supported-kernel/adversarial qualification. Runtime keys in a compromised application can lie or omit operations. No production keys/configuration or running services were changed.
 
 Runtime milestone verification: full `go test -race -count=1 ./...` passed after recorder lifecycle/pairing/bounds changes. Subsequent explicit completion-outcome and panic/job-error changes passed race tests for `pkg/runtimecontext`, `sensors/runtimeadapter`, `pkg/recorder` and `pkg/pipeline`. `go vet ./...` and CGO-disabled daemon/CLI builds passed before the final completion changes; final verification follows below. AppArmor compiled with `--skip-kernel-load --skip-cache --ofile /tmp/...`; no policy was loaded. Package postinstall source passed `sh -n` without execution. Regression coverage includes real local credential-checked Unix packet transport, parallel request and prepared-statement reuse, unexpected module secret access, ignored spoofed headers, absence of SQL/parameter/value telemetry, pipeline alert plus late-contamination retraction after an intervening Tick, schema migration, atomic shape/exemplar failure, unmatched/reused/missing operation completion, bounded tracking/accumulation, idle/shutdown abandonment, admission interruption and application failure propagation. Kernel identities in transport fixtures are synthetic trusted test inputs; this is not proof of live supported-kernel attachment or native operation attribution.
 
@@ -3138,9 +3138,15 @@ selection. V2 has a distinct domain and no application/tenant/role scope field;
 the receiver derives that scope from the current protected replica registry
 and ledger, then checks the reported binding, epoch, generation, process birth,
 cgroup, and source grant. V1 encoding/signature bytes remain unchanged. Strict
-V2 decoding rejects scope/handoff fields, ambiguous JSON, foreign versions and
-invalid bounds. V2 never falls back to V1. Causal handoff is intentionally
-unavailable on V2 until it has its own authenticated binding protocol.
+V2 decoding rejects caller-supplied workload scope, ambiguous JSON, foreign
+versions and invalid bounds. Handoff target scope is accepted only on a signed
+`handoff` stage; an opaque one-use token is accepted only on `begin`. The
+receiver translates these fields into the existing grant-checked handoff path
+after validating the source against current native replica identity. V2 never
+falls back to V1. The V2 Unix-packet client test covers exact target/token
+serialization and token acknowledgement; positive V2 receiver-to-pipeline
+handoff acceptance and cross-process native workload fixtures remain to be
+verified.
 
 The receiver now routes V2 reports through a 50 ms context budget and joins each
 report to a fresh (30 second maximum age), unambiguous kernel-observed native
@@ -3162,7 +3168,7 @@ still activated after its local durable write and before any remote anchor, and
 the cache cannot recover a receipt after process restart. B10 remains open.
 
 Focused regression coverage checks strict V2 codecs and independent V1 wire
-compatibility, V2 client serialization without scope/handoff, V2 receiver
+compatibility, V2 client serialization with grant-scoped handoff, V2 receiver
 dispatch refusing a legacy-only identity, model receipt/lifetime binding,
 process-report-to-kernel-observation joins, current-registry revalidation before
 learning, and exact remote receipt waits. `go test -race ./pkg/model

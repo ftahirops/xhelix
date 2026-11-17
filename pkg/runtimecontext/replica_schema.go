@@ -37,19 +37,21 @@ type ReplicaBindingClaimsV2 struct {
 	LifetimeAdmissionDigest  string `json:"lifetime_admission_digest"`
 }
 type ReplicaFrameV2 struct {
-	Version     int                         `json:"version"`
-	NodeID      string                      `json:"node_id"`
-	BootID      string                      `json:"boot_id"`
-	Replica     ReplicaBindingClaimsV2      `json:"replica"`
-	Process     workloadidentity.ProcessRef `json:"process"`
-	Session     string                      `json:"session"`
-	Sequence    uint64                      `json:"sequence"`
-	EventBootNS uint64                      `json:"event_boot_ns"`
-	HTTP        *HTTPResponse               `json:"http,omitempty"`
-	EndOutcome  string                      `json:"end_outcome,omitempty"`
-	Stage       string                      `json:"stage"`
-	Context     Context                     `json:"context"`
-	Operation   *Operation                  `json:"operation,omitempty"`
+	Version       int                         `json:"version"`
+	NodeID        string                      `json:"node_id"`
+	BootID        string                      `json:"boot_id"`
+	Replica       ReplicaBindingClaimsV2      `json:"replica"`
+	Process       workloadidentity.ProcessRef `json:"process"`
+	Session       string                      `json:"session"`
+	Sequence      uint64                      `json:"sequence"`
+	EventBootNS   uint64                      `json:"event_boot_ns"`
+	HTTP          *HTTPResponse               `json:"http,omitempty"`
+	EndOutcome    string                      `json:"end_outcome,omitempty"`
+	HandoffTarget *workloadidentity.Scope     `json:"handoff_target,omitempty"`
+	HandoffToken  string                      `json:"handoff_token,omitempty"`
+	Stage         string                      `json:"stage"`
+	Context       Context                     `json:"context"`
+	Operation     *Operation                  `json:"operation,omitempty"`
 }
 type SignedReplicaFrameV2 struct {
 	Frame     ReplicaFrameV2 `json:"frame"`
@@ -80,9 +82,22 @@ func (f ReplicaFrameV2) validate() error {
 		return fmt.Errorf("invalid replica runtime V2 source/lifetime identity")
 	}
 	switch f.Stage {
-	case "begin", "operation", "end", "ping", "heartbeat":
+	case "begin", "operation", "end", "ping", "heartbeat", "handoff":
 	default:
-		return fmt.Errorf("unsupported replica runtime V2 stage (handoff is not implemented)")
+		return fmt.Errorf("unsupported replica runtime V2 stage")
+	}
+	if f.Stage == "handoff" {
+		if f.HandoffTarget == nil || f.HandoffToken != "" || f.Operation != nil {
+			return fmt.Errorf("replica handoff requires an exact target scope only")
+		}
+		if err := validateHandoffScope(*f.HandoffTarget); err != nil {
+			return err
+		}
+	} else if f.HandoffTarget != nil {
+		return fmt.Errorf("replica handoff target outside handoff stage")
+	}
+	if f.HandoffToken != "" && (f.Stage != "begin" || !validID(f.HandoffToken)) {
+		return fmt.Errorf("replica handoff token only allowed on begin")
 	}
 	if f.Stage != "end" && f.EndOutcome != "" {
 		return fmt.Errorf("replica completion outcome outside end")
@@ -146,6 +161,10 @@ func (f ReplicaFrameV2) validate() error {
 }
 
 func replicaRuntimeClone(f ReplicaFrameV2) ReplicaFrameV2 {
+	if f.HandoffTarget != nil {
+		target := *f.HandoffTarget
+		f.HandoffTarget = &target
+	}
 	if f.HTTP != nil {
 		h := *f.HTTP
 		f.HTTP = &h

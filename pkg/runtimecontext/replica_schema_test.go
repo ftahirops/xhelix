@@ -26,7 +26,7 @@ func replicaRuntimeFixture(t *testing.T) (SignedReplicaFrameV2, ed25519.PrivateK
 }
 func TestReplicaRuntimeV2RoundTripStagesAndExactIntegerIdentity(t *testing.T) {
 	s, key := replicaRuntimeFixture(t)
-	for _, stage := range []string{"begin", "operation", "end", "ping", "heartbeat"} {
+	for _, stage := range []string{"begin", "operation", "end", "ping", "heartbeat", "handoff"} {
 		t.Run(stage, func(t *testing.T) {
 			f := s.Frame
 			f.Stage = stage
@@ -40,6 +40,8 @@ func TestReplicaRuntimeV2RoundTripStagesAndExactIntegerIdentity(t *testing.T) {
 				f.EndOutcome = "unknown"
 			case "ping":
 				f.Context = Context{}
+			case "handoff":
+				f.HandoffTarget = &workloadidentity.Scope{Organization: "org", Tenant: "tenant", Application: "app", Role: "worker"}
 			}
 			signed, err := SignReplicaFrameV2(f, s.Signer, key)
 			if err != nil {
@@ -117,14 +119,12 @@ func TestReplicaRuntimeV2SignatureBindsClaimsAndPurpose(t *testing.T) {
 	}
 }
 
-func TestReplicaRuntimeV2StrictWireRejectsScopeHandoffAndAliases(t *testing.T) {
-	s, _ := replicaRuntimeFixture(t)
+func TestReplicaRuntimeV2StrictWireRejectsScopeAndAliases(t *testing.T) {
+	s, key := replicaRuntimeFixture(t)
 	raw, _ := json.Marshal(s)
 	claimsRaw, _ := json.Marshal(s.Frame.Replica)
 	for name, data := range map[string][]byte{
 		"scope":             bytes.Replace(raw, []byte(`"frame":{`), []byte(`"frame":{"scope":{"organization":"victim","tenant":"victim","application":"victim"},`), 1),
-		"handoff-token":     bytes.Replace(raw, []byte(`"frame":{`), []byte(`"frame":{"handoff_token":"`+strings.Repeat("d", 32)+`",`), 1),
-		"handoff-target":    bytes.Replace(raw, []byte(`"frame":{`), []byte(`"frame":{"handoff_target":{},`), 1),
 		"duplicate":         bytes.Replace(raw, []byte(`"signer":"runtime-v2"`), []byte(`"signer":"runtime-v2","signer":"runtime-v2"`), 1),
 		"escaped-duplicate": bytes.Replace(raw, []byte(`"signer":"runtime-v2"`), []byte(`"signer":"runtime-v2","\u0073igner":"runtime-v2"`), 1),
 		"case-alias":        bytes.Replace(raw, []byte(`"node_id":"node"`), []byte(`"node_id":"node","NODE_ID":"node"`), 1),
@@ -144,6 +144,17 @@ func TestReplicaRuntimeV2StrictWireRejectsScopeHandoffAndAliases(t *testing.T) {
 	var legacy SignedFrame
 	if decode(raw, &legacy) == nil {
 		t.Fatal("V2 wire fell back to legacy schema")
+	}
+	valid := s.Frame
+	valid.HandoffToken = strings.Repeat("d", 32)
+	if _, err := SignReplicaFrameV2(valid, s.Signer, key); err != nil {
+		t.Fatalf("valid begin handoff token rejected: %v", err)
+	}
+	valid = s.Frame
+	valid.Stage = "handoff"
+	valid.HandoffTarget = &workloadidentity.Scope{Organization: "org", Tenant: "tenant", Application: "app", Role: "worker"}
+	if _, err := SignReplicaFrameV2(valid, s.Signer, key); err != nil {
+		t.Fatalf("valid exact handoff target rejected: %v", err)
 	}
 }
 

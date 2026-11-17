@@ -131,9 +131,6 @@ func (r *Reporter) Begin(ctx context.Context, kind, workflow, module string) (co
 // BeginWithHandoff begins a context using an opaque token from an authorized
 // prior execution. The receiver consumes the token once and binds it to scope.
 func (r *Reporter) BeginWithHandoff(ctx context.Context, kind, workflow, module, token string) (context.Context, error) {
-	if r.cfg.ProtocolVersion == ReplicaRuntimeVersion {
-		return ctx, r.failure(fmt.Errorf("causal handoff is not implemented for runtime V2"))
-	}
 	if !validID(token) {
 		return ctx, r.failure(fmt.Errorf("valid causal handoff token required"))
 	}
@@ -155,9 +152,6 @@ func (r *Reporter) begin(ctx context.Context, kind, workflow, module, token stri
 // Handoff requests a one-use token for an exact target scope explicitly
 // allowed by the source signer's trust policy.
 func (r *Reporter) Handoff(ctx context.Context, target workloadidentity.Scope) (string, error) {
-	if r.cfg.ProtocolVersion == ReplicaRuntimeVersion {
-		return "", r.failure(fmt.Errorf("causal handoff is not implemented for runtime V2"))
-	}
 	h, _ := ctx.Value(contextKey{}).(*handle)
 	if h == nil || h.owner != r {
 		return "", r.failure(fmt.Errorf("explicit runtime execution context required"))
@@ -287,6 +281,12 @@ func (r *Reporter) send(ctx context.Context, stage string, h *handle, o *Operati
 		}
 		if h != nil {
 			f.Context = h.context
+			if stage == "begin" {
+				f.HandoffToken = h.handoffToken
+			}
+		}
+		if len(endDetails) > 0 {
+			f.HandoffTarget = endDetails[0].handoffTarget
 		}
 		signed, signErr := SignReplicaFrameV2(f, r.cfg.Signer, r.cfg.Key)
 		if signErr != nil {

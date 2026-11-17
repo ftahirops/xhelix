@@ -17,7 +17,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/workloadidentity"
 )
 
-func TestReplicaReporterSendsExplicitV2WithoutScopeOrHandoff(t *testing.T) {
+func TestReplicaReporterSendsExplicitV2WithScopedHandoff(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "runtime.sock")
 	listener, err := net.ListenUnix("unixpacket", &net.UnixAddr{Name: path, Net: "unixpacket"})
@@ -48,18 +48,27 @@ func TestReplicaReporterSendsExplicitV2WithoutScopeOrHandoff(t *testing.T) {
 			done <- e
 			return
 		}
-		for sequence := uint64(1); sequence <= 2; sequence++ {
+		wantStages := []string{"begin", "handoff", "begin", "end", "end"}
+		for sequence, stage := range wantStages {
 			raw, _, readErr := ReceivePacket(conn)
 			if readErr != nil {
 				done <- readErr
 				return
 			}
 			signed, decodeErr := DecodeReplicaFrameV2(raw)
-			if decodeErr != nil || VerifyReplicaFrameV2(signed, key.Public().(ed25519.PublicKey)) != nil || signed.Frame.Sequence != sequence {
+			if decodeErr != nil || VerifyReplicaFrameV2(signed, key.Public().(ed25519.PublicKey)) != nil || signed.Frame.Sequence != uint64(sequence+1) || signed.Frame.Stage != stage {
 				done <- fmt.Errorf("invalid V2 client frame: decode=%v seq=%d", decodeErr, signed.Frame.Sequence)
 				return
 			}
-			ack, _ := json.Marshal(Ack{Sequence: sequence, Accepted: true})
+			if stage == "handoff" && signed.Frame.HandoffTarget == nil || stage == "begin" && sequence == 2 && signed.Frame.HandoffToken != strings.Repeat("e", 32) {
+				done <- fmt.Errorf("V2 handoff fields missing or misplaced at sequence %d", sequence+1)
+				return
+			}
+			ackValue := Ack{Sequence: uint64(sequence + 1), Accepted: true}
+			if stage == "handoff" {
+				ackValue.HandoffToken = strings.Repeat("e", 32)
+			}
+			ack, _ := json.Marshal(ackValue)
 			if _, e = conn.Write(ack); e != nil {
 				done <- e
 				return
@@ -73,6 +82,16 @@ func TestReplicaReporterSendsExplicitV2WithoutScopeOrHandoff(t *testing.T) {
 	}
 	ctx, err := reporter.Begin(context.Background(), "request", "GET /orders", "orders")
 	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reporter.Handoff(ctx, workloadidentity.Scope{Organization: "org", Tenant: "tenant", Application: "worker", Role: "worker"}); err != nil {
+		t.Fatal(err)
+	}
+	childCtx, err := reporter.BeginWithHandoff(context.Background(), "job", "reconcile", "worker", strings.Repeat("e", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := reporter.EndWithOutcome(childCtx, "success"); err != nil {
 		t.Fatal(err)
 	}
 	if err := reporter.EndWithOutcome(ctx, "success"); err != nil {

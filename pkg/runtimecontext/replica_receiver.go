@@ -85,6 +85,7 @@ func (s *Session) acceptReplicaFrameV2(raw []byte, cred Credentials) (*model.Eve
 			Generation: binding.Generation, Process: f.Process, Session: f.Session,
 			Sequence: f.Sequence, EventBootNS: f.EventBootNS, HTTP: f.HTTP,
 			EndOutcome: f.EndOutcome, Stage: f.Stage, Context: f.Context, Operation: f.Operation,
+			HandoffTarget: f.HandoffTarget, HandoffToken: f.HandoffToken,
 		}
 		reportHash := HashReplicaFrameV2(signed)
 		var runtimeProof *model.ReplicaRuntimeReportIdentity
