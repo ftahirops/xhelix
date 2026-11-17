@@ -266,6 +266,18 @@ func TestPersistentStoreCgroupMoveForSameProcessIsUncertain(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer restarted.Close()
+	live := ProcessGeneration{BootID: boot, PID: 32, StartBootNS: boundary + 1, CGroupID: 91}
+	if !restarted.ObserveTouchForGeneration(Touch{LineageID: 93, SecretClass: SecretCloudCreds}, live) {
+		t.Fatal("post-start process touch failed")
+	}
+	liveMoved := live
+	liveMoved.CGroupID = 92
+	if got := restarted.StateForGeneration(liveMoved, true, 94); got != TaintTrackingOverflow {
+		t.Fatalf("post-start cgroup move returned %s, want tracking_overflow", got)
+	}
+	if !restarted.ForgetGeneration(liveMoved) {
+		t.Fatal("post-start process exit did not clear its cgroup bindings")
+	}
 	moved := original
 	moved.CGroupID = 82
 	if got := restarted.StateForGeneration(moved, true, 92); got != TaintTrackingOverflow {

@@ -228,6 +228,7 @@ func (s *memStore) loadGenerationEntries(nowBootNS uint64) error {
 			expired = append(expired, g)
 		}
 		s.generations[g] = e
+		s.indexGenerationLocked(g)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
