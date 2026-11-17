@@ -64,7 +64,13 @@ func TestRateCheckpointRestartAndReplayProtection(t *testing.T) {
 		t.Fatalf("restart changed scoring output: before=%+v after=%+v", expectedVerdict, got)
 	}
 	if v := restarted.Observe(&Window{Binary: "worker", Hour: t0.Add(2 * time.Hour), Events: 1_000_000}); v != nil {
-		t.Fatalf("replayed hour should be rejected before scoring: %+v", v)
+		t.Fatalf("reordered hour should be rejected before scoring after restart: %+v", v)
+	}
+	if v := restarted.Observe(&Window{Binary: "worker", Hour: t0.Add(2 * time.Hour), Events: 1_000_000}); v != nil {
+		t.Fatalf("duplicate hour should be rejected before scoring after restart: %+v", v)
+	}
+	if got := restarted.Stats(); got.StaleWindows != 2 || got.WindowsObserved != 3 {
+		t.Fatalf("restart replay diagnostics missing: %+v", got)
 	}
 	if got := restarted.tracks[key]; got.count != before.count || got.mean != before.mean || got.referenceMean != before.referenceMean {
 		t.Fatalf("replayed input trained restored baseline: got=%+v prior=%+v", got, before)
