@@ -3019,9 +3019,11 @@ event dispatch starts, after configured sensors have started. A pre-boundary
 generation without an exact row, a missing/untrusted generation, persistence
 failure, or store-capacity loss is tagged `tracking_overflow` and excluded from
 learning. Old-boot rows are removed because those process generations cannot
-survive reboot. Taint/lineage relationships use a set of process generations
-per shared source anchor; an exact process exit removes only that generation.
-Lineage-wide promotions persist to each currently bound generation.
+survive reboot. A cgroup change for the same boot/PID/start-time identity is
+recorded as uncertainty; an exact process exit clears all cgroup bindings for
+that process lifetime. Taint/lineage relationships use a set of process
+generations per shared source anchor, so one process exit preserves sibling
+generations. Lineage-wide promotions persist to each currently bound generation.
 
 TTL expiry does not turn a still-live process clean: its durable generation
 record becomes a sticky `tracking_overflow` tombstone, cleared only by an exact
@@ -3036,7 +3038,8 @@ module/request attribution or new enforcement actions.
 Regression coverage includes exact-generation restore, restriction promotion
 across a second restart, PID/start-time and boot mismatch, missing identity,
 shared-anchor child inheritance and parent-exit isolation, sticky TTL
-uncertainty across restart, association-capacity saturation, corrupt-journal
-rejection, and unsafe file mode rejection. `go test -race ./pkg/secrettaint ./pkg/pipeline ./cmd/xhelix -count=1`,
+uncertainty across restart, cgroup-move uncertainty, association-capacity
+saturation, corrupt-journal rejection, and unsafe file mode rejection.
+`go test -race ./pkg/secrettaint ./pkg/pipeline ./cmd/xhelix -count=1`,
 `go vet ./pkg/secrettaint ./pkg/pipeline ./cmd/xhelix`, and `git diff --check`
 pass. No host policy or running service was changed.

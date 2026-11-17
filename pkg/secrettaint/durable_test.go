@@ -239,6 +239,49 @@ func TestPersistentStoreGenerationAssociationCapacityFailsClosed(t *testing.T) {
 	}
 }
 
+func TestPersistentStoreCgroupMoveForSameProcessIsUncertain(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secret-taint.sqlite")
+	boot := "01234567-89ab-cdef-0123-456789abcdef"
+	nowBoot, err := secretBootNS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := openPersistentStore(path, 24*time.Hour, 8, boot, nowBoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := ProcessGeneration{BootID: boot, PID: 31, StartBootNS: nowBoot - 10, PIDNamespaceID: 4, CGroupID: 81}
+	if !s.ObserveTouchForGeneration(Touch{LineageID: 91, SecretClass: SecretCloudCreds}, original) {
+		t.Fatal("original generation touch failed")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	boundary, err := secretBootNS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted, err := openPersistentStore(path, 24*time.Hour, 8, boot, boundary)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	moved := original
+	moved.CGroupID = 82
+	if got := restarted.StateForGeneration(moved, true, 92); got != TaintTrackingOverflow {
+		t.Fatalf("same process generation with changed cgroup returned %s, want tracking_overflow", got)
+	}
+	if health := restarted.Stats(); !health.OverflowActive {
+		t.Fatalf("cgroup identity mismatch did not degrade tracking health: %+v", health)
+	}
+	if !restarted.ForgetGeneration(moved) {
+		t.Fatal("exact process exit did not clear every cgroup binding")
+	}
+	if stats := restarted.Stats(); stats.TrackedGenerations != 0 {
+		t.Fatalf("process exit left stale cgroup generation records: %+v", stats)
+	}
+}
+
 func TestPersistentStoreEnforcesJournalCustodyAndBounds(t *testing.T) {
 	boot := "01234567-89ab-cdef-0123-456789abcdef"
 	nowBoot, err := secretBootNS()

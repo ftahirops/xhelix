@@ -26,6 +26,7 @@ type memStore struct {
 	overflowUntil             time.Time
 	overflowPermanent         bool
 	generations               map[ProcessGeneration]*generationEntry
+	generationCgroups         map[processGenerationBase]map[uint64]struct{}
 	lineageGenerations        map[uint64]map[ProcessGeneration]struct{}
 	durable                   *generationDB
 	currentBootID             string
@@ -61,6 +62,19 @@ type generationEntry struct {
 	lastSeen uint64 // CLOCK_BOOTTIME nanoseconds, stable within current boot
 }
 
+// processGenerationBase identifies one host process lifetime while allowing
+// cgroup membership to be tracked as a separately checked binding. A cgroup
+// move for the same boot/PID/start time is uncertainty, not a clean identity.
+type processGenerationBase struct {
+	BootID      string
+	PID         uint32
+	StartBootNS uint64
+}
+
+func generationBase(generation ProcessGeneration) processGenerationBase {
+	return processGenerationBase{BootID: generation.BootID, PID: generation.PID, StartBootNS: generation.StartBootNS}
+}
+
 type historyRecord struct {
 	at     time.Time
 	kind   string // "touch" | "promote" | "inherit" | "forget"
@@ -88,6 +102,7 @@ func NewStoreWithCapacity(maxAge time.Duration, maxEntries int) Store {
 		maxEntries:                maxEntries,
 		maxGenerationAssociations: maxEntries * 4,
 		generations:               make(map[ProcessGeneration]*generationEntry),
+		generationCgroups:         make(map[processGenerationBase]map[uint64]struct{}),
 		lineageGenerations:        make(map[uint64]map[ProcessGeneration]struct{}),
 	}
 }
@@ -121,12 +136,18 @@ func (s *memStore) ObserveTouchForGeneration(t Touch, generation ProcessGenerati
 		return false
 	}
 	e := s.generations[generation]
+	cgroupChanged := e == nil && s.hasOtherCGroupLocked(generation)
 	if e == nil {
 		if len(s.generations) >= s.maxEntries {
 			s.noteDroppedAdmission(time.Now().UTC())
 			return false
 		}
-		e = &generationEntry{state: TaintClean, classes: make(map[SecretClass]struct{})}
+		state := TaintClean
+		if cgroupChanged {
+			state = TaintTrackingOverflow
+			s.noteDroppedAdmission(time.Now().UTC())
+		}
+		e = &generationEntry{state: state, classes: make(map[SecretClass]struct{})}
 	}
 	if e.state == TaintClean {
 		e.state = TaintSecretTouched
@@ -147,10 +168,11 @@ func (s *memStore) ObserveTouchForGeneration(t Touch, generation ProcessGenerati
 		e.lastSeen = uint64(time.Now().UnixNano())
 	}
 	s.generations[generation] = e
+	s.indexGenerationLocked(generation)
 	if t.LineageID != 0 && !s.bindLineageGenerationLocked(t.LineageID, generation) {
 		return false
 	}
-	return true
+	return !cgroupChanged
 }
 
 func (s *memStore) observeTouchLocked(t Touch) bool {
@@ -220,6 +242,10 @@ func (s *memStore) StateForGeneration(generation ProcessGeneration, observed boo
 		}
 		if generation.BootID != s.currentBootID {
 			return TaintTrackingOverflow
+		}
+		if s.hasOtherCGroupLocked(generation) {
+			s.noteDroppedAdmission(time.Now().UTC())
+			return s.recordUnmatchedGenerationLocked(generation, lineage)
 		}
 		if generation.StartBootNS < s.startupBootNS {
 			return s.recordUnmatchedGenerationLocked(generation, lineage)
@@ -326,7 +352,27 @@ func (s *memStore) attachGenerationToLineageLocked(generation ProcessGeneration,
 		}
 	}
 	s.generations[generation] = state
+	s.indexGenerationLocked(generation)
 	return true
+}
+
+func (s *memStore) hasOtherCGroupLocked(generation ProcessGeneration) bool {
+	for cgroupID := range s.generationCgroups[generationBase(generation)] {
+		if cgroupID != generation.CGroupID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *memStore) indexGenerationLocked(generation ProcessGeneration) {
+	base := generationBase(generation)
+	ids := s.generationCgroups[base]
+	if ids == nil {
+		ids = make(map[uint64]struct{})
+		s.generationCgroups[base] = ids
+	}
+	ids[generation.CGroupID] = struct{}{}
 }
 
 func (s *memStore) recordUnmatchedGenerationLocked(generation ProcessGeneration, lineage uint64) TaintState {
@@ -498,7 +544,22 @@ func (s *memStore) ForgetGeneration(generation ProcessGeneration) bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.deleteGenerationLocked(generation)
+	base := generationBase(generation)
+	var matches []ProcessGeneration
+	for candidate := range s.generations {
+		if generationBase(candidate) == base {
+			matches = append(matches, candidate)
+		}
+	}
+	if len(matches) == 0 {
+		return false
+	}
+	for _, candidate := range matches {
+		if !s.deleteGenerationLocked(candidate) {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *memStore) deleteGenerationLocked(generation ProcessGeneration) bool {
@@ -513,6 +574,13 @@ func (s *memStore) deleteGenerationLocked(generation ProcessGeneration) bool {
 		}
 	}
 	delete(s.generations, generation)
+	base := generationBase(generation)
+	if ids := s.generationCgroups[base]; ids != nil {
+		delete(ids, generation.CGroupID)
+		if len(ids) == 0 {
+			delete(s.generationCgroups, base)
+		}
+	}
 	for lineage, generations := range s.lineageGenerations {
 		if _, ok := generations[generation]; ok {
 			delete(generations, generation)
