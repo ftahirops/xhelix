@@ -25,9 +25,11 @@ type Config struct {
 	ReplicaTrust *ReplicaTrustPolicy
 }
 type Entry struct {
-	Signed        SignedManifest `json:"signed"`
-	AppliedAt     time.Time      `json:"applied_at"`
-	AppliedBootNS uint64         `json:"applied_boot_ns"`
+	Signed                       SignedManifest `json:"signed"`
+	AppliedAt                    time.Time      `json:"applied_at"`
+	AppliedBootNS                uint64         `json:"applied_boot_ns"`
+	NativeAdmissionTransaction   string         `json:"native_admission_transaction,omitempty"`
+	NativeAdmissionBindingDigest string         `json:"native_admission_binding_digest,omitempty"`
 }
 type Owner struct {
 	BootID      string `json:"boot_id"`
@@ -36,12 +38,20 @@ type Owner struct {
 	Scope       Scope  `json:"scope"`
 }
 type diskState struct {
-	Version      int                                 `json:"version"`
-	Revision     uint64                              `json:"revision"`
-	Entries      map[string]Entry                    `json:"entries"`
-	Owners       []Owner                             `json:"owners"`
-	ReplicaModes map[string]LegacyReplicaModeFenceV2 `json:"replica_modes,omitempty"`
-	Hash         string                              `json:"hash"`
+	Version           int                                 `json:"version"`
+	Revision          uint64                              `json:"revision"`
+	Entries           map[string]Entry                    `json:"entries"`
+	Owners            []Owner                             `json:"owners"`
+	ReplicaModes      map[string]LegacyReplicaModeFenceV2 `json:"replica_modes,omitempty"`
+	PendingAdmissions map[string]NativeAdmission          `json:"pending_native_admissions,omitempty"`
+	Hash              string                              `json:"hash"`
+}
+type NativeAdmission struct {
+	Signed         SignedManifest `json:"signed"`
+	TransactionID  string         `json:"transaction_id"`
+	BindingDigest  string         `json:"binding_digest"`
+	PreparedAt     time.Time      `json:"prepared_at"`
+	PreparedBootNS uint64         `json:"prepared_boot_ns"`
 }
 type procKey struct {
 	Boot  string
@@ -74,6 +84,8 @@ type Registry struct {
 	closed                   bool
 	stateErr                 error
 	nativeObservationLoss    bool
+	nativeAdmissionIDs       sync.Map
+	saveNativeAdmission      func(diskState) error
 	nativeObserved           map[uint32]Observation
 	ownedPIDs                map[uint32]bool
 	unlock                   func()
@@ -276,6 +288,56 @@ func (r *Registry) observe(e *model.Event, o Observation) {
 }
 
 func (r *Registry) Apply(s SignedManifest) (Entry, error) {
+	return r.apply(s, nil, false)
+}
+
+// PrepareNativeAdmission durably records a hidden intent before the paired
+// confinement binding is written. Pending intents never enter Entries/Owners.
+func (r *Registry) PrepareNativeAdmission(s SignedManifest, bindingDigest string) (NativeAdmission, error) {
+	tx := NativeAdmissionTransactionID(Hash(s), bindingDigest)
+	if tx == "" {
+		return NativeAdmission{}, fmt.Errorf("valid native admission binding digest required")
+	}
+	pending := &NativeAdmission{Signed: cloneSigned(s), TransactionID: tx, BindingDigest: bindingDigest}
+	_, err := r.apply(s, pending, false)
+	if err != nil {
+		return NativeAdmission{}, err
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if pending, ok := r.state.PendingAdmissions[s.Manifest.Scope.key()]; ok {
+		return cloneNativeAdmission(pending), nil
+	}
+	if active, ok := r.state.Entries[s.Manifest.Scope.key()]; ok && active.NativeAdmissionTransaction == tx && active.NativeAdmissionBindingDigest == bindingDigest {
+		return NativeAdmission{Signed: cloneSigned(s), TransactionID: tx, BindingDigest: bindingDigest}, nil
+	}
+	return NativeAdmission{}, fmt.Errorf("native admission disappeared before prepare completed")
+}
+
+// CommitNativeAdmission atomically promotes a prepared intent only after its
+// exact durable confinement binding has been verified by the caller.
+func (r *Registry) CommitNativeAdmission(s SignedManifest, tx, bindingDigest string) (Entry, error) {
+	if tx == "" || tx != NativeAdmissionTransactionID(Hash(s), bindingDigest) {
+		return Entry{}, fmt.Errorf("native admission transaction mismatch")
+	}
+	p := &NativeAdmission{Signed: cloneSigned(s), TransactionID: tx, BindingDigest: bindingDigest}
+	return r.apply(s, p, true)
+}
+
+func cloneNativeAdmission(p NativeAdmission) NativeAdmission {
+	p.Signed = cloneSigned(p.Signed)
+	return p
+}
+
+func (r *Registry) NativeAdmissionCommitted(tx string) bool {
+	if tx == "" {
+		return false
+	}
+	_, ok := r.nativeAdmissionIDs.Load(tx)
+	return ok
+}
+
+func (r *Registry) apply(s SignedManifest, admission *NativeAdmission, commit bool) (Entry, error) {
 	s = cloneSigned(s)
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -300,7 +362,30 @@ func (r *Registry) Apply(s SignedManifest) (Entry, error) {
 	}
 	old, exists := r.state.Entries[key]
 	if exists && Hash(old.Signed) == Hash(s) {
-		return cloneEntry(old), nil
+		if admission == nil && old.NativeAdmissionTransaction != "" {
+			return cloneEntry(old), nil
+		}
+		if admission != nil && old.NativeAdmissionTransaction == admission.TransactionID && old.NativeAdmissionBindingDigest == admission.BindingDigest {
+			return cloneEntry(old), nil
+		}
+		if admission == nil {
+			return cloneEntry(old), nil
+		}
+		return Entry{}, fmt.Errorf("manifest already active outside this native admission")
+	}
+	if admission != nil {
+		pending, ok := r.state.PendingAdmissions[key]
+		if commit && (!ok || pending.TransactionID != admission.TransactionID || pending.BindingDigest != admission.BindingDigest || Hash(pending.Signed) != Hash(s)) {
+			return Entry{}, fmt.Errorf("matching prepared native admission required")
+		}
+		if !commit && ok {
+			if pending.TransactionID == admission.TransactionID && pending.BindingDigest == admission.BindingDigest && Hash(pending.Signed) == Hash(s) {
+				return Entry{}, nil
+			}
+			return Entry{}, fmt.Errorf("different native admission already pending for scope")
+		}
+	} else if _, ok := r.state.PendingAdmissions[key]; ok {
+		return Entry{}, fmt.Errorf("native admission pending for scope")
 	}
 	if !exists && (m.Sequence != 1 || m.Action != "bind") {
 		return Entry{}, fmt.Errorf("new workload requires first bind sequence")
@@ -324,12 +409,15 @@ func (r *Registry) Apply(s SignedManifest) (Entry, error) {
 	if err != nil {
 		return Entry{}, err
 	}
-	next := diskState{Version: r.state.Version, Revision: r.state.Revision + 1, Entries: make(map[string]Entry, len(r.state.Entries)+1), ReplicaModes: cloneLegacyReplicaFences(r.state.ReplicaModes)}
+	next := diskState{Version: r.state.Version, Revision: r.state.Revision + 1, Entries: make(map[string]Entry, len(r.state.Entries)+1), ReplicaModes: cloneLegacyReplicaFences(r.state.ReplicaModes), PendingAdmissions: make(map[string]NativeAdmission, len(r.state.PendingAdmissions))}
 	if next.Revision == 0 {
 		return Entry{}, fmt.Errorf("identity revision exhausted")
 	}
 	for k, v := range r.state.Entries {
 		next.Entries[k] = v
+	}
+	for k, v := range r.state.PendingAdmissions {
+		next.PendingAdmissions[k] = cloneNativeAdmission(v)
 	}
 	for _, owner := range r.state.Owners {
 		if owner.BootID == r.cfg.BootID {
@@ -341,6 +429,16 @@ func (r *Registry) Apply(s SignedManifest) (Entry, error) {
 		if owner, ok := r.owners[pk]; ok && owner != m.Scope {
 			return Entry{}, fmt.Errorf("process lifetime cannot be reassigned across applications/tenants")
 		}
+		for pendingKey, pending := range r.state.PendingAdmissions {
+			if pendingKey == key {
+				continue
+			}
+			for _, reserved := range pending.Signed.Manifest.Processes {
+				if pending.Signed.Manifest.BootID == m.BootID && reserved.PID == p.PID && reserved.StartBootNS == p.StartBootNS {
+					return Entry{}, fmt.Errorf("process lifetime reserved by another pending native admission")
+				}
+			}
+		}
 		el := r.observed[observedKey{p.PID, p.StartBootNS, p.CgroupID}]
 		if el == nil {
 			return Entry{}, fmt.Errorf("process requires independently observed kernel generation")
@@ -349,7 +447,7 @@ func (r *Registry) Apply(s SignedManifest) (Entry, error) {
 		if boot < o.EventBootNS || boot-o.EventBootNS > uint64(observationAge) {
 			return Entry{}, fmt.Errorf("process observation stale")
 		}
-		if _, ok := r.owners[pk]; !ok {
+		if (admission == nil || commit) && r.owners[pk] == (Scope{}) {
 			next.Owners = append(next.Owners, Owner{BootID: m.BootID, PID: p.PID, StartBootNS: p.StartBootNS, Scope: m.Scope})
 		}
 	}
@@ -357,14 +455,33 @@ func (r *Registry) Apply(s SignedManifest) (Entry, error) {
 		return Entry{}, fmt.Errorf("identity scope/process capacity reached")
 	}
 	entry := Entry{Signed: s, AppliedAt: now, AppliedBootNS: boot}
-	next.Entries[key] = entry
+	if admission != nil && !commit {
+		admission.PreparedAt, admission.PreparedBootNS = now, boot
+		next.PendingAdmissions[key] = cloneNativeAdmission(*admission)
+	} else {
+		if admission != nil {
+			entry.NativeAdmissionTransaction, entry.NativeAdmissionBindingDigest = admission.TransactionID, admission.BindingDigest
+			delete(next.PendingAdmissions, key)
+		}
+		next.Entries[key] = entry
+	}
 	next.Hash = stateHash(next)
-	if err := r.save(next); err != nil {
+	save := r.save
+	if admission != nil && r.saveNativeAdmission != nil {
+		save = r.saveNativeAdmission
+	}
+	if err := save(next); err != nil {
 		r.stateErr = err
 		return Entry{}, err
 	}
 	r.state = next
 	r.indexOwners()
+	if entry.NativeAdmissionTransaction != "" {
+		r.nativeAdmissionIDs.Store(entry.NativeAdmissionTransaction, struct{}{})
+	}
+	if admission != nil && !commit {
+		return Entry{}, nil
+	}
 	return cloneEntry(entry), nil
 }
 

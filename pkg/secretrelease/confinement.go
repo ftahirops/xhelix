@@ -106,20 +106,21 @@ type confinementKernel interface {
 // evidence supplies the pre-thread origin, and exact kernel profile readback
 // joins them. Close withdraws admission before waiting for callbacks to join.
 type AppArmorConfinement struct {
-	mu            sync.RWMutex
-	closing       atomic.Bool
-	cfg           AppArmorConfinementConfig
-	kernel        confinementKernel
-	ctx           context.Context
-	cancel        context.CancelFunc
-	closed        bool
-	bindingsMu    sync.Mutex
-	bindingState  ConfinementBindingState
-	bindingDisk   confinementBindingDisk
-	bindingErr    error
-	bindingActive map[string]map[uint64]context.CancelFunc
-	bindingSerial uint64
-	closeErr      error
+	mu                       sync.RWMutex
+	closing                  atomic.Bool
+	cfg                      AppArmorConfinementConfig
+	kernel                   confinementKernel
+	ctx                      context.Context
+	cancel                   context.CancelFunc
+	closed                   bool
+	bindingsMu               sync.Mutex
+	bindingState             ConfinementBindingState
+	bindingDisk              confinementBindingDisk
+	bindingErr               error
+	bindingActive            map[string]map[uint64]context.CancelFunc
+	bindingSerial            uint64
+	nativeAdmissionCommitted func(string) bool
+	closeErr                 error
 }
 
 func confinementPayload(domain string, v any) []byte {

@@ -120,6 +120,15 @@ func (c *AppArmorConfinement) BindingState() (ConfinementBindingState, error) {
 	defer cancel()
 	return c.BindingStateContext(ctx)
 }
+
+// SetNativeAdmissionCommitCheck installs a lock-free visibility check. It must
+// be wired before serving admission or release requests.
+func (c *AppArmorConfinement) SetNativeAdmissionCommitCheck(check func(string) bool) {
+	if c != nil {
+		c.nativeAdmissionCommitted = check
+	}
+}
+
 func (c *AppArmorConfinement) BindingStateContext(ctx context.Context) (ConfinementBindingState, error) {
 	if c == nil || ctx == nil {
 		return ConfinementBindingState{}, fmt.Errorf("confinement unavailable")
@@ -137,6 +146,11 @@ func (c *AppArmorConfinement) BindingStateContext(ctx context.Context) (Confinem
 	if err := c.checkBindingsLocked(); err != nil {
 		return ConfinementBindingState{}, err
 	}
+	for _, record := range c.bindingState.Records {
+		if record.AdmissionTransaction != "" && (c.nativeAdmissionCommitted == nil || !c.nativeAdmissionCommitted(record.AdmissionTransaction)) {
+			return ConfinementBindingState{}, fmt.Errorf("native launch admission transaction is pending registry commit")
+		}
+	}
 	return cloneBindingState(c.bindingState), nil
 }
 func validateBindingUnderFloor(a ConfinementBindingApproval, f ConfinementRoleFloor) error {
@@ -146,6 +160,20 @@ func validateBindingUnderFloor(a ConfinementBindingApproval, f ConfinementRoleFl
 	return nil
 }
 func (c *AppArmorConfinement) ApplyBinding(ctx context.Context, s SignedConfinementBinding) error {
+	return c.applyBinding(ctx, s, "")
+}
+
+// ApplyBindingForNativeAdmission persists a binding tied to one prepared
+// workload identity. Exact retries are idempotent, including after a crash.
+func (c *AppArmorConfinement) ApplyBindingForNativeAdmission(ctx context.Context, s SignedConfinementBinding, tx string) error {
+	want := workloadidentity.NativeAdmissionTransactionID(s.Approval.Binding.ManifestHash, ConfinementBindingDigest(s))
+	if tx == "" || tx != want {
+		return fmt.Errorf("native binding transaction mismatch")
+	}
+	return c.applyBinding(ctx, s, tx)
+}
+
+func (c *AppArmorConfinement) applyBinding(ctx context.Context, s SignedConfinementBinding, tx string) error {
 	if c == nil || ctx == nil {
 		return fmt.Errorf("explicit binding admission required")
 	}
@@ -180,6 +208,16 @@ func (c *AppArmorConfinement) ApplyBinding(ctx context.Context, s SignedConfinem
 	if err := validateBindingUnderFloor(a, f); err != nil {
 		return err
 	}
+	if tx != "" {
+		for _, record := range c.bindingState.Records {
+			if record.Admission.Approval.SessionNonce == a.SessionNonce || record.Admission.Approval.Process == a.Process {
+				if record.AdmissionTransaction == tx && record.Admission == s {
+					return nil
+				}
+				return fmt.Errorf("process lifetime or session nonce already admitted or retired")
+			}
+		}
+	}
 	if a.ExpectedRevision != c.bindingState.Revision || a.ExpectedHash != c.bindingState.Hash {
 		return fmt.Errorf("stale binding state approval")
 	}
@@ -200,7 +238,7 @@ func (c *AppArmorConfinement) ApplyBinding(ctx context.Context, s SignedConfinem
 	if next.Revision == 0 {
 		return fmt.Errorf("binding revision exhausted")
 	}
-	next.Records = append(next.Records, ConfinementBindingRecord{Admission: s, AdmittedAt: now, AdmittedRevision: next.Revision})
+	next.Records = append(next.Records, ConfinementBindingRecord{Admission: s, AdmittedAt: now, AdmittedRevision: next.Revision, AdmissionTransaction: tx})
 	next.Hash = bindingStateHash(next)
 	if err := ctx.Err(); err != nil {
 		return err
@@ -211,6 +249,33 @@ func (c *AppArmorConfinement) ApplyBinding(ctx context.Context, s SignedConfinem
 	}
 	c.bindingState = next
 	return nil
+}
+
+// VerifyAdmissionBindingContext reads back the exact persisted transition;
+// callers must do this after Apply because a failed fsync may be ambiguous.
+func (c *AppArmorConfinement) VerifyAdmissionBindingContext(ctx context.Context, s SignedConfinementBinding, tx string) error {
+	if c == nil || ctx == nil || tx == "" || tx != workloadidentity.NativeAdmissionTransactionID(s.Approval.Binding.ManifestHash, ConfinementBindingDigest(s)) {
+		return fmt.Errorf("exact native binding transaction required")
+	}
+	unlockRead, err := c.lockReadContext(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlockRead()
+	unlockBindings, err := c.lockBindingsContext(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlockBindings()
+	if err := c.checkBindingsLocked(); err != nil {
+		return err
+	}
+	for _, record := range c.bindingState.Records {
+		if record.AdmissionTransaction == tx && record.Admission == s && record.Retirement == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("exact durable native confinement binding not found")
 }
 func (c *AppArmorConfinement) RetireBinding(ctx context.Context, s SignedConfinementRetirement) error {
 	if c == nil || ctx == nil {
@@ -302,7 +367,7 @@ func (c *AppArmorConfinement) validateBindingState(state ConfinementBindingState
 		if err := validateBindingUnderFloor(a, f); err != nil {
 			return err
 		}
-		if seen[a.SessionNonce] || processes[a.Process] || r.AdmittedRevision < 2 || (r.Retirement == nil) != (r.RetiredAt.IsZero()) || (r.Retirement == nil) != (r.RetiredRevision == 0) {
+		if seen[a.SessionNonce] || processes[a.Process] || r.AdmittedRevision < 2 || (r.Retirement == nil) != (r.RetiredAt.IsZero()) || (r.Retirement == nil) != (r.RetiredRevision == 0) || (r.AdmissionTransaction != "" && r.AdmissionTransaction != workloadidentity.NativeAdmissionTransactionID(a.Binding.ManifestHash, ConfinementBindingDigest(r.Admission))) {
 			return fmt.Errorf("invalid retained binding identity")
 		}
 		seen[a.SessionNonce] = true
@@ -381,7 +446,7 @@ func (c *AppArmorConfinement) measuredBindingLocked(ctx context.Context, id work
 	found := false
 	for _, r := range c.bindingState.Records {
 		a := r.Admission.Approval
-		if r.Retirement == nil && a.Process == g.Process && a.Binding == expected && a.FloorDigest == digest {
+		if r.Retirement == nil && (r.AdmissionTransaction == "" || c.nativeAdmissionCommitted != nil && c.nativeAdmissionCommitted(r.AdmissionTransaction)) && a.Process == g.Process && a.Binding == expected && a.FloorDigest == digest {
 			signed = r.Admission
 			found = true
 			break

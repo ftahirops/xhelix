@@ -92,6 +92,9 @@ func (r *nativeReleaseRuntime) observeLaunchBinding(ctx context.Context, a secre
 }
 
 func registerNativeLaunchAdmissionAPI(server *localapi.Server, runtime *nativeReleaseRuntime) {
+	if provider, err := nativeMeasuredProvider(runtime); err == nil && runtime.workloads != nil {
+		provider.SetNativeAdmissionCommitCheck(runtime.workloads.NativeAdmissionCommitted)
+	}
 	server.RegisterHandler("native.confinement.bindings", func(ctx context.Context, raw json.RawMessage) (any, error) {
 		if err := decodeBehaviorRequest(raw, &struct{}{}); err != nil {
 			return nil, err
@@ -103,6 +106,9 @@ func registerNativeLaunchAdmissionAPI(server *localapi.Server, runtime *nativeRe
 		if err != nil {
 			return nil, err
 		}
+		if runtime.workloads == nil {
+			return nil, fmt.Errorf("native workload registry unavailable")
+		}
 		return provider.BindingStateContext(ctx)
 	})
 	server.RegisterHandler("native.confinement.admit", func(ctx context.Context, raw json.RawMessage) (any, error) {
@@ -112,6 +118,9 @@ func registerNativeLaunchAdmissionAPI(server *localapi.Server, runtime *nativeRe
 		if err != nil {
 			return nil, err
 		}
+		if runtime.workloads == nil {
+			return nil, fmt.Errorf("native workload registry unavailable")
+		}
 		var req nativeLaunchAdmissionRequest
 		if err := decodeBehaviorRequest(raw, &req); err != nil {
 			return nil, err
@@ -119,25 +128,26 @@ func registerNativeLaunchAdmissionAPI(server *localapi.Server, runtime *nativeRe
 		if err := validateNativeLaunchManifest(req); err != nil {
 			return nil, err
 		}
-		if err := provider.ValidateBinding(ctx, req.Binding); err != nil {
-			return nil, err
-		}
-		if runtime.workloads == nil {
-			return nil, fmt.Errorf("native workload registry unavailable")
-		}
 		if err := runtime.workloads.ValidateIntent(ctx, req.Manifest); err != nil {
 			return nil, err
 		}
 		if err := runtime.observeLaunchBinding(ctx, req.Binding.Approval); err != nil {
 			return nil, err
 		}
-		if _, err := runtime.workloads.Apply(req.Manifest); err != nil {
+		bindingDigest := secretrelease.ConfinementBindingDigest(req.Binding)
+		pending, err := runtime.workloads.PrepareNativeAdmission(req.Manifest, bindingDigest)
+		if err != nil {
 			return nil, err
 		}
-		if err := provider.ApplyBinding(ctx, req.Binding); err != nil {
-			// The intent alone grants no native release. Never imply that two
-			// independently durable stores formed one atomic transaction.
-			return nil, fmt.Errorf("workload intent recorded but native binding not admitted: %w", err)
+		applyErr := provider.ApplyBindingForNativeAdmission(ctx, req.Binding, pending.TransactionID)
+		if err := provider.VerifyAdmissionBindingContext(ctx, req.Binding, pending.TransactionID); err != nil {
+			if applyErr != nil {
+				return nil, fmt.Errorf("native binding write failed and exact durable readback is absent: %w", applyErr)
+			}
+			return nil, err
+		}
+		if _, err := runtime.workloads.CommitNativeAdmission(req.Manifest, pending.TransactionID, bindingDigest); err != nil {
+			return nil, fmt.Errorf("native binding persisted; workload identity remains hidden pending registry commit: %w", err)
 		}
 		return provider.BindingStateContext(ctx)
 	})

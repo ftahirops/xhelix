@@ -5,6 +5,7 @@ package workloadidentity
 import (
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -120,6 +121,104 @@ func TestKernelBoundIntentAndRestart(t *testing.T) {
 	}
 	if _, err := loaded.Apply(s); err != nil {
 		t.Fatal("exact retry not idempotent", err)
+	}
+}
+
+func TestNativeAdmissionRemainsHiddenAcrossRestartUntilCommit(t *testing.T) {
+	r, cfg, key, boot := fixture(t)
+	e := event(2345, 12, 99, *boot-1)
+	r.ObserveAndEnrich(&e)
+	s := signed(t, key, Manifest{Processes: []ProcessRef{{PID: 2345, StartBootNS: 12, CgroupID: 99}}})
+	digest := strings.Repeat("b", 64)
+	pending, err := r.PrepareNativeAdmission(s, digest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pending.TransactionID != NativeAdmissionTransactionID(Hash(s), digest) {
+		t.Fatal("wrong admission transaction")
+	}
+	if status := r.Status(); len(status.Entries) != 0 {
+		t.Fatalf("pending intent became visible: %+v", status.Entries)
+	}
+	probe := event(2345, 12, 99, *boot)
+	r.ObserveAndEnrich(&probe)
+	if probe.Workload != nil {
+		t.Fatal("pending intent attributed a process")
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer loaded.Close()
+	loaded.bootNow = func() (uint64, error) { return *boot, nil }
+	if status := loaded.Status(); len(status.Entries) != 0 {
+		t.Fatalf("recovered pending intent became visible: %+v", status.Entries)
+	}
+	if loaded.NativeAdmissionCommitted(pending.TransactionID) {
+		t.Fatal("pending transaction reported committed")
+	}
+	observed := event(2345, 12, 99, *boot)
+	loaded.ObserveAndEnrich(&observed)
+	if _, err := loaded.CommitNativeAdmission(s, pending.TransactionID, digest); err != nil {
+		t.Fatal(err)
+	}
+	if !loaded.NativeAdmissionCommitted(pending.TransactionID) {
+		t.Fatal("committed transaction not published")
+	}
+	probe = event(2345, 12, 99, *boot)
+	loaded.ObserveAndEnrich(&probe)
+	if probe.Workload == nil || !probe.Workload.Authenticated {
+		t.Fatal("committed native admission not attributed")
+	}
+}
+
+func TestNativeAdmissionPrepareWriteFailuresRemainHidden(t *testing.T) {
+	for _, ambiguous := range []bool{false, true} {
+		name := "write-failed"
+		if ambiguous {
+			name = "write-committed-but-error-reported"
+		}
+		t.Run(name, func(t *testing.T) {
+			r, cfg, key, boot := fixture(t)
+			e := event(3456, 15, 99, *boot-1)
+			r.ObserveAndEnrich(&e)
+			s := signed(t, key, Manifest{Processes: []ProcessRef{{PID: 3456, StartBootNS: 15, CgroupID: 99}}})
+			r.saveNativeAdmission = func(next diskState) error {
+				if ambiguous {
+					if err := r.save(next); err != nil {
+						return err
+					}
+				}
+				return errors.New("injected native admission persistence failure")
+			}
+			if _, err := r.PrepareNativeAdmission(s, strings.Repeat("c", 64)); err == nil {
+				t.Fatal("injected persistence failure succeeded")
+			}
+			if len(r.Status().Entries) != 0 {
+				t.Fatal("failed prepare exposed identity")
+			}
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+			loaded, err := Open(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer loaded.Close()
+			if len(loaded.Status().Entries) != 0 {
+				t.Fatal("restart exposed pending identity")
+			}
+			if ambiguous && len(loaded.state.PendingAdmissions) != 1 {
+				t.Fatal("ambiguous durable prepare was not recovered as pending")
+			}
+			if !ambiguous && len(loaded.state.PendingAdmissions) != 0 {
+				t.Fatal("failed prepare unexpectedly persisted")
+			}
+		})
 	}
 }
 

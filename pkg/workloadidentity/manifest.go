@@ -142,6 +142,18 @@ func payload(s SignedManifest) []byte {
 }
 func Hash(s SignedManifest) string { h := sha256.Sum256(payload(s)); return hex.EncodeToString(h[:]) }
 
+// NativeAdmissionTransactionID binds a signed workload manifest to the exact
+// independently signed confinement binding. It identifies retry/recovery only;
+// the registry and confinement provider still verify their own authorities.
+func NativeAdmissionTransactionID(manifestHash, bindingDigest string) string {
+	if !replicaProtocolHex(manifestHash) || !replicaProtocolHex(bindingDigest) {
+		return ""
+	}
+	raw, _ := json.Marshal([]string{manifestHash, bindingDigest})
+	h := sha256.Sum256(append([]byte("xhelix.native-admission.transaction.v1\x00"), raw...))
+	return hex.EncodeToString(h[:])
+}
+
 func Sign(m Manifest, signer string, key ed25519.PrivateKey) (SignedManifest, error) {
 	m.Version = 1
 	if len(key) != ed25519.PrivateKeySize || strings.TrimSpace(signer) == "" || len(signer) > 128 {

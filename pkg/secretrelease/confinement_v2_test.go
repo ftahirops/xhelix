@@ -101,6 +101,34 @@ func (f *measuredConfinementFixture) retirement(t *testing.T) SignedConfinementR
 	}
 	return r
 }
+
+func TestNativeAdmissionBindingIsHiddenUntilRegistryCommitAndReplayIsIdempotent(t *testing.T) {
+	f := measuredConfinement(t)
+	s := f.approve(t)
+	digest := ConfinementBindingDigest(s)
+	tx := workloadidentity.NativeAdmissionTransactionID(s.Approval.Binding.ManifestHash, digest)
+	f.c.SetNativeAdmissionCommitCheck(func(string) bool { return false })
+	if err := f.c.ApplyBindingForNativeAdmission(context.Background(), s, tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.c.VerifyAdmissionBindingContext(context.Background(), s, tx); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.c.ApplyBindingForNativeAdmission(context.Background(), s, tx); err != nil {
+		t.Fatalf("exact admission retry failed: %v", err)
+	}
+	if _, err := f.c.BindingState(); err == nil {
+		t.Fatal("uncommitted native binding was exposed")
+	}
+	f.c.SetNativeAdmissionCommitCheck(func(got string) bool { return got == tx })
+	state, err := f.c.BindingState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Records) != 1 || state.Records[0].AdmissionTransaction != tx {
+		t.Fatalf("committed native binding missing: %+v", state.Records)
+	}
+}
 func TestMeasuredConfinementKnownRoleFloorPrecedesManifestAndPID(t *testing.T) {
 	f := measuredConfinement(t)
 	if _, err := f.c.BindingState(); err != nil {

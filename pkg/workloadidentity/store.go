@@ -113,7 +113,7 @@ func (r *Registry) loadBytes(raw []byte) error {
 	if err := strictJSON(raw, &s); err != nil {
 		return err
 	}
-	if (s.Version != 1 && s.Version != 2) || s.Revision == 0 || (len(s.Entries) == 0 && len(s.ReplicaModes) == 0) || len(s.Entries) > maxScopes || len(s.Owners) > maxOwners || s.Hash != stateHash(s) {
+	if (s.Version != 1 && s.Version != 2) || s.Revision == 0 || (len(s.Entries) == 0 && len(s.ReplicaModes) == 0 && len(s.PendingAdmissions) == 0) || len(s.Entries) > maxScopes || len(s.PendingAdmissions) > maxScopes || len(s.Owners) > maxOwners || s.Hash != stateHash(s) {
 		return fmt.Errorf("invalid identity checkpoint")
 	}
 	if err := r.validateLegacyReplicaFences(s, raw); err != nil {
@@ -121,8 +121,14 @@ func (r *Registry) loadBytes(raw []byte) error {
 	}
 	for key, e := range s.Entries {
 		m := e.Signed.Manifest
-		if key != m.Scope.key() || e.AppliedBootNS == 0 || verify(e.Signed, r.cfg.Policy, r.cfg.NodeID, e.AppliedAt) != nil {
+		if key != m.Scope.key() || e.AppliedBootNS == 0 || verify(e.Signed, r.cfg.Policy, r.cfg.NodeID, e.AppliedAt) != nil || (e.NativeAdmissionTransaction == "") != (e.NativeAdmissionBindingDigest == "") || (e.NativeAdmissionTransaction != "" && e.NativeAdmissionTransaction != NativeAdmissionTransactionID(Hash(e.Signed), e.NativeAdmissionBindingDigest)) {
 			return fmt.Errorf("invalid authenticated identity entry")
+		}
+	}
+	for key, p := range s.PendingAdmissions {
+		m := p.Signed.Manifest
+		if key != m.Scope.key() || m.Action != "bind" || p.PreparedBootNS == 0 || p.PreparedAt.IsZero() || verify(p.Signed, r.cfg.Policy, r.cfg.NodeID, p.PreparedAt) != nil || m.BootID != r.cfg.BootID || p.TransactionID != NativeAdmissionTransactionID(Hash(p.Signed), p.BindingDigest) {
+			return fmt.Errorf("invalid prepared native admission")
 		}
 	}
 	seen := map[procKey]bool{}
@@ -148,6 +154,11 @@ func (r *Registry) loadBytes(raw []byte) error {
 	}
 	r.state = s
 	r.indexOwners()
+	for _, e := range s.Entries {
+		if e.NativeAdmissionTransaction != "" {
+			r.nativeAdmissionIDs.Store(e.NativeAdmissionTransaction, struct{}{})
+		}
+	}
 	return nil
 }
 

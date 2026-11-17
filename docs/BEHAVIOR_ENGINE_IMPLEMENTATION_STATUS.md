@@ -3362,3 +3362,30 @@ independently audited by the database provider; the reference set is a
 statistical detector state, not a reviewed SQL permission contract; SDK and
 provider coverage remain incomplete. No database or running service was
 modified.
+
+### Recoverable native launch admission across identity and confinement stores (2026-11-17)
+
+Replaced the unsafe identity-first launch admission sequence with a durable
+pending transaction. The signed workload intent is persisted outside active
+registry entries and process-owner indexes; process attribution and secret
+release cannot consume it. The confinement provider then persists the exact
+signed binding with a deterministic transaction ID derived from both signed
+artifacts. It reads the exact record back before the registry atomically moves
+the pending intent into active entries/owners. The provider gates paired
+bindings on the registry's lock-free committed-transaction index. Exact
+binding replays are idempotent across stale expected revisions, and registry
+startup reconstructs the commit index from active entries. A retry after a
+crash can complete prepare, binding persistence/readback, or registry commit
+without activating partial identity.
+
+The checkpoint validator now accepts pending-only state and validates pending
+and committed transaction metadata. Tests cover hidden pending identity across
+restart, non-attribution before commit, successful post-restart promotion,
+registry prepare failure before write and after a committed write reports an
+error, provider visibility gating, exact binding replay, and the normal target
+package suite. The recoverable transaction is fail-closed when either store
+reports an ambiguous durability error; commit-stage and provider-write failure
+injection across the full cross-store restart matrix remains open. A binding orphan
+can remain in append-only provider history and block binding-state publication
+until an authorized retry commits the matching registry intent; this is a
+known availability limitation. No deployment or running service was changed.

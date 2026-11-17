@@ -81,12 +81,13 @@ type SignedConfinementRetirement struct {
 	Signature  string                `json:"signature"`
 }
 type ConfinementBindingRecord struct {
-	Admission        SignedConfinementBinding     `json:"admission"`
-	AdmittedRevision uint64                       `json:"admitted_revision"`
-	AdmittedAt       time.Time                    `json:"admitted_at"`
-	Retirement       *SignedConfinementRetirement `json:"retirement,omitempty"`
-	RetiredAt        time.Time                    `json:"retired_at,omitempty"`
-	RetiredRevision  uint64                       `json:"retired_revision,omitempty"`
+	Admission            SignedConfinementBinding     `json:"admission"`
+	AdmittedRevision     uint64                       `json:"admitted_revision"`
+	AdmittedAt           time.Time                    `json:"admitted_at"`
+	Retirement           *SignedConfinementRetirement `json:"retirement,omitempty"`
+	RetiredAt            time.Time                    `json:"retired_at,omitempty"`
+	RetiredRevision      uint64                       `json:"retired_revision,omitempty"`
+	AdmissionTransaction string                       `json:"admission_transaction,omitempty"`
 }
 type ConfinementBindingState struct {
 	Instance string                     `json:"instance"`
@@ -274,7 +275,7 @@ func ValidateConfinementBindingStateSnapshot(s ConfinementBindingState) error {
 	seen := map[string]bool{}
 	for _, r := range s.Records {
 		a := r.Admission.Approval
-		if a.Version != 2 || !hexValue(a.FloorDigest, 64) || !hexValue(a.SessionNonce, 64) || seen[a.SessionNonce] || r.AdmittedRevision < 2 || r.AdmittedRevision > s.Revision || a.ExpectedRevision+1 != r.AdmittedRevision || r.AdmittedAt.IsZero() || (r.Retirement == nil) != (r.RetiredRevision == 0) || (r.Retirement == nil) != (r.RetiredAt.IsZero()) {
+		if a.Version != 2 || !hexValue(a.FloorDigest, 64) || !hexValue(a.SessionNonce, 64) || seen[a.SessionNonce] || r.AdmittedRevision < 2 || r.AdmittedRevision > s.Revision || a.ExpectedRevision+1 != r.AdmittedRevision || r.AdmittedAt.IsZero() || (r.Retirement == nil) != (r.RetiredRevision == 0) || (r.Retirement == nil) != (r.RetiredAt.IsZero()) || (r.AdmissionTransaction != "" && r.AdmissionTransaction != workloadidentity.NativeAdmissionTransactionID(a.Binding.ManifestHash, ConfinementBindingDigest(r.Admission))) {
 			return fmt.Errorf("invalid binding snapshot record")
 		}
 		seen[a.SessionNonce] = true
