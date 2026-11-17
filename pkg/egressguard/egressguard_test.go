@@ -1,6 +1,7 @@
 package egressguard
 
 import (
+	"errors"
 	"net/netip"
 	"testing"
 	"time"
@@ -29,6 +30,55 @@ func TestMode_StringValues(t *testing.T) {
 		if got := m.String(); got != want {
 			t.Errorf("Mode(%d).String()=%q, want %q", m, got, want)
 		}
+	}
+}
+
+func TestDefaultDenyPolicyReceiptRequiresActiveExactHookReadback(t *testing.T) {
+	var ids [5]uint32
+	for i := range ids {
+		ids[i] = uint32(i + 10)
+	}
+	receipt := DefaultDenyPolicyReceipt{CGroupID: 7, Generation: 9, AllowedEntries: 2, PolicyActive: true, ExpectedProgramIDs: ids, ObservedProgramIDs: ids}
+	if !receipt.Verified() {
+		t.Fatal("complete exact policy/hook readback was rejected")
+	}
+	for name, mutate := range map[string]func(*DefaultDenyPolicyReceipt){
+		"no cgroup":        func(r *DefaultDenyPolicyReceipt) { r.CGroupID = 0 },
+		"no generation":    func(r *DefaultDenyPolicyReceipt) { r.Generation = 0 },
+		"closed policy":    func(r *DefaultDenyPolicyReceipt) { r.PolicyActive = false },
+		"missing hook":     func(r *DefaultDenyPolicyReceipt) { r.ObservedProgramIDs[2] = 0 },
+		"wrong hook owner": func(r *DefaultDenyPolicyReceipt) { r.ObservedProgramIDs[2]++ },
+		"negative count":   func(r *DefaultDenyPolicyReceipt) { r.AllowedEntries = -1 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := receipt
+			mutate(&changed)
+			if changed.Verified() {
+				t.Fatal("invalid policy receipt was accepted")
+			}
+		})
+	}
+}
+
+func TestDefaultDenyInstallRefusesBackendWithoutScopedPolicyAPI(t *testing.T) {
+	backend := newObserveBackend(ModeObserve)
+	if _, err := InstallDefaultDenyPolicy(backend, 42, nil); !errors.Is(err, ErrEnforcementBackendUnavailable) {
+		t.Fatalf("observe backend must not claim a pre-armed policy: %v", err)
+	}
+}
+
+type unverifiedDefaultDenyBackend struct{ *observeBackend }
+
+func (b unverifiedDefaultDenyBackend) InstallDefaultDenyPolicy(uint64, []Endpoint) (DefaultDenyPolicyReceipt, error) {
+	return DefaultDenyPolicyReceipt{CGroupID: 42, Generation: 7, PolicyActive: true, AllowedEntries: 0}, nil
+}
+
+func (unverifiedDefaultDenyBackend) RemoveDefaultDenyPolicy(uint64) error { return nil }
+
+func TestDefaultDenyInstallRejectsBackendWithoutVerifiedReceipt(t *testing.T) {
+	backend := unverifiedDefaultDenyBackend{observeBackend: newObserveBackend(ModeEnforce)}
+	if _, err := InstallDefaultDenyPolicy(backend, 42, nil); err == nil {
+		t.Fatal("caller accepted backend success without independent hook readback")
 	}
 }
 

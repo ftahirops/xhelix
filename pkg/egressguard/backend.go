@@ -92,6 +92,53 @@ type ReadbackBackend interface {
 	VerifyRemoved(cgroupID uint64, dest Endpoint) (KernelReadback, error)
 }
 
+// DefaultDenyPolicyReceipt describes a pre-armed exact-tuple allowlist. The
+// BPF hooks must be attached and the complete generation must be read back
+// before this receipt can report Verified. It is intentionally distinct from
+// a post-event deny mutation receipt.
+type DefaultDenyPolicyReceipt struct {
+	CGroupID           uint64
+	Generation         uint64
+	AllowedEntries     int
+	PolicyActive       bool
+	ExpectedProgramIDs [5]uint32
+	ObservedProgramIDs [5]uint32
+}
+
+func (r DefaultDenyPolicyReceipt) Verified() bool {
+	if r.CGroupID == 0 || r.Generation == 0 || !r.PolicyActive || r.AllowedEntries < 0 {
+		return false
+	}
+	return nonzeroProgramIDs(r.ExpectedProgramIDs) && r.ExpectedProgramIDs == r.ObservedProgramIDs
+}
+
+// DefaultDenyPolicyBackend is an optional pre-start policy API implemented
+// only by a backend that can scope and independently verify kernel hooks.
+// Callers must keep the target cgroup reserved and must not expose the
+// workload until InstallDefaultDenyPolicy returns a verified receipt.
+type DefaultDenyPolicyBackend interface {
+	InstallDefaultDenyPolicy(cgroupID uint64, allowed []Endpoint) (DefaultDenyPolicyReceipt, error)
+	RemoveDefaultDenyPolicy(cgroupID uint64) error
+}
+
+// InstallDefaultDenyPolicy refuses to translate policy installation into a
+// reactive deny or observe-only success when the selected backend lacks the
+// required scoped kernel capability.
+func InstallDefaultDenyPolicy(backend Backend, cgroupID uint64, allowed []Endpoint) (DefaultDenyPolicyReceipt, error) {
+	installer, ok := backend.(DefaultDenyPolicyBackend)
+	if !ok || backend == nil {
+		return DefaultDenyPolicyReceipt{}, ErrEnforcementBackendUnavailable
+	}
+	receipt, err := installer.InstallDefaultDenyPolicy(cgroupID, allowed)
+	if err != nil {
+		return receipt, err
+	}
+	if !receipt.Verified() || receipt.CGroupID != cgroupID {
+		return receipt, errors.New("egressguard: default-deny install lacks matching verified receipt")
+	}
+	return receipt, nil
+}
+
 type mapEntryObservation struct {
 	present bool
 	key     [48]byte

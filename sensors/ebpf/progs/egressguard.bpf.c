@@ -28,10 +28,28 @@ struct egress_deny_value {
 	__u64 expires_at_ns;
 };
 
+/* A policy row is installed as CLOSED before hooks become usable. Userspace
+ * fills a new allow generation and switches to ACTIVE only after validating
+ * every row. Any present non-active or malformed row denies all egress. */
+struct egress_policy_state {
+	__u64 generation;
+	__u32 state;
+	__u32 pad;
+};
+
+struct egress_allow_value {
+	__u64 generation;
+};
+
+#define EGRESS_POLICY_CLOSED 1
+#define EGRESS_POLICY_ACTIVE 2
+
 #define EGRESS_ANCESTOR_SCAN 64
 
 _Static_assert(sizeof(struct egress_deny_key) == 48, "egress deny key ABI must be 48 bytes");
 _Static_assert(sizeof(struct egress_deny_value) == 8, "egress deny value ABI must be 8 bytes");
+_Static_assert(sizeof(struct egress_policy_state) == 16, "egress policy state ABI must be 16 bytes");
+_Static_assert(sizeof(struct egress_allow_value) == 8, "egress allow value ABI must be 8 bytes");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
@@ -39,6 +57,20 @@ struct {
 	__type(key, struct egress_deny_key);
 	__type(value, struct egress_deny_value);
 } xh_egress_denies SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u64);
+	__type(value, struct egress_policy_state);
+} xh_egress_policies SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 32768);
+	__type(key, struct egress_deny_key);
+	__type(value, struct egress_allow_value);
+} xh_egress_allows SEC(".maps");
 
 static __always_inline int egress_allowed(struct egress_deny_key *key)
 {
@@ -52,8 +84,22 @@ static __always_inline int egress_allowed(struct egress_deny_key *key)
 		struct egress_deny_value *value = bpf_map_lookup_elem(&xh_egress_denies, &candidate);
 		if (value && value->expires_at_ns > now)
 			return 0;
-		/* Expired matches allow at this scope, but an ancestor may still
-		 * contain a live deny. Userspace owns expiry pruning. */
+		struct egress_policy_state *policy = bpf_map_lookup_elem(&xh_egress_policies, &cgroup_id);
+		if (policy) {
+			struct egress_policy_state snapshot = *policy;
+			if (snapshot.state != EGRESS_POLICY_ACTIVE || !snapshot.generation || snapshot.pad)
+				return 0;
+			struct egress_allow_value *allow = bpf_map_lookup_elem(&xh_egress_allows, &candidate);
+			if (!allow || allow->generation != snapshot.generation)
+				return 0;
+			struct egress_policy_state *confirm = bpf_map_lookup_elem(&xh_egress_policies, &cgroup_id);
+			if (!confirm || confirm->state != snapshot.state || confirm->generation != snapshot.generation || confirm->pad)
+				return 0;
+			/* Continue up the hierarchy: a parent policy or deny must also
+			 * authorize this tuple. A child allow never overrides its parent. */
+		}
+		/* Expired deny matches allow at this scope, but an ancestor may still
+		 * contain a live deny or an active default-deny policy. */
 	}
 	/* A hierarchy deeper than our bounded scan is not safe to allow. */
 	return bpf_get_current_ancestor_cgroup_id(EGRESS_ANCESTOR_SCAN) ? 0 : 1;
@@ -79,8 +125,35 @@ static __always_inline int egress_allowed_skb(struct __sk_buff *skb,
 		struct egress_deny_value *value = bpf_map_lookup_elem(&xh_egress_denies, key);
 		if (value && value->expires_at_ns > now)
 			return 0;
+		struct egress_policy_state *policy = bpf_map_lookup_elem(&xh_egress_policies, &cgroup_id);
+		if (policy) {
+			struct egress_policy_state snapshot = *policy;
+			if (snapshot.state != EGRESS_POLICY_ACTIVE || !snapshot.generation || snapshot.pad)
+				return 0;
+			struct egress_allow_value *allow = bpf_map_lookup_elem(&xh_egress_allows, key);
+			if (!allow || allow->generation != snapshot.generation)
+				return 0;
+			struct egress_policy_state *confirm = bpf_map_lookup_elem(&xh_egress_policies, &cgroup_id);
+			if (!confirm || confirm->state != snapshot.state || confirm->generation != snapshot.generation || confirm->pad)
+				return 0;
+			/* Parent policy and deny rows still constrain this socket. */
+		}
 	}
 	return 0;
+}
+
+static __always_inline int egress_policy_present_skb(struct __sk_buff *skb)
+{
+	int saw_cgroup = 0;
+	for (int level = 0; level < EGRESS_ANCESTOR_SCAN; level++) {
+		__u64 cgroup_id = bpf_skb_ancestor_cgroup_id(skb, level);
+		if (!cgroup_id)
+			return 0;
+		saw_cgroup = 1;
+		if (bpf_map_lookup_elem(&xh_egress_policies, &cgroup_id))
+			return 1;
+	}
+	return saw_cgroup && bpf_skb_ancestor_cgroup_id(skb, EGRESS_ANCESTOR_SCAN);
 }
 
 static __always_inline int egress_skb_endpoint(struct __sk_buff *skb,
@@ -170,10 +243,8 @@ int xh_egress_skb(struct __sk_buff *skb)
 	int parsed = egress_skb_endpoint(skb, &key);
 	if (!bpf_skb_cgroup_id(skb))
 		return 0;
-	if (parsed < 0)
-		return 0;
-	if (parsed == 0)
-		return 1;
+	if (parsed <= 0)
+		return egress_policy_present_skb(skb) ? 0 : (parsed == 0 ? 1 : 0);
 	return egress_allowed_skb(skb, &key);
 }
 

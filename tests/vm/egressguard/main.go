@@ -137,6 +137,21 @@ func expectAllowedUDP(network, host string, target uint16, receiver *net.UDPConn
 	}
 }
 
+func assertNoTCP(listener net.Listener, label string) {
+	if tcp, ok := listener.(*net.TCPListener); ok {
+		_ = tcp.SetDeadline(time.Now().Add(250 * time.Millisecond))
+		defer tcp.SetDeadline(time.Time{})
+	}
+	conn, err := listener.Accept()
+	if err == nil {
+		_ = conn.Close()
+		panic(label + " connection reached listener despite default-deny policy")
+	}
+	if ne, ok := err.(net.Error); !ok || !ne.Timeout() {
+		panic(fmt.Sprintf("%s listener failed unexpectedly: %v", label, err))
+	}
+}
+
 func sendRawUDP4(port uint16) error {
 	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_RAW|unix.SOCK_CLOEXEC, unix.IPPROTO_UDP)
 	if err != nil {
@@ -282,9 +297,13 @@ func main() {
 	}
 
 	root, child := "/sys/fs/cgroup/xhelix-egressguard", "/sys/fs/cgroup/xhelix-egressguard/protected"
+	prearmed := filepath.Join(root, "prearmed")
+	prearmedChild := filepath.Join(prearmed, "nested")
 	nested := filepath.Join(child, "nested")
 	must(os.Mkdir(root, 0755))
 	must(os.Mkdir(child, 0755))
+	must(os.Mkdir(prearmed, 0755))
+	must(os.Mkdir(prearmedChild, 0755))
 	must(os.Mkdir(nested, 0755))
 	var st unix.Stat_t
 	must(unix.Stat(child, &st))
@@ -305,6 +324,62 @@ func main() {
 	if !ok {
 		panic("production eBPF backend lacks independent readback API")
 	}
+
+	// Install a generation-scoped exact-tuple default-deny policy while its
+	// dedicated cgroup is empty, before this workload enters it. The tested
+	// endpoints share loopback and port families; only explicitly listed tuples
+	// may reach their listeners.
+	var prearmedStat unix.Stat_t
+	must(unix.Stat(prearmed, &prearmedStat))
+	prearmedAllowed := []egressguard.Endpoint{
+		{IP: netip.MustParseAddr("127.0.0.1"), Protocol: 6, Port: allowTCPPort},
+		{IP: netip.MustParseAddr("127.0.0.1"), Protocol: 17, Port: allowUDPPort},
+	}
+	if tcp6Err == nil {
+		prearmedAllowed = append(prearmedAllowed, egressguard.Endpoint{IP: netip.IPv6Loopback(), Protocol: 6, Port: allowTCP6Port})
+	}
+	if udp6Err == nil {
+		prearmedAllowed = append(prearmedAllowed, egressguard.Endpoint{IP: netip.IPv6Loopback(), Protocol: 17, Port: allowUDP6Port})
+	}
+	policyReceipt, err := egressguard.InstallDefaultDenyPolicy(backend, uint64(prearmedStat.Ino), prearmedAllowed)
+	must(err)
+	if !policyReceipt.Verified() || policyReceipt.AllowedEntries != len(prearmedAllowed) {
+		panic(fmt.Sprintf("pre-armed default-deny receipt did not verify: %+v", policyReceipt))
+	}
+	fmt.Printf("EGRESSGUARD_DEFAULT_DENY_READBACK=PASS generation=%d entries=%d hooks=%v\n", policyReceipt.Generation, policyReceipt.AllowedEntries, policyReceipt.ObservedProgramIDs)
+	must(os.WriteFile(filepath.Join(prearmedChild, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0200))
+	expectDenied("tcp4", "127.0.0.1", denyTCPPort)
+	assertNoTCP(deniedTCP, "default-deny IPv4 TCP")
+	expectDenied("udp4", "127.0.0.1", denyUDPPort)
+	assertNoUDP(deniedUDP, "default-deny IPv4 UDP")
+	expectAllowedTCP("tcp4", "127.0.0.1", allowTCPPort)
+	expectAllowedUDP("udp4", "127.0.0.1", allowUDPPort, allowedUDP)
+	if tcp6Err == nil {
+		expectDenied("tcp6", "::1", denyTCP6Port)
+		assertNoTCP(deniedTCP6, "default-deny IPv6 TCP")
+		expectAllowedTCP("tcp6", "::1", allowTCP6Port)
+	}
+	if udp6Err == nil {
+		expectDenied("udp6", "::1", denyUDP6Port)
+		assertNoUDP(deniedUDP6, "default-deny IPv6 UDP")
+		expectAllowedUDP("udp6", "::1", allowUDP6Port, allowedUDP6)
+	}
+	if err := sendRawUDP4(denyUDPPort); err != nil && !isPolicyDeny(err) {
+		panic(fmt.Sprintf("raw UDP deny returned unexpected error: %v", err))
+	}
+	assertNoUDP(deniedUDP, "default-deny raw IPv4 UDP")
+	must(sendRawUDP4(allowUDPPort))
+	assertUDPReceived(allowedUDP, "raw-v4", "default-deny raw IPv4 allow")
+	if udp6Err == nil {
+		if err := sendRawUDP6(denyUDP6Port); err != nil && !isPolicyDeny(err) {
+			panic(fmt.Sprintf("raw IPv6 UDP deny returned unexpected error: %v", err))
+		}
+		assertNoUDP(deniedUDP6, "default-deny raw IPv6 UDP")
+		must(sendRawUDP6(allowUDP6Port))
+		assertUDPReceived(allowedUDP6, "raw-v6", "default-deny raw IPv6 allow")
+	}
+	fmt.Println("EGRESSGUARD_DEFAULT_DENY_FIRST_EFFECT_AND_ANCESTOR_SCOPE=PASS")
+	must(os.WriteFile(filepath.Join(root, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0200))
 
 	denyTCP := egressguard.Endpoint{IP: netip.MustParseAddr("127.0.0.1"), Protocol: 6, Port: denyTCPPort}
 	denyUDP := egressguard.Endpoint{IP: netip.MustParseAddr("127.0.0.1"), Protocol: 17, Port: denyUDPPort}
@@ -332,6 +407,7 @@ func main() {
 			endpoint.Protocol, endpoint.IP.BitLen(), mutation.Readback.ObservedExpiryNS, mutation.Readback.ObservedProgramIDs)
 		installed[endpoint] = true
 	}
+	must(backend.(egressguard.DefaultDenyPolicyBackend).RemoveDefaultDenyPolicy(uint64(prearmedStat.Ino)))
 	for _, endpoint := range denies {
 		if !installed[endpoint] {
 			continue
@@ -467,6 +543,6 @@ func main() {
 
 	// Explicitly release collection resources before reporting success.
 	must(closer.Close())
-	fmt.Println("EGRESSGUARD_ASSERTIONS=TCP4_DENIED,UDP4_SENDMSG_DENIED,TCP4_NONMATCH_ALLOWED,UDP4_NONMATCH_ALLOWED,TCP6_DENIED,UDP6_SENDMSG_DENIED,TCP6_NONMATCH_ALLOWED,UDP6_NONMATCH_ALLOWED,RAW_IPV4_UDP_DENIED,RAW_IPV6_UDP_DENIED,ESTABLISHED_INHERITED_TCP_DENIED,FIVE_HOOKS_ATTACHED_AND_CLOSED")
+	fmt.Println("EGRESSGUARD_ASSERTIONS=PREARMED_DEFAULT_DENY_BEFORE_FIRST_CONNECT,EXACT_ALLOWLIST_IPV4_IPV6_TCP_UDP,RAW_UDP_SCOPE,REACTIVE_TCP4_DENIED,UDP4_SENDMSG_DENIED,TCP4_NONMATCH_ALLOWED,UDP4_NONMATCH_ALLOWED,TCP6_DENIED,UDP6_SENDMSG_DENIED,TCP6_NONMATCH_ALLOWED,UDP6_NONMATCH_ALLOWED,RAW_IPV4_UDP_DENIED,RAW_IPV6_UDP_DENIED,ESTABLISHED_INHERITED_TCP_DENIED,FIVE_HOOKS_ATTACHED_AND_CLOSED")
 	fmt.Println("XHELIX_VM_EGRESSGUARD_RESULT=PASS")
 }

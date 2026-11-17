@@ -6,8 +6,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -19,16 +22,33 @@ import (
 )
 
 const (
-	egressObjectPath = "/usr/lib/xhelix/xhelix-egressguard.o"
-	egressMapName    = "xh_egress_denies"
-	egressProg4Name  = "xh_egress_connect4"
-	egressProg6Name  = "xh_egress_connect6"
-	egressSend4Name  = "xh_egress_sendmsg4"
-	egressSend6Name  = "xh_egress_sendmsg6"
-	egressSKBName    = "xh_egress_skb"
-	egressMapLimit   = 32768
-	cgroup2Magic     = 0x63677270
+	egressObjectPath     = "/usr/lib/xhelix/xhelix-egressguard.o"
+	egressMapName        = "xh_egress_denies"
+	egressPolicyName     = "xh_egress_policies"
+	egressAllowName      = "xh_egress_allows"
+	egressProg4Name      = "xh_egress_connect4"
+	egressProg6Name      = "xh_egress_connect6"
+	egressSend4Name      = "xh_egress_sendmsg4"
+	egressSend6Name      = "xh_egress_sendmsg6"
+	egressSKBName        = "xh_egress_skb"
+	egressMapLimit       = 32768
+	egressPolicyLimit    = 4096
+	egressAllowLimit     = 32768
+	egressPerPolicyLimit = 2048
+	egressPolicyClosed   = uint32(1)
+	egressPolicyActive   = uint32(2)
+	cgroup2Magic         = 0x63677270
 )
+
+type egressPolicyState struct {
+	Generation uint64
+	State      uint32
+	Pad        uint32
+}
+
+type egressAllowValue struct {
+	Generation uint64
+}
 
 type ebpfBackend struct {
 	mode Mode
@@ -37,8 +57,12 @@ type ebpfBackend struct {
 	mu          sync.Mutex
 	collection  *ebpf.Collection
 	denies      *ebpf.Map
+	policies    *ebpf.Map
+	allows      *ebpf.Map
 	links       map[uint64][]link.Link
 	entryExpiry map[[48]byte]uint64
+	allowKeys   map[[48]byte]uint64
+	policyState map[uint64]egressPolicyState
 }
 
 type egressHookSpec struct {
@@ -56,7 +80,7 @@ var egressHooks = [5]egressHookSpec{
 
 func newEBPFBackend(mode Mode) *ebpfBackend { return newEBPFBackendForRoot(mode, "") }
 func newEBPFBackendForRoot(mode Mode, dedicatedRoot string) *ebpfBackend {
-	return &ebpfBackend{mode: mode, root: dedicatedRoot, links: make(map[uint64][]link.Link), entryExpiry: make(map[[48]byte]uint64)}
+	return &ebpfBackend{mode: mode, root: dedicatedRoot, links: make(map[uint64][]link.Link), entryExpiry: make(map[[48]byte]uint64), allowKeys: make(map[[48]byte]uint64), policyState: make(map[uint64]egressPolicyState)}
 }
 func (e *ebpfBackend) Name() string   { return "ebpf-cgroup-connect" }
 func (e *ebpfBackend) Mode() Mode     { return e.mode }
@@ -174,6 +198,247 @@ func (e *ebpfBackend) Remove(cgroupID uint64, endpoint Endpoint) error {
 	delete(e.entryExpiry, key)
 	e.detachIfUnusedLocked(cgroupID)
 	return nil
+}
+
+// InstallDefaultDenyPolicy arms an exact tuple allowlist before a workload is
+// exposed in the target cgroup. The cgroup must be empty and reserved by the
+// caller. A CLOSED policy row is published before hooks are attached; allow
+// tuples are populated and checked before one map update activates the
+// generation. Any failure after the CLOSED row is installed leaves the
+// policy closed and returns an error.
+func (e *ebpfBackend) InstallDefaultDenyPolicy(cgroupID uint64, allowed []Endpoint) (DefaultDenyPolicyReceipt, error) {
+	var receipt DefaultDenyPolicyReceipt
+	if e.mode != ModeEnforce {
+		return receipt, ErrEnforcementBackendUnavailable
+	}
+	if cgroupID == 0 || len(allowed) > egressPerPolicyLimit {
+		return receipt, errors.New("egressguard: invalid cgroup or oversized default-deny allowlist")
+	}
+	keys := make([][48]byte, 0, len(allowed))
+	seen := make(map[[48]byte]struct{}, len(allowed))
+	for _, endpoint := range allowed {
+		key, err := encodeEndpointKey(cgroupID, endpoint)
+		if err != nil {
+			return receipt, err
+		}
+		if _, ok := seen[key]; ok {
+			return receipt, errors.New("egressguard: duplicate endpoint in default-deny allowlist")
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	sort.Slice(keys, func(i, j int) bool { return string(keys[i][:]) < string(keys[j][:]) })
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.ensureLoadedLocked(); err != nil {
+		return receipt, err
+	}
+	fd, _, err := openUniqueCgroup(e.root, cgroupID)
+	if err != nil {
+		return receipt, err
+	}
+	if err := requireEmptyCgroup(fd); err != nil {
+		unix.Close(fd)
+		return receipt, err
+	}
+	defer unix.Close(fd)
+	if len(e.policyState) >= egressPolicyLimit {
+		return receipt, errors.New("egressguard: default-deny policy capacity exhausted")
+	}
+	var current egressPolicyState
+	if err := e.policies.Lookup(cgroupID, &current); err == nil {
+		return receipt, errors.New("egressguard: default-deny policy already exists; use a fresh empty cgroup for replacement")
+	} else if !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return receipt, fmt.Errorf("egressguard: inspect existing policy: %w", err)
+	}
+	if len(e.allowKeys)+len(keys) > egressAllowLimit {
+		return receipt, errors.New("egressguard: default-deny allow map capacity exhausted")
+	}
+	gen, err := monotonicNanos()
+	if err != nil {
+		return receipt, err
+	}
+	if gen == 0 {
+		gen = 1
+	}
+	closed := egressPolicyState{Generation: gen, State: egressPolicyClosed}
+	if err := e.policies.Put(cgroupID, closed); err != nil {
+		return receipt, fmt.Errorf("egressguard: install closed policy state: %w", err)
+	}
+	e.policyState[cgroupID] = closed
+	if err := e.ensureAttachedLocked(cgroupID); err != nil {
+		return receipt, err
+	}
+	inserted := make([][48]byte, 0, len(keys))
+	rollback := func(cause error) (DefaultDenyPolicyReceipt, error) {
+		if err := e.policies.Put(cgroupID, closed); err != nil {
+			return DefaultDenyPolicyReceipt{}, fmt.Errorf("%w; failed to restore CLOSED policy state: %v", cause, err)
+		}
+		e.policyState[cgroupID] = closed
+		var cleanupErr error
+		for _, key := range inserted {
+			if err := e.allows.Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) && cleanupErr == nil {
+				cleanupErr = err
+			}
+			delete(e.allowKeys, key)
+		}
+		if cleanupErr != nil {
+			return DefaultDenyPolicyReceipt{}, fmt.Errorf("%w; stale generation allow cleanup failed while policy remains CLOSED: %v", cause, cleanupErr)
+		}
+		return DefaultDenyPolicyReceipt{}, cause
+	}
+	for _, key := range keys {
+		value := egressAllowValue{Generation: gen}
+		if err := e.allows.Put(key, value); err != nil {
+			return rollback(fmt.Errorf("egressguard: stage allow tuple: %w", err))
+		}
+		inserted = append(inserted, key)
+		e.allowKeys[key] = gen
+		var observed egressAllowValue
+		if err := e.allows.Lookup(key, &observed); err != nil || observed.Generation != gen {
+			if err == nil {
+				err = errors.New("generation mismatch")
+			}
+			return rollback(fmt.Errorf("egressguard: verify staged allow tuple: %w", err))
+		}
+	}
+	active := egressPolicyState{Generation: gen, State: egressPolicyActive}
+	if err := e.policies.Put(cgroupID, active); err != nil {
+		return rollback(fmt.Errorf("egressguard: activate default-deny generation: %w", err))
+	}
+	e.policyState[cgroupID] = active
+	var observedPolicy egressPolicyState
+	if err := e.policies.Lookup(cgroupID, &observedPolicy); err != nil || observedPolicy != active {
+		if err == nil {
+			err = errors.New("active policy state mismatch")
+		}
+		return rollback(fmt.Errorf("egressguard: verify active default-deny policy: %w", err))
+	}
+	expected, err := e.expectedProgramIDsLocked()
+	if err != nil {
+		return rollback(err)
+	}
+	observed, err := e.observeHookProgramIDsLocked(cgroupID)
+	if err != nil {
+		return rollback(err)
+	}
+	if !nonzeroProgramIDs(expected) || expected != observed {
+		return rollback(errors.New("egressguard: default-deny hook readback mismatch"))
+	}
+	// Check each allow tuple one final time after activation. A failed readback
+	// closes the policy generation before returning failure.
+	for _, key := range keys {
+		var value egressAllowValue
+		if err := e.allows.Lookup(key, &value); err != nil || value.Generation != gen {
+			if err == nil {
+				err = errors.New("generation mismatch")
+			}
+			return rollback(fmt.Errorf("egressguard: final allowlist readback: %w", err))
+		}
+	}
+	receipt = DefaultDenyPolicyReceipt{CGroupID: cgroupID, Generation: gen, AllowedEntries: len(keys), PolicyActive: true, ExpectedProgramIDs: expected, ObservedProgramIDs: observed}
+	if !receipt.Verified() {
+		return rollback(errors.New("egressguard: default-deny policy receipt failed validation"))
+	}
+	return receipt, nil
+}
+
+func requireEmptyCgroup(fd int) error {
+	eventsFD, err := unix.Openat(fd, "cgroup.events", unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
+	if err != nil {
+		return fmt.Errorf("egressguard: read target cgroup state: %w", err)
+	}
+	file := os.NewFile(uintptr(eventsFD), "cgroup.events")
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, 4096))
+	if err != nil {
+		return fmt.Errorf("egressguard: read target cgroup state: %w", err)
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 || fields[0] != "populated" {
+			continue
+		}
+		value, err := strconv.Atoi(fields[1])
+		if err != nil || value != 0 {
+			return errors.New("egressguard: default-deny policy requires an empty reserved cgroup subtree")
+		}
+		return nil
+	}
+	return errors.New("egressguard: cgroup.events did not report populated state")
+}
+
+// RemoveDefaultDenyPolicy requires the whole cgroup subtree to be empty. It
+// first publishes CLOSED, removes generation-scoped allows, and only then
+// removes policy state. Removing policy from a live workload would restore
+// the legacy default-allow behavior and is therefore refused.
+func (e *ebpfBackend) RemoveDefaultDenyPolicy(cgroupID uint64) error {
+	if cgroupID == 0 {
+		return errors.New("egressguard: nonzero cgroup ID required")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.policies == nil || e.allows == nil || e.collection == nil {
+		return errors.New("egressguard: no owned default-deny policy maps")
+	}
+	fd, _, err := openUniqueCgroup(e.root, cgroupID)
+	if err != nil {
+		return err
+	}
+	if err := requireEmptyCgroup(fd); err != nil {
+		unix.Close(fd)
+		return err
+	}
+	defer unix.Close(fd)
+	var current egressPolicyState
+	if err := e.policies.Lookup(cgroupID, &current); err != nil {
+		return fmt.Errorf("egressguard: read default-deny policy before removal: %w", err)
+	}
+	closed := current
+	closed.State = egressPolicyClosed
+	if err := e.policies.Put(cgroupID, closed); err != nil {
+		return fmt.Errorf("egressguard: close default-deny policy before removal: %w", err)
+	}
+	e.policyState[cgroupID] = closed
+	for key := range e.allowKeys {
+		if binary.LittleEndian.Uint64(key[:8]) != cgroupID {
+			continue
+		}
+		if err := e.allows.Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return fmt.Errorf("egressguard: remove default-deny allow tuple: %w", err)
+		}
+		delete(e.allowKeys, key)
+	}
+	if !hasDenyEntriesForCgroup(e.entryExpiry, cgroupID) {
+		for _, owned := range e.links[cgroupID] {
+			if err := owned.Close(); err != nil {
+				return fmt.Errorf("egressguard: detach closed default-deny hook: %w", err)
+			}
+		}
+		delete(e.links, cgroupID)
+		observed, err := e.observeHookProgramIDsLocked(cgroupID)
+		if err != nil {
+			return err
+		}
+		if observed != [5]uint32{} {
+			return errors.New("egressguard: hooks remain after closed policy removal")
+		}
+	}
+	if err := e.policies.Delete(cgroupID); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return fmt.Errorf("egressguard: remove closed default-deny policy: %w", err)
+	}
+	delete(e.policyState, cgroupID)
+	e.detachIfUnusedLocked(cgroupID)
+	return nil
+}
+
+func hasDenyEntriesForCgroup(entries map[[48]byte]uint64, cgroupID uint64) bool {
+	for key := range entries {
+		if binary.LittleEndian.Uint64(key[:8]) == cgroupID {
+			return true
+		}
+	}
+	return false
 }
 
 // PushWithReadback reports the map/link write submission separately from an
@@ -378,7 +643,11 @@ func (e *ebpfBackend) ensureLoadedLocked() error {
 		return fmt.Errorf("egressguard: read BPF object: %w", err)
 	}
 	ms := spec.Maps[egressMapName]
-	if ms == nil || ms.MaxEntries != egressMapLimit || ms.KeySize != 48 || ms.ValueSize != 8 {
+	ps := spec.Maps[egressPolicyName]
+	as := spec.Maps[egressAllowName]
+	if ms == nil || ms.MaxEntries != egressMapLimit || ms.KeySize != 48 || ms.ValueSize != 8 ||
+		ps == nil || ps.MaxEntries != egressPolicyLimit || ps.KeySize != 8 || ps.ValueSize != 16 ||
+		as == nil || as.MaxEntries != egressAllowLimit || as.KeySize != 48 || as.ValueSize != 8 {
 		return errors.New("egressguard: BPF object has unexpected bounded map layout")
 	}
 	if spec.Programs[egressProg4Name] == nil || spec.Programs[egressProg6Name] == nil || spec.Programs[egressSend4Name] == nil || spec.Programs[egressSend6Name] == nil || spec.Programs[egressSKBName] == nil {
@@ -389,11 +658,13 @@ func (e *ebpfBackend) ensureLoadedLocked() error {
 		return fmt.Errorf("egressguard: load BPF collection: %w", err)
 	}
 	m := coll.Maps[egressMapName]
-	if m == nil {
+	pm := coll.Maps[egressPolicyName]
+	am := coll.Maps[egressAllowName]
+	if m == nil || pm == nil || am == nil {
 		coll.Close()
-		return errors.New("egressguard: deny map missing after load")
+		return errors.New("egressguard: required egress policy maps missing after load")
 	}
-	e.collection, e.denies = coll, m
+	e.collection, e.denies, e.policies, e.allows = coll, m, pm, am
 	return nil
 }
 
@@ -478,6 +749,9 @@ func (e *ebpfBackend) pruneExpiredLocked(now uint64) error {
 }
 
 func (e *ebpfBackend) detachIfUnusedLocked(cgroup uint64) {
+	if _, exists := e.policyState[cgroup]; exists {
+		return
+	}
 	for key := range e.entryExpiry {
 		if binary.LittleEndian.Uint64(key[:8]) == cgroup {
 			return
@@ -493,6 +767,9 @@ func (e *ebpfBackend) detachIfUnusedLocked(cgroup uint64) {
 func (e *ebpfBackend) Close() error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if len(e.policyState) != 0 {
+		return errors.New("egressguard: refusing to detach hooks while default-deny cgroups are registered; stop workloads and remove policies first")
+	}
 	var first error
 	for id, ls := range e.links {
 		for _, l := range ls {
@@ -503,10 +780,14 @@ func (e *ebpfBackend) Close() error {
 		delete(e.links, id)
 	}
 	clear(e.entryExpiry)
+	clear(e.allowKeys)
+	clear(e.policyState)
 	if e.collection != nil {
 		e.collection.Close()
 		e.collection = nil
 		e.denies = nil
+		e.policies = nil
+		e.allows = nil
 	}
 	return first
 }

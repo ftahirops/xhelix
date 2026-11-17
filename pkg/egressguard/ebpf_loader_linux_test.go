@@ -4,13 +4,25 @@ package egressguard
 
 import (
 	"encoding/binary"
-	"golang.org/x/sys/unix"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"syscall"
 	"testing"
+
+	"golang.org/x/sys/unix"
 )
+
+func TestEBPFBackendCloseRefusesRegisteredDefaultDenyPolicy(t *testing.T) {
+	e := newEBPFBackend(ModeEnforce)
+	e.policyState[17] = egressPolicyState{Generation: 3, State: egressPolicyActive}
+	if err := e.Close(); err == nil {
+		t.Fatal("backend close detached policy hooks without explicit empty-cgroup policy removal")
+	}
+	if _, ok := e.policyState[17]; !ok {
+		t.Fatal("failed close discarded default-deny lifecycle state")
+	}
+}
 
 func TestEncodeEndpointKeyABIv4(t *testing.T) {
 	key, err := encodeEndpointKey(0x0102030405060708, Endpoint{IP: netip.MustParseAddr("192.0.2.7"), Protocol: 6, Port: 443})

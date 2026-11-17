@@ -3178,8 +3178,9 @@ avoiding an event-to-batch race with concurrent producers. Unit tests cover
 concurrent batch identity, receipt wait/failure, no activation after mirror
 failure, and persistence/reload/tampering of the anchor. The following checks
 pass: `go test ./pkg/baseline ./pkg/chain ./pkg/chainmirror ./cmd/xhelix
--count=1`, with race verification pending for this milestone, plus
-`git diff --check`.
+-count=1` and `go test -race ./pkg/baseline ./pkg/chain ./pkg/chainmirror
+./cmd/xhelix -count=1`; `go vet ./...`, CGO-disabled primary builds, and
+`git diff --check` also pass.
 
 This is a two-step prepare/commit protocol: a crash after remote prepare and
 before local profile persistence can leave an orphaned prepare record. The
@@ -3189,3 +3190,42 @@ restart recovery of the pusher's recent-receipt cache. Therefore B10 remains
 partial. External mirror behavior, receiver-side independent custody and
 restart/reconciliation testing remain open. No service, host policy or
 deployment was changed.
+
+### Pre-armed exact-tuple egress default deny (2026-11-17)
+
+The optional eBPF policy now supports a generation-tagged exact-tuple allowlist
+for an explicitly reserved dedicated cgroup. A caller can install it only
+while the cgroup subtree is empty. The loader publishes CLOSED policy state,
+attaches and checks all five hooks, stages and reads back each allow tuple, and
+then atomically switches the policy generation to ACTIVE. Under an active
+policy, every applicable cgroup ancestor must authorize the tuple; reactive
+deny rows remain authoritative. Missing, closed, malformed, mismatched or
+unparseable policy state fails closed within the attached supported hooks.
+Removal requires the subtree to be empty and publishes CLOSED before removing
+allow rows and hook state. Unsupported backends return an enforcement error,
+not a successful no-op.
+
+The disposable VM arms the policy on an empty cgroup before moving the fixture
+process into a nested descendant. On Linux 6.8.0-147-generic, exact approved
+IPv4/IPv6 TCP and UDP tuples reach listeners; nonallowlisted IPv4/IPv6 TCP and
+UDP tuples, plus raw IPv4/IPv6 UDP destinations, do not. Raw UDP allow controls
+still pass. The fixture also runs the existing reactive-deny, established
+inherited-socket and cleanup/readback regressions. `make vm-egressguard`
+passed. Artifact `/tmp/xhelix-native-vm/preflight-6zznvag8/result.json` records
+kernel SHA-256
+`41ba36d860aa0b0cd995f4ca8856d80249b244577e704929b55be13fbd1ebd2f`, egress
+object SHA-256
+`b496bbb029557d82ab3bdf54cd84bc7109e5f8bc4c3570abaeaf2fb05c6e312a`, and
+fixture SHA-256
+`ab65cdb41989c16f10d474e9e42ed16281205278e0a4233ab5172ef36bc5000e`.
+
+This improves pre-effect protection for exact TCP/UDP tuples only. It does
+not inspect TLS hostnames, distinguish services sharing an IP and port, cover
+arbitrary protocols or prove that a live XGenStack deployment uses this
+interface. Policy hook custody is not pinned across daemon crash/restart, and
+the API relies on an external workload lifecycle owner to keep the cgroup
+reserved and stop the workload before policy removal. The backend refuses an
+orderly close while policies remain, but that does not replace durable
+independent hook custody. No default-deny policy was installed on the host, and
+no running service or deployment was modified. E06, E07, L02 and L06 remain
+partial.
