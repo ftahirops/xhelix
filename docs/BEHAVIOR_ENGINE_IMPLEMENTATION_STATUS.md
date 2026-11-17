@@ -2842,25 +2842,38 @@ partial.
 
 ### Keep service recovery intent through verified unarmed restart (2026-11-17)
 
-`RestartAndVerify` now writes a canonical mode-0600 v3 journal describing the
+`RestartAndVerify` now writes a canonical mode-0600 v4 journal describing the
 desired unarmed application/unit/profile state before removing policy. Recovery
 removes the app-owned drop-in and unshared generated AppArmor profile, reloads
-systemd, runs `reset-failed` and unconstrained `restart`, and requires active
-state readback before it clears the intent. Each recovered unit is checkpointed
-in the journal. Startup `Recover` and later mutation paths resume this phase;
+systemd, runs `reset-failed` and unconstrained `restart`, and requires one
+coherent active-state/generation readback before it clears the intent. The
+pre-restart generation is journaled before the effect; after interruption, an
+active changed generation is recognized and does not trigger a duplicate
+restart. Each recovered unit is checkpointed in the journal. Existing v3
+journals are migrated during recovery: completed units remain completed, while
+unfinished units receive the stronger generation checkpoint before another
+restart. Startup `Recover` and later mutation paths resume this phase;
 failed recovery keeps the journal and blocks a new `Arm`. `Restart` also checks
 for pending recovery before issuing a restart.
 
 Fake-runner regressions cover daemon-reload failure, restart failure, retry
-through `Recover`, and refusal to write a new policy while recovery remains
-blocked. `go test -race ./pkg/contractarm` passes. B09/L05 remain partial: no
-real systemd/AppArmor loaded-state or restart qualification was performed. All managed AppArmor removal paths use a bounded exact-name kernel-state
-reader, fail closed if readback is unavailable, skip an already-completed
-unload, and verify absence before deleting an existing profile file. The v3
-`RestartAndVerify` recovery path also retains its intent when the file is
-missing but the profile remains loaded. Ordinary `Disarm` and `DisarmUnits`
-use the same verified unload helper; cleanup with an absent policy file and
-ambiguous loaded state fails closed. Regressions cover interrupted-unload
-recovery, readback failure, unload that remains loaded, and the
-missing-file/still-loaded case. The recovery intent is locally durable; it is
-not independently anchored or a complete cross-surface rollback transaction.
+through `Recover`, refusal to write a new policy while recovery remains
+blocked, v3 journal migration, and simulated restart success followed by a
+failed recovered checkpoint; retry observes the new activation and avoids a
+second restart. A changed but now inactive activation is not accepted as
+recovered. B09/L05 remain partial: no real systemd/AppArmor loaded-state or
+restart qualification was performed. All managed AppArmor removal paths use
+a bounded exact-name kernel-state reader, fail closed if readback is
+unavailable, skip an already-completed unload, and verify absence before
+deleting an existing profile file. The v4 service-recovery path retains its
+intent when the file is missing but the profile remains loaded. Ordinary
+`Disarm` and `DisarmUnits` use the same verified unload helper; cleanup with an
+absent policy file and ambiguous loaded state fails closed. Regressions cover
+interrupted-unload recovery, readback failure, unload that remains loaded, and
+the missing-file/still-loaded case. The systemd generation reader prefers
+`InvocationID` and falls back to `ActiveEnterTimestampMonotonic`; neither path
+has been qualified on a real supported systemd version. Repository-wide
+verification on this tree passed: `XHELIX_DISPOSABLE_KERNEL=0 go test -race -count=1 -p 2 ./...`, `go vet ./...`, `make build` (13 static binaries),
+`make static-check`, and `git diff --check`. The recovery intent is locally
+durable; it is not independently anchored or a complete cross-surface rollback
+transaction.

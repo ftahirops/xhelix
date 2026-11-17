@@ -39,6 +39,27 @@ func TestAppArmorProfileLoadedReadbackMatchesExactKernelEntry(t *testing.T) {
 	}
 }
 
+func TestParseSystemdServiceActivationUsesInvocationIDAndMonotonicFallback(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		data string
+		want ServiceActivation
+		fail bool
+	}{
+		{name: "invocation id", data: "ActiveState=active\nInvocationID=0123456789abcdef0123456789abcdef\nActiveEnterTimestampMonotonic=42\n", want: ServiceActivation{Active: true, Generation: "invocation:0123456789abcdef0123456789abcdef"}},
+		{name: "monotonic fallback", data: "ActiveState=active\nInvocationID=00000000000000000000000000000000\nActiveEnterTimestampMonotonic=42000000\n", want: ServiceActivation{Active: true, Generation: "active-enter:42000000"}},
+		{name: "inactive", data: "ActiveState=inactive\nInvocationID=0123456789abcdef0123456789abcdef\nActiveEnterTimestampMonotonic=42\n", want: ServiceActivation{}},
+		{name: "active without generation", data: "ActiveState=active\n", fail: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseSystemdServiceActivation("worker.service", []byte(tt.data))
+			if (err != nil) != tt.fail || got != tt.want {
+				t.Fatalf("activation=%+v err=%v want=%+v fail=%v", got, err, tt.want, tt.fail)
+			}
+		})
+	}
+}
+
 // TestDropInDir_JailsUnitTraversal proves a malicious unit name cannot
 // escape the systemd dir.
 func TestDropInDir_JailsUnitTraversal(t *testing.T) {
@@ -637,6 +658,8 @@ func TestRestartAndVerify_RestartFailureRetainsRecoveryIntentUntilRetry(t *testi
 	}
 	var unloads int
 	profileLoaded := true
+	activation := ServiceActivation{Active: true, Generation: "before-restart"}
+	restartFails := true
 	a := &Armorer{
 		SystemdDir: systemdDir, ApparmorDir: aaDir, SettleDelay: 0, SettleTries: 1,
 		Runner: func(args ...string) error {
@@ -644,13 +667,19 @@ func TestRestartAndVerify_RestartFailureRetainsRecoveryIntentUntilRetry(t *testi
 			case "is-active":
 				return errors_New("inactive")
 			case "restart":
-				return errors_New("injected restart failure")
+				if restartFails {
+					restartFails = false
+					return errors_New("injected restart failure")
+				}
+				activation.Generation = "after-restart"
 			default:
 				return nil
 			}
+			return nil
 		},
-		AppArmorUnload: func(string) error { unloads++; profileLoaded = false; return nil },
-		AppArmorLoaded: func(string) (bool, error) { return profileLoaded, nil },
+		AppArmorUnload:        func(string) error { unloads++; profileLoaded = false; return nil },
+		AppArmorLoaded:        func(string) (bool, error) { return profileLoaded, nil },
+		ReadServiceActivation: func(string) (ServiceActivation, error) { return activation, nil },
 	}
 	_, err := a.RestartAndVerify("app", []string{"broken.service"})
 	if err == nil || !strings.Contains(err.Error(), "restart broken.service") {
@@ -667,12 +696,175 @@ func TestRestartAndVerify_RestartFailureRetainsRecoveryIntentUntilRetry(t *testi
 	if _, err := os.Stat(a.journalPath()); err != nil {
 		t.Fatalf("service recovery intent was not retained after restart failure: %v", err)
 	}
-	restarted := &Armorer{SystemdDir: systemdDir, ApparmorDir: aaDir, Runner: func(args ...string) error { return nil }}
+	restarted := &Armorer{
+		SystemdDir: systemdDir, ApparmorDir: aaDir,
+		Runner: func(args ...string) error {
+			if args[0] == "restart" {
+				activation.Generation = "after-restart"
+			}
+			return nil
+		},
+		ReadServiceActivation: func(string) (ServiceActivation, error) { return activation, nil },
+	}
 	if err := restarted.Recover(); err != nil {
 		t.Fatalf("retained service recovery intent did not complete on retry: %v", err)
 	}
 	if _, err := os.Stat(restarted.journalPath()); !os.IsNotExist(err) {
 		t.Fatalf("verified recovery did not clear journal: %v", err)
+	}
+}
+
+func TestRestartAndVerifyRecoveryDoesNotRepeatRestartAfterCheckpointFailure(t *testing.T) {
+	systemdDir, aaDir := t.TempDir(), t.TempDir()
+	dropIn := filepath.Join(systemdDir, "broken.service.d", DropInName("app"))
+	if err := os.MkdirAll(filepath.Dir(dropIn), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dropIn, []byte("[Service]\nSystemCallFilter=~ptrace\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	activation := ServiceActivation{}
+	restarts := 0
+	a := &Armorer{
+		SystemdDir: systemdDir, ApparmorDir: aaDir,
+		Runner: func(args ...string) error {
+			switch args[0] {
+			case "is-active":
+				return errors_New("inactive")
+			case "restart":
+				restarts++
+				activation = ServiceActivation{Active: true, Generation: fmt.Sprintf("activation-%d", restarts)}
+			}
+			return nil
+		},
+		ReadServiceActivation: func(string) (ServiceActivation, error) { return activation, nil },
+	}
+	a.checkpointServiceRecovery = func(intent serviceRecoveryIntent) error {
+		if intent.Units[0].Recovered {
+			return errors_New("injected crash before recovered checkpoint")
+		}
+		return a.writeServiceRecoveryIntent(intent)
+	}
+	if _, err := a.RestartAndVerify("app", []string{"broken.service"}); err == nil {
+		t.Fatal("checkpoint failure after successful restart was not surfaced")
+	}
+	if restarts != 1 {
+		t.Fatalf("first recovery restart count=%d want=1", restarts)
+	}
+	var persisted recoveryJournal
+	raw, err := os.ReadFile(a.journalPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(raw, &persisted); err != nil {
+		t.Fatal(err)
+	}
+	unit := persisted.ServiceRecovery.Units[0]
+	if !unit.RestartPrepared || unit.Recovered || unit.RestartWasActive || unit.RestartActivationGeneration != "" {
+		t.Fatalf("unexpected durable pre-restart checkpoint after simulated crash: %+v", unit)
+	}
+
+	restarted := &Armorer{
+		SystemdDir: systemdDir, ApparmorDir: aaDir,
+		Runner: func(args ...string) error {
+			if args[0] == "restart" {
+				restarts++
+				activation = ServiceActivation{Active: true, Generation: fmt.Sprintf("activation-%d", restarts)}
+			}
+			return nil
+		},
+		ReadServiceActivation: func(string) (ServiceActivation, error) { return activation, nil },
+	}
+	if err := restarted.Recover(); err != nil {
+		t.Fatalf("recovery did not recognize the already-applied restart: %v", err)
+	}
+	if restarts != 1 {
+		t.Fatalf("retry repeated a successfully applied restart: total restarts=%d", restarts)
+	}
+	if _, err := os.Stat(restarted.journalPath()); !os.IsNotExist(err) {
+		t.Fatalf("successful restart reconciliation left journal: %v", err)
+	}
+}
+
+func TestRecoverMigratesV3ServiceRecoveryIntents(t *testing.T) {
+	for _, recovered := range []bool{false, true} {
+		name := "unfinished"
+		if recovered {
+			name = "already recovered"
+		}
+		t.Run(name, func(t *testing.T) {
+			systemdDir := t.TempDir()
+			activation := ServiceActivation{}
+			restarts := 0
+			a := &Armorer{
+				SystemdDir: systemdDir,
+				Runner: func(args ...string) error {
+					if args[0] == "restart" {
+						restarts++
+						activation = ServiceActivation{Active: true, Generation: "new-activation"}
+					}
+					return nil
+				},
+				ReadServiceActivation: func(string) (ServiceActivation, error) { return activation, nil },
+			}
+			legacy := recoveryJournal{
+				Version: 3, Phase: "restart-and-verify",
+				ServiceRecovery: &serviceRecoveryIntent{App: "app", Units: []serviceRecoveryUnit{{Unit: "legacy.service", Recovered: recovered}}},
+			}
+			raw, err := json.Marshal(legacy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(a.journalPath(), raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.Recover(); err != nil {
+				t.Fatalf("legacy v3 recovery failed: %v", err)
+			}
+			wantRestarts := 1
+			if recovered {
+				wantRestarts = 0
+			}
+			if restarts != wantRestarts {
+				t.Fatalf("restarts=%d want=%d", restarts, wantRestarts)
+			}
+			if _, err := os.Stat(a.journalPath()); !os.IsNotExist(err) {
+				t.Fatalf("legacy recovery left journal: %v", err)
+			}
+		})
+	}
+}
+
+func TestServiceRecoveryDoesNotAcceptChangedButInactiveActivation(t *testing.T) {
+	systemdDir := t.TempDir()
+	activation := ServiceActivation{}
+	restarts := 0
+	a := &Armorer{
+		SystemdDir: systemdDir,
+		Runner: func(args ...string) error {
+			if args[0] == "restart" {
+				restarts++
+				activation = ServiceActivation{Active: true, Generation: "new-active-generation"}
+			}
+			return nil
+		},
+		ReadServiceActivation: func(string) (ServiceActivation, error) { return activation, nil },
+	}
+	intent := serviceRecoveryIntent{
+		App: "app",
+		Units: []serviceRecoveryUnit{{
+			Unit: "worker.service", RestartPrepared: true, RestartWasActive: true,
+			RestartActivationGeneration: "old-active-generation",
+		}},
+	}
+	if err := a.writeServiceRecoveryIntent(intent); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Recover(); err != nil {
+		t.Fatalf("recovery failed after retrying inactive service: %v", err)
+	}
+	if restarts != 1 {
+		t.Fatalf("inactive service was incorrectly accepted without restart, calls=%d", restarts)
 	}
 }
 
@@ -691,9 +883,16 @@ func TestServiceRecoverySkipsRepeatedAppArmorUnloadWhenKernelReportsAbsent(t *te
 	}
 	intent := serviceRecoveryIntent{App: "app", Units: []serviceRecoveryUnit{{Unit: "broken.service"}}, Profiles: []string{"xhelix.nginx"}}
 	unloads := 0
+	activation := ServiceActivation{}
 	a := &Armorer{
 		SystemdDir: systemdDir, ApparmorDir: aaDir,
-		Runner: func(...string) error { return nil },
+		Runner: func(args ...string) error {
+			if args[0] == "restart" {
+				activation = ServiceActivation{Active: true, Generation: "started"}
+			}
+			return nil
+		},
+		ReadServiceActivation: func(string) (ServiceActivation, error) { return activation, nil },
 		AppArmorLoaded: func(name string) (bool, error) {
 			if name != "xhelix.nginx" {
 				t.Fatalf("unexpected AppArmor profile query: %s", name)
@@ -784,11 +983,18 @@ func TestServiceRecoveryPreservesProfileReferencedByOtherSystemdUnitSources(t *t
 				}
 			}
 			var unloads int
+			activation := ServiceActivation{}
 			a := &Armorer{
 				SystemdDir: systemdDir, SystemdUnitDirs: []string{vendorDir}, ApparmorDir: aaDir,
-				Runner:         func(...string) error { return nil },
-				AppArmorUnload: func(string) error { unloads++; return nil },
-				AppArmorLoaded: func(string) (bool, error) { return true, nil },
+				Runner: func(args ...string) error {
+					if args[0] == "restart" {
+						activation = ServiceActivation{Active: true, Generation: "started"}
+					}
+					return nil
+				},
+				ReadServiceActivation: func(string) (ServiceActivation, error) { return activation, nil },
+				AppArmorUnload:        func(string) error { unloads++; return nil },
+				AppArmorLoaded:        func(string) (bool, error) { return true, nil },
 			}
 			intent := serviceRecoveryIntent{App: "app", Units: []serviceRecoveryUnit{{Unit: "broken.service"}}, Profiles: []string{"xhelix.nginx"}}
 			if err := a.writeServiceRecoveryIntent(intent); err != nil {
@@ -824,10 +1030,18 @@ func TestServiceRecoveryFailsClosedWhenAppArmorStateCannotBeRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	loaded, allowRead := true, false
+	activation := ServiceActivation{}
 	var unloads, systemdCalls int
 	a := &Armorer{
 		SystemdDir: systemdDir, ApparmorDir: aaDir,
-		Runner: func(...string) error { systemdCalls++; return nil },
+		Runner: func(args ...string) error {
+			systemdCalls++
+			if args[0] == "restart" {
+				activation = ServiceActivation{Active: true, Generation: "started"}
+			}
+			return nil
+		},
+		ReadServiceActivation: func(string) (ServiceActivation, error) { return activation, nil },
 		AppArmorLoaded: func(string) (bool, error) {
 			if !allowRead {
 				return false, errors_New("injected securityfs read failure")
@@ -940,6 +1154,7 @@ func TestRestartAndVerify_DaemonReloadFailureRetainsUnarmedRecoveryIntent(t *tes
 	}
 	var reloads, loads int
 	profileLoaded := true
+	activation := ServiceActivation{Active: true, Generation: "before-restart"}
 	failReload := true
 	a := &Armorer{
 		SystemdDir: systemdDir, ApparmorDir: aaDir, SettleDelay: 0, SettleTries: 1,
@@ -958,8 +1173,9 @@ func TestRestartAndVerify_DaemonReloadFailureRetainsUnarmedRecoveryIntent(t *tes
 			}
 			return nil
 		},
-		AppArmorUnload: func(string) error { profileLoaded = false; return nil },
-		AppArmorLoaded: func(string) (bool, error) { return profileLoaded, nil },
+		AppArmorUnload:        func(string) error { profileLoaded = false; return nil },
+		AppArmorLoaded:        func(string) (bool, error) { return profileLoaded, nil },
+		ReadServiceActivation: func(string) (ServiceActivation, error) { return activation, nil },
 		AppArmorLoad: func(path string) error {
 			loads++
 			got, err := os.ReadFile(path)
@@ -992,7 +1208,12 @@ func TestRestartAndVerify_DaemonReloadFailureRetainsUnarmedRecoveryIntent(t *tes
 	if _, err := os.Lstat(newDropIn); !os.IsNotExist(err) {
 		t.Fatalf("new policy was written before pending recovery completed: %v", err)
 	}
-	a.Runner = func(args ...string) error { return nil }
+	a.Runner = func(args ...string) error {
+		if args[0] == "restart" {
+			activation.Generation = "after-restart"
+		}
+		return nil
+	}
 	if err := a.Recover(); err != nil {
 		t.Fatalf("journaled service recovery failed after retry: %v", err)
 	}
@@ -1130,6 +1351,7 @@ func TestRestartAndVerify_RollsBackBrickedService(t *testing.T) {
 
 	var calls []string
 	activeChecks := 0
+	activation := ServiceActivation{}
 	a := &Armorer{
 		SystemdDir: dir, Apparmor: false, SettleDelay: 0, SettleTries: 1,
 		Runner: func(args ...string) error {
@@ -1145,8 +1367,12 @@ func TestRestartAndVerify_RollsBackBrickedService(t *testing.T) {
 					return errors_New("inactive")
 				}
 			}
+			if args[0] == "restart" {
+				activation = ServiceActivation{Active: true, Generation: "unconstrained-start"}
+			}
 			return nil
 		},
+		ReadServiceActivation: func(string) (ServiceActivation, error) { return activation, nil },
 	}
 	rolled, err := a.RestartAndVerify("app", []string{"broken.service"})
 	if err != nil {

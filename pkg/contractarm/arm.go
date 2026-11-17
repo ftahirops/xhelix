@@ -3,6 +3,7 @@ package contractarm
 import (
 	"bufio"
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -71,6 +73,10 @@ type Armorer struct {
 	SettleDelay time.Duration
 	// SettleTries is how many times is-active is polled. Default 3.
 	SettleTries int
+	// ReadServiceActivation returns one coherent systemd active-state and
+	// activation-generation snapshot for crash-safe restart recovery.
+	ReadServiceActivation     func(unit string) (ServiceActivation, error)
+	checkpointServiceRecovery func(serviceRecoveryIntent) error
 	// sleep is injectable so tests don't actually wait. Defaults to time.Sleep.
 	sleep func(time.Duration)
 }
@@ -91,12 +97,13 @@ func New() *Armorer {
 			"/usr/local/lib/systemd/system", "/usr/lib/systemd/system", "/lib/systemd/system",
 			"/run/systemd/generator.early", "/run/systemd/generator", "/run/systemd/generator.late",
 		},
-		ApparmorDir: apparmor.DefaultProfileDir,
-		Apparmor:    apparmor.Available(),
-		Runner:      defaultRunner,
-		Now:         time.Now,
-		SettleDelay: time.Second,
-		SettleTries: 3,
+		ApparmorDir:           apparmor.DefaultProfileDir,
+		Apparmor:              apparmor.Available(),
+		Runner:                defaultRunner,
+		Now:                   time.Now,
+		SettleDelay:           time.Second,
+		SettleTries:           3,
+		ReadServiceActivation: readSystemdServiceActivation,
 	}
 }
 
@@ -237,8 +244,19 @@ type serviceRecoveryIntent struct {
 }
 
 type serviceRecoveryUnit struct {
-	Unit      string `json:"unit"`
-	Recovered bool   `json:"recovered,omitempty"`
+	Unit                        string `json:"unit"`
+	Recovered                   bool   `json:"recovered,omitempty"`
+	RestartPrepared             bool   `json:"restart_prepared,omitempty"`
+	RestartWasActive            bool   `json:"restart_was_active,omitempty"`
+	RestartActivationGeneration string `json:"restart_activation_generation,omitempty"`
+}
+
+// ServiceActivation captures systemd's ActiveState and a generation token
+// identifying the current activation. InvocationID is preferred; monotonic
+// active-enter time is the compatibility fallback.
+type ServiceActivation struct {
+	Active     bool
+	Generation string
 }
 
 const maxRecoveryJournalBytes = 16 << 20
@@ -330,6 +348,9 @@ func (a *Armorer) writeServiceRecoveryIntent(intent serviceRecoveryIntent) error
 		if _, exists := seen[unit.Unit]; exists {
 			return fmt.Errorf("duplicate unit in service recovery intent")
 		}
+		if err := validateRestartCheckpoint(unit); err != nil {
+			return err
+		}
 		seen[unit.Unit] = struct{}{}
 	}
 	seenProfiles := make(map[string]struct{}, len(intent.Profiles))
@@ -342,7 +363,7 @@ func (a *Armorer) writeServiceRecoveryIntent(intent serviceRecoveryIntent) error
 		}
 		seenProfiles[profile] = struct{}{}
 	}
-	journal := recoveryJournal{Version: 3, Phase: "restart-and-verify", ServiceRecovery: &intent}
+	journal := recoveryJournal{Version: 4, Phase: "restart-and-verify", ServiceRecovery: &intent}
 	raw, err := json.Marshal(journal)
 	if err != nil {
 		return err
@@ -351,6 +372,52 @@ func (a *Armorer) writeServiceRecoveryIntent(intent serviceRecoveryIntent) error
 		return fmt.Errorf("service recovery intent exceeds journal size limit")
 	}
 	return atomicWrite(a.journalPath(), raw, 0o600)
+}
+
+func validateRestartCheckpoint(unit serviceRecoveryUnit) error {
+	if unit.Recovered && !unit.RestartPrepared {
+		return fmt.Errorf("recovered service lacks a prepared restart checkpoint")
+	}
+	if unit.RestartPrepared && unit.RestartWasActive == (unit.RestartActivationGeneration == "") {
+		return fmt.Errorf("invalid pre-restart activation identity")
+	}
+	if !unit.RestartPrepared && (unit.RestartWasActive || unit.RestartActivationGeneration != "") {
+		return fmt.Errorf("unprepared service has restart identity data")
+	}
+	if len(unit.RestartActivationGeneration) > 256 || strings.ContainsAny(unit.RestartActivationGeneration, "\x00\r\n") {
+		return fmt.Errorf("invalid pre-restart activation generation")
+	}
+	return nil
+}
+
+func (a *Armorer) serviceActivation(unit string) (ServiceActivation, error) {
+	if unit == "" || safeUnit(unit) != unit {
+		return ServiceActivation{}, fmt.Errorf("invalid systemd unit name")
+	}
+	read := a.ReadServiceActivation
+	if read == nil {
+		read = readSystemdServiceActivation
+	}
+	activation, err := read(unit)
+	if err != nil {
+		return ServiceActivation{}, err
+	}
+	if activation.Active {
+		activation.Generation = strings.TrimSpace(activation.Generation)
+		if activation.Generation == "" || len(activation.Generation) > 256 || strings.ContainsAny(activation.Generation, "\x00\r\n") {
+			return ServiceActivation{}, fmt.Errorf("active systemd unit has no valid activation generation")
+		}
+	} else {
+		activation.Generation = ""
+	}
+	return activation, nil
+}
+
+func (a *Armorer) persistServiceRecoveryCheckpoint(intent serviceRecoveryIntent) error {
+	if a.checkpointServiceRecovery != nil {
+		return a.checkpointServiceRecovery(intent)
+	}
+	return a.writeServiceRecoveryIntent(intent)
 }
 
 func (a *Armorer) markAppArmorApplied(entries []recoveryEntry, profilePath string) error {
@@ -472,9 +539,23 @@ func (a *Armorer) recoverLocked() error {
 	if err != nil || !bytes.Equal(raw, canonical) {
 		return fmt.Errorf("recovery journal is not canonical")
 	}
-	if journal.Version == 3 {
+	if journal.Version == 3 || journal.Version == 4 {
 		if journal.Phase != "restart-and-verify" || journal.ServiceRecovery == nil || len(journal.Entries) != 0 {
 			return fmt.Errorf("unsupported or invalid service recovery journal")
+		}
+		if journal.Version == 3 {
+			// v3 checkpointed only a boolean after is-active. Preserve completed
+			// units, but let unfinished units capture the stronger generation
+			// checkpoint before any further restart.
+			for i := range journal.ServiceRecovery.Units {
+				unit := &journal.ServiceRecovery.Units[i]
+				if unit.RestartPrepared || unit.RestartWasActive || unit.RestartActivationGeneration != "" {
+					return fmt.Errorf("legacy service recovery journal contains v4 restart fields")
+				}
+				if unit.Recovered {
+					unit.RestartPrepared = true
+				}
+			}
 		}
 		return a.recoverServiceRecoveryLocked(journal.ServiceRecovery)
 	}
@@ -563,6 +644,9 @@ func (a *Armorer) recoverServiceRecoveryLocked(intent *serviceRecoveryIntent) er
 		if _, exists := seenUnits[unit.Unit]; exists {
 			return fmt.Errorf("duplicate unit in service recovery intent")
 		}
+		if err := validateRestartCheckpoint(unit); err != nil {
+			return err
+		}
 		seenUnits[unit.Unit] = struct{}{}
 		excluded[filepath.Join(a.dropInDir(unit.Unit), name)] = struct{}{}
 	}
@@ -621,21 +705,52 @@ func (a *Armorer) recoverServiceRecoveryLocked(intent *serviceRecoveryIntent) er
 		return fmt.Errorf("daemon-reload service recovery policy: %w", err)
 	}
 	for i := range intent.Units {
-		if intent.Units[i].Recovered {
+		unitState := &intent.Units[i]
+		if unitState.Recovered {
 			continue
 		}
-		unit := intent.Units[i].Unit
+		unit := unitState.Unit
+		if !unitState.RestartPrepared {
+			before, err := a.serviceActivation(unit)
+			if err != nil {
+				return fmt.Errorf("read pre-restart activation for %s: %w", unit, err)
+			}
+			unitState.RestartPrepared = true
+			unitState.RestartWasActive = before.Active
+			unitState.RestartActivationGeneration = before.Generation
+			if err := a.persistServiceRecoveryCheckpoint(*intent); err != nil {
+				return fmt.Errorf("persist pre-restart activation for %s: %w", unit, err)
+			}
+		}
+		current, err := a.serviceActivation(unit)
+		if err != nil {
+			return fmt.Errorf("read current activation for %s: %w", unit, err)
+		}
+		if current.Active && (!unitState.RestartWasActive || current.Generation != unitState.RestartActivationGeneration) {
+			unitState.Recovered = true
+			if err := a.persistServiceRecoveryCheckpoint(*intent); err != nil {
+				return fmt.Errorf("persist observed restart for %s: %w", unit, err)
+			}
+			continue
+		}
 		if err := a.Runner("reset-failed", "--", safeUnit(unit)); err != nil {
 			return fmt.Errorf("reset-failed %s during service recovery: %w", unit, err)
 		}
 		if err := a.Runner("restart", "--", safeUnit(unit)); err != nil {
 			return fmt.Errorf("restart %s during service recovery: %w", unit, err)
 		}
-		if !a.isActive(unit) {
+		current, err = a.serviceActivation(unit)
+		if err != nil {
+			return fmt.Errorf("verify restarted activation for %s: %w", unit, err)
+		}
+		if !current.Active {
 			return fmt.Errorf("%s did not become active during service recovery", unit)
 		}
-		intent.Units[i].Recovered = true
-		if err := a.writeServiceRecoveryIntent(*intent); err != nil {
+		if unitState.RestartWasActive && current.Generation == unitState.RestartActivationGeneration {
+			return fmt.Errorf("%s remained in its pre-restart activation after restart", unit)
+		}
+		unitState.Recovered = true
+		if err := a.persistServiceRecoveryCheckpoint(*intent); err != nil {
 			return fmt.Errorf("persist verified service recovery for %s: %w", unit, err)
 		}
 	}
@@ -1498,6 +1613,54 @@ func (a *Armorer) now() time.Time {
 		return a.Now()
 	}
 	return time.Now()
+}
+
+func readSystemdServiceActivation(unit string) (ServiceActivation, error) {
+	if unit == "" || safeUnit(unit) != unit {
+		return ServiceActivation{}, fmt.Errorf("invalid systemd unit name")
+	}
+	cmd := exec.Command("systemctl", "show", "--property=ActiveState", "--property=InvocationID", "--property=ActiveEnterTimestampMonotonic", unit)
+	output, err := cmd.Output()
+	if err != nil {
+		return ServiceActivation{}, fmt.Errorf("read systemd activation for %s: %w", unit, err)
+	}
+	return parseSystemdServiceActivation(unit, output)
+}
+
+func parseSystemdServiceActivation(unit string, output []byte) (ServiceActivation, error) {
+	properties := make(map[string]string, 3)
+	for _, line := range strings.Split(string(output), "\n") {
+		key, value, ok := strings.Cut(line, "=")
+		if ok {
+			properties[key] = value
+		}
+	}
+	state, ok := properties["ActiveState"]
+	if !ok {
+		return ServiceActivation{}, fmt.Errorf("systemd activation response omitted ActiveState for %s", unit)
+	}
+	if state != "active" {
+		return ServiceActivation{}, nil
+	}
+	invocation := strings.TrimSpace(properties["InvocationID"])
+	if decoded, decodeErr := hex.DecodeString(invocation); decodeErr == nil && len(decoded) == 16 {
+		allZero := true
+		for _, b := range decoded {
+			if b != 0 {
+				allZero = false
+				break
+			}
+		}
+		if !allZero {
+			return ServiceActivation{Active: true, Generation: "invocation:" + strings.ToLower(invocation)}, nil
+		}
+	}
+	monotonic := strings.TrimSpace(properties["ActiveEnterTimestampMonotonic"])
+	value, err := strconv.ParseUint(monotonic, 10, 64)
+	if err != nil || value == 0 {
+		return ServiceActivation{}, fmt.Errorf("systemd activation response has no usable generation for active unit %s", unit)
+	}
+	return ServiceActivation{Active: true, Generation: fmt.Sprintf("active-enter:%d", value)}, nil
 }
 
 func defaultRunner(args ...string) error {
