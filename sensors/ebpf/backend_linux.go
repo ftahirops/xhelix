@@ -659,6 +659,14 @@ func (b *linuxBackend) loadELF(parent context.Context, path string) error {
 			continue
 		case sec == "uretprobe/SSL_read":
 			continue
+		case isEnforcementOnlySection(sec):
+			// The XDP drop program ships in the same object but is an
+			// enforcement hook the loader deliberately never attaches; it is not
+			// observation coverage, so it must not count as a skipped program
+			// (that made every host look partially covered, and the 7-day shadow
+			// gate treats any skipped program as an incomplete window).
+			b.recordProgramHealth(name, sec, "not_loaded", "enforcement-only program, not part of observation coverage")
+			continue
 		default:
 			b.status.SkippedPrograms++
 			b.recordProgramHealth(name, sec, "skipped", "hook section is not supported by the loader")

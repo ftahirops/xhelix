@@ -82,7 +82,7 @@ func OpenOutboxWithInventory(dir string, priv ed25519.PrivateKey, maxRecords, ma
 	if err != nil {
 		return nil, err
 	}
-	if err := ensureOutboxInventoryResource(inventory, budget.EngineEstimatedBytesResource, "estimated_bytes", budget.DefaultEngineEstimatedBytes); err != nil {
+	if err := ensureOutboxInventoryResource(inventory, budget.EngineEstimatedBytesResource, budget.EngineEstimatedBytesUnit, budget.DefaultEngineEstimatedBytes); err != nil {
 		return nil, err
 	}
 	if err := ensureOutboxInventoryResource(inventory, outboxInventoryRecordsResource, "records", outboxInventoryMaxRecords); err != nil {

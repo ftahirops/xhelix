@@ -121,7 +121,7 @@ func TestFileTaintAccountingReleasedOnSweep(t *testing.T) {
 
 func TestFileTaintUsesSharedEngineStateBudget(t *testing.T) {
 	inv := budget.NewInventory(8)
-	if err := inv.Register(budget.EngineEstimatedBytesResource, "estimated_bytes", 400); err != nil {
+	if err := inv.Register(budget.EngineEstimatedBytesResource, budget.EngineEstimatedBytesUnit, 400); err != nil {
 		t.Fatal(err)
 	}
 	ft := NewFileTaintWithInventory(10, time.Hour, inv)

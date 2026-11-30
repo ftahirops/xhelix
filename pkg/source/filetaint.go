@@ -102,7 +102,7 @@ const DefaultFileTaintTTL = 24 * time.Hour
 // DefaultFileTaintCap; ttl <= 0 selects DefaultFileTaintTTL.
 func NewFileTaint(cap int, ttl time.Duration) *FileTaint {
 	inv := budget.NewInventory(4)
-	_ = inv.RegisterCeiling(budget.EngineEstimatedBytesResource, "estimated_bytes", budget.DefaultEngineEstimatedBytes)
+	_ = inv.RegisterCeiling(budget.EngineEstimatedBytesResource, budget.EngineEstimatedBytesUnit, budget.DefaultEngineEstimatedBytes)
 	return NewFileTaintWithInventory(cap, ttl, inv)
 }
 
@@ -122,7 +122,7 @@ func NewFileTaintWithInventory(cap int, ttl time.Duration, inv *budget.Inventory
 	if inv == nil {
 		inv = budget.NewInventory(4)
 	}
-	_ = inv.RegisterCeiling(budget.EngineEstimatedBytesResource, "estimated_bytes", budget.DefaultEngineEstimatedBytes)
+	_ = inv.RegisterCeiling(budget.EngineEstimatedBytesResource, budget.EngineEstimatedBytesUnit, budget.DefaultEngineEstimatedBytes)
 	perEntry := uint64(MaxFileTaintPathBytes + CausalSetCap*8 + fileTaintEntryOverhead)
 	_ = inv.Register(fileTaintResourceEntries, "entries", uint64(cap))
 	_ = inv.Register(fileTaintResourceBytes, "estimated_bytes", uint64(cap)*perEntry)

@@ -207,7 +207,7 @@ func registerProcessJournalBudgets(inventory *budget.Inventory) error {
 		name, unit string
 		limit      uint64
 	}{
-		{budget.EngineEstimatedBytesResource, "estimated_bytes", budget.DefaultEngineEstimatedBytes},
+		{budget.EngineEstimatedBytesResource, budget.EngineEstimatedBytesUnit, budget.DefaultEngineEstimatedBytes},
 		{processJournalRowsResource, "rows", maxProcessJournalRows},
 		{processJournalBytesResource, "estimated_bytes", maxProcessJournalBytes},
 	} {

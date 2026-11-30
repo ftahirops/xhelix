@@ -179,7 +179,7 @@ func TestProcessJournalChargesSharedInventoryAndReleasesOnExit(t *testing.T) {
 
 func TestProcessJournalSharedBudgetRejectsBeforeDurableAdmission(t *testing.T) {
 	inv := budget.NewInventory(8)
-	if err := inv.Register(budget.EngineEstimatedBytesResource, "estimated_bytes", budget.DefaultEngineEstimatedBytes); err != nil {
+	if err := inv.Register(budget.EngineEstimatedBytesResource, budget.EngineEstimatedBytesUnit, budget.DefaultEngineEstimatedBytes); err != nil {
 		t.Fatal(err)
 	}
 	reserved := uint64(budget.DefaultEngineEstimatedBytes - 1)

@@ -34,6 +34,10 @@ func TestShadowAttestSignerUsesStateDirAndIsStable(t *testing.T) {
 	old := daemonStateDir
 	daemonStateDir = t.TempDir()
 	defer func() { daemonStateDir = old }()
+	// The host key may legitimately exist when the daemon is installed on this
+	// machine; the guard is that THIS test must neither create nor touch it.
+	hostKey := "/var/lib/xhelix/" + shadowAttestKey
+	before, beforeErr := os.Stat(hostKey)
 	a, err := shadowAttestSigner()
 	if err != nil {
 		t.Fatal(err)
@@ -46,8 +50,12 @@ func TestShadowAttestSignerUsesStateDirAndIsStable(t *testing.T) {
 	if err != nil || st.Mode().Perm() != 0o600 {
 		t.Fatalf("key file %v %v", st, err)
 	}
-	if _, err := os.Stat("/var/lib/xhelix/" + shadowAttestKey); err == nil {
+	after, afterErr := os.Stat(hostKey)
+	switch {
+	case beforeErr != nil && afterErr == nil:
 		t.Fatal("a test created the attestation key under the host state directory")
+	case beforeErr == nil && afterErr == nil && !after.ModTime().Equal(before.ModTime()):
+		t.Fatal("a test modified the host attestation key")
 	}
 }
 

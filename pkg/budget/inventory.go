@@ -14,7 +14,12 @@ const (
 	MaxInventoryNameBytes        = 128
 	MaxInventoryUnitBytes        = 32
 	EngineEstimatedBytesResource = "engine.state.estimated_bytes"
-	DefaultEngineEstimatedBytes  = 128 * 1024 * 1024
+	// EngineEstimatedBytesUnit is the ONE unit string every component must use when
+	// registering the shared engine ceiling: the inventory rejects a second
+	// registration whose unit differs, so a mismatch makes whichever component
+	// registers second fail (imagecache failed closed at daemon start this way).
+	EngineEstimatedBytesUnit    = "bytes"
+	DefaultEngineEstimatedBytes = 128 * 1024 * 1024
 )
 
 var ErrCapacityExceeded = errors.New("resource budget capacity exceeded")

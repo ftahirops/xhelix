@@ -188,7 +188,7 @@ func TestDurableOutboxInventoryAdmissionAndFailedWriteCompensation(t *testing.T)
 		dir := filepath.Join(t.TempDir(), "outbox")
 		m, priv := outboxFixture(t, 1)
 		inventory := budget.NewInventory(8)
-		if err := inventory.Register(budget.EngineEstimatedBytesResource, "estimated_bytes", 128); err != nil {
+		if err := inventory.Register(budget.EngineEstimatedBytesResource, budget.EngineEstimatedBytesUnit, 128); err != nil {
 			t.Fatal(err)
 		}
 		o, err := OpenOutboxWithInventory(dir, priv, 4, 1<<20, inventory)
