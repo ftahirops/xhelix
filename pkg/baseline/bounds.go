@@ -5,23 +5,31 @@ import "time"
 // Accounting conservatively budgets key bytes plus per-entry/map overhead.
 // It is an admission budget, not a measurement of Go's total heap use.
 func (a *Aggregator) getWindow(binary string, subject *Subject, hour time.Time) *Window {
+	w, ok := a.lookupOrCreateWindow(binary, subject, hour)
+	if !ok {
+		a.droppedEvents++
+	}
+	return w
+}
+
+// lookupOrCreateWindow is getWindow without the global dropped-events
+// accounting, so unit learning can account capacity loss per unit.
+func (a *Aggregator) lookupOrCreateWindow(binary string, subject *Subject, hour time.Time) (*Window, bool) {
 	size := len(binary)
 	if subject != nil {
 		size += len(subject.Application) + len(subject.Tenant) + len(subject.Version) + len(subject.Phase) + len(subject.Workflow) + len(subject.IdentitySource)
 	}
 	if size > 8192 {
-		a.droppedEvents++
-		return nil
+		return nil, false
 	}
 	id := ProfileKey(&Window{Binary: binary, Subject: subject})
 	k := key{binary: id, hour: hour.Unix()}
 	if w := a.tracks[k]; w != nil {
-		return w
+		return w, true
 	}
 	reserve := uint64(1024 + size + len(id))
 	if len(a.tracks)+len(a.flushQ) >= a.cfg.MaxWindows || a.memoryBytes+reserve > uint64(a.cfg.MaxBytes) {
-		a.droppedEvents++
-		return nil
+		return nil, false
 	}
 	w := newWindow(binary, hour)
 	a.runtimeNextID++
@@ -30,7 +38,7 @@ func (a *Aggregator) getWindow(binary string, subject *Subject, hour time.Time) 
 	w.reservedBytes = reserve
 	a.memoryBytes += reserve
 	a.tracks[k] = w
-	return w
+	return w, true
 }
 
 func (a *Aggregator) lostFeature(w *Window) {

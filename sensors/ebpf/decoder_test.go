@@ -57,6 +57,23 @@ func TestDecodeProcSpawn(t *testing.T) {
 	}
 }
 
+func TestDecodeProcScrapeEnvironPreservesSecretClassificationMetadata(t *testing.T) {
+	hdr := buildHdr(KindProcScrape, 1234, 1, 1000, "worker")
+	var payload bytes.Buffer
+	binary.Write(&payload, binary.LittleEndian, uint32(1)) // environ
+	binary.Write(&payload, binary.LittleEndian, uint32(0)) // padding
+	var path [256]byte
+	copy(path[:], "/proc/4321/environ")
+	payload.Write(path[:])
+	ev, err := Decode(append(hdr, payload.Bytes()...))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev.Sensor != "ebpf.procscrape" || ev.Tags["proc_scrape"] != "true" || ev.Tags["scrape_kind"] != "environ" || ev.Tags["target_pid"] != "4321" {
+		t.Fatalf("decoded proc environ event lost its classifier inputs: sensor=%q tags=%#v", ev.Sensor, ev.Tags)
+	}
+}
+
 func TestDecodeNetConnectV4(t *testing.T) {
 	hdr := buildHdr(KindNetConnect, 999, 1, 1000, "curl")
 	var payload bytes.Buffer
@@ -405,5 +422,56 @@ func TestSSLReadStampsRequestID(t *testing.T) {
 	stampWebRequestID(&ev)
 	if ev.Tags["request_id"] == first {
 		t.Error("distinct request-lines must yield distinct request_id")
+	}
+}
+
+// Client-controlled PARAMS values: SERVER_NAME is the trusted vhost label,
+// HTTP_HOST is kept only as a claimed value, the query string is dropped, every
+// value is sanitised and bounded, and a kernel truncation flag (bit 31 of
+// buf_len) surfaces as params_truncated.
+func TestDecodeFCGIRequestSanitisesAndPrefersServerName(t *testing.T) {
+	var params []byte
+	add := func(k, v string) {
+		kl, vl := []byte{byte(len(k))}, []byte{byte(len(v))}
+		if len(v) > 127 {
+			vl = []byte{byte(len(v)>>24) | 0x80, byte(len(v) >> 16), byte(len(v) >> 8), byte(len(v))}
+		}
+		params = append(params, kl...)
+		params = append(params, vl...)
+		params = append(params, k...)
+		params = append(params, v...)
+	}
+	add("SERVER_NAME", "vhost.test")
+	add("HTTP_HOST", "evil\x1b[31m.example\x00")
+	add("REQUEST_URI", "/p\x07ath?token=SECRET")
+	add("REQUEST_METHOD", "GET\n")
+	long := make([]byte, 600)
+	for i := range long {
+		long[i] = 'a'
+	}
+	add("SCRIPT_FILENAME", string(long))
+	buf := make([]byte, 4+len(params))
+	binary.LittleEndian.PutUint32(buf[:4], uint32(len(params))|0x80000000)
+	copy(buf[4:], params)
+
+	ev := model.Event{Tags: map[string]string{}}
+	decodeFCGIRequestEvent(&ev, buf)
+	if ev.Tags["http_host"] != "vhost.test" {
+		t.Errorf("http_host=%q, want SERVER_NAME", ev.Tags["http_host"])
+	}
+	if ev.Tags["http_host_claimed"] != "evil.example" {
+		t.Errorf("http_host_claimed=%q", ev.Tags["http_host_claimed"])
+	}
+	if ev.Tags["http_uri"] != "/path" {
+		t.Errorf("http_uri=%q (path only, sanitised)", ev.Tags["http_uri"])
+	}
+	if _, ok := ev.Tags["http_method"]; ok {
+		t.Errorf("a malformed method must be dropped: %q", ev.Tags["http_method"])
+	}
+	if len(ev.Tags["script_filename"]) != 256 {
+		t.Errorf("script_filename length %d, want capped at 256", len(ev.Tags["script_filename"]))
+	}
+	if ev.Tags["params_truncated"] != "true" {
+		t.Errorf("params_truncated not surfaced")
 	}
 }

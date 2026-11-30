@@ -64,6 +64,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/destclass"
 	"github.com/xhelix/xhelix/pkg/diskwarden"
 	"github.com/xhelix/xhelix/pkg/dnsexfil"
+	"github.com/xhelix/xhelix/pkg/domainrep"
 	"github.com/xhelix/xhelix/pkg/edgeobserve"
 	"github.com/xhelix/xhelix/pkg/egressguard"
 	"github.com/xhelix/xhelix/pkg/egressledger"
@@ -74,12 +75,14 @@ import (
 	"github.com/xhelix/xhelix/pkg/endpointscore"
 	"github.com/xhelix/xhelix/pkg/enforce"
 	"github.com/xhelix/xhelix/pkg/execguard"
+	"github.com/xhelix/xhelix/pkg/filechain"
 	"github.com/xhelix/xhelix/pkg/firerate"
 	"github.com/xhelix/xhelix/pkg/fleetrarity"
 	"github.com/xhelix/xhelix/pkg/flowstats"
 	"github.com/xhelix/xhelix/pkg/forensic"
 	"github.com/xhelix/xhelix/pkg/forensicapi"
 	"github.com/xhelix/xhelix/pkg/geoip"
+	"github.com/xhelix/xhelix/pkg/hopjoin"
 	"github.com/xhelix/xhelix/pkg/hotgraph"
 	"github.com/xhelix/xhelix/pkg/idlehint"
 	"github.com/xhelix/xhelix/pkg/imagecache"
@@ -112,6 +115,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/recordwindow"
 	"github.com/xhelix/xhelix/pkg/redzones"
 	"github.com/xhelix/xhelix/pkg/remediate"
+	"github.com/xhelix/xhelix/pkg/requestscope"
 	"github.com/xhelix/xhelix/pkg/response"
 	"github.com/xhelix/xhelix/pkg/rulecat"
 	"github.com/xhelix/xhelix/pkg/rules"
@@ -124,6 +128,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/selfseccomp"
 	"github.com/xhelix/xhelix/pkg/servicerole"
 	"github.com/xhelix/xhelix/pkg/session"
+	"github.com/xhelix/xhelix/pkg/sessionchain"
 	"github.com/xhelix/xhelix/pkg/shmguard"
 	"github.com/xhelix/xhelix/pkg/snicheck"
 	"github.com/xhelix/xhelix/pkg/source"
@@ -136,6 +141,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/telemetryhealth"
 	"github.com/xhelix/xhelix/pkg/threatintel"
 	"github.com/xhelix/xhelix/pkg/tlsledger"
+	"github.com/xhelix/xhelix/pkg/tracepolicy"
 	"github.com/xhelix/xhelix/pkg/trustzone"
 	"github.com/xhelix/xhelix/pkg/vendorcatalog"
 	"github.com/xhelix/xhelix/pkg/verdictcount"
@@ -423,6 +429,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// Fail-open: on any load/attach error, log + continue without
 	// BPF-LSM (daemon doesn't crash).
 	var bpflsmLoader *bpflsm.Loader
+	var bpflsmLoadError string
 	{
 		mode := bpflsm.ParseMode(cfg.Hardening.BPFLSM.Mode)
 		cfgAudit.Witness("hardening.bpflsm.mode", "bpflsm.Apply")
@@ -435,6 +442,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			}
 			loader, err := bpflsm.Apply(progPath, mode, log)
 			if err != nil {
+				bpflsmLoadError = err.Error()
 				log.Error("bpflsm: install failed; continuing without BPF-LSM",
 					"mode", mode.String(), "err", err)
 			} else if loader != nil {
@@ -1110,6 +1118,11 @@ func runDaemon(parent context.Context, cfgPath string) error {
 
 	var baselineAgg *baseline.Aggregator
 	var baselineStore *baseline.Store
+	var unitLearner *unitLearning // Phase L1; nil when disabled
+	unitLearningDisabled := "baseline.enabled is false"
+	for _, k := range unitLearningAuditKeys {
+		cfgAudit.Witness(k, "unit-learning")
+	}
 	var baselineScorer *baseline.Scorer
 	var learningControl *baseline.Scorer
 	var nativeRelease *nativeReleaseRuntime
@@ -1211,6 +1224,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// the router (further down) share the one counter.
 	verdictCounter := verdictcount.New()
 	if cfg.Baseline.Enabled {
+		unitLearningDisabled = "baseline store unavailable"
 		ignore := map[string]bool{}
 		for _, b := range cfg.Baseline.IgnoreBinaries {
 			ignore[b] = true
@@ -1298,6 +1312,15 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				MinFeatureClasses:            cfg.Baseline.Scoring.MinFeatureClasses,
 				IgnoreBinaries:               ignore,
 			})
+			unitLearningDisabled = "baseline.unit_learning.enabled is false"
+			if ul, err := newUnitLearning(cfg.Baseline.UnitLearning, storeDir, ignore, intelligenceGate, learningControl, log); err != nil {
+				unitLearningDisabled = err.Error()
+				log.Warn("unit learning disabled", "err", err)
+			} else if ul != nil {
+				unitLearner = ul
+				unitLearner.store.Start(ctx)
+				log.Info("unit learning enabled (lower-assurance: kernel cgroup unit + verified exe sha256)", "store_dir", ul.dir, "retention_days", ul.retention)
+			}
 			if cfg.Baseline.Scoring.Enabled {
 				baselineScorer = learningControl
 				if cfg.Intel.Enabled {
@@ -1814,12 +1837,13 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	lineageEng := lineagescore.New(lineagescore.Opts{
 		Threshold: 80,
 		Window:    time.Hour,
+		// Clock-skew guard: a sensor timestamp outside [now-window, now+5m] is
+		// clamped (and counted in signals_clamped), so a future timestamp cannot
+		// expire every live state. nil would disable it (replay/tests only).
+		Now: time.Now,
+		// Legacy fallback only (a signal with no chainkey Key); P2b-H scoring
+		// buckets by chainkey.Of in incidentScorer.signalFor.
 		LineageOf: func(pid uint32) uint32 {
-			// Prefer the source-lineage anchor: it survives exec/reparent
-			// and ties an entire attack chain (e.g. php-fpm -> bash -> curl)
-			// to one ingress. lineage.LineageID is a uint64; fold to uint32
-			// for the score bucket (collisions only over-correlate and are
-			// rare). Fall back to the process-tree root, then the pid.
 			if id, _ := procTree.SourceOf(pid); id != 0 {
 				return uint32(id) ^ uint32(id>>32)
 			}
@@ -1830,6 +1854,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			return anc[len(anc)-1].PID
 		},
 	})
+	incScorer := &incidentScorer{eng: lineageEng, ancestors: procTree.Ancestors}
 	var fleetClient fleetrarity.Provider
 	if cfg.Detection.FleetRarity && cfg.Baseline.Hub.URL != "" {
 		fleetClient = fleetrarity.NewClient(fleetrarity.Config{
@@ -1848,6 +1873,9 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		if mode == "detection" {
 			return true, nil
 		}
+		if isSynthVerdict(a.RuleID) {
+			return true, nil // synthesized verdicts are never re-scored, whatever the registry says
+		}
 		switch catResolver.Category(a.RuleID) {
 		case model.CategoryHardDeny:
 			return true, nil
@@ -1860,18 +1888,22 @@ func runDaemon(parent context.Context, cfgPath string) error {
 					w = fleetrarity.FleetWeightAdjust(w, fleetClient.Lookup(binaryOfEvent(a.Event), ep))
 				}
 			}
-			v := lineageEng.Observe(lineagescore.Signal{
-				PID:    a.Event.PID,
-				RuleID: a.RuleID,
-				Weight: w,
-				At:     a.Event.Time,
-				Reason: a.Reason,
-			})
-			if v == nil {
+			chainAlert, campAlert := incScorer.score(a, w)
+			if campAlert != nil {
+				// The router returns ONE synthesized alert, so the campaign alert
+				// is enqueued directly here, synchronously, through the bus's
+				// non-blocking direct enqueue (bus.Send releases its acceptance
+				// lock before calling the router, so this is not a re-entrancy
+				// hazard; the direct enqueue never re-routes). If it is refused
+				// (queue full / bus sealed) the campaign is RE-ARMED so it is not
+				// lost for the whole campaign window.
+				emitCampaign(bus.EmitDirect, lineageEng, campAlert)
+			}
+			if chainAlert == nil {
 				return false, nil // not enough evidence yet
 			}
-			verdictCounter.Record(v.Tier)
-			return false, synthVerdictAlert(a, v)
+			verdictCounter.Record(chainAlert.Event.Tags["verdict_tier"])
+			return false, chainAlert
 		}
 	})
 	log.Info("verdict-engine v1 router installed", "mode", mode, "threshold", 80, "classified_rules", catResolver.Len())
@@ -2043,6 +2075,39 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	)
 	registerLocalAPIHandlers(apiSrv, histStore, suppressor, dedupe, connTable, liveHub, vctx, procHist, log)
 
+	// ── BEGIN Phase L2 reputation wiring (pkg/domainrep) ──────────────
+	// Offline feeds + filtering-resolver oracles + DGA scorer. Start is
+	// fully asynchronous (cache load, feed fetches and oracle self-tests
+	// run in background goroutines) so a host with no network still boots
+	// immediately. A construction error leaves the service nil (every
+	// method is nil-safe) and is reported via `xhelixctl reputation status`.
+	// Event enrichment is attached by the pipeline owner through
+	// reputationService (see cmd/xhelix/reputation_api.go).
+	{
+		for _, k := range reputationAuditKeys {
+			cfgAudit.Witness(k, "domainrep")
+		}
+		var repSvc *domainrep.Service
+		repErr := "reputation.enabled is false"
+		if cfg.Reputation.Enabled {
+			svc, err := domainrep.New(reputationConfigFrom(cfg, log))
+			if err != nil {
+				repErr = err.Error()
+				log.Error("reputation service refused config (running without reputation)", "err", err)
+			} else {
+				repErr = ""
+				svc.Start(ctx)
+				serviceStops = append(serviceStops, serviceStop{"reputation", svc.Shutdown})
+				reputationService.Store(svc)
+				repSvc = svc
+				log.Info("reputation service started", "oracles", cfg.Reputation.Oracles.Enabled,
+					"privacy", "resolved domain names are sent to oracle vendors")
+			}
+		}
+		registerReputationAPI(apiSrv, repSvc, repErr)
+	}
+	// ── END Phase L2 reputation wiring ─────────────────────────────────
+
 	// P-RF.9c: register P-PS.13 operator-UX handlers.
 	// P-RF.9d: load protected_services from config (Registry was
 	// empty in P-RF.9c). The forensic store is still empty until
@@ -2064,6 +2129,44 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	log.Info("operator-UX APIs registered",
 		"protected_services", protectedRegistry.Count(),
 		"iocs", forensicStore.Len())
+
+	// P2b-B: flow-origin / process-attribution counters (xhelixctl netflow stats).
+	apiSrv.RegisterHandler("netflow.stats", func(_ context.Context, _ json.RawMessage) (any, error) {
+		return connTable.FlowStats(), nil
+	})
+
+	// P2b-A: parent-edge accuracy counters (attach ratio, repairs, rejections).
+	apiSrv.RegisterHandler("proctree.stats", func(_ context.Context, _ json.RawMessage) (any, error) {
+		return procTree.Stats(), nil
+	})
+
+	// P2b-H: chain-keyed incident scoring counters + per-chain narrative.
+	apiSrv.RegisterHandler("incident.stats", func(_ context.Context, _ json.RawMessage) (any, error) {
+		var tk func() (int64, int64, bool)
+		if plannerWiring != nil {
+			tk = func() (int64, int64, bool) {
+				st := plannerWiring.Stats()
+				return st.KeyedByChain, st.KeyedByFallback, true
+			}
+		}
+		var ig incidentgraph.Engine
+		if foundation != nil {
+			ig = foundation.IncidentGraph
+		}
+		loss := map[string]uint64{"alert_bus_dropped": bus.Dropped(), "alert_bus_suppressed": bus.Suppressed()}
+		return incidentStatsReport(lineageEng, ig, tk, loss), nil
+	})
+	apiSrv.RegisterHandler("incident.show", func(ctx context.Context, raw json.RawMessage) (any, error) {
+		var req lineagescore.ShowRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return nil, err
+		}
+		var ig incidentgraph.Engine
+		if foundation != nil {
+			ig = foundation.IncidentGraph
+		}
+		return incidentShow(ctx, lineageEng, ig, hot, req), nil
+	})
 
 	// Phase H.1 / H.3 operator surfaces.
 	apiSrv.RegisterHandler("firerate.stats", func(ctx context.Context, _ json.RawMessage) (any, error) {
@@ -3398,9 +3501,21 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	if err := dpiSensor.Start(ctx); err != nil {
 		log.Warn("dpi sensor disabled", "err", err)
 	} else {
+		unitSNICaptureSince.Store(time.Now().UnixNano())
+		unitSNICaptureActive.Store(true) // Phase L3: empty SNI on a closed TLS flow is meaningful
 		log.Info("dpi sniffer started (TLS ClientHello → SNI)")
 		defer func() { _ = dpiSensor.Stop() }()
 	}
+
+	// P2b-E: the FastCGI port set and the learn-request-chains switch reach
+	// dispatch() through package state (set once, before any pipeline exists).
+	requestFCGIConfig.ports = cfg.Sensors.FCGI.FCGIPorts()
+	fcCfg := cfg.Sensors.FileChain
+	fileChainConfig.Store(&fcCfg)
+	requestFCGIConfig.learnChains = cfg.WorkflowChain.LearnRequestChains
+	dedupeConnectOff.Store(!cfg.Pipeline.DedupeConnect)
+	requestFCGIConfig.clientExes = cfg.Sensors.FCGI.FCGIClientExeList()
+	requestFCGIConfig.pendingTTL = cfg.Sensors.FCGI.FCGIPendingTTL()
 
 	// eBPF sensor
 	if cfg.Sensors.EBPF.Enabled {
@@ -3411,14 +3526,52 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			}
 		}
 		ebpfCfg := ebpfsensor.Config{
-			RingbufSizeMB: cfg.Sensors.EBPF.RingbufSizeMB,
-			WatchPaths:    cfg.Sensors.FIM.WatchPaths,
-			BadIPs:        badIPs,
-			SelfPID:       uint32(os.Getpid()),
-			DeepCapture:   cfg.Sensors.EBPF.DeepCapture,
+			RingbufSizeMB:  cfg.Sensors.EBPF.RingbufSizeMB,
+			WatchPaths:     cfg.Sensors.FIM.WatchPaths,
+			BadIPs:         badIPs,
+			SelfPID:        uint32(os.Getpid()),
+			DeepCapture:    cfg.Sensors.EBPF.DeepCapture,
+			DNSCapture:     cfg.Sensors.DNSCapture.Enabled,
+			DNSRatePerCPU:  cfg.Sensors.DNSCapture.RatePerCPU,
+			FCGIPorts:      cfg.Sensors.FCGI.FCGIPorts(),
+			FCGIUnixPaths:  cfg.Sensors.FCGI.FCGIUnixPathList(),
+			FCGIWorkerExes: cfg.Sensors.FCGI.FCGIWorkerExeList(),
+			FileChain: ebpfsensor.FileChainConfig{Enabled: cfg.Sensors.FileChain.Enabled,
+				MaxAge: cfg.Sensors.FileChain.FileChainMaxAge(), ClassDirs: cfg.Sensors.FileChain.FileChainClassList(),
+				ReaderExeGlobs: filechain.ReaderGlobs(cfg.Sensors.FileChain.ReaderExes)},
 		}
 		ebpf := ebpfsensor.New(ebpfCfg)
 		activeSensors = append(activeSensors, ebpf)
+		// Phase L2.5 PID-attributed DNS capture (observe-only). The tracker
+		// consumes ebpf.dns events in the pipeline; the monitor turns any
+		// capture loss into a dns_attribution blank.
+		if cfg.Sensors.DNSCapture.Enabled {
+			tr := newDNSCaptureTracker(cfg.Sensors.DNSCapture)
+			connTable.SetDNSHintQuota(cfg.Sensors.DNSCapture.MaxHintsPerProc)
+			var sensor sensors.Sensor = ebpf
+			dnsCaptureSensor.Store(&sensor)
+			dnsCaptureTracker.Store(tr)
+			background.Go("dns-capture-monitor", func(ctx context.Context) { runDNSCaptureMonitor(ctx, tr, connTable) })
+			log.Info("dns capture configured", "rate_per_cpu", cfg.Sensors.DNSCapture.RatePerCPU, "horizon", tr.Config().Horizon, "loss_blank", tr.Config().LossBlank)
+		}
+		for _, key := range []string{"sensors.dns_capture.enabled", "sensors.dns_capture.rate_per_cpu", "sensors.dns_capture.max_pending",
+			"sensors.dns_capture.max_processes", "sensors.dns_capture.attribution_horizon", "sensors.dns_capture.ttl_grace", "sensors.dns_capture.max_ttl",
+			"sensors.dns_capture.max_pending_per_proc", "sensors.dns_capture.max_hints_per_proc"} {
+			cfgAudit.Witness(key, "dnscapture")
+		}
+		fcgiEBPF := ebpf
+		fcgiKernelHealth.Store(&fcgiEBPF)
+		for _, key := range []string{"sensors.filechain.enabled", "sensors.filechain.max_age_hours", "sensors.filechain.classes"} {
+			cfgAudit.Witness(key, "ebpfsensor.New")
+		}
+		for _, key := range []string{"sensors.filechain.benign_writer_exes", "sensors.filechain.reader_exes", "sensors.filechain.max_hops", "sensors.filechain.merge_on_read"} {
+			cfgAudit.Witness(key, "filechain.New")
+		}
+		cfgAudit.Witness("sensors.fcgi.ports", "ebpfsensor.New")
+		cfgAudit.Witness("sensors.fcgi.unix_paths", "ebpfsensor.New")
+		cfgAudit.Witness("sensors.fcgi.worker_exes", "ebpfsensor.New")
+		cfgAudit.Witness("sensors.fcgi.client_exes", "hopjoin.New")
+		cfgAudit.Witness("sensors.fcgi.pending_ttl_seconds", "hopjoin.New")
 		cfgAudit.Witness("sensors.ebpf.enabled", "ebpfsensor.New")
 		cfgAudit.Witness("sensors.ebpf.ringbuf_size_mb", "ebpfsensor.New")
 		cfgAudit.Witness("sensors.ebpf.deep_capture", "ebpfsensor.New")
@@ -3429,6 +3582,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// Identity sensor
 	if cfg.Sensors.Identity.Enabled {
 		ssh := identity.NewSSHTailer("", hostname)
+		sshLoginDropped = ssh.AcceptedDropped
 		activeSensors = append(activeSensors, ssh)
 		pam := identity.NewPAMBridge("", hostname)
 		activeSensors = append(activeSensors, pam)
@@ -3620,13 +3774,67 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		log.Warn("sensor coverage degraded", "err", err)
 	}
 	activeSensors = sensorGroup.Sensors()
+	// P2b-A: bounded /proc reconciler for the process tree. Runs at startup,
+	// then shortly after any evidence-loss increase (ring buffer / consumer /
+	// decode / kernel drops, fork rate guard) and on a slow periodic sweep.
+	{
+		lossSensors := append([]sensors.Sensor(nil), activeSensors...)
+		// Only the eBPF spawn path's drops (kernel/ringbuf/consumer/decode and
+		// the fork rate guard) can lose process records; they are tracked as
+		// per-counter monotonic deltas that survive a sensor restart.
+		var spawnLoss spawnLossTracker
+		procTree.SetLossReporter(func() proctree.LossCounters { return spawnLossReport(lossSensors) })
+		// P2b-B: the same sensor drop counters, printed beside the flow ratios.
+		connTable.SetLossReporter(func() connstate.LossCounters {
+			c := spawnLossReport(lossSensors)
+			return connstate.LossCounters{RingbufDrops: c.RingbufDrops, ConsumerDrops: c.ConsumerDrops, DecodeDrops: c.DecodeDrops, KernelDrops: c.KernelDrops}
+		})
+		go procTree.RunReconciler(ctx, proctree.ReconcilerOptions{
+			Loss: func() uint64 { return spawnLoss.Total(lossSensors) },
+			OnPass: func(reason string, r proctree.ReconcileResult) {
+				if r.Created+r.Repaired+r.Reaped+r.Rejected > 0 {
+					log.Info("proctree reconcile", "reason", reason, "created", r.Created, "repaired", r.Repaired, "reaped", r.Reaped, "rejected", r.Rejected, "remaining", r.Remaining)
+				}
+			},
+		})
+	}
+	unitSample := func(at time.Time) baseline.LossSample {
+		var store *baseline.Store
+		if unitLearner != nil {
+			store = unitLearner.store
+		}
+		return unitLossSample(at, activeSensors, foundation, connTable, store)
+	}
+	if unitLearner != nil {
+		background.Go("unit-learning", func(ctx context.Context) { unitLearner.run(ctx, unitSample, log) })
+		registerShadowRuntime(background, activeSensors, unitLearner) // Phase P5: loss source + shadow ticker (observation only)
+		// Phase L3 tier engine: evidence only. Alerts go to the bus
+		// directly (never the response engine).
+		tierEnv := newTierEnv(reputationService.Load)
+		if tiers := newTierRunner(unitLearner, tierEnv, learningControl, func(a model.Alert) { bus.Send(a) }, log); tiers != nil {
+			unitTierState.Store(&unitTiering{runner: tiers, env: tierEnv, dir: unitLearner.dir})
+			background.Go("unit-tiering", func(ctx context.Context) { runTiers(ctx, tiers, log) })
+		}
+	}
 	lossMonitor := telemetryhealth.New(telemetryhealth.Config{
 		Interval: cfg.TelemetryHealth.Interval, MinLost: cfg.TelemetryHealth.MinLost, Cooldown: cfg.TelemetryHealth.Cooldown,
 	})
+	var metricsListenerState atomic.Value
+	metricsListenerState.Store("disabled")
 	for _, key := range []string{"telemetry_health.enabled", "telemetry_health.interval", "telemetry_health.min_lost", "telemetry_health.cooldown"} {
 		cfgAudit.Witness(key, "telemetry-health")
 	}
 	apiSrv.RegisterHandler("telemetry.health", func(context.Context, json.RawMessage) (any, error) {
+		sensorCoverage := make([]map[string]any, 0, len(activeSensors))
+		for _, sensor := range activeSensors {
+			h := sensor.Health()
+			sensorCoverage = append(sensorCoverage, map[string]any{
+				"name": sensor.Name(), "healthy": h.Healthy, "reason": h.Reason,
+				"object_path": h.ObjectPath, "attached_programs": h.AttachedPrograms,
+				"skipped_programs": h.SkippedPrograms, "programs": h.Programs,
+			})
+		}
+		bpflsmStatus := currentBPFLSMStatus(bpflsmLoader, bpflsm.ParseMode(cfg.Hardening.BPFLSM.Mode), bpflsmLoadError, bpflsm.Probe)
 		var dedupeHealth alertdedupe.Stats
 		if dedupe != nil {
 			dedupeHealth = dedupe.StateStats()
@@ -3652,8 +3860,97 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		if egressObs != nil {
 			egressHealth = egressObs.Stats()
 		}
-		return map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "sources": lossMonitor.Snapshot(), "alerts": bus.Stats(), "alert_dedupe": dedupeHealth, "rate_detector": rateDetectorHealth(baselineRate), "baseline_scorer": scorerTelemetryHealth(baselineScorer), "process_tree": procTree.Stats(), "file_taint": fileTaintHealth, "beacon": beaconHealth, "egress_observer": egressHealth, "dns_collector": dnsCollector.Stats(), "dns_exfil": dnsExfilHealth, "resource_budget_health": resourceHealth, "resource_budgets": resources}, nil
+		return map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "metrics_listener": metricsListenerState.Load(), "sources": lossMonitor.Snapshot(), "sensor_coverage": sensorCoverage, "bpf_lsm": bpflsmStatus, "alerts": bus.Stats(), "alert_dedupe": dedupeHealth, "rate_detector": rateDetectorHealth(baselineRate), "baseline_scorer": scorerTelemetryHealth(baselineScorer), "process_tree": procTree.Stats(), "file_taint": fileTaintHealth, "beacon": beaconHealth, "egress_observer": egressHealth, "dns_collector": dnsCollector.Stats(), "dns_exfil": dnsExfilHealth, "resource_budget_health": resourceHealth, "resource_budgets": resources}, nil
 	})
+	for _, key := range []string{"telemetry_metrics.enabled", "telemetry_metrics.listen"} {
+		cfgAudit.Witness(key, "telemetry-metrics")
+	}
+	var egressPolicyEng *egresspolicy.Engine
+	var tracePolicyStore *tracepolicy.Store
+	tracePolicyStoreError := ""
+	{
+		policyDir := "/etc/xhelix/policies"
+		var promotionKey ed25519.PublicKey
+		if raw, err := os.ReadFile(filepath.Join(policyDir, "operator.pub")); err == nil {
+			if decoded := tryDecodeKey(raw); len(decoded) == ed25519.PublicKeySize {
+				promotionKey = decoded
+			}
+		}
+		openedStore, openErr := tracepolicy.OpenStore("/var/lib/xhelix/trace-policies.json", nil, promotionKey)
+		tracePolicyStore = openedStore
+		if openErr != nil {
+			tracePolicyStoreError = openErr.Error()
+			log.Warn("trace policy store unavailable", "err", openErr)
+		}
+	}
+	if cfg.TelemetryMetrics.Enabled {
+		listener, listenErr := telemetryMetricsListener(cfg.TelemetryMetrics.Listen)
+		if listenErr != nil {
+			metricsListenerState.Store("bind_failed: " + listenErr.Error())
+			log.Warn("telemetry metrics endpoint unavailable; detection continues", "err", listenErr)
+		} else {
+			metricsListenerState.Store("listening")
+			mux := http.NewServeMux()
+			mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+				runtimeMetrics := telemetryhealth.Runtime{}
+				for _, sensor := range activeSensors {
+					for _, program := range sensor.Health().Programs {
+						switch program.State {
+						case "loaded":
+							runtimeMetrics.KernelProgramsLoaded++
+						case "attached":
+							runtimeMetrics.KernelProgramsLoaded++
+							runtimeMetrics.KernelProgramsAttached++
+						case "skipped":
+							runtimeMetrics.KernelProgramsSkipped++
+						}
+					}
+				}
+				lsm := currentBPFLSMStatus(bpflsmLoader, bpflsm.ParseMode(cfg.Hardening.BPFLSM.Mode), bpflsmLoadError, bpflsm.Probe)
+				runtimeMetrics.BPFLSMExecAttached = lsm.Exec.Attached
+				runtimeMetrics.BPFLSMSocketAttached = lsm.SocketConnect.Attached
+				runtimeMetrics.BPFLSMCountersKnown = lsm.CountersKnown
+				runtimeMetrics.BPFLSMExecAllowed = lsm.Counters.ExecAllowed
+				runtimeMetrics.BPFLSMExecDenied = lsm.Counters.ExecDenied
+				runtimeMetrics.BPFLSMSocketAllowed = lsm.Counters.SocketAllowed
+				runtimeMetrics.BPFLSMSocketDenied = lsm.Counters.SocketDenied
+				if egressPolicyEng != nil && egressPolicyEng.Store() != nil {
+					policyStatus := egressPolicyEng.Store().Status()
+					runtimeMetrics.VerifiedPolicies = policyStatus.Loaded
+					runtimeMetrics.InvalidPolicies = len(policyStatus.Invalid)
+					for _, policy := range policyStatus.Policies {
+						if policy.Enforcing {
+							runtimeMetrics.EnforcingPolicies++
+						}
+					}
+				}
+				if tracePolicyStore != nil {
+					policyStatus := tracePolicyStore.Status()
+					runtimeMetrics.VerifiedPolicies += policyStatus.Loaded
+					runtimeMetrics.InvalidPolicies += len(policyStatus.Invalid)
+					for _, policy := range policyStatus.Policies {
+						if policy.Enforcing {
+							runtimeMetrics.EnforcingPolicies++
+						}
+					}
+				}
+				if err := telemetryhealth.WritePrometheusRuntime(w, lossMonitor.Snapshot(), runtimeMetrics); err != nil {
+					log.Warn("write telemetry metrics", "err", err)
+				}
+			})
+			background.Go("telemetry-metrics", func(ctx context.Context) {
+				srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+				stop := context.AfterFunc(ctx, func() { _ = srv.Close() })
+				defer stop()
+				log.Info("telemetry metrics endpoint enabled", "addr", cfg.TelemetryMetrics.Listen)
+				if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					metricsListenerState.Store("stopped: " + err.Error())
+					log.Warn("telemetry metrics endpoint stopped", "err", err)
+				}
+			})
+		}
+	}
 	registerDurableAlertsAPI(apiSrv, durableAlerts)
 	registerNativeReleaseAPI(apiSrv, nativeRelease)
 	apiSrv.RegisterHandler("behavior.database-volume", func(context.Context, json.RawMessage) (any, error) {
@@ -3666,6 +3963,8 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	apiSrv.RegisterHandler("behavior.intelligence", func(_ context.Context, _ json.RawMessage) (any, error) {
 		return intelligenceGate.Evidence(), nil
 	})
+	unitLearningAgg.Store(unitLearner.aggregator())
+	registerUnitLearningAPI(apiSrv, unitLearner, learningControl, reputationService.Load, unitLearningDisabled)
 	registerBehaviorBaselineAPI(apiSrv, baselineScorer, func() error {
 		if err := intelligenceGate.Check(); err != nil {
 			return err
@@ -4243,7 +4542,6 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// behavior change) for binaries without a policy file. Without an
 	// operator.pub at that directory the engine stays disabled — we
 	// refuse to load policies we can't verify.
-	var egressPolicyEng *egresspolicy.Engine
 	{
 		policyDir := "/etc/xhelix/policies"
 		pubPath := filepath.Join(policyDir, "operator.pub")
@@ -4382,6 +4680,8 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			egressObs,
 			egressLedger,
 			egressPolicyEng,
+			tracePolicyStore,
+			tracePolicyStoreError,
 			trustMgr,
 			sn,
 			appIdentifier,
@@ -4480,10 +4780,21 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			}
 		})
 	}
+	background.Go("sensor-flood-shed", func(ctx context.Context) {
+		pollFloodShed(ctx, 5*time.Second, activeSensors, bus, func(ev model.Event) error {
+			if forensicsChain == nil {
+				return nil
+			}
+			return forensicsChain.Add(ev)
+		}, log)
+	})
 	if cfg.TelemetryHealth.Enabled {
 		background.Go("telemetry-health", func(ctx context.Context) {
 			pollTelemetryHealth(ctx, cfg.TelemetryHealth.Interval, lossMonitor, func() []telemetryhealth.Counter {
 				counters := runtimeLossCounters(activeSensors, bus, hot, foundation, baselineAgg)
+				if tr := dnsCaptureTracker.Load(); tr != nil {
+					counters = append(counters, dnsCaptureTelemetryCounter(tr, connTable))
+				}
 				if baselineRate != nil {
 					counters = append(counters, rateDetectorLossCounter(baselineRate))
 				}
@@ -4574,6 +4885,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	if kintCheck != nil {
 		kintCheck.Stop()
 	}
+	unitLearner.shutdown(unitSample)
 	if baselineStore != nil && baselineAgg != nil {
 		// Drain in-memory windows so the last hour isn't lost on
 		// shutdown. WriteSync (not Push) because by this point the
@@ -4620,6 +4932,10 @@ func runDaemon(parent context.Context, cfgPath string) error {
 // logic lives in pkg/pipeline.Pipeline.Handle — this function only
 // owns the select on ctx.Done() and the events channel. Extracted
 // in P-RF.7b; behaviour unchanged.
+// dedupeConnectOff carries the pipeline.dedupe_connect kill switch to
+// dispatch() (set once at startup; the zero value keeps the dedupe ON).
+var dedupeConnectOff atomic.Bool
+
 func dispatch(
 	ctx context.Context,
 	log *slog.Logger,
@@ -4650,6 +4966,8 @@ func dispatch(
 	egressObs *egressmon.Observer,
 	egressLedger *egressledger.Ledger,
 	egressPolicyEng *egresspolicy.Engine,
+	tracePolicyStore *tracepolicy.Store,
+	tracePolicyStoreError string,
 	trustMgr *trustzone.Manager,
 	sn *safetynet.SafetyNet,
 	appIdentifier *appident.Identifier,
@@ -4941,6 +5259,12 @@ func dispatch(
 		}
 		return egressPolicyEng.Store().All(), nil
 	})
+	apiSrv.RegisterHandler("egress.policy.status", func(_ context.Context, _ json.RawMessage) (any, error) {
+		if egressPolicyEng == nil || egressPolicyEng.Store() == nil {
+			return egresspolicy.RuntimeStatus{LastError: "egress policy engine unavailable"}, nil
+		}
+		return egressPolicyEng.Store().Status(), nil
+	})
 	apiSrv.RegisterHandler("egress.policy.install", func(_ context.Context, params json.RawMessage) (any, error) {
 		if egressPolicyEng == nil || egressPolicyEng.Store() == nil {
 			return nil, fmt.Errorf("egress policy engine not enabled (operator.pub missing?)")
@@ -4988,6 +5312,7 @@ func dispatch(
 		}
 		return out, nil
 	})
+	registerTracePolicyAPI(apiSrv, tracePolicyStore, tracePolicyStoreError)
 
 	// Burst detectors (P-AB.13). Wired with default thresholds:
 	// 80 file-opens in 10s = "credential scan"; 20 spawns in 10s
@@ -5077,6 +5402,7 @@ func dispatch(
 		Correlator:                      corr,
 		YaraScanner:                     yaraScanner,
 		IntelMgr:                        intelMgr,
+		DomainRep:                       reputationService.Load(),
 		MLDetector:                      mlDetector,
 		ProcTree:                        procTree,
 		ForensicsChain:                  forensicsChain,
@@ -5085,6 +5411,8 @@ func dispatch(
 		BeaconDet:                       beaconDet,
 		DNSExfilDet:                     dnsexfilDet,
 		BaselineAgg:                     baselineAgg,
+		UnitBaselineAgg:                 unitLearningAgg.Load(),
+		UnitShadow:                      unitShadowSink(), // Phase P5 shadow gate (nil until the policy API registers it)
 		CGroupClassifier:                cgroupClassifier,
 		ConnTable:                       connTable,
 		DNSCollector:                    dnsCollector,
@@ -5103,34 +5431,46 @@ func dispatch(
 		IPTimeSeries:                    ipTS,
 		ProcScrape:                      procScrapeSensor,
 		SNICheck:                        sniCheck,
+		UnitSNICapture:                  unitSNICaptureActive.Load(),
+		UnitSNICaptureSince:             unitSNICaptureSinceTime(),
+		UnitDNSAttribution:              dnsAttributionHook(dnsCaptureTracker.Load()),
+		DNSCapture:                      dnsCaptureTracker.Load(),
 		SourceMinter:                    srcMinter,
 		SystemdRoots:                    systemdroot.New(),
 		WebRoots:                        webroot.New(),
-		ContainerRoots:                  containerroot.New(),
-		FileTaint:                       fileTaint,
-		SourceStore:                     srcStore,
-		BRPMatcher:                      brpMatcher,
-		BRPRuntime:                      brpRuntime,
-		BRPPhases:                       brpPhases,
-		BRPWriterCache:                  brpWriterCache,
-		IntegrityTester:                 integrityTester,
-		VerifyEngine:                    verifyEngine,
-		BRPEdges:                        brpEdges,
-		EdgeObserver:                    edgeObserver,
-		AssetResolver:                   assetResolver,
-		SecretTaint:                     secretTaint,
-		EgressGuard:                     egressGuard,
-		IncidentGraph:                   incidentGraph,
-		SSHBrute:                        sshBrute,
-		PkgMgr:                          pkgMgrStore,
-		PkgLifecycle:                    pkgLifecycleTagger,
-		LongWindow:                      longWindow,
-		CDNDNS:                          cdnDNS,
-		FlowStats:                       flowStats,
-		EgressLedger:                    egressLedger,
-		AppLookup:                       appLookup,
-		HotGraph:                        hotGraph,
-		ProcKeys:                        procKeys,
+		Requests:                        requestscope.New(),
+		Hops: hopjoin.New(hopjoin.Config{ClientExes: requestFCGIConfig.clientExes,
+			PendingTTL: uint64(requestFCGIConfig.pendingTTL.Nanoseconds())}),
+		FCGIPorts:          requestFCGIConfig.ports,
+		RequestKernel:      requestKernelHealth,
+		FileChain:          newFileChainEngine(),
+		FileChainKernel:    fileChainKernelHealth,
+		LearnRequestChains: requestFCGIConfig.learnChains,
+		ContainerRoots:     containerroot.New(),
+		FileTaint:          fileTaint,
+		SourceStore:        srcStore,
+		BRPMatcher:         brpMatcher,
+		BRPRuntime:         brpRuntime,
+		BRPPhases:          brpPhases,
+		BRPWriterCache:     brpWriterCache,
+		IntegrityTester:    integrityTester,
+		VerifyEngine:       verifyEngine,
+		BRPEdges:           brpEdges,
+		EdgeObserver:       edgeObserver,
+		AssetResolver:      assetResolver,
+		SecretTaint:        secretTaint,
+		EgressGuard:        egressGuard,
+		IncidentGraph:      incidentGraph,
+		SSHBrute:           sshBrute,
+		PkgMgr:             pkgMgrStore,
+		PkgLifecycle:       pkgLifecycleTagger,
+		LongWindow:         longWindow,
+		CDNDNS:             cdnDNS,
+		FlowStats:          flowStats,
+		EgressLedger:       egressLedger,
+		AppLookup:          appLookup,
+		HotGraph:           hotGraph,
+		ProcKeys:           procKeys,
 		// DestClassifier drives smart per-class CIDR bucketing in the
 		// ledger (exact IP for raw/unknown/intel_bad; /16 for cdn/cloud).
 		// Wired with intelMgr so threat-intel-matched IPs classify as
@@ -5163,7 +5503,34 @@ func dispatch(
 		LearningGate:            learningGate,
 		FreezeLearning:          freezeLearning,
 		DatabaseVolumeOperation: databaseVolumeOperation,
+		DedupeConnectOff:        dedupeConnectOff.Load(),
 	}
+	// Connect dedupe counters beside the flow ratios (xhelixctl netflow stats).
+	if connTable != nil {
+		connTable.SetDedupeReporter(p.ConnectDedupeStats)
+	}
+	// P2b-D: ssh login -> sudo -> commands on one chain. The binder joins kernel
+	// audit sessions (loginuid, sessionid) to sshd "Accepted" anchors; the join
+	// rules live in pkg/sessionchain. Login names resolve through os/user (pure
+	// Go /etc/passwd under CGO_ENABLED=0); an unresolvable name never joins.
+	p.SessionBinder = sessionchain.New(sessionchain.Config{ResolveUID: resolveLoginUID})
+	// An "Accepted" line the identity tailer drops (channel full) is a session
+	// that can never bind: surfaced in session.stats and as a ratio caveat.
+	if sshLoginDropped != nil {
+		p.SessionBinder.SetLossSource(sshLoginDropped)
+	}
+	apiSrv.RegisterHandler("filechain.stats", func(_ context.Context, _ json.RawMessage) (any, error) {
+		return p.FileChainStats(), nil
+	})
+	apiSrv.RegisterHandler("request.stats", func(_ context.Context, _ json.RawMessage) (any, error) {
+		return p.RequestStats(), nil
+	})
+	apiSrv.RegisterHandler("hop.stats", func(_ context.Context, _ json.RawMessage) (any, error) {
+		return p.HopStats(), nil
+	})
+	apiSrv.RegisterHandler("session.stats", func(_ context.Context, _ json.RawMessage) (any, error) {
+		return p.SessionStats(), nil
+	})
 	if rec != nil {
 		dispatchWorkers.Go("recorder-flush", func(ctx context.Context) {
 			tk := time.NewTicker(30 * time.Second)
@@ -5241,11 +5608,76 @@ func synthVerdictAlert(trigger model.Alert, v *lineagescore.Verdict) *model.Aler
 	}
 	ev.Tags["verdict_tier"] = v.Tier
 	ev.Tags["verdict_score"] = strconv.Itoa(v.Score)
+	if v.Campaign {
+		// a campaign is its own incident: no consumer may root it through the
+		// trigger event's dropped-file tags
+		for k := range ev.Tags {
+			if strings.HasPrefix(k, "dropped_") {
+				delete(ev.Tags, k)
+			}
+		}
+	}
+	if v.Key == "" || v.KeyKind == "legacy_lineage" {
+		return &model.Alert{
+			Event:  ev,
+			RuleID: "verdict.incident",
+			Reason: fmt.Sprintf("[%s] lineage %d score %d: %s",
+				v.Tier, v.LineageRoot, v.Score, strings.Join(parts, " -> ")),
+			Class: 1,
+		}
+	}
+	// P2b-H: chain-keyed incident (or campaign). Every value below is derived
+	// from stamped kernel-side facts and label()-filtered; no route/host/comm.
+	if own := ev.Tags["chain_id"]; own != "" {
+		ev.Tags["trigger_chain_id"] = own
+	}
+	ev.Tags["incident_key"] = v.Key
+	ev.Tags["key_kind"] = v.KeyKind
+	ev.Tags["verdict_signals"] = strconv.Itoa(v.Signals)
+	ev.Tags["verdict_pidgens"] = strconv.Itoa(v.PIDGens)
+	rule := "verdict.incident"
+	what := "chain " + v.Ctx.ChainID
+	if v.Campaign {
+		rule = "verdict.campaign"
+		what = "campaign " + v.Key
+		delete(ev.Tags, "chain_id")
+		ev.Tags["campaign_chains"] = strconv.Itoa(len(v.Members))
+		ms := v.Members
+		if len(ms) > 20 {
+			ms = ms[:20]
+		}
+		ev.Tags["campaign_members"] = strings.Join(ms, ",")
+	} else if v.Ctx.ChainID != "" {
+		ev.Tags["chain_id"] = v.Ctx.ChainID // the incident's chain, not the trigger's own
+	} else {
+		delete(ev.Tags, "chain_id")
+		what = "fallback key " + v.Key
+	}
+	if len(v.LinkedFrom) > 0 {
+		// writer chain(s) related to this incident by a dropped fact whose
+		// events kept this incident's own key (side reference, never a merge)
+		ev.Tags["linked_from"] = strings.Join(v.LinkedFrom, ",")
+	}
+	if v.Ctx.RootType != "" {
+		ev.Tags["incident_root_type"] = v.Ctx.RootType
+	}
+	if v.Ctx.Phase != "" {
+		ev.Tags["incident_phase"] = v.Ctx.Phase
+	}
+	if v.Ctx.RequestID != "" {
+		ev.Tags["incident_request_id"] = v.Ctx.RequestID
+	}
+	if v.Ctx.Ingress != "" {
+		ev.Tags["incident_ingress"] = v.Ctx.Ingress
+	}
+	if len(v.Steps) > 0 {
+		ev.Tags["incident_steps"] = stepsTag(v.Steps)
+	}
 	return &model.Alert{
 		Event:  ev,
-		RuleID: "verdict.incident",
-		Reason: fmt.Sprintf("[%s] lineage %d score %d: %s",
-			v.Tier, v.LineageRoot, v.Score, strings.Join(parts, " -> ")),
+		RuleID: rule,
+		Reason: fmt.Sprintf("[%s] %s (%s) score %d: %s",
+			v.Tier, what, v.KeyKind, v.Score, strings.Join(parts, " -> ")),
 		Class: 1,
 	}
 }

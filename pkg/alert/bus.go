@@ -165,6 +165,12 @@ func (b *Bus) Send(a model.Alert) bool {
 	return b.enqueue(a)
 }
 
+// EmitDirect enqueues an already-synthesized alert without routing it (the
+// same path as the router's synthesized alert). It is safe to call from inside
+// the router: Send does not hold the acceptance lock while routing. Returns
+// false when the alert was dropped (queue full or bus sealed).
+func (b *Bus) EmitDirect(a model.Alert) bool { return b.enqueue(a) }
+
 // enqueue snapshots tags and does the non-blocking channel send. Returns
 // true if accepted, false if dropped (queue full).
 func (b *Bus) enqueue(a model.Alert) bool {

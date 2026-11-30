@@ -90,8 +90,9 @@ func Probe() (active bool, err error) {
 // Loader is the userspace handle to the loaded + attached LSM program.
 // Returned by Apply when mode != Off and the load succeeds.
 type Loader struct {
-	mode Mode
-	log  *slog.Logger
+	mode   Mode
+	log    *slog.Logger
+	status Status
 	// closer cleans up the cilium/ebpf collection on Close.
 	closer func() error
 	// updater pushes a path into the exact-match deny map.
@@ -101,13 +102,70 @@ type Loader struct {
 	// prefixUpdater pushes a path PREFIX into the LPM deny trie (denies the
 	// whole subtree). nil when the object predates the LPM map.
 	prefixUpdater func(prefix string) error
+	statsReader   func() (EnforcementCounters, error)
 	// ipUpdater pushes a denied IPv4 destination into the socket-connect deny
 	// map (inline egress prevention). nil when the object predates the map.
 	ipUpdater func(ip string) error
 }
 
+// EnforcementCounters is the kernel's per-CPU count of decisions made by
+// xhelix's exec and socket-connect LSM hooks. It excludes decisions made by
+// earlier LSMs in the active chain.
+type EnforcementCounters struct {
+	ExecAllowed   uint64 `json:"exec_allowed"`
+	ExecDenied    uint64 `json:"exec_denied"`
+	SocketAllowed uint64 `json:"socket_allowed"`
+	SocketDenied  uint64 `json:"socket_denied"`
+}
+
+// HookStatus describes observed loader state for one independently attached
+// BPF-LSM hook. Loaded is not equivalent to Attached: ModeLoad intentionally
+// loads programs without attaching them to kernel hooks.
+type HookStatus struct {
+	Loaded   bool   `json:"loaded"`
+	Attached bool   `json:"attached"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// Status is a point-in-time report of the BPF-LSM hooks owned by Loader.
+// It distinguishes successful loading from actual enforcement attachment.
+type Status struct {
+	Mode          string              `json:"mode"`
+	DesiredMode   string              `json:"desired_mode,omitempty"`
+	Reason        string              `json:"reason,omitempty"`
+	Exec          HookStatus          `json:"exec"`
+	SocketConnect HookStatus          `json:"socket_connect"`
+	IPv4DenyMap   bool                `json:"ipv4_deny_map"`
+	IPv6DenyMap   bool                `json:"ipv6_deny_map"`
+	Counters      EnforcementCounters `json:"counters"`
+	CountersKnown bool                `json:"counters_known"`
+}
+
 // Mode returns the active mode this loader was constructed with.
 func (l *Loader) Mode() Mode { return l.mode }
+
+// Status returns independent loaded/attached state for exec and
+// socket-connect enforcement. A caller must not infer an active hook from
+// ModeEnforce alone; kernels and objects may support only one hook.
+func (l *Loader) Status() Status {
+	if l == nil {
+		return Status{Mode: ModeOff.String()}
+	}
+	s := l.status
+	if l.statsReader != nil {
+		if counters, err := l.statsReader(); err == nil {
+			s.Counters = counters
+			s.CountersKnown = true
+		} else if s.Reason == "" {
+			s.Reason = "enforcement counters unavailable: " + err.Error()
+		}
+	}
+	s.Mode = l.mode.String()
+	if s.DesiredMode == "" {
+		s.DesiredMode = s.Mode
+	}
+	return s
+}
 
 // DenyPath adds `path` to the kernel deny map. Returns nil if the
 // path is already present.

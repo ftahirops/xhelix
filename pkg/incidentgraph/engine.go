@@ -32,6 +32,12 @@ type memEngine struct {
 	// SourceID is 0 (no anchor minted).
 	byLineage map[uint64]string
 
+	// byChain (P2b-H) maps a pkg/chainkey key -> incident ID. An event/alert
+	// that carries a chain key is routed ONLY here (never by anchor/lineage),
+	// so a unit-wide anchor or cgroup can't merge benign activity of one
+	// request/session into another's incident.
+	byChain map[string]string
+
 	// activityWindow caps how long an incident stays open without
 	// new evidence. Default 30 minutes per build spec — Phase H.2
 	// extends this to 24h for long-window detection.
@@ -57,6 +63,7 @@ func NewEngine(activityWindow time.Duration) Engine {
 		open:           make(map[string]*Incident),
 		bySource:       make(map[uint64]string),
 		byLineage:      make(map[uint64]string),
+		byChain:        make(map[string]string),
 		activityWindow: activityWindow,
 		scoreTracker:   sourcescore.NewTracker(),
 	}
@@ -82,7 +89,7 @@ func (e *memEngine) SourceScoreTracker() *sourcescore.Tracker {
 func (e *memEngine) Observe(ev Event) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	inc := e.routeExisting(ev.SourceID, ev.LineageID)
+	inc := e.routeExisting(ev.ChainKey, ev.SourceID, ev.LineageID)
 	if inc == nil {
 		return
 	}
@@ -95,8 +102,9 @@ func (e *memEngine) Observe(ev Event) {
 func (e *memEngine) ObserveAlert(a Alert) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	inc := e.routeOrCreate(a.SourceID, a.LineageID, a.At)
+	inc := e.routeOrCreate(a.ChainKey, a.KeyKind, a.SourceID, a.LineageID, a.At)
 	e.appendAlertEvidence(inc, a)
+	e.recordLinkLocked(inc, a.LinkedFrom)
 	// Lift severity if this alert is higher than current.
 	if severityRank(a.Severity) > severityRank(inc.Severity) {
 		inc.Severity = a.Severity
@@ -138,7 +146,7 @@ func (e *memEngine) ObserveAlert(a Alert) {
 func (e *memEngine) ObserveVerifierResult(ev Event, vr VerifierResult) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	inc := e.routeExisting(ev.SourceID, ev.LineageID)
+	inc := e.routeExisting(ev.ChainKey, ev.SourceID, ev.LineageID)
 	if inc == nil {
 		return
 	}
@@ -207,6 +215,9 @@ func (e *memEngine) Close(id, reason string) bool {
 			delete(e.byLineage, lid)
 		}
 	}
+	if inc.ChainKey != "" && e.byChain[inc.ChainKey] == id {
+		delete(e.byChain, inc.ChainKey)
+	}
 	return true
 }
 
@@ -228,19 +239,26 @@ func (e *memEngine) Seed(inc Incident) {
 	copy := inc
 	e.open[copy.ID] = &copy
 	for _, srcID := range copy.SourceIDs {
-		e.bySource[srcID] = copy.ID
+		if copy.ChainKey == "" {
+			e.bySource[srcID] = copy.ID
+		}
 	}
 	for _, lid := range copy.LineageIDs {
-		e.byLineage[lid] = copy.ID
+		if copy.ChainKey == "" {
+			e.byLineage[lid] = copy.ID
+		}
+	}
+	if copy.ChainKey != "" {
+		e.byChain[copy.ChainKey] = copy.ID
 	}
 }
 
 // RouteSnapshot returns the currently-routed incident for either ID
 // as a value copy. Used by PersistingEngine.flushFor for O(1) lookup.
-func (e *memEngine) RouteSnapshot(sourceID, lineageID uint64) (Incident, bool) {
+func (e *memEngine) RouteSnapshot(chainKey string, sourceID, lineageID uint64) (Incident, bool) {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	inc := e.routeExisting(sourceID, lineageID)
+	inc := e.routeExisting(chainKey, sourceID, lineageID)
 	if inc == nil {
 		return Incident{}, false
 	}
@@ -267,10 +285,17 @@ func (e *memEngine) Sweep(now time.Time) []string {
 			"inactive_for", now.Sub(inc.UpdatedAt).String())
 		delete(e.open, id)
 		for _, srcID := range inc.SourceIDs {
-			delete(e.bySource, srcID)
+			if e.bySource[srcID] == id {
+				delete(e.bySource, srcID)
+			}
 		}
 		for _, lid := range inc.LineageIDs {
-			delete(e.byLineage, lid)
+			if e.byLineage[lid] == id {
+				delete(e.byLineage, lid)
+			}
+		}
+		if inc.ChainKey != "" && e.byChain[inc.ChainKey] == id {
+			delete(e.byChain, inc.ChainKey)
 		}
 	}
 	return swept
@@ -282,7 +307,16 @@ func (e *memEngine) Sweep(now time.Time) []string {
 
 // routeExisting returns the incident currently routed to either ID,
 // or nil if none. Never creates. Caller must hold e.mu.
-func (e *memEngine) routeExisting(sourceID, lineageID uint64) *Incident {
+func (e *memEngine) routeExisting(chainKey string, sourceID, lineageID uint64) *Incident {
+	if chainKey != "" {
+		// Chain-keyed: ONLY the chain route. No fall-through to anchor/lineage.
+		if id, ok := e.byChain[chainKey]; ok {
+			if inc, found := e.open[id]; found {
+				return inc
+			}
+		}
+		return nil
+	}
 	if sourceID != 0 {
 		if id, ok := e.bySource[sourceID]; ok {
 			if inc, found := e.open[id]; found {
@@ -300,7 +334,53 @@ func (e *memEngine) routeExisting(sourceID, lineageID uint64) *Incident {
 	return nil
 }
 
-func (e *memEngine) routeOrCreate(sourceID, lineageID uint64, at time.Time) *Incident {
+const maxLinkRefs = 8
+
+// recordLinkLocked stores the read-only cross reference between inc and the
+// writer chain it is linked from (and the reverse reference on the writer's
+// open incident). It never routes, merges or creates anything.
+func (e *memEngine) recordLinkLocked(inc *Incident, from string) {
+	if from == "" || from == inc.ChainKey {
+		return
+	}
+	if len(inc.LinkedFrom) < maxLinkRefs {
+		inc.LinkedFrom = appendUnique(inc.LinkedFrom, from)
+	}
+	self := inc.ChainKey
+	if self == "" {
+		self = inc.ID
+	}
+	if wid, ok := e.byChain[from]; ok {
+		if w, found := e.open[wid]; found && len(w.RelatedFallback) < maxLinkRefs {
+			w.RelatedFallback = appendUnique(w.RelatedFallback, self)
+		}
+	}
+}
+
+func (e *memEngine) routeOrCreate(chainKey, keyKind string, sourceID, lineageID uint64, at time.Time) *Incident {
+	if chainKey != "" {
+		if id, ok := e.byChain[chainKey]; ok {
+			if inc, found := e.open[id]; found {
+				return inc
+			}
+		}
+		inc := &Incident{
+			ID:        generateChainIncidentID(chainKey, at),
+			StartedAt: at, UpdatedAt: at,
+			Severity: SeverityInfo,
+			Summary:  "incident assembling",
+			ChainKey: chainKey, KeyKind: keyKind,
+		}
+		if sourceID != 0 {
+			inc.SourceIDs = []uint64{sourceID} // informational; NOT a route
+		}
+		if lineageID != 0 {
+			inc.LineageIDs = []uint64{lineageID}
+		}
+		e.open[inc.ID] = inc
+		e.byChain[chainKey] = inc.ID
+		return inc
+	}
 	// Prefer source-anchor routing — most stable correlation key.
 	if sourceID != 0 {
 		if id, ok := e.bySource[sourceID]; ok {
@@ -319,13 +399,13 @@ func (e *memEngine) routeOrCreate(sourceID, lineageID uint64, at time.Time) *Inc
 	}
 	// Create new.
 	inc := &Incident{
-		ID:        generateIncidentID(sourceID, lineageID, at),
-		StartedAt: at,
-		UpdatedAt: at,
-		Severity:  SeverityInfo,
+		ID:         generateIncidentID(sourceID, lineageID, at),
+		StartedAt:  at,
+		UpdatedAt:  at,
+		Severity:   SeverityInfo,
 		Confidence: 0.0,
-		Intent:    IntentUnknown,
-		Summary:   "incident assembling",
+		Intent:     IntentUnknown,
+		Summary:    "incident assembling",
 	}
 	if sourceID != 0 {
 		inc.SourceIDs = []uint64{sourceID}
@@ -350,7 +430,7 @@ func (e *memEngine) appendEventEvidence(inc *Incident, ev Event) {
 	// Attach additional lineage IDs the event references.
 	if ev.LineageID != 0 {
 		inc.LineageIDs = appendUniqueUint64(inc.LineageIDs, ev.LineageID)
-		if _, ok := e.byLineage[ev.LineageID]; !ok {
+		if _, ok := e.byLineage[ev.LineageID]; !ok && inc.ChainKey == "" {
 			e.byLineage[ev.LineageID] = inc.ID
 		}
 	}
@@ -378,5 +458,13 @@ func (e *memEngine) recomputeMetadata(inc *Incident, ev Event) {
 func generateIncidentID(sourceID, lineageID uint64, at time.Time) string {
 	h := sha256.New()
 	h.Write([]byte(fmt.Sprintf("%d|%d|%d", sourceID, lineageID, at.Unix()/60)))
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// generateChainIncidentID is a stable hash of the chain key and the minute the
+// incident opened.
+func generateChainIncidentID(chainKey string, at time.Time) string {
+	h := sha256.New()
+	h.Write([]byte(fmt.Sprintf("chain|%s|%d", chainKey, at.Unix()/60)))
 	return hex.EncodeToString(h.Sum(nil))[:16]
 }

@@ -27,6 +27,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/appident"
@@ -53,13 +54,17 @@ import (
 	"github.com/xhelix/xhelix/pkg/correlator"
 	"github.com/xhelix/xhelix/pkg/cronclassify"
 	"github.com/xhelix/xhelix/pkg/destclass"
+	"github.com/xhelix/xhelix/pkg/dnscapture"
 	"github.com/xhelix/xhelix/pkg/dnsexfil"
+	"github.com/xhelix/xhelix/pkg/domainrep"
 	"github.com/xhelix/xhelix/pkg/edgeobserve"
 	"github.com/xhelix/xhelix/pkg/egressguard"
 	"github.com/xhelix/xhelix/pkg/egressledger"
 	"github.com/xhelix/xhelix/pkg/egressmon"
 	"github.com/xhelix/xhelix/pkg/egresspolicy"
+	"github.com/xhelix/xhelix/pkg/filechain"
 	"github.com/xhelix/xhelix/pkg/flowstats"
+	"github.com/xhelix/xhelix/pkg/hopjoin"
 	"github.com/xhelix/xhelix/pkg/hotgraph"
 	"github.com/xhelix/xhelix/pkg/imagecache"
 	"github.com/xhelix/xhelix/pkg/incidentgraph"
@@ -77,12 +82,14 @@ import (
 	"github.com/xhelix/xhelix/pkg/ptraceguard"
 	"github.com/xhelix/xhelix/pkg/recorder"
 	"github.com/xhelix/xhelix/pkg/recordwindow"
+	"github.com/xhelix/xhelix/pkg/requestscope"
 	"github.com/xhelix/xhelix/pkg/revshell"
 	"github.com/xhelix/xhelix/pkg/rules"
 	"github.com/xhelix/xhelix/pkg/runtimeallow"
 	"github.com/xhelix/xhelix/pkg/secrettaint"
 	"github.com/xhelix/xhelix/pkg/servicerole"
 	"github.com/xhelix/xhelix/pkg/session"
+	"github.com/xhelix/xhelix/pkg/sessionchain"
 	"github.com/xhelix/xhelix/pkg/shmguard"
 	"github.com/xhelix/xhelix/pkg/snicheck"
 	"github.com/xhelix/xhelix/pkg/source"
@@ -99,6 +106,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/workflowchain"
 	"github.com/xhelix/xhelix/pkg/workloadidentity"
 	"github.com/xhelix/xhelix/pkg/yara"
+	"github.com/xhelix/xhelix/sensors"
 	"github.com/xhelix/xhelix/sensors/dnsresolver"
 	"github.com/xhelix/xhelix/sensors/netids"
 	"github.com/xhelix/xhelix/sensors/procscrape"
@@ -117,6 +125,7 @@ type Pipeline struct {
 	Correlator                      *correlator.Engine
 	YaraScanner                     *yara.Scanner
 	IntelMgr                        *intel.Manager
+	DomainRep                       *domainrep.Service
 	MLDetector                      *ml.AnomalyDetector
 	ProcTree                        *proctree.Graph
 	// HotGraph is the PID-reuse-safe causal process DAG (P6). Populated
@@ -138,6 +147,12 @@ type Pipeline struct {
 	// It must not learn from or mutate the hourly expectation model.
 	DatabaseVolumeOperation func(context.Context, model.Event) (bool, error)
 	BaselineAgg             *baseline.Aggregator
+	UnitBaselineAgg         *baseline.Aggregator // Phase L1 per-(systemd unit, exe sha256) learning; nil disables
+	// UnitShadow receives every attributed unit event for the Phase P5
+	// userspace shadow evaluation (observation only; nil disables).
+	UnitShadow UnitShadowSink
+	unitForks               unitForkImages
+	procBootstrap           procBootstrapState // digest bootstrap for pre-existing processes
 	CGroupClassifier        *cgroupclass.Classifier
 	ConnTable               *connstate.Table
 	DNSCollector            *dnsresolver.Collector
@@ -239,6 +254,25 @@ type Pipeline struct {
 	// to a TLS port; the detector evaluates ~800ms later by
 	// inspecting connstate for an attached SNI.
 	SNICheck *snicheck.Detector
+	// UnitSNICapture reports that the dpi ClientHello sniffer is running,
+	// so an empty connstate SNI on a closed TLS flow means "no SNI sent"
+	// (Phase L3 unit-learning flag). False: the no-SNI flag is unavailable.
+	UnitSNICapture bool
+	// UnitSNICaptureSince is when the dpi sniffer started. A no-SNI verdict
+	// is only observed for flows whose connect row was created at or after
+	// it (zero: no flow counts as tracked).
+	UnitSNICaptureSince time.Time
+	// UnitDNSAttribution reports that this event's process generation had
+	// its DNS resolution OBSERVED via the PID-attributed capture path
+	// (Phase L2.5; wired to dnscapture.Tracker.Observed). It is consulted
+	// only for outbound events to public, non-DNS destinations; other
+	// events do not narrow the window's source bit. nil means bare-IP /
+	// direct-to-IP is never established.
+	UnitDNSAttribution func(ev model.Event) bool
+	// DNSCapture consumes ebpf.dns captures (query/response matching) and
+	// feeds accepted answers to ConnTable as per-generation name hints.
+	// ebpf.dns events are consumed here and never stored. Nil: dropped.
+	DNSCapture *dnscapture.Tracker
 
 	// SourceMinter mints v2 SourceAnchors from identity events
 	// (sshd accept, PAM session open, sudo / su, cron fire, systemd
@@ -248,6 +282,12 @@ type Pipeline struct {
 	// populate the in-memory lineage.Store in lockstep so the hot
 	// rule-engine path sees them immediately. T01 / Phase A1.
 	SourceMinter *source.Minter
+
+	// SessionBinder binds kernel audit login sessions (loginuid, sessionid) to
+	// the ssh anchor of the sshd login that created them, so an interactive
+	// session's processes carry the ssh root across the PAM/logind cgroup
+	// move. Nil disables session chains. P2b-D.
+	SessionBinder *sessionchain.Binder
 
 	// SystemdRoots mints + caches one RootSystemd lineage anchor per service
 	// unit and attributes it to processes spawning into that unit, so service
@@ -260,6 +300,39 @@ type Pipeline struct {
 	// ssl_read http_host signal), so request workflows get a non-admin causal
 	// root (→ learnable). Root Emitters "C". Nil-safe. SP-RootEmitters.
 	WebRoots *webroot.Tracker
+
+	// Requests tracks per-worker FastCGI request state for per-request chains
+	// (P2b-E): each request on a serial pool worker mints a root that REPLACES
+	// the worker's previous one, children keep the root current at their spawn,
+	// and overlap/lost-marker cases attribute nothing. Needs WebRoots +
+	// SourceMinter. Nil falls back to the legacy accumulating app-tier root.
+	Requests *requestscope.Tracker
+
+	// Hops joins a unix-socket FastCGI request to the nginx-accepted client
+	// connection that caused it (kernel facts on both ends) and the DB hop
+	// (P2b-F). Needs Requests. Nil disables it.
+	Hops *hopjoin.Tracker
+
+	// FCGIPorts is the FastCGI server port set (sensors.fcgi.ports), the SAME
+	// set the kernel capture is armed with; nil selects 9000-9003. The pipeline
+	// matches net_close on it so the kernel gate and the close handling cannot
+	// drift. Unix-socket FastCGI is not covered (P2b-F).
+	FCGIPorts []uint16
+	// RequestKernel, when set, reports the kernel FastCGI framing counters and
+	// the armed port set (from the eBPF sensor health) beside request.stats.
+	RequestKernel func() *sensors.FCGIHealth
+
+	// FileChain is the P2b-G file-chain engine (download -> write -> exec):
+	// writer snapshots from kernel file_write events, per-generation taints from
+	// file_taint_hit events, dropped_* context. Nil disables the userspace half.
+	FileChain *filechain.Engine
+	// FileChainKernel reports the kernel written-map health and the loss
+	// counters shown beside filechain.stats. Nil = no kernel view.
+	FileChainKernel func() (*sensors.FileChainHealth, FileChainLoss)
+	// LearnRequestChains (workflow_chain.learn_request_chains, default false)
+	// lets per-request chains become learnable. UNSAFE until the owner-review
+	// phase: an attacker's own request effects could poison the recorder.
+	LearnRequestChains bool
 
 	// ContainerRoots mints + caches one RootContainer lineage anchor per
 	// container id and attributes it to processes running inside that container
@@ -420,6 +493,14 @@ type Pipeline struct {
 	// routing / Tor redirect) is Week 6 — for now the tags are
 	// observation-only so operators can audit before turning the dial.
 	TrustZone *trustzone.Manager
+
+	// DedupeConnectOff is the kill switch of the connect dedupe (config
+	// pipeline.dedupe_connect=false): both raw records of one connect() are then
+	// evaluated, as before. The zero value keeps the dedupe ON.
+	DedupeConnectOff bool
+	dedupeOnce       sync.Once
+	dedupe           *connectDedupe
+	dedupeCap        int // test override of the state size cap (0 = default)
 }
 
 // Handle processes one event end-to-end. The full per-event chain:
@@ -494,6 +575,28 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	if ev.Tags == nil {
 		ev.Tags = map[string]string{}
 	}
+	scrubDroppedTags(ev.Tags) // dropped_* is stamped from engine state only (P2b-G)
+	// session campaign facts are stamped from the root's Origin + the kernel
+	// audit session only (stampWorkflowChain); a sensor cannot forge them.
+	delete(ev.Tags, "session_origin_ip")
+	delete(ev.Tags, "session_audit_id")
+	if ev.Sensor == "ebpf.dns" {
+		p.handleDNSCapture(ev)
+		return
+	}
+	// One connect() = two raw net_connect records (tracepoint + kprobe): the
+	// second is withheld from everything below (connect_dedupe.go).
+	if !p.DedupeConnectOff {
+		d := p.connectDedupe()
+		if dup, kprobe, ok := d.observe(ev, time.Now()); ok && dup {
+			p.handleConnectDuplicate(d, ev, kprobe)
+			return
+		}
+	}
+	// Phase L3: typed detector verdicts for this event, recorded per item
+	// by unit learning (never carried in tags, so a sensor cannot forge or
+	// erase them).
+	var unitSig baseline.UnitSignal
 	delete(ev.Tags, "baseline_known")
 	delete(ev.Tags, "baseline_observing")
 	delete(ev.Tags, "request_context_verified") // raw tags cannot authenticate runtime requests
@@ -516,6 +619,10 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	}
 	p.bindEventWorkload(ev)
 
+	// P2b-B: resolve the flow's origin/direction (connstate) before any
+	// consumer sees it; dst_* survives only on outbound flows (netflow.go).
+	p.observeNetFlow(&ev)
+
 	// Phase TLS-L2: opt-in plaintext capture. Extracted to a named,
 	// unit-tested method as the first step of the P-RF.8 incremental
 	// Handle() decomposition (see docs/PIPELINE_HANDLE_DECOMPOSITION.md).
@@ -523,7 +630,8 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 
 	if p.EgressLedger != nil && ev.Sensor == "ebpf.net" {
 		kind := ev.Tags["kind"]
-		if kind == "net_connect" || kind == "net_bytes" {
+		if kind == "net_connect" || (kind == "net_bytes" && p.flowOutbound(ev)) {
+			p.guardConsumer(ev, connstate.ConsumerLedger)
 			le := egressledger.Event{
 				Time:     ev.Time,
 				Binary:   firstNonEmpty(ev.Image, ev.Comm),
@@ -639,18 +747,26 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	// the policy engine still runs even when the ledger is disabled.
 	if p.EgressPolicy != nil && ev.Sensor == "ebpf.net" && ev.Tags["kind"] == "net_connect" {
 		req := egresspolicy.Request{
-			Binary:    firstNonEmpty(ev.Image, ev.Comm),
-			UID:       ev.UID,
-			Cgroup:    ev.Tags["cgroup_class"],
-			DestIP:    parseIPOrNil(ev.Tags["dst_ip"]),
-			DestPort:  parseUint16(ev.Tags["dst_port"]),
-			Protocol:  ev.Tags["protocol"],
-			SNI:       ev.Tags["sni"],
-			DNSName:   ev.Tags["dns_name"],
-			DestClass: ev.Tags["dest_class"],
-			Country:   ev.Tags["dst_country"],
-			ASN:       ev.Tags["dst_asn"],
-			Workload:  ev.Workload,
+			Binary:           firstNonEmpty(ev.Image, ev.Comm),
+			UID:              ev.UID,
+			Cgroup:           ev.Tags["cgroup_class"],
+			DestIP:           parseIPOrNil(ev.Tags["dst_ip"]),
+			DestPort:         parseUint16(ev.Tags["dst_port"]),
+			Protocol:         ev.Tags["protocol"],
+			SNI:              ev.Tags["sni"],
+			DNSName:          ev.Tags["dns_name"],
+			DestClass:        ev.Tags["dest_class"],
+			Country:          ev.Tags["dst_country"],
+			ASN:              ev.Tags["dst_asn"],
+			Workload:         ev.Workload,
+			PID:              ev.PID,
+			CGroupID:         ev.CGroupID,
+			Container:        ev.Container,
+			ExecutableSHA256: ev.Tags["exe_sha256"],
+		}
+		if ev.KernelIdentity != nil && ev.KernelIdentity.Observed {
+			req.PIDNamespaceID = ev.KernelIdentity.PIDNamespaceID
+			req.PIDNamespaceObserved = true
 		}
 		decision := p.EgressPolicy.Decide(req)
 		if ev.Tags == nil {
@@ -823,8 +939,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 		// primary as the reader's PrimarySource via AttributeSource.
 		// Nil-safe.
 		if p.FileTaint != nil && p.ProcTree != nil &&
-			ev.Sensor == "ebpf" && ev.Tags["kind"] == "file_open" &&
-			ev.PID != 0 {
+			isEBPFFileOpen(ev) && ev.PID != 0 {
 			if path := ev.Tags["path"]; path != "" {
 				if prov, ok := p.FileTaint.Lookup(path); ok {
 					p.mergeProcessEvent(ev, prov.Set)
@@ -933,8 +1048,8 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	// so we can call it on every event cheaply. Errors are
 	// logged not propagated — anchor persistence failure must
 	// not stop the rule engine. T01.
-	if p.SourceMinter != nil {
-		if id, err := p.SourceMinter.MintFromEvent(ctx, ev); err != nil && p.Log != nil {
+	if p.SourceMinter != nil && (!isSSHAccepted(ev) || p.admitSSHLogin(&ev)) {
+		if id, err := p.SourceMinter.MintFromEventWithParent(ctx, ev, p.sudoParentHint(ctx, ev)); err != nil && p.Log != nil {
 			p.Log.Warn("source anchor mint failed", "err", err)
 		} else if id != 0 {
 			// Stamp the new anchor id on the originating event so the
@@ -950,6 +1065,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 			if ev.PID != 0 && p.ProcTree != nil {
 				p.attributeProcessEvent(ev, lineage.LineageID(id))
 			}
+			p.onSSHLogin(ev, lineage.LineageID(id))
 		}
 	}
 	// LOTL scoring (P-B.7): on exec events, look up the
@@ -982,7 +1098,10 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	// Feed proc tree
 	if p.ProcTree != nil {
 		switch ev.Sensor {
-		case "ebpf.spawn", "ebpf.proc":
+		case "ebpf.spawn", "ebpf.proc", "ebpf.fork":
+			if ev.Sensor == "ebpf.fork" && ev.Tags["kind"] != "proc_fork" {
+				break
+			}
 			if ev.Sensor == "ebpf.proc" && ev.Tags["kind"] != "" && ev.Tags["kind"] != "proc_spawn" {
 				if processID, ok := processIdentity(ev); ok && ev.CGroupID != 0 {
 					p.ProcTree.TouchProcess(processID, ev.CGroupID)
@@ -1008,13 +1127,27 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 				Identity:      processID,
 				Comm:          ev.Comm,
 				Image:         ev.Tags["image"],
+				ExecImage:     ev.Image, // exec records only; empty for fork records
 				UID:           ev.UID,
 				CGroupID:      ev.CGroupID,
 				Container:     ev.Container,
 				PrimarySource: explicitSource,
 			}
+			if l, sid, ok := ev.KernelIdentity.AuditSession(); ok && identityKnown {
+				node.AuditLoginUID, node.AuditSessionID, node.AuditKnown = l, sid, true
+			}
 			if !identityKnown {
 				node.Identity.PID = ev.PID
+			} else {
+				node.ClaimedParent, node.ClaimedParentCGroupID = claimedParentFromEvent(ev, processID)
+				if ev.Sensor == "ebpf.fork" && ev.Tags["fork_clone_parent"] != "true" {
+					// A fork record's header comm is the forking parent's
+					// (not for clone(CLONE_PARENT), whose parent is another task).
+					node.ClaimedParentComm = ev.Comm
+				}
+				if ev.Tags["fork_clone_parent"] == "true" {
+					node.ForkerIdentity = forkerIdentityFromEvent(ev, processID)
+				}
 			}
 			if ev.Workload != nil && ev.Workload.Authenticated {
 				node.Workload = ev.Workload
@@ -1024,6 +1157,21 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 					ev.Tags = map[string]string{}
 				}
 				ev.Tags["process_tree_admission"] = "rejected"
+			}
+			// P2b-E: a child of a pool worker keeps the request that was current
+			// when IT was created, not the one current when we process it.
+			p.requestSpawnFixup(ev)
+			if ev.Sensor == "ebpf.fork" {
+				// Fork-only child: graph it (inheriting the parent's source
+				// under the same scope rules) and give it the same unit /
+				// container root an exec would. The hot graph, package
+				// lifecycle and image paths stay exec-driven: a fork has no
+				// new image and its exec (if any) re-enters above.
+				p.attributeSystemdRoot(ctx, ev)
+				p.attributeContainerRoot(ctx, ev)
+				p.observeAuditSession(&ev)
+				p.fileChainOnProc(&ev)
+				break
 			}
 			p.populateHotGraph(ev, explicitSource)
 			p.PkgLifecycle.TagSpawn(ev.PID, ev.ParentPID)
@@ -1041,6 +1189,13 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 			// containerised processes (no host service unit) fall through to
 			// here. This is what makes Dockerised WordPress learnable/lockable.
 			p.attributeContainerRoot(ctx, ev)
+			// P2b-D: bind the process to its ssh login session by kernel audit
+			// identity (loginuid, sessionid). Runs last so a bound session root
+			// supersedes only an inherited sshd-service launcher root.
+			p.observeAuditSession(&ev)
+			// P2b-G: after every root emitter, so the dropped writer's causal set
+			// is merged on top of (never instead of) the executor's own root.
+			p.fileChainOnProc(&ev)
 		case "ebpf.exit":
 			if ev.TID != 0 && ev.TID != ev.PID {
 				break
@@ -1059,6 +1214,11 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 				}
 			}
 			p.PkgLifecycle.OnExit(ev.PID)
+			if p.Requests != nil {
+				if processID, ok := processIdentity(ev); ok {
+					p.Requests.OnExit(processID)
+				}
+			}
 			if p.CGroupClassifier != nil {
 				p.CGroupClassifier.Forget(ev.PID)
 			}
@@ -1073,9 +1233,12 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 
 	// Classify pid into cgroup class and stamp the event so
 	// downstream rules + UI can filter user/system/container.
-	// Cached after first call; no-op on subsequent events.
-	if p.CGroupClassifier != nil && ev.PID != 0 {
-		if info := p.CGroupClassifier.Classify(ev.PID); info.Class != cgroupclass.ClassUnknown {
+	// Cached per pid and validated against the event's kernel cgroup id.
+	// Process-exit records are NOT classified: the pid was just Forgotten
+	// above, and re-reading /proc for an exited (possibly already reused)
+	// pid would cache a stale or wrong entry.
+	if p.CGroupClassifier != nil && ev.PID != 0 && !isProcessExitEvent(ev) {
+		if info := p.CGroupClassifier.ClassifyCgroup(ev.PID, ev.CGroupID); info.Class != cgroupclass.ClassUnknown {
 			ev.Tags["cgroup_class"] = info.Class.String()
 			if info.Unit != "" {
 				ev.Tags["cgroup_unit"] = info.Unit
@@ -1126,9 +1289,6 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 			}
 		}
 	}
-	if p.ConnTable != nil && ev.Sensor == "ebpf.net" && ev.Tags["kind"] == "net_bytes" {
-		feedConnstateBytes(p.ConnTable, ev)
-	}
 	// Fuse SP-3 DB semantics onto the cross-app graph: a db_query event is an
 	// operation on the (actor_service → db_engine) edge. Recording it at query
 	// granularity makes the edge read "php-fpm → mysql: SELECT wp_posts" rather
@@ -1153,16 +1313,19 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	// to it, so the worker's later DB/file events inherit the originating
 	// request as their source root. Join-free — worker PID + request identity
 	// ride the same fcgi_request event. Guarded on kind + non-nil deps inside.
-	p.attributeFcgiRoot(ctx, &ev)
+	p.observeRequestScope(ctx, &ev)
 	p.attributeWebRoot(ctx, &ev)
 	p.stampWorkflowChain(&ev)
+	p.hopDB(&ev)
+	p.fileChainNote(ctx, &ev)
 
 	// EgressLedger second-pass enrichment (dst_port, bytes, cgroup_id)
 	// runs from the top-of-Handle hook above.
 	_ = ev
 
 	// Phase H.1 per-image rolling byte counter. Nil-safe.
-	if p.FlowStats != nil && ev.Sensor == "ebpf.net" && ev.Tags["kind"] == "net_bytes" {
+	if p.FlowStats != nil && ev.Sensor == "ebpf.net" && ev.Tags["kind"] == "net_bytes" && p.flowOutbound(ev) {
+		p.guardConsumer(ev, connstate.ConsumerFlowStat)
 		img := ev.Image
 		if img == "" {
 			img = ev.Comm
@@ -1236,6 +1399,10 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 		}
 	}
 
+	// Reputation enrichment must precede rule eval: outbound_to_known_bad,
+	// outbound_to_tor and domain_reputation_* match the tags it sets.
+	p.DomainRep.EnrichEvent(&ev)
+
 	// Rules
 	if p.Rules != nil {
 		p.Rules.Eval(ctx, ev)
@@ -1259,6 +1426,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	// YARA scan on execve events
 	if p.YaraScanner != nil && p.YaraScanner.Enabled() && ev.Sensor == "ebpf.spawn" {
 		if a := p.YaraScanner.ScanEvent(ctx, ev); a != nil {
+			unitSig |= baseline.UnitSigYara
 			p.Emit(*a)
 		}
 	}
@@ -1275,6 +1443,11 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 			Exe: exe, Argv: argv, ParentExe: parentExe,
 			CGroupClass: ev.Tags["cgroup_class"],
 		}); v.Severity >= lolbin.SeverityMedium {
+			if v.Severity >= lolbin.SeverityHigh {
+				unitSig |= baseline.UnitSigLolbinHigh
+			} else {
+				unitSig |= baseline.UnitSigLolbinMedium
+			}
 			p.Emit(model.Alert{
 				Event: ev, RuleID: "lolbin.suspicious",
 				Reason: fmt.Sprintf("LOLBin %s in suspicious context: %s",
@@ -1284,6 +1457,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 		}
 		// Reverse-shell argv shape
 		if rs := revshell.Best(argv); rs.Confidence >= 70 {
+			unitSig |= baseline.UnitSigRevshell
 			p.Emit(model.Alert{
 				Event: ev, RuleID: "revshell.detected",
 				Reason: fmt.Sprintf("Reverse-shell pattern %s (conf %d): %s",
@@ -1296,6 +1470,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 			if v := p.ShmDet.Evaluate(shmguard.Spawn{
 				Exe: exe, Argv: argv, UID: ev.UID,
 			}); v.Severity >= shmguard.SeverityHigh {
+				unitSig |= baseline.UnitSigShmExec
 				p.Emit(model.Alert{
 					Event: ev, RuleID: "shm.exec",
 					Reason: "exec from " + v.Mount + ": " + strings.Join(v.Reasons, "; "),
@@ -1307,6 +1482,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 		if wsh := webshellguard.Scan(webshellguard.Spec{
 			Exe: exe, Argv: argv, ParentExe: parentExe,
 		}); wsh.Family != webshellguard.FamilyNone && wsh.Confidence >= 70 {
+			unitSig |= baseline.UnitSigWebshell
 			p.Emit(model.Alert{
 				Event: ev, RuleID: "webshell.argv",
 				Reason: fmt.Sprintf("webshell %s (conf %d): %s",
@@ -1449,6 +1625,12 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 				}
 				ev.Tags["cdn_provider"] = string(prov)
 				if reason != cdndetect.ReasonNone {
+					// Only the SNI/DNS mismatch is recorded: at connect the
+					// SNI is usually not yet known, so connect-time
+					// "bare IP to CDN" is not evidence of a missing SNI.
+					if reason == cdndetect.ReasonSNIDNSMiss {
+						unitSig |= baseline.UnitSigCDNFronting
+					}
 					ev.Tags["cdn_cloaking_reason"] = string(reason)
 				}
 			}
@@ -1476,6 +1658,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 			IP: ev.Tags["dst_ip"], Comm: ev.Comm,
 			ParentExe: ev.Tags["parent_exe"],
 		}); ok && hit.Severity >= cloudmeta.SeverityHigh {
+			unitSig |= baseline.UnitSigIMDSUnexpected
 			p.Emit(model.Alert{
 				Event: ev, RuleID: "metadata.access_by_unexpected",
 				Reason: hit.Reason + " (" + string(hit.Provider) + ")",
@@ -1500,11 +1683,17 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 
 	// ── End detector wire-ups ─────────────────────────
 
-	// Threat intel on network events
-	if p.IntelMgr != nil && (ev.Sensor == "ebpf.net" || ev.Sensor == "netids") {
+	// Threat intel on network events. An accepted inbound connection's
+	// dst_ip is the remote peer (internet scanners), not a destination this
+	// host chose, so net_accept never raises intel.bad_ip.
+	if p.IntelMgr != nil && ((ev.Sensor == "ebpf.net" && p.flowOutbound(ev)) || ev.Sensor == "netids") {
+		p.guardConsumer(ev, connstate.ConsumerIntel)
 		for _, tag := range []string{"dst_ip", "src_ip"} {
 			if ipStr := ev.Tags[tag]; ipStr != "" {
 				if ip := net.ParseIP(ipStr); ip != nil && p.IntelMgr.IsBad(ip) {
+					if tag == "dst_ip" {
+						unitSig |= baseline.UnitSigIntelBadIP
+					}
 					p.Emit(model.Alert{
 						Event:  ev,
 						RuleID: "intel.bad_ip",
@@ -1515,6 +1704,17 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 			}
 		}
 	}
+
+	// Threat-list matching for flows whose DIRECTION is uncertain. Missing data
+	// must never raise a tier, but detection must not be lost by labelling:
+	// the peer of an unknown-direction flow is still matched against the
+	// threat lists. It is emitted as a distinct weak-signal rule (not the
+	// incident-category intel.bad_ip), tagged flow_direction=unknown /
+	// outbound_capable=unknown, severity capped. It never sets the L1
+	// outbound-destination signal and never feeds beacon/ledger/flowstats.
+	// Accepted (inbound) flows are NOT alerted (internet scanners) but a listed
+	// peer is counted (inbound_listed_peer).
+	p.threatListUncertainFlow(&ev)
 
 	// Vhost correlation (P-EGRESS.M1.vhost) — when a worker receives
 	// an inbound HTTPS request, note the Host header so subsequent
@@ -1540,6 +1740,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 		if dst != "" {
 			ip := net.ParseIP(dst)
 			if ip != nil {
+				p.guardConsumer(ev, connstate.ConsumerEgress)
 				port := uint16(0)
 				if pp := ev.Tags["dst_port"]; pp != "" {
 					var n int
@@ -1606,8 +1807,10 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 		}
 	}
 
-	// Beacon detection on outbound connect events
-	if p.BeaconDet != nil && (ev.Sensor == "ebpf.net" || ev.Sensor == "ebpf.tcp_connect") {
+	// Beacon detection on outbound connect events (never inbound accepts:
+	// their dst_ip is the remote peer).
+	if p.BeaconDet != nil && ((ev.Sensor == "ebpf.net" && p.flowOutbound(ev)) || ev.Sensor == "ebpf.tcp_connect") {
+		p.guardConsumer(ev, connstate.ConsumerBeacon)
 		if dst := ev.Tags["dst_ip"]; dst != "" {
 			port := uint16(0)
 			if pp := ev.Tags["dst_port"]; pp != "" {
@@ -1626,6 +1829,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 				// when events arrive batched.
 				At: ev.Time,
 			}); v != nil {
+				unitSig |= baseline.UnitSigBeacon
 				ae := ev
 				ae.Tags["beacon_count"] = fmt.Sprintf("%d", v.Count)
 				ae.Tags["beacon_mean_gap_s"] = fmt.Sprintf("%.1f", v.MeanGap.Seconds())
@@ -2056,6 +2260,9 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 		}
 		p.BaselineAgg.ObserveWithAdmission(ev, admission)
 	}
+	// Phase L1 unit learning: separately gated, lower-assurance admission
+	// fed with kernel-derived identity and the risk verdicts above only.
+	p.observeUnitBaselineWithSignals(ev, unitSig)
 	// Legacy observation and volume expectations receive the final risk context.
 	if p.AutoBaseline != nil && ev.Tags["learning_exclusion"] == "" {
 		if b, ok := autobaseline.EventToBehavior(ev); ok {
@@ -2088,6 +2295,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	//
 	// Filter strategy:
 	//   - ebpf.net: drop entirely (15.8M/day; high volume, low forensic value)
+	//   - ebpf.fork: drop (fork-only lineage; kept in hot store + proctree)
 	//   - heartbeat: drop (liveness only; chain already has it)
 	//   - ebpf.self: drop (daemon internal noise)
 	//   - everything else: persist
@@ -2201,14 +2409,53 @@ func (p *Pipeline) stampWorkflowChain(ev *model.Event) {
 		RecordWindowOpen: p.RecordWindow.Open(),
 	}
 	if p.ProcTree != nil && ev.PID != 0 {
-		if rootID, causalSet := p.sourceOfProcessEvent(*ev); rootID != 0 {
+		rootID, causalSet := p.sourceOfProcessEvent(*ev)
+		if rootID == 0 {
+			rootID = p.sessionRootFallback(ev)
+		}
+		if rootID != 0 {
 			if causalSet.Ambiguous() {
 				in.Ambiguous = true
+			}
+			if p.Requests != nil {
+				// Per-request chain: every effect of the request and of its
+				// descendants shares one chain id and carries the request id
+				// and route of the request ITS root was minted for.
+				if rec, ok := p.Requests.RootRecord(rootID); ok {
+					in.RequestID = rec.RID
+					in.RequestTail = rec.Ended
+					in.RequestChain = true
+					in.LearnRequestChains = p.LearnRequestChains
+					in.ChainSuspect = ev.Severity >= model.SeverityWarn
+					ev.Tags["request_id"] = rec.RID
+					if rec.Route != "" {
+						ev.Tags["request_route"] = rec.Route
+						ev.Tags["request_route_norm"] = requestscope.NormalizeRoute(rec.Route)
+					}
+					if rec.Method != "" {
+						ev.Tags["request_method"] = rec.Method
+					}
+					if rec.Ingress.Valid {
+						stampIngress(ev.Tags, rec.Ingress)
+					}
+				}
 			}
 			in.RootID = rootID
 			if p.Origins != nil {
 				if o, ok := p.Origins.Get(rootID); ok {
 					in.RootType = o.Type
+					switch o.Type {
+					case lineage.RootSSH, lineage.RootSudo, lineage.RootPAM:
+						// P2b-H campaign source: the login's ORIGIN IP (minted by the
+						// root emitter from the sshd/sudo/pam record) paired with the
+						// kernel audit login session, so two logins never merge.
+						if net.ParseIP(o.SourceIP) != nil {
+							if lu, sid, ok := ev.KernelIdentity.AuditSession(); ok {
+								ev.Tags["session_origin_ip"] = o.SourceIP
+								ev.Tags["session_audit_id"] = strconv.FormatUint(uint64(lu), 10) + "." + strconv.FormatUint(uint64(sid), 10)
+							}
+						}
+					}
 					switch o.Type {
 					case lineage.RootSSH, lineage.RootSudo, lineage.RootPAM, lineage.RootLocal:
 						// Interactive sessions (SSH, sudo, PAM, local console) are
@@ -2265,6 +2512,12 @@ func (p *Pipeline) attributeSystemdRoot(ctx context.Context, ev model.Event) {
 	}
 	info := p.CGroupClassifier.Classify(pid)
 	if !systemdroot.IsServiceUnit(info.Unit) {
+		return
+	}
+	// P2b-E: a request root is more specific than the unit root and must never
+	// be overwritten by it (a child spawned during request N inherits N's root
+	// at OnSpawn; the unit stays the parent scope, see request_unit_root_id).
+	if cur, _ := p.sourceOfProcessEvent(ev); cur != 0 && p.isRequestRootID(cur) {
 		return
 	}
 	id, ok := p.SystemdRoots.Get(info.Unit)
@@ -2632,7 +2885,7 @@ func classifyEventKind(ev model.Event) source.EventKind {
 			return source.KindFileWrite
 		}
 	}
-	if ev.Sensor == "ebpf" && tags["kind"] == "file_open" {
+	if isEBPFFileOpen(ev) {
 		return source.KindFileRead
 	}
 	// Capability + namespace.
@@ -2948,17 +3201,36 @@ func (p *Pipeline) evaluateBRP(ev model.Event) {
 //     connect/listen tuples are queryable via hot.db for hours and
 //     via the source graph indefinitely. Cold persistence adds little
 //     forensic value at this volume.
+//   - ebpf.fork: one record per fork (no exec). Lineage lives in the
+//     proctree and the hot store; the exec that follows (if any) is an
+//     ebpf.proc record that IS persisted.
 //   - heartbeat: liveness only. Chain has it.
 //   - ebpf.self: daemon-internal events. Not useful for IR.
 //
 // All other sensors persist normally. The drop list is intentionally
 // SHORT to minimize risk of dropping evidence operators actually need.
+// isEBPFFileOpen matches the eBPF file_open record. The decoder names its
+// sensor "ebpf.file" (sensors/ebpf sensorForKind); bare "ebpf" is the
+// decoder's fallback for unknown kinds and is accepted for older producers.
+func isEBPFFileOpen(ev model.Event) bool {
+	return (ev.Sensor == "ebpf.file" || ev.Sensor == "ebpf") && ev.Tags["kind"] == "file_open"
+}
+
 func shouldPersistCold(ev model.Event) bool {
 	switch ev.Sensor {
-	case "ebpf.net", "heartbeat", "ebpf.self":
+	case "ebpf.net", "ebpf.fork", "heartbeat", "ebpf.self":
 		return false
 	}
 	return true
+}
+
+// isNetAccept reports an ebpf.net inbound-accept record. Its dst_* tags are
+// the REMOTE peer (socket perspective), so consumers that treat dst_ip as a
+// destination this host chose (threat intel, beacon) must skip it. The
+// outbound=="true" tag is not a substitute: the decoder sets it on
+// net_connect AND net_bind, and never on net_bytes/net_close/net_udp_close.
+func isNetAccept(ev model.Event) bool {
+	return ev.Sensor == "ebpf.net" && ev.Tags["kind"] == "net_accept"
 }
 
 // lineageIDFromEvent returns the strongest event-local identity available:

@@ -23,6 +23,12 @@ type Result struct {
 	Host           string // HTTP_HOST
 	ServerName     string // SERVER_NAME (nginx vhost) — host fallback
 	Script         string
+	// Edge-peer facts nginx sets from the SOCKET (P2b-F join). EXACT names only:
+	// HTTP_X_FORWARDED_FOR / HTTP_X_REAL_IP / any HTTP_* header is client
+	// controlled and is never read here.
+	RemoteAddr string // REMOTE_ADDR
+	RemotePort string // REMOTE_PORT
+	ServerPort string // SERVER_PORT
 }
 
 // IsFastCGI reports whether b begins with a plausible v1 FastCGI record header
@@ -108,6 +114,12 @@ func parseParams(b []byte, r *Result) {
 			r.ServerName = val
 		case "SCRIPT_FILENAME":
 			r.Script = val
+		case "REMOTE_ADDR":
+			r.RemoteAddr = val
+		case "REMOTE_PORT":
+			r.RemotePort = val
+		case "SERVER_PORT":
+			r.ServerPort = val
 		}
 	}
 }
@@ -121,7 +133,8 @@ func parseParams(b []byte, r *Result) {
 func ParseParams(b []byte) (Result, bool) {
 	var r Result
 	parseParams(b, &r)
-	ok := r.Host != "" || r.ServerName != "" || r.URI != "" || r.Method != "" || r.Script != ""
+	ok := r.Host != "" || r.ServerName != "" || r.URI != "" || r.Method != "" || r.Script != "" ||
+		r.RemoteAddr != ""
 	return r, ok
 }
 

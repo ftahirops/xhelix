@@ -81,7 +81,7 @@ def sealed_input(path, maximum):
         os.close(source)
 
 
-def build_initramfs(work, source, functional=False, egressguard=False):
+def build_initramfs(work, source, functional=False, egressguard=False, bpflsm=False, replyproto=False, lineage=False, dnscapture=False):
     root = work / 'rootfs'
     for name in ('bin', 'sbin', 'usr/sbin', 'lib/x86_64-linux-gnu', 'lib64',
                  'proc', 'sys', 'dev', 'run', 'tmp', 'etc/xhelix-vm'):
@@ -96,9 +96,9 @@ def build_initramfs(work, source, functional=False, egressguard=False):
         shutil.copyfile(src, root / target, follow_symlinks=True)
         (root / target).chmod(0o755)
     for applet in ('sh', 'mount', 'mkdir', 'chmod', 'cat', 'grep', 'tr', 'ls',
-                   'uname', 'sync', 'poweroff', 'sleep', 'ifconfig'):
+                   'uname', 'sync', 'poweroff', 'sleep', 'ifconfig', 'true', 'false'):
         (root / 'bin' / applet).symlink_to('busybox')
-    init_name = 'egressguard-init.sh' if egressguard else ('functional-init.sh' if functional else 'preflight-init.sh')
+    init_name = 'dnscapture-init.sh' if dnscapture else 'lineage-init.sh' if lineage else ('replyproto-init.sh' if replyproto else ('bpflsm-init.sh' if bpflsm else ('egressguard-init.sh' if egressguard else ('functional-init.sh' if functional else 'preflight-init.sh'))))
     shutil.copyfile(source / init_name, root / 'init')
     (root / 'init').chmod(0o755)
     shutil.copyfile(source / 'preflight.apparmor', root / 'etc/xhelix-vm/preflight.apparmor')
@@ -118,6 +118,42 @@ def build_initramfs(work, source, functional=False, egressguard=False):
         for name, target, mode in (
                 ('vm-egressguard', 'usr/local/bin/vm-egressguard', 0o755),
                 ('xhelix-egressguard.o', 'usr/lib/xhelix/xhelix-egressguard.o', 0o444)):
+            shutil.copyfile(build / name, root / target)
+            (root / target).chmod(mode)
+    if replyproto:
+        build = BASE / 'build'
+        (root / 'usr/local/bin').mkdir(parents=True, exist_ok=True)
+        (root / 'usr/lib/xhelix').mkdir(parents=True, exist_ok=True)
+        for name, target, mode in (
+                ('vm-replyproto', 'usr/local/bin/vm-replyproto', 0o755),
+                ('xhelix-egressguard.o', 'usr/lib/xhelix/xhelix-egressguard.o', 0o444)):
+            shutil.copyfile(build / name, root / target)
+            (root / target).chmod(mode)
+    if lineage:
+        build = BASE / 'build'
+        (root / 'usr/local/bin').mkdir(parents=True, exist_ok=True)
+        (root / 'usr/lib/xhelix').mkdir(parents=True, exist_ok=True)
+        for name, target, mode in (
+                ('vm-lineage', 'usr/local/bin/vm-lineage', 0o755),
+                ('xhelix-progs.o', 'usr/lib/xhelix/xhelix-progs.o', 0o444)):
+            shutil.copyfile(build / name, root / target)
+            (root / target).chmod(mode)
+    if dnscapture:
+        build = BASE / 'build'
+        (root / 'usr/local/bin').mkdir(parents=True, exist_ok=True)
+        (root / 'usr/lib/xhelix').mkdir(parents=True, exist_ok=True)
+        for name, target, mode in (
+                ('vm-dnscapture', 'usr/local/bin/vm-dnscapture', 0o755),
+                ('xhelix-progs.o', 'usr/lib/xhelix/xhelix-progs.o', 0o444)):
+            shutil.copyfile(build / name, root / target)
+            (root / target).chmod(mode)
+    if bpflsm:
+        build = BASE / 'build'
+        (root / 'usr/local/bin').mkdir(parents=True, exist_ok=True)
+        (root / 'usr/lib/xhelix').mkdir(parents=True, exist_ok=True)
+        for name, target, mode in (
+                ('vm-bpflsm', 'usr/local/bin/vm-bpflsm', 0o755),
+                ('xhelix-lsm.o', 'usr/lib/xhelix/xhelix-lsm.o', 0o444)):
             shutil.copyfile(build / name, root / target)
             (root / target).chmod(mode)
 
@@ -190,15 +226,17 @@ def qemu_identity(process):
     raise RuntimeError('could not verify QEMU unprivileged identity')
 
 
-def run(kernel, functional=False, egressguard=False):
+def run(kernel, functional=False, egressguard=False, bpflsm=False, bpflsm_disabled=False, replyproto=False, lineage=False, dnscapture=False):
     if os.geteuid() != 0:
         raise RuntimeError('root build/controller needed to read installed kernel; QEMU itself drops privilege')
     source = Path(__file__).resolve().parent
     work = private_scratch()
     print(f'ARTIFACT_DIRECTORY={work}', flush=True)
-    if functional and egressguard:
+    if sum((functional, egressguard, bpflsm, bpflsm_disabled, replyproto, lineage, dnscapture)) > 1:
         raise RuntimeError('select only one guest fixture mode')
-    image, payload = build_initramfs(work, source, functional, egressguard)
+    if bpflsm_disabled:
+        bpflsm = True
+    image, payload = build_initramfs(work, source, functional, egressguard, bpflsm, replyproto, lineage, dnscapture)
     kernel_fd = sealed_input(kernel, 64 << 20)
     image_fd = sealed_input(image, PAYLOAD_LIMIT)
     process = None
@@ -207,7 +245,24 @@ def run(kernel, functional=False, egressguard=False):
                 'guest_cpus': 2, 'guest_memory_mib': 2048, 'wall_seconds_limit': WALL_SECONDS,
                 'serial_bytes_limit': SERIAL_LIMIT, 'network': False,
                 'host_disks_or_shares': False, 'functional_fixture': functional,
-                'egressguard_fixture': egressguard}
+                'egressguard_fixture': egressguard, 'bpflsm_fixture': bpflsm,
+                'bpflsm_disabled_fixture': bpflsm_disabled, 'replyproto_fixture': replyproto,
+                'lineage_fixture': lineage, 'dnscapture_fixture': dnscapture}
+    if lineage:
+        metadata['payload_sha256'] = {
+            'guest_fixture': hashlib.sha256((work/'rootfs/usr/local/bin/vm-lineage').read_bytes()).hexdigest(),
+            'sensor_object': hashlib.sha256((work/'rootfs/usr/lib/xhelix/xhelix-progs.o').read_bytes()).hexdigest(),
+        }
+    if dnscapture:
+        metadata['payload_sha256'] = {
+            'guest_fixture': hashlib.sha256((work/'rootfs/usr/local/bin/vm-dnscapture').read_bytes()).hexdigest(),
+            'sensor_object': hashlib.sha256((work/'rootfs/usr/lib/xhelix/xhelix-progs.o').read_bytes()).hexdigest(),
+        }
+    if replyproto:
+        metadata['payload_sha256'] = {
+            'guest_fixture': hashlib.sha256((work/'rootfs/usr/local/bin/vm-replyproto').read_bytes()).hexdigest(),
+            'egressguard_object': hashlib.sha256((work/'rootfs/usr/lib/xhelix/xhelix-egressguard.o').read_bytes()).hexdigest(),
+        }
     if functional:
         metadata['payload_sha256'] = {}
         for name in ('xhelix', 'xhelix-launch-helper', 'vm-fixture', 'vm-role-app'):
@@ -218,6 +273,11 @@ def run(kernel, functional=False, egressguard=False):
         metadata['payload_sha256'] = {
             'guest_fixture': hashlib.sha256((work/'rootfs/usr/local/bin/vm-egressguard').read_bytes()).hexdigest(),
             'egressguard_object': hashlib.sha256((work/'rootfs/usr/lib/xhelix/xhelix-egressguard.o').read_bytes()).hexdigest(),
+        }
+    if bpflsm:
+        metadata['payload_sha256'] = {
+            'guest_fixture': hashlib.sha256((work/'rootfs/usr/local/bin/vm-bpflsm').read_bytes()).hexdigest(),
+            'lsm_object': hashlib.sha256((work/'rootfs/usr/lib/xhelix/xhelix-lsm.o').read_bytes()).hexdigest(),
         }
     start = time.monotonic()
     try:
@@ -236,9 +296,11 @@ def run(kernel, functional=False, egressguard=False):
                    '-nic', 'none', '-no-reboot',
                    '-sandbox', 'on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny',
                    '-kernel', f'/proc/self/fd/{kernel_fd}', '-initrd', f'/proc/self/fd/{image_fd}',
-                   '-append', ('console=ttyS0 rdinit=/init apparmor=1 apparmor.mode=enforce '
-                               'lsm=landlock,lockdown,yama,integrity,apparmor,bpf cgroup_no_v1=all ' +
-                               ('xhelix_vm_egressguard=1' if egressguard else 'xhelix_vm_preflight=1') +
+                   '-append', ('console=ttyS0 rdinit=/init apparmor=1 apparmor.mode=enforce ' +
+                               ('lsm=landlock,lockdown,yama,integrity,apparmor cgroup_no_v1=all ' if bpflsm_disabled else
+                                'lsm=landlock,lockdown,yama,integrity,apparmor,bpf cgroup_no_v1=all ') +
+                               ('xhelix_vm_dnscapture=1' if dnscapture else 'xhelix_vm_lineage=1' if lineage else ('xhelix_vm_replyproto=1' if replyproto else ('xhelix_vm_bpflsm=1' if bpflsm else ('xhelix_vm_egressguard=1' if egressguard else 'xhelix_vm_preflight=1')))) +
+                               (' xhelix_vm_bpflsm_disabled=1' if bpflsm_disabled else '') +
                                ' oops=panic panic=-1')]
         metadata['command'] = command
         process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -280,8 +342,8 @@ def run(kernel, functional=False, egressguard=False):
         metadata['stop_reason'] = reason
         metadata['serial_bytes'] = count
         serial = (work / 'serial.log').read_bytes()
-        marker = (b'XHELIX_VM_EGRESSGUARD_RESULT=' if egressguard else
-                  (b'XHELIX_VM_FUNCTIONAL_RESULT=' if functional else b'XHELIX_VM_PREFLIGHT_RESULT='))
+        marker = (b'XHELIX_VM_DNSCAPTURE_RESULT=' if dnscapture else b'XHELIX_VM_LINEAGE_RESULT=' if lineage else (b'XHELIX_VM_REPLYPROTO_RESULT=' if replyproto else (b'XHELIX_VM_BPFLSM_RESULT=' if bpflsm else (b'XHELIX_VM_EGRESSGUARD_RESULT=' if egressguard else
+                  (b'XHELIX_VM_FUNCTIONAL_RESULT=' if functional else b'XHELIX_VM_PREFLIGHT_RESULT=')))))
         verdict = 'PASS' if marker+b'PASS' in serial else ('FAIL' if marker+b'FAIL' in serial else 'NO_GUEST_VERDICT')
         metadata['guest_verdict'] = verdict
         artifact_bytes = sum(p.lstat().st_size for p in work.rglob('*') if p.is_file() and not p.is_symlink())
@@ -306,11 +368,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--functional', action='store_true', help='run explicitly built guest-only functional fixture')
     parser.add_argument('--egressguard', action='store_true', help='exercise packaged egressguard ELF inside disposable guest')
+    parser.add_argument('--bpflsm', action='store_true', help='exercise actual BPF-LSM exec/socket denial and link rollback in disposable guest')
+    parser.add_argument('--bpflsm-disabled', action='store_true', help='qualify explicit unavailable reporting with BPF-LSM omitted from the disposable guest LSM chain')
+    parser.add_argument('--replyproto', action='store_true', help='caged-server reply regression under the production egressguard cage')
+    parser.add_argument('--lineage', action='store_true', help='Phase L0 lineage regression: production sensor ELF, fork/exec/accept attribution')
+    parser.add_argument('--dnscapture', action='store_true', help='Phase L2.5 DNS capture regression: production sensor ELF, PID-attributed DNS answers, spoof rejection')
     parser.add_argument('--kernel', default='/boot/vmlinuz-6.8.0-147-generic')
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     try:
-        return run(Path(args.kernel), args.functional, args.egressguard)
+        return run(Path(args.kernel), args.functional, args.egressguard, args.bpflsm, args.bpflsm_disabled, args.replyproto, args.lineage, args.dnscapture)
     except (Exception, KeyboardInterrupt) as exc:
         print(f'PREFLIGHT_RUNNER_FAILED: {exc}', file=sys.stderr, flush=True)
         return 2

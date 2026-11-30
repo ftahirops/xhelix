@@ -141,6 +141,10 @@ func newBehaviorCmd() *cobra.Command {
 	root.AddCommand(newBehaviorIncidentCmd(&sock))
 	root.AddCommand(newBehaviorProposalCmd(&sock))
 	root.AddCommand(newBehaviorWorkloadCmd(&sock))
+	root.AddCommand(newBehaviorDossierCmd(&sock))
+	root.AddCommand(newBehaviorUnitsCmd(&sock))
+	root.AddCommand(newBehaviorItemsCmd(&sock))
+	root.AddCommand(newBehaviorItemLogCmd(&sock))
 	return root
 }
 

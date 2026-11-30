@@ -144,8 +144,13 @@ func TestSourceAttribution_SudoPivotChain(t *testing.T) {
 	const shellPID uint32 = 200
 	pt.OnSpawn(proctree.Node{PID: shellPID, PPID: 1, Comm: "bash"})
 
-	// 1. SSH login mints anchor #SSH.
+	// 1. SSH login mints anchor #SSH. The line's pid must be a kernel-observed
+	// sshd running as root (log lines are not authenticated by their source).
+	const sshdPID uint32 = 150
+	pt.OnSpawn(proctree.Node{PID: sshdPID, PPID: 1, Comm: "sshd", ExecImage: "/usr/sbin/sshd",
+		Identity: proctree.ProcessIdentity{BootID: "test-boot", PID: sshdPID, StartBootNS: 150, PIDNamespaceID: 7}})
 	sshEv := model.NewEvent("identity.sshd", model.SeverityInfo)
+	sshEv.PID = sshdPID
 	sshEv.UID = 1000
 	sshEv.Tags = map[string]string{
 		"service": "sshd",

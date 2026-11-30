@@ -31,6 +31,8 @@ const (
 	egressSend4Name      = "xh_egress_sendmsg4"
 	egressSend6Name      = "xh_egress_sendmsg6"
 	egressSKBName        = "xh_egress_skb"
+	egressSockOpsName    = "xh_egress_sockops"
+	egressInboundName    = "xh_egress_inbound"
 	egressMapLimit       = 32768
 	egressPolicyLimit    = 4096
 	egressAllowLimit     = 32768
@@ -72,12 +74,16 @@ type egressHookSpec struct {
 	attach ebpf.AttachType
 }
 
-var egressHooks = [5]egressHookSpec{
+// The sockops hook marks passively established TCP sockets so caged servers
+// can answer inbound clients; it must be owned with the same exclusivity as
+// the enforcement hooks or a foreign sockops program could be displaced.
+var egressHooks = [HookCount]egressHookSpec{
 	{name: egressProg4Name, attach: ebpf.AttachCGroupInet4Connect},
 	{name: egressProg6Name, attach: ebpf.AttachCGroupInet6Connect},
 	{name: egressSend4Name, attach: ebpf.AttachCGroupUDP4Sendmsg},
 	{name: egressSend6Name, attach: ebpf.AttachCGroupUDP6Sendmsg},
 	{name: egressSKBName, attach: ebpf.AttachCGroupInetEgress},
+	{name: egressSockOpsName, attach: ebpf.AttachCGroupSockOps},
 }
 
 func newEBPFBackend(mode Mode) *ebpfBackend { return newEBPFBackendForRoot(mode, "") }
@@ -584,7 +590,7 @@ func (e *ebpfBackend) removeDefaultDenyPolicy(cgroupID uint64, receipt *Workload
 				if expected != receipt.ExpectedProgramIDs || observed != receipt.ObservedProgramIDs || observed != expected {
 					return errors.New("egressguard: retained deny hook differs from workload receipt")
 				}
-			} else if observed != [5]uint32{} {
+			} else if observed != [HookCount]uint32{} {
 				return errors.New("egressguard: hooks remain after previously completed policy removal")
 			}
 			return nil
@@ -643,7 +649,7 @@ func (e *ebpfBackend) removeDefaultDenyPolicy(cgroupID uint64, receipt *Workload
 		if err != nil {
 			return err
 		}
-		if observed != [5]uint32{} {
+		if observed != [HookCount]uint32{} {
 			return errors.New("egressguard: hooks remain after closed policy removal")
 		}
 	}
@@ -799,7 +805,7 @@ func (e *ebpfBackend) VerifyRemoved(cgroupID uint64, endpoint Endpoint) (KernelR
 			break
 		}
 	}
-	var expected [5]uint32
+	var expected [HookCount]uint32
 	if expectAttached {
 		expected, err = e.expectedProgramIDsForCgroupLocked(cgroupID)
 		if err != nil {
@@ -828,8 +834,8 @@ func (e *ebpfBackend) observeMapEntryLocked(key [48]byte) (mapEntryObservation, 
 	return mapEntryObservation{present: true, key: key, expires: value}, nil
 }
 
-func (e *ebpfBackend) expectedProgramIDsLocked() ([5]uint32, error) {
-	var ids [5]uint32
+func (e *ebpfBackend) expectedProgramIDsLocked() ([HookCount]uint32, error) {
+	var ids [HookCount]uint32
 	for i, hook := range egressHooks {
 		prog := e.collection.Programs[hook.name]
 		if prog == nil {
@@ -848,11 +854,11 @@ func (e *ebpfBackend) expectedProgramIDsLocked() ([5]uint32, error) {
 	return ids, nil
 }
 
-func (e *ebpfBackend) expectedProgramIDsForCgroupLocked(cgroupID uint64) ([5]uint32, error) {
+func (e *ebpfBackend) expectedProgramIDsForCgroupLocked(cgroupID uint64) ([HookCount]uint32, error) {
 	if len(e.links[cgroupID]) != len(egressHooks) {
 		return e.expectedProgramIDsLocked()
 	}
-	var ids [5]uint32
+	var ids [HookCount]uint32
 	for i, owned := range e.links[cgroupID] {
 		info, err := owned.Info()
 		if err != nil {
@@ -866,8 +872,8 @@ func (e *ebpfBackend) expectedProgramIDsForCgroupLocked(cgroupID uint64) ([5]uin
 	return ids, nil
 }
 
-func (e *ebpfBackend) observeHookProgramIDsLocked(cgroupID uint64) ([5]uint32, error) {
-	var ids [5]uint32
+func (e *ebpfBackend) observeHookProgramIDsLocked(cgroupID uint64) ([HookCount]uint32, error) {
+	var ids [HookCount]uint32
 	root, err := cleanDedicatedRoot(e.root)
 	if err != nil {
 		return ids, err
@@ -914,13 +920,18 @@ func (e *ebpfBackend) ensureLoadedLocked() error {
 		as == nil || as.MaxEntries != egressAllowLimit || as.KeySize != 48 || as.ValueSize != 8 {
 		return errors.New("egressguard: BPF object has unexpected bounded map layout")
 	}
-	if spec.Programs[egressProg4Name] == nil || spec.Programs[egressProg6Name] == nil || spec.Programs[egressSend4Name] == nil || spec.Programs[egressSend6Name] == nil || spec.Programs[egressSKBName] == nil {
-		return errors.New("egressguard: BPF object lacks connect/sendmsg and cgroup_skb egress programs")
+	if is := spec.Maps[egressInboundName]; is == nil || is.Type != ebpf.SkStorage || is.KeySize != 4 || is.ValueSize != 4 {
+		return errors.New("egressguard: BPF object lacks the inbound socket-storage map")
+	}
+	for _, hook := range egressHooks {
+		if spec.Programs[hook.name] == nil {
+			return errors.New("egressguard: BPF object lacks connect/sendmsg, cgroup_skb egress or sockops programs")
+		}
 	}
 	// All maps are pinned so reopened programs share exactly the same state.
 	// Deny values carry monotonic expiry timestamps and are reconstructed only
 	// within this boot-scoped pin namespace.
-	for _, name := range []string{egressMapName, egressPolicyName, egressAllowName} {
+	for _, name := range []string{egressMapName, egressPolicyName, egressAllowName, egressInboundName} {
 		spec.Maps[name].Pinning = ebpf.PinByName
 	}
 	coll, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{Maps: ebpf.MapOptions{PinPath: filepath.Join(e.pinRoot, "maps")}})
@@ -953,7 +964,7 @@ func (e *ebpfBackend) ensureLoadedLocked() error {
 }
 
 func (e *ebpfBackend) ensureAttachedLocked(cgroupID uint64) error {
-	if len(e.links[cgroupID]) == 5 {
+	if len(e.links[cgroupID]) == len(egressHooks) {
 		return nil
 	}
 	root, err := cleanDedicatedRoot(e.root)

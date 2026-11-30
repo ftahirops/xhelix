@@ -51,7 +51,7 @@ func parentApprovalFixture(t *testing.T) (Config, ApprovalRequest, Approval) {
 func TestParentApprovalRequiresPrearmedPolicyDigestBinding(t *testing.T) {
 	cfg, req, approval := parentApprovalFixture(t)
 	key := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{4}, 32))
-	receipt := egressguard.WorkloadPolicyReceipt{Binary: "/opt/app/worker", PolicySHA256: strings.Repeat("9", 64), FloorDigest: secretrelease.ConfinementRoleFloorDigest(cfg.Floor.Floor), CGroupID: req.Process.CgroupID, Generation: 7, AllowedEntries: 2, ExpectedProgramIDs: [5]uint32{1, 2, 3, 4, 5}, ObservedProgramIDs: [5]uint32{1, 2, 3, 4, 5}}
+	receipt := egressguard.WorkloadPolicyReceipt{Binary: "/opt/app/worker", PolicySHA256: strings.Repeat("9", 64), FloorDigest: secretrelease.ConfinementRoleFloorDigest(cfg.Floor.Floor), CGroupID: req.Process.CgroupID, Generation: 7, AllowedEntries: 2, ExpectedProgramIDs: [egressguard.HookCount]uint32{1, 2, 3, 4, 5, 6}, ObservedProgramIDs: [egressguard.HookCount]uint32{1, 2, 3, 4, 5, 6}}
 	req.EgressPolicy = &receipt
 	cfg.EgressPolicyBinary = receipt.Binary
 	approval.Manifest.Manifest.EgressPolicySHA256 = receipt.PolicySHA256

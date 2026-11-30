@@ -1,0 +1,29 @@
+version: 1
+name: module-bpf-changes
+use_case: Observe kernel-module load and BPF syscall attempts for privileged-change review.
+mode: monitor
+required_hooks: [__x64_sys_finit_module, __x64_sys_init_module, __x64_sys_bpf]
+known_limits:
+  - Symbol names are architecture-specific and hooks may be unavailable on other kernels.
+  - An observed syscall attempt is not proof that the kernel accepted the operation.
+benign_controls:
+  - Run bpftool inventory commands that do not load programs and confirm they remain allowed.
+  - Do not test module loading on a production host; use the disposable kernel fixture.
+policy:
+  version: 1
+  hooks:
+    - name: finit_module_observe
+      type: kprobe
+      symbol: __x64_sys_finit_module
+      arguments: [pid]
+      max_events_per_second: 100
+    - name: init_module_observe
+      type: kprobe
+      symbol: __x64_sys_init_module
+      arguments: [pid]
+      max_events_per_second: 100
+    - name: bpf_syscall_observe
+      type: kprobe
+      symbol: __x64_sys_bpf
+      arguments: [pid, command]
+      max_events_per_second: 250

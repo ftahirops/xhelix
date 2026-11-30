@@ -46,6 +46,7 @@ type Config struct {
 	Credbroker         CredbrokerConfig              `yaml:"credbroker"`
 	SNICheck           SNICheckConfig                `yaml:"snicheck"`
 	TelemetryHealth    TelemetryHealthConfig         `yaml:"telemetry_health"`
+	TelemetryMetrics   TelemetryMetricsConfig        `yaml:"telemetry_metrics"`
 	XGenStackIncidents XGenStackIncidentBridgeConfig `yaml:"xgenstack_incident_bridge"`
 
 	// v0.0.7: detect → snapshot → memscan → block → lockout → contain.
@@ -137,6 +138,9 @@ type Config struct {
 	// Detection — verdict-engine alert gating. Default visibility.
 	Detection DetectionConfig `yaml:"detection"`
 
+	// Pipeline carries event-pipeline controls.
+	Pipeline PipelineConfig `yaml:"pipeline"`
+
 	// WorkflowChain configures the SP-2 chain-stamping engine.
 	// Zero value (RecordWindow: false) is the safe default — no events
 	// are marked learnable until the operator explicitly opens a window.
@@ -146,6 +150,114 @@ type Config struct {
 	// When enabled, learnable events are accumulated into workflow chains
 	// and stored as shape exemplars for the Cycle-2 synthesizer.
 	Recorder RecorderConfig `yaml:"recorder"`
+
+	// Reputation — Phase L2 domain/IP reputation (pkg/domainrep):
+	// offline blocklist feeds + filtering-resolver oracles + DGA
+	// scorer. Default ON (owner decision 9); see ReputationConfig.
+	Reputation ReputationConfig `yaml:"reputation"`
+}
+
+// ReputationConfig configures pkg/domainrep.
+//
+// Privacy: when oracles are enabled, every domain name the host resolves
+// (never SNI/Host headers) is sent, with this server's IP, to the oracle
+// vendors. Vendor ToS confirmation for automated lookups is pending.
+type ReputationConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// CacheDir holds the on-disk feed cache. Empty = <agent.state_dir>/reputation.
+	CacheDir        string        `yaml:"cache_dir"`
+	RefreshInterval time.Duration `yaml:"refresh_interval"` // per-feed minimums still apply
+	// EnabledFeeds turns on default-off feeds (e.g. hagezi_nrd14_8,
+	// hagezi_dga14); DisabledFeeds turns off default-on ones. Names are
+	// validated against domainrep.Catalog() at daemon start.
+	EnabledFeeds  []string          `yaml:"enabled_feeds"`
+	DisabledFeeds []string          `yaml:"disabled_feeds"`
+	FeedURLs      map[string]string `yaml:"feed_urls"`
+	// AbuseCHAuthKey unlocks URLhaus + ThreatFox (free tier is
+	// non-commercial: the operator is responsible for the licence).
+	AbuseCHAuthKey string `yaml:"abusech_auth_key"`
+	// RankListURL is a Tranco / Umbrella top-1M zip used as the
+	// "popular" damper. Empty = off. Default is the Tranco list (see Default()).
+	RankListURL string                 `yaml:"rank_list_url"`
+	RankTopN    int                    `yaml:"rank_top_n"`
+	Oracles     ReputationOracleConfig `yaml:"oracles"`
+}
+
+// ReputationOracleConfig configures the filtering-resolver oracles.
+type ReputationOracleConfig struct {
+	Enabled    bool `yaml:"enabled"`
+	Quad9      bool `yaml:"quad9"`
+	Cloudflare bool `yaml:"cloudflare"`
+	// NextDNS: empty profile = off. APIKey (optional) fetches block
+	// reasons from the logs API. TestDomain must be a name the profile
+	// blocks (self-test); default malware.testcategory.com.
+	NextDNSProfile    string `yaml:"nextdns_profile"`
+	NextDNSAPIKey     string `yaml:"nextdns_api_key"`
+	NextDNSTestDomain string `yaml:"nextdns_test_domain"`
+	// SpamhausDQSKey enables Spamhaus DBL lookups via DQS. Empty = off.
+	SpamhausDQSKey   string        `yaml:"spamhaus_dqs_key"`
+	CacheTTL         time.Duration `yaml:"cache_ttl"`
+	Timeout          time.Duration `yaml:"timeout"`
+	SelfTestInterval time.Duration `yaml:"self_test_interval"`
+	GlobalQPS        float64       `yaml:"global_qps"`
+	PerOracleQPS     float64       `yaml:"per_oracle_qps"`
+	QueueSize        int           `yaml:"queue_size"`
+}
+
+func (c Config) validateReputation() error {
+	r := c.Reputation
+	if !r.Enabled {
+		return nil
+	}
+	if r.CacheDir != "" && (!filepath.IsAbs(r.CacheDir) || filepath.Clean(r.CacheDir) != r.CacheDir) {
+		return fmt.Errorf("reputation.cache_dir must be an absolute clean path")
+	}
+	if r.RefreshInterval < 15*time.Minute {
+		return fmt.Errorf("reputation.refresh_interval must be >= 15m")
+	}
+	if r.RankTopN < 0 || r.RankTopN > 1_000_000 {
+		return fmt.Errorf("reputation.rank_top_n must be 0..1000000")
+	}
+	// https only, for every feed: key-gated feeds (abuse.ch) carry the auth
+	// key in the URL path and the Auth-Key header, and every feed's content
+	// raises alerts, so plaintext would let an on-path attacker steal the
+	// key or inject/suppress indicators. All catalog defaults are https.
+	for name, u := range r.FeedURLs {
+		if !strings.HasPrefix(u, "https://") {
+			return fmt.Errorf("reputation.feed_urls[%s] must be an https URL", name)
+		}
+	}
+	if r.RankListURL != "" && !strings.HasPrefix(r.RankListURL, "https://") {
+		return fmt.Errorf("reputation.rank_list_url must be https")
+	}
+	o := r.Oracles
+	if !o.Enabled {
+		return nil
+	}
+	if o.CacheTTL < time.Hour {
+		return fmt.Errorf("reputation.oracles.cache_ttl must be >= 1h")
+	}
+	if o.Timeout <= 0 || o.Timeout > time.Minute {
+		return fmt.Errorf("reputation.oracles.timeout must be in (0, 1m]")
+	}
+	if o.SelfTestInterval < time.Hour {
+		return fmt.Errorf("reputation.oracles.self_test_interval must be >= 1h")
+	}
+	if o.GlobalQPS <= 0 || o.GlobalQPS > 50 || o.PerOracleQPS <= 0 || o.PerOracleQPS > 50 {
+		return fmt.Errorf("reputation.oracles qps values must be in (0, 50]")
+	}
+	if o.QueueSize < 1 || o.QueueSize > 1_000_000 {
+		return fmt.Errorf("reputation.oracles.queue_size must be 1..1000000")
+	}
+	if o.NextDNSAPIKey != "" && o.NextDNSProfile == "" {
+		return fmt.Errorf("reputation.oracles.nextdns_api_key requires nextdns_profile")
+	}
+	for _, ch := range o.NextDNSProfile {
+		if !(ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9') {
+			return fmt.Errorf("reputation.oracles.nextdns_profile must be lower-case alphanumeric")
+		}
+	}
+	return nil
 }
 
 // TelemetryHealthConfig controls operational evidence-loss alarms. These only
@@ -155,6 +267,12 @@ type TelemetryHealthConfig struct {
 	Interval time.Duration `yaml:"interval"`
 	MinLost  uint64        `yaml:"min_lost"`
 	Cooldown time.Duration `yaml:"cooldown"`
+}
+
+// TelemetryMetricsConfig controls the optional local Prometheus scrape endpoint.
+type TelemetryMetricsConfig struct {
+	Enabled bool   `yaml:"enabled"`
+	Listen  string `yaml:"listen"`
 }
 
 // XGenStackIncidentBridgeConfig exposes only durable behavior-incident
@@ -182,6 +300,15 @@ type RecorderConfig struct {
 	IdleFlushSeconds int `yaml:"idle_flush_seconds"`
 }
 
+// PipelineConfig controls event-pipeline behaviour.
+type PipelineConfig struct {
+	// DedupeConnect (default TRUE) recognises the second raw record of ONE
+	// connect() (sys_enter_connect tracepoint + kprobe/tcp_connect) before rule
+	// evaluation, so rules, the correlator, stores and scorers see one connect.
+	// Set false to restore the legacy behaviour (both records evaluated).
+	DedupeConnect bool `yaml:"dedupe_connect"`
+}
+
 // WorkflowChainConfig controls the SP-2 workflow chain stamping engine.
 type WorkflowChainConfig struct {
 	// RecordWindow, when true, marks the host as inside a trusted clean
@@ -190,6 +317,13 @@ type WorkflowChainConfig struct {
 	// Default false — zero value is the safe default; no explicit set in
 	// Default() is needed (the omission is deliberate).
 	RecordWindow bool `yaml:"record_window"`
+	// LearnRequestChains lets per-request chains (roots minted per web request,
+	// P2b-E) become learnable. Default false and UNSAFE until the owner-review
+	// phase: request effects are attacker-influenced, so an attacker's own
+	// request could be recorded as "normal" while the record window is open.
+	// When true an event that is itself warn-or-higher is still not learnable
+	// (per event, not retroactive over the chain); request_tail never is.
+	LearnRequestChains bool `yaml:"learn_request_chains"`
 }
 
 // DetectionConfig bundles the verdict-engine controls. AlertMode gates
@@ -499,6 +633,182 @@ type SensorsConfig struct {
 	LSMAudit   LSMAuditConfig         `yaml:"lsm_audit"`
 	Heartbeat  HeartbeatSensorConfig  `yaml:"heartbeat"`
 	ProcScrape ProcScrapeSensorConfig `yaml:"procscrape"`
+	DNSCapture DNSCaptureConfig       `yaml:"dns_capture"`
+	FCGI       FCGIConfig             `yaml:"fcgi"`
+	FileChain  FileChainConfig        `yaml:"filechain"`
+}
+
+// DefaultFCGIPorts is the FastCGI TCP port set used when sensors.fcgi.ports is
+// empty. Keep in sync with pipeline.defaultFCGIPorts.
+var DefaultFCGIPorts = []uint16{9000, 9001, 9002, 9003}
+
+// MaxFCGIPorts bounds the configured set (the kernel map holds 64).
+const MaxFCGIPorts = 64
+
+// FCGIConfig governs the FastCGI request-boundary capture (per-request chains,
+// P2b-E). The SAME port set arms the kernel gate and the pipeline's net_close
+// handling. Only TCP is covered: php-fpm on a unix socket (the Ubuntu default)
+// is not observed until P2b-F, and request.stats says so when it sees nothing.
+type FCGIConfig struct {
+	// Ports are the FastCGI server TCP ports (the worker's LOCAL port). Empty =
+	// 9000-9003.
+	Ports []int `yaml:"ports"`
+	// UnixPaths are FastCGI AF_UNIX listener paths (globs allowed; P2b-F). They
+	// are resolved in userspace to socket-file inodes and refreshed on a timer.
+	// Unset = DefaultFCGIUnixPaths (Ubuntu/Debian/RHEL php-fpm); an explicit
+	// empty list (`unix_paths: []`) disables the unix capture.
+	UnixPaths []string `yaml:"unix_paths"`
+	// ClientExes are the canonical exe paths accepted as the FastCGI CLIENT (the
+	// web server) when joining a php-fpm request to its edge connection (P2b-F).
+	// Exact match against the kernel-observed exec path; never basename/comm, so
+	// a copied /tmp/nginx cannot qualify. Unset = DefaultFCGIClientExes; an
+	// explicit empty list (`client_exes: []`) accepts no writer, i.e. disables
+	// the edge join (every attempt is counted writer_not_web_server).
+	ClientExes []string `yaml:"client_exes"`
+	// WorkerExes are exe path globs (filepath.Match on the whole canonical path)
+	// of FastCGI worker masters; the exec of one triggers an immediate,
+	// rate-limited refresh of the unix listener set besides the timer. Unset =
+	// DefaultFCGIWorkerExes; an explicit empty list disables the trigger.
+	WorkerExes []string `yaml:"worker_exes"`
+	// PendingTTLSeconds is how long a web-server-side capture waits for its
+	// php-fpm read (queue time behind a saturated pool included). 0 = 60. It
+	// bounds memory only; the pair+payload match itself has no time window.
+	PendingTTLSeconds int `yaml:"pending_ttl_seconds"`
+}
+
+// DefaultFCGIClientExes are the canonical web-server exe paths accepted as the
+// FastCGI client. Only the kernel-observed exec path of the writing process is
+// compared; package ownership / a known-good digest are NOT checked (no cheap
+// synchronous oracle exists in the daemon), so this list is a path trust
+// decision: the listed files must not be writable by the web-app user.
+var DefaultFCGIClientExes = []string{
+	"/usr/sbin/nginx", "/usr/sbin/apache2", "/usr/sbin/httpd", "/usr/bin/caddy",
+	"/usr/sbin/haproxy", "/usr/sbin/lighttpd", "/usr/local/nginx/sbin/nginx",
+}
+
+// DefaultFCGIWorkerExes match the usual php-fpm / php-cgi masters.
+var DefaultFCGIWorkerExes = []string{
+	"/usr/sbin/php-fpm*", "/usr/sbin/php*-fpm*", "/usr/local/sbin/php-fpm*",
+	"/usr/bin/php-fpm*", "/usr/bin/php-cgi*", "/usr/local/bin/php-cgi*",
+}
+
+// MaxFCGIExes bounds each configured exe list.
+const MaxFCGIExes = 64
+
+func cleanExeList(in []string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, p := range in {
+		if p == "" || p[0] != '/' || seen[p] || len(out) >= MaxFCGIExes {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	return out
+}
+
+// FCGIClientExeList returns the effective web-server exe allowlist: the
+// defaults when unset, nothing when explicitly empty; non-absolute entries are
+// dropped (they could never match a canonical exec path).
+func (c FCGIConfig) FCGIClientExeList() []string {
+	if c.ClientExes == nil {
+		return append([]string(nil), DefaultFCGIClientExes...)
+	}
+	return cleanExeList(c.ClientExes)
+}
+
+// FCGIWorkerExeList returns the effective worker-master exe globs.
+func (c FCGIConfig) FCGIWorkerExeList() []string {
+	if c.WorkerExes == nil {
+		return append([]string(nil), DefaultFCGIWorkerExes...)
+	}
+	return cleanExeList(c.WorkerExes)
+}
+
+// FCGIPendingTTL returns the pending-capture TTL (default 60 s, capped at 1 h).
+func (c FCGIConfig) FCGIPendingTTL() time.Duration {
+	if c.PendingTTLSeconds <= 0 {
+		return 60 * time.Second
+	}
+	if c.PendingTTLSeconds > 3600 {
+		return time.Hour
+	}
+	return time.Duration(c.PendingTTLSeconds) * time.Second
+}
+
+// DefaultFCGIUnixPaths are the usual php-fpm socket locations.
+var DefaultFCGIUnixPaths = []string{
+	"/run/php/*.sock", "/var/run/php/*.sock", "/run/php-fpm/*.sock", "/var/run/php-fpm/*.sock",
+}
+
+// MaxFCGIUnixPaths bounds the configured pattern list.
+const MaxFCGIUnixPaths = 32
+
+// FCGIUnixPathList returns the effective unix listener patterns: the defaults
+// when unset, nothing when explicitly empty; blank entries are dropped and the
+// list is capped at MaxFCGIUnixPaths.
+func (c FCGIConfig) FCGIUnixPathList() []string {
+	if c.UnixPaths == nil {
+		return append([]string(nil), DefaultFCGIUnixPaths...)
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, p := range c.UnixPaths {
+		if p == "" || seen[p] || len(out) >= MaxFCGIUnixPaths {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	return out
+}
+
+// FCGIPorts returns the effective, validated, de-duplicated port set: invalid
+// (outside 1-65535) entries are dropped and the set is capped at MaxFCGIPorts;
+// an empty result selects DefaultFCGIPorts.
+func (c FCGIConfig) FCGIPorts() []uint16 {
+	seen := map[int]bool{}
+	var out []uint16
+	for _, p := range c.Ports {
+		if p < 1 || p > 65535 || seen[p] || len(out) >= MaxFCGIPorts {
+			continue
+		}
+		seen[p] = true
+		out = append(out, uint16(p))
+	}
+	if len(out) == 0 {
+		return append([]uint16(nil), DefaultFCGIPorts...)
+	}
+	return out
+}
+
+// DNSCaptureConfig governs the Phase L2.5 PID-attributed DNS capture: kernel
+// probes on the process's own socket send/recv paths copy a bounded prefix
+// of DNS queries/answers (port 53, UDP + TCP) to userspace, where answers are
+// matched to the same socket's query and become per-process name hints. It
+// runs only when sensors.ebpf is enabled. Observe-only (no packet is ever
+// dropped or changed). Zero caps take the defaults.
+type DNSCaptureConfig struct {
+	Enabled bool `yaml:"enabled"`
+	// RatePerCPU caps kernel capture events per second per CPU (0 = 2048).
+	RatePerCPU uint32 `yaml:"rate_per_cpu"`
+	// MaxPending bounds outstanding queries awaiting a response (0 = 4096).
+	MaxPending int `yaml:"max_pending"`
+	// MaxProcesses bounds process generations with attribution state (0 = 16384).
+	MaxProcesses int `yaml:"max_processes"`
+	// AttributionHorizon: dns_attribution requires an accepted response for
+	// the process generation at most this long ago (0 = 10m).
+	AttributionHorizon time.Duration `yaml:"attribution_horizon"`
+	// TTLGrace is added to an answer's TTL for the name hint (0 = 300s).
+	TTLGrace time.Duration `yaml:"ttl_grace"`
+	// MaxTTL clamps answer TTLs (0 = 1h).
+	MaxTTL time.Duration `yaml:"max_ttl"`
+	// MaxPendingPerProc / MaxHintsPerProc are per-process-generation quotas
+	// on outstanding queries (0 = 64) and live name hints (0 = 1024): one
+	// flooding process exhausts only its own share (anti-blanking).
+	MaxPendingPerProc int `yaml:"max_pending_per_proc"`
+	MaxHintsPerProc   int `yaml:"max_hints_per_proc"`
 }
 
 // ProcScrapeSensorConfig governs the /proc-scrape detector. The
@@ -1013,6 +1323,22 @@ type BaselineConfig struct {
 
 	// Phase 3: optional fleet hub upload.
 	Hub BaselineHubConfig `yaml:"hub"`
+
+	// Phase L1: per-(systemd unit, exe sha256) learning. Effective only
+	// when baseline.enabled is true.
+	UnitLearning BaselineUnitLearningConfig `yaml:"unit_learning"`
+}
+
+// BaselineUnitLearningConfig gates Phase L1 unit learning: a separate,
+// lower-assurance admission (kernel cgroup -> systemd .service unit + verified
+// exe digest) that does not require signed workload intent. Default ON.
+type BaselineUnitLearningConfig struct {
+	Enabled       bool   `yaml:"enabled"`        // default true
+	StoreDir      string `yaml:"store_dir"`      // default <baseline store_dir>/units
+	RetentionDays int    `yaml:"retention_days"` // default 30; minimum 14
+	MaxDayBytes   int64  `yaml:"max_day_bytes"`  // default 48 MiB per daily file
+	MaxWindows    int    `yaml:"max_windows"`    // default 4096 in-memory windows
+	MaxBytes      int64  `yaml:"max_bytes"`      // default 64 MiB accounting budget
 }
 type RequiredIntelligenceSource struct {
 	Name   string        `yaml:"name"`
@@ -1058,10 +1384,12 @@ type DNSExfilConfig struct {
 // Default returns a Config with safe out-of-the-box values.
 func Default() Config {
 	return Config{
-		Preset: "server",
+		Preset:   "server",
+		Pipeline: PipelineConfig{DedupeConnect: true},
 		TelemetryHealth: TelemetryHealthConfig{
 			Enabled: true, Interval: 10 * time.Second, MinLost: 1, Cooldown: 5 * time.Minute,
 		},
+		TelemetryMetrics: TelemetryMetricsConfig{Enabled: false, Listen: "127.0.0.1:9464"},
 		EgressLedger: EgressLedgerConfig{
 			Enabled:       true,
 			RetentionDays: 14,
@@ -1107,6 +1435,10 @@ func Default() Config {
 				Enabled:       true,
 				AllowlistFile: "/etc/xhelix/procscrape-allowlist.conf",
 			},
+			// Phase L2.5 PID-attributed DNS capture: observe-only, bounded,
+			// effective only with sensors.ebpf.enabled.
+			DNSCapture: DNSCaptureConfig{Enabled: true},
+			FileChain:  FileChainConfig{Enabled: true},
 		},
 		SNICheck: SNICheckConfig{
 			Enabled: true,
@@ -1122,12 +1454,34 @@ func Default() Config {
 			},
 		},
 		Detection: DetectionConfig{AlertMode: "visibility", FleetMinCohort: 5},
+		Baseline:  BaselineConfig{UnitLearning: BaselineUnitLearningConfig{Enabled: true}},
 		Recorder: RecorderConfig{
 			Enabled:           false,
 			Path:              "/var/lib/xhelix/recorder.db",
 			ExemplarsPerShape: 20,
 			RetentionDays:     30,
 			IdleFlushSeconds:  60,
+		},
+		Reputation: ReputationConfig{
+			Enabled:         true,
+			RefreshInterval: 6 * time.Hour,
+			// Tranco top-1M popularity list: dampens single-feed threat-list hits on
+			// top-ranked apex domains (docs §8.19). Owner approved enabling it by
+			// default on 2026-11-30; confirm Tranco's current terms before shipping
+			// outside this deployment. Set rank_list_url: "" to turn it off.
+			RankListURL: "https://tranco-list.eu/top-1m.csv.zip",
+			RankTopN:    100_000,
+			Oracles: ReputationOracleConfig{
+				Enabled:          true,
+				Quad9:            true,
+				Cloudflare:       true,
+				CacheTTL:         24 * time.Hour,
+				Timeout:          5 * time.Second,
+				SelfTestInterval: 24 * time.Hour,
+				GlobalQPS:        2,
+				PerOracleQPS:     1,
+				QueueSize:        1024,
+			},
 		},
 	}
 }
@@ -1163,6 +1517,9 @@ func Load(path string) (Config, error) {
 		return cfg, fmt.Errorf("config: %w", err)
 	}
 	if err := cfg.validateXGenStackIncidentBridge(); err != nil {
+		return cfg, fmt.Errorf("config: %w", err)
+	}
+	if err := cfg.validateReputation(); err != nil {
 		return cfg, fmt.Errorf("config: %w", err)
 	}
 	return cfg, nil
@@ -1225,4 +1582,108 @@ type RuntimeAdapterConfig struct {
 	Enabled         bool   `yaml:"enabled"`
 	SocketPath      string `yaml:"socket_path"`
 	TrustPolicyPath string `yaml:"trust_policy_path"`
+}
+
+// DefaultFileChainClasses are the droppable locations tracked by default
+// (globs of directories). A file that already carries an exec bit when opened
+// for write, or gains one by chmod, is tracked anywhere regardless (the
+// protected map), so the classes only decide where a NON-executable payload
+// (a script run by an interpreter, a data blob a loader execs later) is seen.
+//
+// Coverage/false-positive trade-off, per entry:
+//   - /tmp /var/tmp /dev/shm /run/user/*: the classic world-writable stages.
+//   - /var/www /srv: web roots; the main webshell/dropper target. Busy (CMS
+//     caches, uploads): the per-writer insert budget and the protected map keep
+//     that churn from evicting droppers.
+//   - /home/*/Downloads, /root/Downloads, and the dot-dir launch roots
+//     ~/.local/bin and ~/.config/autostart: where a user-session download or a
+//     persistence stub lands. A blanket /home was removed: it tracked every
+//     editor save, browser cache and build tree, evicting real droppers.
+//   - REMOVED: /opt, /usr/local, /mnt (package/admin land: an exec-bit file
+//     written there is still tracked by the exec-bit rule; a non-executable
+//     payload dropped there by an attacker is the accepted blind spot) and
+//     blanket /home and /root.
+//
+// A process writing outside these (e.g. ~/projects/x then `bash x`) is NOT
+// seen unless it carries an exec bit; add the path to sensors.filechain.classes.
+var DefaultFileChainClasses = []string{
+	"/tmp", "/var/tmp", "/dev/shm", "/run/user/*", "/var/www", "/srv",
+	"/home/*/Downloads", "/home/*/.local/bin", "/home/*/.config/autostart",
+	"/root/Downloads", "/root/.local/bin", "/root/.config/autostart",
+}
+
+// MaxFileChainClasses bounds the class pattern list (the kernel class index is
+// 4 bits of reporting and 16 patterns).
+const MaxFileChainClasses = 16
+
+// FileChainConfig governs the P2b-G file chain (download -> write -> exec): the
+// kernel records the writer of files written into droppable locations, and an
+// exec / exec-mmap / interpreter-or-copier read of such a file carries the
+// writer's identity and causal context as dropped_* tags. Evidence only.
+type FileChainConfig struct {
+	// Enabled arms the kernel tracker and the userspace engine (default true).
+	// The kernel hooks are fentry programs: without kernel BTF they are skipped
+	// and filechain.stats says so.
+	Enabled bool `yaml:"enabled"`
+	// MaxAgeHours bounds how long after a write an exec still counts as
+	// "executing a recently written file" (default 24, max 720).
+	MaxAgeHours int `yaml:"max_age_hours"`
+	// Classes are directory globs whose subtrees are the droppable locations.
+	// Unset = DefaultFileChainClasses; an explicit empty list tracks only files
+	// that carry/gain an exec bit.
+	Classes []string `yaml:"classes"`
+	// BenignWriterExes are CANONICAL absolute path globs (a bare name expands
+	// over /usr/bin /usr/sbin /bin /sbin /usr/local/{bin,sbin}) of writers whose
+	// output is expected to be executed (compilers, package managers, build
+	// tools): the exec is tagged dropped_benign_writer and never merged. A writer
+	// counts ONLY when its kernel-recorded exec image matches AND the image and
+	// every directory above it are root-owned and not group/world writable AND
+	// it runs in the daemon's PID namespace; a name, comm, argv[0] or
+	// environment never grants it (a lookalike is tagged
+	// dropped_benign_claimed_unverified and fully tracked). /tmp /var/tmp
+	// /dev/shm /home are refused even if listed. Unset = the built-in list; an
+	// explicit empty list disables the allow list.
+	BenignWriterExes []string `yaml:"benign_writer_exes"`
+	// ReaderExes are canonical interpreter/copier image globs (bare names
+	// expand as above) whose plain READ of a written file counts as running or
+	// copying it; the kernel only emits read hits for readers whose exe INODE is
+	// in this set. Residual: a custom/static reader not listed breaks read-based
+	// chains (exec-based chains are unaffected); `cat x | sh` is not trackable.
+	// Unset = built-in list.
+	ReaderExes []string `yaml:"reader_exes"`
+	// MergeOnRead lets a plain read by an interpreter/copier merge the writer's
+	// causal set into a reader that has NO root of its own (default false: reads
+	// are tags only; an existing session/request/unit root is never rewritten).
+	MergeOnRead bool `yaml:"merge_on_read"`
+	// MaxHops bounds taint propagation through readers/copiers (default 4).
+	MaxHops int `yaml:"max_hops"`
+}
+
+// FileChainClassList returns the effective class globs.
+func (c FileChainConfig) FileChainClassList() []string {
+	if c.Classes == nil {
+		return append([]string(nil), DefaultFileChainClasses...)
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, p := range c.Classes {
+		if p == "" || p[0] != '/' || seen[p] || len(out) >= MaxFileChainClasses {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	return out
+}
+
+// FileChainMaxAge returns the effective entry age bound (default 24h, max 30d).
+func (c FileChainConfig) FileChainMaxAge() time.Duration {
+	h := c.MaxAgeHours
+	if h <= 0 {
+		h = 24
+	}
+	if h > 720 {
+		h = 720
+	}
+	return time.Duration(h) * time.Hour
 }

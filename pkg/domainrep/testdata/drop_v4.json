@@ -1,0 +1,4 @@
+{"cidr":"1.10.16.0/20","sblid":"SBL256894","rir":"apnic"}
+{"cidr":"1.19.0.0/16","sblid":"SBL434604","rir":"apnic"}
+{"cidr":"1.32.128.0/18","sblid":"SBL286275","rir":"apnic"}
+{"type":"metadata","timestamp":1795868804,"size":105312,"records":1727,"copyright":"(c) 2026 The Spamhaus Project SLU","terms":"https://www.spamhaus.org/drop/terms/"}

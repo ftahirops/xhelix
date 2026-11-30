@@ -19,6 +19,7 @@ import (
 	"github.com/google/cel-go/common/types"
 	"github.com/google/cel-go/common/types/ref"
 
+	"github.com/xhelix/xhelix/pkg/chainkey"
 	"github.com/xhelix/xhelix/pkg/model"
 )
 
@@ -152,7 +153,7 @@ func (e *Engine) advanceSessions(c *compiledRule, ev model.Event, now time.Time)
 	if len(c.Rule.GroupBy) > 0 {
 		eventTagsHasAll := true
 		for _, f := range c.Rule.GroupBy {
-			if ev.Tags[f] == "" {
+			if groupValue(ev, f) == "" {
 				eventTagsHasAll = false
 				break
 			}
@@ -161,6 +162,12 @@ func (e *Engine) advanceSessions(c *compiledRule, ev model.Event, now time.Time)
 			eventGroup = groupKeyString(extractGroup(ev, c.Rule.GroupBy))
 			eventHasGroup = true
 		}
+	}
+	// P2b-H: a rule grouped by incident_key is chain-scoped. An event with no
+	// usable key must NOT take the "advance any session" fallback below (that
+	// would merge it into some chain's session): it advances nothing.
+	if !eventHasGroup && groupsByIncidentKey(c.Rule.GroupBy) {
+		return
 	}
 	for k, s := range e.sessions {
 		if k.rule != c.Rule.ID {
@@ -208,6 +215,9 @@ func (e *Engine) tryOpen(c *compiledRule, ev model.Event, now time.Time) {
 	// Step 0 evaluates without a bound group; the group is whatever
 	// keys we extract from this event for the rule's GroupBy spec.
 	groupKey := extractGroup(ev, c.Rule.GroupBy)
+	if groupsByIncidentKey(c.Rule.GroupBy) && groupKey[incidentKeyField] == "" {
+		return // never open a chain-scoped session without a key
+	}
 	out, _, err := c.Compiled[0].Eval(buildVars(ev, groupKey))
 	if err != nil || !asBool(out) {
 		return
@@ -289,9 +299,46 @@ func (e *Engine) expire(now time.Time) {
 func extractGroup(ev model.Event, fields []string) map[string]string {
 	out := make(map[string]string, len(fields))
 	for _, f := range fields {
-		out[f] = ev.Tags[f]
+		out[f] = groupValue(ev, f)
 	}
 	return out
+}
+
+// incidentKeyField is the pseudo group_by field (P2b-H): the event's
+// pkg/chainkey incident key (dropped-file link > own chain > labelled
+// fallback). Rooted keys and fallback keys live in different namespaces, so a
+// fallback event never shares a group with a chain.
+//
+// LIMITATION (documented, deliberate): an UNROOTED attack keys by its pid
+// GENERATION (fallback_pid), so a sequence that crosses processes without a
+// chain (a daemonized child that lost its root, a second process of the same
+// attacker) is NOT correlated by a group_by: [incident_key] rule; the
+// cross-pid sequence is lost rather than merged by cgroup, because a cgroup
+// shares unrelated processes (a wrong merge is worse than a split). Operators
+// who need cross-pid sequences on unrooted activity should group_by an explicit
+// tag (e.g. cgroup_id) in that rule; a cgroup-level fallback group option is
+// intentionally not offered here. The per-sensor fallback bucket
+// (fallback_sensor) is also never a correlator group (see groupValue).
+const incidentKeyField = "incident_key"
+
+func groupsByIncidentKey(fields []string) bool {
+	for _, f := range fields {
+		if f == incidentKeyField {
+			return true
+		}
+	}
+	return false
+}
+
+func groupValue(ev model.Event, f string) string {
+	if f == incidentKeyField {
+		r := chainkey.Of(&ev, chainkey.Opts{})
+		if r.Kind == chainkey.KindFallbackSensor {
+			return "" // identity-less alerts of one sensor are not a causal group
+		}
+		return r.Key
+	}
+	return ev.Tags[f]
 }
 
 func groupKeyString(m map[string]string) string {

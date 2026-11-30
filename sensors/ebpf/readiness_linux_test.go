@@ -8,7 +8,61 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cilium/ebpf"
+	"github.com/xhelix/xhelix/sensors"
 )
+
+func TestValidateObjectABI(t *testing.T) {
+	valid := &ebpf.CollectionSpec{
+		Maps: map[string]*ebpf.MapSpec{
+			"xh_events":        {Type: ebpf.RingBuf, MaxEntries: 8 * 1024 * 1024},
+			"xh_reserve_stats": {Type: ebpf.PerCPUArray, KeySize: 4, ValueSize: 8, MaxEntries: 2},
+		},
+		Programs: map[string]*ebpf.ProgramSpec{
+			"exec": {SectionName: "tp/sched/sched_process_exec"},
+			"exit": {SectionName: "tp/sched/sched_process_exit"},
+		},
+	}
+	if err := validateObjectABI(valid); err != nil {
+		t.Fatalf("valid object contract rejected: %v", err)
+	}
+
+	missingMap := *valid
+	missingMap.Maps = map[string]*ebpf.MapSpec{"xh_events": {Type: ebpf.RingBuf, MaxEntries: 8 * 1024 * 1024}}
+	if err := validateObjectABI(&missingMap); err == nil || !strings.Contains(err.Error(), "xh_reserve_stats") {
+		t.Fatalf("missing required map was not identified: %v", err)
+	}
+
+	wrongMapType := *valid
+	wrongMapType.Maps = map[string]*ebpf.MapSpec{
+		"xh_events":        {Type: ebpf.Hash, MaxEntries: 8 * 1024 * 1024},
+		"xh_reserve_stats": {Type: ebpf.PerCPUArray, KeySize: 4, ValueSize: 8, MaxEntries: 2},
+	}
+	if err := validateObjectABI(&wrongMapType); err == nil || !strings.Contains(err.Error(), "xh_events") {
+		t.Fatalf("wrong map type was not identified: %v", err)
+	}
+
+	missingHook := *valid
+	missingHook.Programs = map[string]*ebpf.ProgramSpec{"exec": {SectionName: "tp/sched/sched_process_exec"}}
+	if err := validateObjectABI(&missingHook); err == nil || !strings.Contains(err.Error(), "sched_process_exit") {
+		t.Fatalf("missing required process hook was not identified: %v", err)
+	}
+}
+
+func TestValidateBuiltObjectABIWhenAvailable(t *testing.T) {
+	path := filepath.Join("..", "..", "dist", "bpf", "xhelix-progs.o")
+	if _, err := os.Stat(path); err != nil {
+		t.Skip("fresh BPF object is not present; run make ebpf to exercise the artifact contract")
+	}
+	spec, err := ebpf.LoadCollectionSpec(path)
+	if err != nil {
+		t.Fatalf("load freshly built BPF object: %v", err)
+	}
+	if err := validateObjectABI(spec); err != nil {
+		t.Fatalf("freshly built object violates runtime ABI: %v", err)
+	}
+}
 
 func TestSumPerCPULossCounters(t *testing.T) {
 	if got := sumPerCPU([]uint64{2, 0, 7, 11}); got != 20 {
@@ -46,6 +100,7 @@ func TestSensorReadinessReportsBackendState(t *testing.T) {
 	b.status.ObjectPath = "/test/telemetry.o"
 	b.status.AttachedPrograms = 3
 	b.status.SkippedPrograms = 1
+	b.status.Programs = []sensors.ProgramHealth{{Name: "exec", Hook: "tp/sched/sched_process_exec", State: "attached"}}
 	b.status.Reason = "partial coverage: 1 programs skipped"
 	b.healthy.Store(true)
 	now := time.Now().UTC()
@@ -53,6 +108,13 @@ func TestSensorReadinessReportsBackendState(t *testing.T) {
 	h := s.Health()
 	if !h.Healthy || h.AttachedPrograms != 3 || h.SkippedPrograms != 1 || h.ObjectPath == "" || !h.LastEvent.Equal(now) {
 		t.Fatalf("attachment state missing: %+v", h)
+	}
+	if len(h.Programs) != 1 || h.Programs[0].State != "attached" {
+		t.Fatalf("per-program status missing: %+v", h.Programs)
+	}
+	h.Programs[0].State = "mutated-copy"
+	if b.status.Programs[0].State != "attached" {
+		t.Fatal("Health returned an aliased program status slice")
 	}
 }
 

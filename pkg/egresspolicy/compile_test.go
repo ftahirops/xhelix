@@ -7,6 +7,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/xhelix/xhelix/pkg/policyselector"
 )
 
 func TestCompileDefaultDenyProducesOnlyVerifiedExactTuples(t *testing.T) {
@@ -179,7 +181,8 @@ func TestStorePolicySnapshotsCannotMutateCachedAuthorization(t *testing.T) {
 		t.Fatal(err)
 	}
 	scope := WorkloadScope{Organization: "org", Tenant: "tenant-a", Application: "shop", DeploymentDigest: "sha256:abc", Generation: 3, Role: "frontend"}
-	sp, err := Sign(Policy{SchemaVersion: SchemaVersion, Binary: "/usr/sbin/nginx", Mode: ModeDenyDefault, WorkloadScope: &scope,
+	selector := &policyselector.Selector{Include: policyselector.Scope{CgroupIDs: []uint64{77}, KubernetesLabels: map[string]string{"app": "web"}}}
+	sp, err := Sign(Policy{SchemaVersion: SchemaVersion, Binary: "/usr/sbin/nginx", Mode: ModeDenyDefault, WorkloadScope: &scope, Selector: selector,
 		Allow: []Rule{{DestCIDR: "198.51.100.4/32", Ports: []uint16{443}, Protocols: []string{"tcp"}}}}, "operator", priv)
 	if err != nil {
 		t.Fatal(err)
@@ -203,13 +206,15 @@ func TestStorePolicySnapshotsCannotMutateCachedAuthorization(t *testing.T) {
 	snapshot := store.Get(sp.Policy.Binary)
 	snapshot.Policy.Allow[0].Ports[0] = 80
 	snapshot.Policy.WorkloadScope.Tenant = "tenant-b"
+	snapshot.Policy.Selector.Include.CgroupIDs[0] = 99
+	snapshot.Policy.Selector.Include.KubernetesLabels["app"] = "evil"
 	snapshot.Signature = "tampered"
 	all := store.All()
 	all[0].Policy.Allow[0].Protocols[0] = "udp"
 	key := store.PublicKey()
 	key[0] ^= 0xff
 	again := store.Get(sp.Policy.Binary)
-	if again.Policy.Allow[0].Ports[0] != 443 || again.Policy.Allow[0].Protocols[0] != "tcp" || again.Policy.WorkloadScope.Tenant != "tenant-a" || again.Signature != sp.Signature {
+	if again.Policy.Allow[0].Ports[0] != 443 || again.Policy.Allow[0].Protocols[0] != "tcp" || again.Policy.WorkloadScope.Tenant != "tenant-a" || again.Policy.Selector.Include.CgroupIDs[0] != 77 || again.Policy.Selector.Include.KubernetesLabels["app"] != "web" || again.Signature != sp.Signature {
 		t.Fatalf("caller mutated cached signed policy: %+v", again)
 	}
 	compiled, err := store.CompileStoredDefaultDeny(sp.Policy.Binary, scope)

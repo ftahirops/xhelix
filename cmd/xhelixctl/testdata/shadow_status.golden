@@ -1,0 +1,31 @@
+Shadow of worker.service policy v2 (sha256 aaaaaaaaaaaaaaa~)  [active]
+  policy hash bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+  record v0002-bbbbbbbbbbbb-1893456000  started 2030-03-01 00:00 UTC
+  windows: 28 complete, 1 degraded, 1 incomplete (30 total)
+  soak: 12 of 168 consecutive complete windows (0.5 of 7 days); 2 distinct day(s) with traffic (need 5)
+  earliest pass: 2030-03-08 00:00 UTC if nothing is lost (156 more hour(s))
+  events evaluated: egress 100, exec 3 | allowed 90 (ambiguous-proto 0) | expected blocks 4 | UNEXPECTED would-blocks 5 | unattributed 0
+
+Windows by UTC hour:  C complete  d degraded  ! incomplete  . no window
+  hour        000000000011111111112222
+              012345678901234567890123
+  2030-03-01  !CCCCCCCCCCCCCCCCdCCCCCC
+  2030-03-02  CCCCCC..................
+
+UNEXPECTED would-blocks (the policy would block these; add them through a new review revision or accept that they are blocked):
+  egress     egress:203.0.113.5|8443                          tcp  x3      first 03-01 01:00 last 03-01 05:00
+      xhelixctl review add-own egress worker.service 203.0.113.5 8443 tcp --reason '<why>'
+  exec       exec:cccccccccccccccccccccccccccccccccccccccccc~ -    x2      first 03-01 00:00 last 03-01 00:00
+      xhelixctl review add-own exec worker.service /tmp/x cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc --reason '<why>'
+  listen     listen:tcp:9999                                  tcp  x1      first 03-01 00:00 last 03-01 00:00
+      xhelixctl review add-own listen worker.service 9999 tcp --reason '<why>'
+  file_write file_class:write:ssh_keys                        -    x1      first 03-01 00:00 last 03-01 00:00
+      xhelixctl review add-own file worker.service write ssh_keys --reason '<why>'
+  egress     egress:203.0.113.77|443                          tcp  x1      first 03-01 00:00 last 03-01 00:00  (owner DEFERRED this item: deferred is not rejected)
+      xhelixctl review add-own egress worker.service 203.0.113.77 443 tcp --reason '<why>'
+
+Expected blocks (items you REJECTED; recorded, do not fail the gate):
+  egress     egress:203.0.113.9|25                            tcp  x4      last 03-01 00:00
+
+Gate result: FAIL
+  - soak is 12 of 168 required consecutive complete hourly windows

@@ -1,0 +1,29 @@
+version: 1
+name: privilege-escalation
+use_case: Observe ptrace, mount, and capability operations that can accompany privilege escalation.
+mode: monitor
+required_hooks: [__x64_sys_ptrace, do_mount, syscalls/sys_enter_capset]
+known_limits:
+  - These are operation indicators, not a verdict that escalation succeeded or was malicious.
+  - Kernel symbol availability and syscall argument decoding vary by release and architecture.
+benign_controls:
+  - Run a benign process-inspection workflow against an owned test process and confirm it remains permitted.
+  - Exercise mount behavior only in a disposable namespace or VM.
+policy:
+  version: 1
+  hooks:
+    - name: ptrace_observe
+      type: kprobe
+      symbol: __x64_sys_ptrace
+      arguments: [pid, request]
+      max_events_per_second: 250
+    - name: mount_observe
+      type: kprobe
+      symbol: do_mount
+      arguments: [pid]
+      max_events_per_second: 250
+    - name: capset_observe
+      type: tracepoint
+      symbol: syscalls/sys_enter_capset
+      arguments: [pid, capabilities]
+      max_events_per_second: 250

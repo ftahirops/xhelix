@@ -11,9 +11,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -163,11 +166,11 @@ func (h *HotStore) Shutdown(ctx context.Context) error {
 func (h *HotStore) Insert(ctx context.Context, e model.Event) error {
 	tagJSON, _ := json.Marshal(e.Tags)
 	_, err := h.db.ExecContext(ctx, `
-		INSERT INTO events (id, ts, sensor, severity, host, pid, comm, image, rule, tags)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		INSERT INTO events (id, ts, sensor, severity, host, pid, comm, image, rule, tags, chain_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		e.ID.String(), e.Time.UnixNano(), e.Sensor, e.Severity.String(),
-		e.Host, e.PID, e.Comm, e.Image, e.Rule, string(tagJSON),
+		e.Host, e.PID, e.Comm, e.Image, e.Rule, string(tagJSON), chainIDColumn(e),
 	)
 	if err != nil {
 		return fmt.Errorf("insert event: %w", err)
@@ -216,6 +219,53 @@ func (h *HotStore) RecentByPID(ctx context.Context, pid uint32, limit int) ([]mo
 		_ = json.Unmarshal([]byte(tagsS), &e.Tags)
 		_ = idS
 		_ = sev
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// chainIDColumn is the indexed copy of the SP-2 chain_id tag. Unrooted events
+// carry no chain_id and are stored as NULL, so the partial index stays small
+// and a chain query can never return the host's unrooted background.
+func chainIDColumn(e model.Event) any {
+	if id := e.Tags["chain_id"]; id != "" {
+		return id
+	}
+	return nil
+}
+
+// RecentByChain returns events stamped with chainID, newest first, up to
+// limit rows, via the events_chain_ts partial index. Rows written before the
+// v2 schema (no chain_id column value) are not returned; they age out under
+// normal retention. An empty chainID returns nothing.
+func (h *HotStore) RecentByChain(ctx context.Context, chainID string, limit int) ([]model.Event, error) {
+	if chainID == "" {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := h.db.QueryContext(ctx, `
+		SELECT id, ts, sensor, severity, pid, comm, image, rule, tags
+		FROM events WHERE chain_id = ? ORDER BY ts DESC LIMIT ?`, chainID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []model.Event
+	for rows.Next() {
+		var e model.Event
+		var idS, sev, tagsS string
+		var nsTs int64
+		if err := rows.Scan(&idS, &nsTs, &e.Sensor, &sev, &e.PID, &e.Comm, &e.Image, &e.Rule, &tagsS); err != nil {
+			return out, err
+		}
+		_ = json.Unmarshal([]byte(tagsS), &e.Tags)
+		e.Time = time.Unix(0, nsTs).UTC()
+		if parsed, ok := model.ParseSeverity(sev); ok {
+			e.Severity = parsed
+		}
+		_ = idS
 		out = append(out, e)
 	}
 	return out, rows.Err()
@@ -322,18 +372,28 @@ type PruneStats struct {
 	FileBytes  int64
 }
 
+// schemaMigration is one forward-only schema step. addColumns are applied
+// only when PRAGMA table_info shows the column absent (ALTER TABLE ADD
+// COLUMN is not idempotent); sql must be idempotent DDL (IF NOT EXISTS).
+type schemaMigration struct {
+	addColumns []schemaColumn
+	sql        string
+}
+
+type schemaColumn struct{ table, column, decl string }
+
 // schemaMigrations is the ordered list of forward-only schema migrations.
 // Element i moves the database from user_version i to user_version i+1. The
 // current schema version is len(schemaMigrations).
 //
 // RULES: append only. Never edit, delete, or reorder an existing entry — a
 // deployed daemon may already have applied it. A new column/index/table is a
-// new element (e.g. `ALTER TABLE events ADD COLUMN ...`). Existing databases
+// new element. Every step must be re-runnable: existing databases
 // (pre-migration, user_version=0) safely re-run v1 because its DDL uses
-// IF NOT EXISTS; it only stamps the version.
-var schemaMigrations = []string{
+// IF NOT EXISTS, and a column that already exists is skipped.
+var schemaMigrations = []schemaMigration{
 	// v0 -> v1: initial events table + query indexes.
-	`CREATE TABLE IF NOT EXISTS events (
+	{sql: `CREATE TABLE IF NOT EXISTS events (
 		id        TEXT PRIMARY KEY,
 		ts        INTEGER NOT NULL,
 		sensor    TEXT NOT NULL,
@@ -347,26 +407,136 @@ var schemaMigrations = []string{
 	);
 	CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
 	CREATE INDEX IF NOT EXISTS events_sensor_ts ON events(sensor, ts);
-	CREATE INDEX IF NOT EXISTS events_pid_ts ON events(pid, ts);`,
+	CREATE INDEX IF NOT EXISTS events_pid_ts ON events(pid, ts);`},
+	// v1 -> v2: indexed SP-2 workflow chain lookup. Additive only: a nullable
+	// column (O(1) ALTER in SQLite) plus a PARTIAL index over non-NULL values.
+	// Existing rows are not backfilled (they stay NULL and age out). Building
+	// the index scans the existing table once at first open.
+	{
+		addColumns: []schemaColumn{{table: "events", column: "chain_id", decl: "TEXT"}},
+		sql:        `CREATE INDEX IF NOT EXISTS events_chain_ts ON events(chain_id, ts) WHERE chain_id IS NOT NULL;`,
+	},
 }
+
+// schemaLockWait bounds how long an opener waits for another opener's
+// in-progress migration (e.g. a long index build) before giving up.
+const schemaLockWait = 2 * time.Minute
 
 // initSchema brings the database up to the current schema version by applying
 // every migration newer than the stored PRAGMA user_version, in order. It is
-// idempotent: a fully-migrated DB does nothing.
+// idempotent (a fully-migrated DB does nothing) and safe against a concurrent
+// opener: each step runs in its own BEGIN IMMEDIATE transaction on one pinned
+// connection, re-reads user_version under the write lock, skips columns that
+// already exist, and ROLLBACKs explicitly on any error so the pooled
+// connection never keeps an open transaction (and its write lock).
 func initSchema(db *sql.DB) error {
-	var v int
-	if err := db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
-		return fmt.Errorf("read schema version: %w", err)
-	}
-	for v < len(schemaMigrations) {
-		if _, err := db.Exec(schemaMigrations[v]); err != nil {
-			return fmt.Errorf("apply schema migration v%d->v%d: %w", v, v+1, err)
+	ctx := context.Background()
+	for {
+		var v int
+		if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&v); err != nil {
+			return fmt.Errorf("read schema version: %w", err)
 		}
-		v++
-		// user_version cannot be parameterized; v is an int we fully control.
-		if _, err := db.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, v)); err != nil {
-			return fmt.Errorf("stamp schema version %d: %w", v, err)
+		if v >= len(schemaMigrations) {
+			return nil
+		}
+		if err := applySchemaMigration(ctx, db, v); err != nil {
+			return err
 		}
 	}
+}
+
+// applySchemaMigration applies step from→from+1, or nothing if another opener
+// already moved user_version past from (the caller re-reads and continues).
+func applySchemaMigration(ctx context.Context, db *sql.DB, from int) (err error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("schema migration v%d: conn: %w", from, err)
+	}
+	defer conn.Close()
+	if err := beginImmediate(ctx, conn); err != nil {
+		return fmt.Errorf("schema migration v%d->v%d: begin: %w", from, from+1, err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			if _, rbErr := conn.ExecContext(ctx, `ROLLBACK`); rbErr != nil && err != nil {
+				err = fmt.Errorf("%w (rollback: %v)", err, rbErr)
+			}
+		}
+	}()
+	var cur int
+	if err := conn.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&cur); err != nil {
+		return fmt.Errorf("schema migration v%d: re-read version: %w", from, err)
+	}
+	if cur != from {
+		return nil // a concurrent opener migrated first
+	}
+	m := schemaMigrations[from]
+	for _, c := range m.addColumns {
+		has, err := columnExists(ctx, conn, c.table, c.column)
+		if err != nil {
+			return fmt.Errorf("schema migration v%d->v%d: inspect %s: %w", from, from+1, c.table, err)
+		}
+		if has {
+			continue
+		}
+		// Identifiers come from the static schemaMigrations table only.
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s %s`, c.table, c.column, c.decl)); err != nil {
+			return fmt.Errorf("schema migration v%d->v%d: add column %s.%s: %w", from, from+1, c.table, c.column, err)
+		}
+	}
+	start := time.Now()
+	if m.sql != "" {
+		if _, err := conn.ExecContext(ctx, m.sql); err != nil {
+			return fmt.Errorf("apply schema migration v%d->v%d: %w", from, from+1, err)
+		}
+	}
+	ddl := time.Since(start)
+	// user_version cannot be parameterized; from+1 is an int we fully control.
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, from+1)); err != nil {
+		return fmt.Errorf("stamp schema version %d: %w", from+1, err)
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return fmt.Errorf("schema migration v%d->v%d: commit: %w", from, from+1, err)
+	}
+	committed = true
+	slog.Info("hot store schema migrated", "from", from, "to", from+1, "ddl_index_build", ddl.Round(time.Millisecond).String())
 	return nil
+}
+
+// beginImmediate takes the write lock, retrying SQLITE_BUSY until
+// schemaLockWait so an opener racing a long migration (index build longer
+// than busy_timeout) waits instead of failing.
+func beginImmediate(ctx context.Context, conn *sql.Conn) error {
+	deadline := time.Now().Add(schemaLockWait)
+	for {
+		_, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`)
+		if err == nil || !isSQLiteBusy(err) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func isSQLiteBusy(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "SQLITE_BUSY") || strings.Contains(msg, "database is locked")
+}
+
+func columnExists(ctx context.Context, conn *sql.Conn, table, column string) (bool, error) {
+	rows, err := conn.QueryContext(ctx, `SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(name, column) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }

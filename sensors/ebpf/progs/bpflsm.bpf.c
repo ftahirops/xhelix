@@ -37,6 +37,9 @@
 #ifndef AF_INET
 #define AF_INET 2
 #endif
+#ifndef AF_INET6
+#define AF_INET6 10
+#endif
 
 // xh_bpflsm_deny_paths — hash map keyed by path prefix (up to 256
 // bytes, NUL-terminated). Value is a u32 flags byte (currently
@@ -81,8 +84,10 @@ struct {
 // xh_bpflsm_stats — per-CPU counter of (allowed, denied) for
 // operator metrics via `xhelixctl bpflsm stats`.
 struct xh_bpflsm_stat {
-    __u64 allowed;
-    __u64 denied;
+    __u64 exec_allowed;
+    __u64 exec_denied;
+    __u64 socket_allowed;
+    __u64 socket_denied;
 };
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
@@ -132,7 +137,7 @@ int BPF_PROG(xh_lsm_bprm_check, struct linux_binprm *bprm, int ret)
     const char *filename = BPF_CORE_READ(bprm, filename);
     if (!filename) {
         if (stat) {
-            stat->allowed++;
+            stat->exec_allowed++;
         }
         return 0;
     }
@@ -140,7 +145,7 @@ int BPF_PROG(xh_lsm_bprm_check, struct linux_binprm *bprm, int ret)
     long n = bpf_probe_read_kernel_str(path_buf, XH_LSM_PATH_MAX, filename);
     if (n <= 0) {
         if (stat) {
-            stat->allowed++;
+            stat->exec_allowed++;
         }
         return 0;
     }
@@ -149,7 +154,7 @@ int BPF_PROG(xh_lsm_bprm_check, struct linux_binprm *bprm, int ret)
     __u32 *val = bpf_map_lookup_elem(&xh_bpflsm_deny_paths, path_buf);
     if (val && *val) {
         if (stat) {
-            stat->denied++;
+            stat->exec_denied++;
         }
         return -1; // -EPERM
     }
@@ -168,7 +173,7 @@ int BPF_PROG(xh_lsm_bprm_check, struct linux_binprm *bprm, int ret)
             __u32 *pval = bpf_map_lookup_elem(&xh_bpflsm_deny_prefix, lk);
             if (pval && *pval) {
                 if (stat) {
-                    stat->denied++;
+                    stat->exec_denied++;
                 }
                 return -1; // -EPERM
             }
@@ -176,7 +181,7 @@ int BPF_PROG(xh_lsm_bprm_check, struct linux_binprm *bprm, int ret)
     }
 
     if (stat) {
-        stat->allowed++;
+        stat->exec_allowed++;
     }
     return 0;
 }
@@ -193,8 +198,18 @@ struct {
     __type(value, __u32);
 } xh_bpflsm_deny_ips SEC(".maps");
 
+// IPv6 destination deny map. sockaddr_in6 has a stable userspace ABI layout;
+// its 16-byte address begins after family, port, and flowinfo (8 bytes).
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 65536);
+    __type(key, __u8[16]);
+    __type(value, __u32);
+} xh_bpflsm_deny_ipv6 SEC(".maps");
+
 // security_socket_connect: called before a connect() completes. Return -EPERM
-// to refuse the connection. We only police IPv4 here; other families pass.
+// to refuse the connection. IPv4 and IPv6 are handled by separate maps so the
+// key sizes match their address families exactly; unknown families pass.
 SEC("lsm/socket_connect")
 int BPF_PROG(xh_lsm_socket_connect, struct socket *sock, struct sockaddr *address,
              int addrlen, int ret)
@@ -203,26 +218,43 @@ int BPF_PROG(xh_lsm_socket_connect, struct socket *sock, struct sockaddr *addres
         return ret; // an earlier LSM already decided
     }
     if (!address) {
+        __u32 zero = 0;
+        struct xh_bpflsm_stat *stat = bpf_map_lookup_elem(&xh_bpflsm_stats, &zero);
+        if (stat) stat->socket_allowed++;
         return 0;
     }
     sa_family_t fam = BPF_CORE_READ(address, sa_family);
-    if (fam != AF_INET) {
-        return 0; // v1: IPv4 only
+    int denied = 0;
+    if (fam == AF_INET) {
+        struct sockaddr_in *sin = (struct sockaddr_in *)address;
+        __u32 dip = BPF_CORE_READ(sin, sin_addr.s_addr); // network byte order
+        if (dip != 0) {
+            __u32 *val = bpf_map_lookup_elem(&xh_bpflsm_deny_ips, &dip);
+            denied = val && *val;
+        }
+    } else if (fam == AF_INET6) {
+        // sockaddr_in6 ABI: family (2), port (2), flowinfo (4), address (16).
+        __u8 dip6[16] = {};
+        if (bpf_probe_read_kernel(dip6, sizeof(dip6), (const char *)address + 8) != 0) {
+            __u32 zero = 0;
+            struct xh_bpflsm_stat *stat = bpf_map_lookup_elem(&xh_bpflsm_stats, &zero);
+            if (stat) stat->socket_allowed++;
+            return 0;
+        }
+        __u32 *val = bpf_map_lookup_elem(&xh_bpflsm_deny_ipv6, dip6);
+        denied = val && *val;
     }
-    struct sockaddr_in *sin = (struct sockaddr_in *)address;
-    __u32 dip = BPF_CORE_READ(sin, sin_addr.s_addr); // network byte order
-    if (dip == 0) {
-        return 0;
-    }
-    __u32 *val = bpf_map_lookup_elem(&xh_bpflsm_deny_ips, &dip);
-    if (val && *val) {
+    if (denied) {
         __u32 zero = 0;
         struct xh_bpflsm_stat *stat = bpf_map_lookup_elem(&xh_bpflsm_stats, &zero);
         if (stat) {
-            stat->denied++;
+            stat->socket_denied++;
         }
         return -1; // -EPERM
     }
+    __u32 zero = 0;
+    struct xh_bpflsm_stat *stat = bpf_map_lookup_elem(&xh_bpflsm_stats, &zero);
+    if (stat) stat->socket_allowed++;
     return 0;
 }
 

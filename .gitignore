@@ -47,6 +47,9 @@ packaging/deb/usr/local/bin/xhelix-verify
 !docs/2026-06-21-XHELIX_APP_CAUSAL_BRP_SCOPE_LOCK.md
 !docs/RESPONSE_DUAL_PATH.md
 !docs/PIPELINE_HANDLE_DECOMPOSITION.md
+!docs/TETRAGON_ADOPTION_IMPLEMENTATION_SPEC.md
+!docs/TETRAGON_COMPATIBILITY_MATRIX.md
+!docs/TETRAGON_ADOPTION_POLICY_LIBRARY.md
 !docs/XHELIX_FINAL_ARCHITECTURE_AND_CODE_ANALYSIS.md
 !docs/L7_PER_REQUEST_ROOT_EMITTER_DESIGN.md
 !docs/L7_PER_REQUEST_ROOT_EMITTER_PLAN.md
@@ -66,3 +69,4 @@ Thumbs.db
 # Backups
 .git-old-history-backup/
 xhelix-replay
+/xhelix-launch-helper

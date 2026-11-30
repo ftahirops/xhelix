@@ -205,3 +205,76 @@ func TestRequestIDAloneDoesNotProvePrecision(t *testing.T) {
 		t.Fatal("ambiguous provenance became learnable")
 	}
 }
+
+// Root 0 must never produce a shared constant chain: two unrelated unrooted
+// events (with or without colliding request ids) get NO chain_id, and Apply
+// removes any stale chain_id rather than writing "".
+func TestCompute_UnrootedEventsGetNoChain(t *testing.T) {
+	for _, in := range []Inputs{
+		{AppID: "a"},
+		{AppID: "b", RequestID: "1"},
+		{JobID: "j"},
+	} {
+		r := Compute(in)
+		if r.ChainID != "" {
+			t.Fatalf("unrooted %+v got chain %q; want none", in, r.ChainID)
+		}
+		if r.Learnable {
+			t.Fatalf("unrooted %+v must never be learnable", in)
+		}
+		tags := map[string]string{"chain_id": "stale"}
+		r.Apply(tags)
+		if _, ok := tags["chain_id"]; ok {
+			t.Fatalf("Apply kept chain_id for an unrooted event: %v", tags)
+		}
+		if tags["root_id"] != "0" {
+			t.Fatalf("root_id = %q, want explicit 0", tags["root_id"])
+		}
+	}
+	if Compute(Inputs{RootID: 7}).ChainID == "" {
+		t.Fatal("a rooted event must still get a chain")
+	}
+}
+
+// A request root whose request has ended yields phase=request_tail on the SAME
+// chain, never learnable (P2b-E).
+func TestComputeRequestTail(t *testing.T) {
+	in := Inputs{AppID: "app", RootID: 42, RootType: lineage.RootWeb, RequestID: "f1.x.1", RecordWindowOpen: true}
+	live := Compute(in)
+	in.RequestTail = true
+	tail := Compute(in)
+	if live.Phase != "request" || tail.Phase != "request_tail" {
+		t.Fatalf("phases %q %q", live.Phase, tail.Phase)
+	}
+	if live.ChainID != tail.ChainID || tail.ChainID == "" {
+		t.Fatalf("tail must stay on the request's chain: %q vs %q", live.ChainID, tail.ChainID)
+	}
+	if tail.Learnable {
+		t.Fatal("post-response activity must not be learnable")
+	}
+	in.RootID = 0
+	if r := Compute(in); r.Phase == "request_tail" {
+		t.Fatal("no root, no tail chain")
+	}
+}
+
+func TestRequestChainNotLearnableUnlessOptedIn(t *testing.T) {
+	base := Inputs{AppID: "shop", RootID: 5, RootType: lineage.RootWeb, RequestID: "f1", RecordWindowOpen: true, RequestChain: true}
+	if Compute(base).Learnable {
+		t.Fatal("request-root effects must not be learnable by default")
+	}
+	opt := base
+	opt.LearnRequestChains = true
+	if !Compute(opt).Learnable {
+		t.Fatal("opt-in must restore learnability")
+	}
+	opt.ChainSuspect = true
+	if Compute(opt).Learnable {
+		t.Fatal("a suspect (warn-or-higher) event must not be learnable")
+	}
+	tail := base
+	tail.LearnRequestChains, tail.RequestTail = true, true
+	if r := Compute(tail); r.Learnable || r.Phase != "request_tail" {
+		t.Fatalf("request_tail never learnable: %+v", r)
+	}
+}

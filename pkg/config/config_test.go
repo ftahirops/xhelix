@@ -39,6 +39,24 @@ func TestTelemetryHealthDefaultsAndOverrides(t *testing.T) {
 	}
 }
 
+func TestTelemetryMetricsOptInAndLoopbackDefault(t *testing.T) {
+	defaults := Default().TelemetryMetrics
+	if defaults.Enabled || defaults.Listen != "127.0.0.1:9464" {
+		t.Fatalf("unsafe metrics defaults: %+v", defaults)
+	}
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("telemetry_metrics:\n  enabled: true\n  listen: '[::1]:19464'\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.TelemetryMetrics.Enabled || cfg.TelemetryMetrics.Listen != "[::1]:19464" {
+		t.Fatalf("metrics override lost: %+v", cfg.TelemetryMetrics)
+	}
+}
+
 func TestLoadMissingFileReturnsDefault(t *testing.T) {
 	cfg, err := Load("/does/not/exist.yaml")
 	if err != nil {
@@ -444,5 +462,168 @@ func TestRequiredIntelligenceConfigIsExplicit(t *testing.T) {
 	p := cfg.Baseline.RequiredIntelligence
 	if len(p) != 1 || p[0].Name != "static:operator" || p[0].MaxAge != 24*time.Hour {
 		t.Fatal("source policy lost", p)
+	}
+}
+
+func TestConfig_Reputation_Defaults(t *testing.T) {
+	r := Default().Reputation
+	if !r.Enabled || !r.Oracles.Enabled || !r.Oracles.Quad9 || !r.Oracles.Cloudflare {
+		t.Fatalf("reputation feeds + oracles must default on: %+v", r)
+	}
+	if r.Oracles.NextDNSProfile != "" || r.Oracles.SpamhausDQSKey != "" || r.AbuseCHAuthKey != "" {
+		t.Fatalf("key-gated / NextDNS must default off: %+v", r)
+	}
+	// Owner decision 2026-11-30: the Tranco popularity list is ON by default
+	// (it dampens single-feed threat-list hits on top-ranked apex domains).
+	if r.RankListURL != "https://tranco-list.eu/top-1m.csv.zip" || r.RankTopN != 100_000 {
+		t.Fatalf("rank list must default to the Tranco top-1M, top 100k: %+v", r)
+	}
+	if r.Oracles.CacheTTL != 24*time.Hour || r.Oracles.SelfTestInterval != 24*time.Hour || r.RefreshInterval != 6*time.Hour {
+		t.Fatalf("reputation durations: %+v", r)
+	}
+	if err := Default().validateReputation(); err != nil {
+		t.Fatalf("defaults must validate: %v", err)
+	}
+}
+
+func TestConfig_Reputation_LoadAndValidate(t *testing.T) {
+	write := func(body string) string {
+		p := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(p, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	cfg, err := Load(write("reputation:\n  disabled_feeds: [hagezi_nrd7]\n  oracles:\n    cloudflare: false\n    nextdns_profile: abc123\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := cfg.Reputation
+	if !r.Enabled || r.Oracles.Cloudflare || !r.Oracles.Quad9 || r.Oracles.NextDNSProfile != "abc123" || len(r.DisabledFeeds) != 1 {
+		t.Fatalf("merge over defaults broken: %+v", r)
+	}
+	for _, bad := range []string{
+		"reputation:\n  refresh_interval: 1m\n",
+		"reputation:\n  cache_dir: relative/dir\n",
+		"reputation:\n  feed_urls: {hagezi_tif: ftp://x}\n",
+		"reputation:\n  feed_urls: {hagezi_tif: \"http://mirror.example/tif.txt\"}\n",
+		"reputation:\n  feed_urls: {urlhaus_hostfile: \"http://urlhaus-api.abuse.ch/v2/files/exports/{auth_key}/hostfile.txt\"}\n",
+		"reputation:\n  oracles:\n    global_qps: 500\n",
+		"reputation:\n  oracles:\n    cache_ttl: 1m\n",
+		"reputation:\n  oracles:\n    nextdns_api_key: k\n",
+		"reputation:\n  oracles:\n    nextdns_profile: \"../x\"\n",
+	} {
+		if _, err := Load(write(bad)); err == nil {
+			t.Errorf("accepted invalid config:\n%s", bad)
+		}
+	}
+	if _, err := Load(write("reputation:\n  feed_urls: {hagezi_tif: \"https://mirror.example/tif.txt\"}\n")); err != nil {
+		t.Errorf("https feed_url rejected: %v", err)
+	}
+	// Disabled section is not validated further.
+	if _, err := Load(write("reputation:\n  enabled: false\n  refresh_interval: 1m\n")); err != nil {
+		t.Errorf("disabled reputation must not be validated: %v", err)
+	}
+}
+
+func TestDNSCaptureDefaultOnAndOverridable(t *testing.T) {
+	if !Default().Sensors.DNSCapture.Enabled {
+		t.Fatal("sensors.dns_capture.enabled must default to true")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "x.yaml")
+	if err := os.WriteFile(path, []byte("sensors:\n  dns_capture:\n    enabled: false\n    rate_per_cpu: 512\n    attribution_horizon: 5m\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := cfg.Sensors.DNSCapture; c.Enabled || c.RatePerCPU != 512 || c.AttributionHorizon != 5*time.Minute {
+		t.Fatalf("override: %+v", c)
+	}
+	path2 := filepath.Join(dir, "y.yaml")
+	if err := os.WriteFile(path2, []byte("sensors:\n  ebpf:\n    enabled: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if cfg, err := Load(path2); err != nil || !cfg.Sensors.DNSCapture.Enabled {
+		t.Fatalf("partial sensors block dropped the default: %v %+v", err, cfg.Sensors.DNSCapture)
+	}
+}
+
+func TestFCGIPortsDefaultAndValidation(t *testing.T) {
+	if got := (FCGIConfig{}).FCGIPorts(); len(got) != 4 || got[0] != 9000 || got[3] != 9003 {
+		t.Fatalf("default %v", got)
+	}
+	got := (FCGIConfig{Ports: []int{9100, 9100, 0, 70000, -1, 9101}}).FCGIPorts()
+	if len(got) != 2 || got[0] != 9100 || got[1] != 9101 {
+		t.Fatalf("validated %v", got)
+	}
+	if got := (FCGIConfig{Ports: []int{0, 99999}}).FCGIPorts(); len(got) != 4 {
+		t.Fatalf("all-invalid falls back to default: %v", got)
+	}
+	if Default().WorkflowChain.LearnRequestChains {
+		t.Fatal("learn_request_chains must default false")
+	}
+}
+
+func TestFCGIUnixPathList(t *testing.T) {
+	var c FCGIConfig
+	if got := c.FCGIUnixPathList(); len(got) != len(DefaultFCGIUnixPaths) || got[0] != "/run/php/*.sock" {
+		t.Fatalf("default=%v", got)
+	}
+	c.UnixPaths = []string{}
+	if got := c.FCGIUnixPathList(); len(got) != 0 {
+		t.Fatalf("explicit empty must disable: %v", got)
+	}
+	c.UnixPaths = []string{"/a.sock", "", "/a.sock", "/b/*.sock"}
+	if got := c.FCGIUnixPathList(); len(got) != 2 || got[1] != "/b/*.sock" {
+		t.Fatalf("dedup/blank: %v", got)
+	}
+	many := make([]string, 0, 100)
+	for i := 0; i < 100; i++ {
+		many = append(many, "/p/"+string(rune('a'+i%26))+string(rune('a'+i/26))+".sock")
+	}
+	c.UnixPaths = many
+	if got := c.FCGIUnixPathList(); len(got) != MaxFCGIUnixPaths {
+		t.Fatalf("cap: %d", len(got))
+	}
+}
+
+func TestFCGIClientExeAllowlist(t *testing.T) {
+	var c FCGIConfig
+	got := c.FCGIClientExeList()
+	want := map[string]bool{"/usr/sbin/nginx": true, "/usr/sbin/apache2": true, "/usr/sbin/httpd": true, "/usr/bin/caddy": true,
+		"/usr/sbin/haproxy": true, "/usr/sbin/lighttpd": true, "/usr/local/nginx/sbin/nginx": true}
+	if len(got) != len(want) {
+		t.Fatalf("defaults=%v", got)
+	}
+	for _, p := range got {
+		if !want[p] {
+			t.Fatalf("unexpected default %q", p)
+		}
+	}
+	// explicit empty accepts NO writer (disables the edge join); relative paths
+	// and basenames can never match a canonical exec path and are dropped
+	if l := (FCGIConfig{ClientExes: []string{}}).FCGIClientExeList(); len(l) != 0 {
+		t.Fatalf("explicit empty list=%v", l)
+	}
+	if l := (FCGIConfig{ClientExes: []string{"nginx", "./nginx", "/opt/web/nginx", "/opt/web/nginx"}}).FCGIClientExeList(); len(l) != 1 || l[0] != "/opt/web/nginx" {
+		t.Fatalf("cleaned list=%v", l)
+	}
+	if d := (FCGIConfig{}).FCGIPendingTTL(); d.Seconds() != 60 {
+		t.Fatalf("default ttl=%v", d)
+	}
+	if d := (FCGIConfig{PendingTTLSeconds: 999999}).FCGIPendingTTL(); d.Hours() != 1 {
+		t.Fatalf("capped ttl=%v", d)
+	}
+	if len((FCGIConfig{}).FCGIWorkerExeList()) == 0 || len((FCGIConfig{WorkerExes: []string{}}).FCGIWorkerExeList()) != 0 {
+		t.Fatal("worker exe defaults/explicit-empty")
+	}
+}
+
+func TestConfig_Pipeline_DedupeConnectDefaultsOn(t *testing.T) {
+	if !Default().Pipeline.DedupeConnect {
+		t.Fatal("pipeline.dedupe_connect must default to true")
 	}
 }

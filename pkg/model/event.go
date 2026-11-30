@@ -17,6 +17,15 @@ type ProcNode struct {
 	StartNs     uint64    `json:"start_ns,omitempty"`
 	Image       string    `json:"image,omitempty"`
 	FirstAction time.Time `json:"first_action,omitempty"`
+	// ParentEdge says how this node's edge to the NEXT (parent) element of the
+	// chain was established: "observed" (kernel record named the parent
+	// generation), "repaired" (reconstructed from /proc with start-time
+	// verification), "legacy" (pid-only link, no generation evidence) or
+	// "unknown" (no parent known). Empty for a root (ppid 0).
+	ParentEdge string `json:"parent_edge,omitempty"`
+	// Reparented marks an edge to an adopter (init / subreaper) after the
+	// original parent exited: the parent is NOT the creator.
+	Reparented bool `json:"reparented,omitempty"`
 }
 
 // Event is the canonical record produced by every sensor.

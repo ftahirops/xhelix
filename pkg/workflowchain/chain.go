@@ -32,7 +32,17 @@ type Inputs struct {
 	JobID                  string            // ev.Tags["job_id"]; "" unless a queue/cron root stamped it
 	AdminShell             bool              // interactive ssh/sudo/pam root → admin noise, never learnable
 	RedZone                bool              // event hit a red-zone signal
+	RequestTail            bool              // the request this root was minted for has ended (response sent / next request opened): phase=request_tail
 	RecordWindowOpen       bool              // operator-asserted clean record window (NOT self-certified)
+	// RequestChain: the root is a per-request root (P2b-E): the request is
+	// attacker-controlled input, so its effects are NOT learnable unless
+	// LearnRequestChains is set (workflow_chain.learn_request_chains, default
+	// false; unsafe until the owner-review phase).
+	RequestChain       bool
+	LearnRequestChains bool
+	// ChainSuspect: the event itself is warn-or-higher (checked only when
+	// LearnRequestChains is true; per event, not retroactive over the chain).
+	ChainSuspect bool
 }
 
 // Result is the stamp. Apply writes it onto an event's Tags.
@@ -62,9 +72,25 @@ func Compute(in Inputs) Result {
 		}
 		return Result{ChainID: chain, RootID: "runtime:" + in.RuntimeKey, RootType: "runtime_" + in.RuntimeKind, RequestID: in.RequestID, JobID: in.JobID, Phase: phase, Fidelity: "adapter_reported", Learnable: in.AppID != "" && in.RuntimeLearningAllowed && in.RecordWindowOpen && !in.RedZone && !in.AdminShell && !in.Ambiguous}
 	}
+	if in.RequestTail && in.RootID != 0 && in.RequestID != "" {
+		return Result{
+			ChainID:   chainID(in.RootID, in.RequestID),
+			RootID:    strconv.FormatUint(uint64(in.RootID), 10),
+			RootType:  in.RootType.String(),
+			RequestID: in.RequestID,
+			Phase:     "request_tail",
+			Learnable: false, // post-response activity is never a normal request workflow
+			Fidelity:  fidelity(in.RequestID, in.RequestVerified),
+		}
+	}
 	reqOrJob := in.RequestID
 	if reqOrJob == "" {
 		reqOrJob = in.JobID
+	}
+	learnable := in.AppID != "" && in.RootID != 0 && !in.RedZone && !in.AdminShell && !in.Ambiguous && in.RecordWindowOpen
+	if in.RequestChain && !(in.LearnRequestChains && !in.ChainSuspect) {
+		// Request-root effects are attacker-influenced: never learnable by default.
+		learnable = false
 	}
 	return Result{
 		ChainID:   chainID(in.RootID, reqOrJob),
@@ -73,7 +99,7 @@ func Compute(in Inputs) Result {
 		RequestID: in.RequestID,
 		JobID:     in.JobID,
 		Phase:     phase(in.RootType, in.RequestID != "", in.JobID != ""),
-		Learnable: in.AppID != "" && in.RootID != 0 && !in.RedZone && !in.AdminShell && !in.Ambiguous && in.RecordWindowOpen,
+		Learnable: learnable,
 		Fidelity:  fidelity(in.RequestID, in.RequestVerified),
 	}
 }
@@ -82,7 +108,15 @@ func Compute(in Inputs) Result {
 // id it separates per-request workflows within one worker; without one it
 // degrades to lineage granularity (one chain per root). FNV-64a is stable,
 // fast, and dependency-free — this is an identity tag, not a security hash.
+//
+// Root 0 ("no causal root") yields "" — NO chain. Hashing it would give every
+// unrooted event on the host one shared constant chain, and with only a
+// request id it would group colliding ids (e.g. nginx's per-worker counter)
+// across unrelated workers. Unrooted events are left ungrouped on purpose.
 func chainID(rootID lineage.LineageID, reqOrJob string) string {
+	if rootID == 0 {
+		return ""
+	}
 	h := fnv.New64a()
 	var b [8]byte
 	binary.BigEndian.PutUint64(b[:], uint64(rootID))
@@ -133,7 +167,11 @@ func (r Result) Apply(tags map[string]string) {
 	if tags == nil {
 		return
 	}
-	tags["chain_id"] = r.ChainID
+	if r.ChainID != "" {
+		tags["chain_id"] = r.ChainID
+	} else {
+		delete(tags, "chain_id") // unrooted: never group, never inherit a stale value
+	}
 	tags["root_id"] = r.RootID
 	tags["root_type"] = r.RootType
 	tags["phase"] = r.Phase

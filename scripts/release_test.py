@@ -113,7 +113,8 @@ class ReleaseTests(unittest.TestCase):
                                 ('cgroup/connect6', 'xh_egress_connect6'),
                                 ('cgroup/sendmsg4', 'xh_egress_sendmsg4'),
                                 ('cgroup/sendmsg6', 'xh_egress_sendmsg6'),
-                                ('cgroup_skb/egress', 'xh_egress_skb')):
+                                ('cgroup_skb/egress', 'xh_egress_skb'),
+                                ('sockops', 'xh_egress_sockops')):
             with self.subTest(section=section):
                 self.assertIn(f'SEC("{section}")', source)
                 self.assertIn(f'int {symbol}(', source)

@@ -66,45 +66,6 @@ func splitCSV(s string) []string {
 	return out
 }
 
-// feedConnstateBytes folds a net_bytes ebpf event into connstate's
-// per-flow BytesIn/BytesOut counters. Cheap; non-fatal on missing tags.
-func feedConnstateBytes(tab *connstate.Table, ev model.Event) {
-	dst := ev.Tags["dst_ip"]
-	if dst == "" {
-		return
-	}
-	addr, err := netip.ParseAddr(dst)
-	if err != nil {
-		return
-	}
-	var dport, sport uint16
-	if p := ev.Tags["dst_port"]; p != "" {
-		var pp int
-		_, _ = fmt.Sscanf(p, "%d", &pp)
-		dport = uint16(pp)
-	}
-	if p := ev.Tags["src_port"]; p != "" {
-		var pp int
-		_, _ = fmt.Sscanf(p, "%d", &pp)
-		sport = uint16(pp)
-	}
-	var nbytes uint64
-	if b := ev.Tags["bytes"]; b != "" {
-		_, _ = fmt.Sscanf(b, "%d", &nbytes)
-	}
-	if nbytes == 0 {
-		return
-	}
-	var dir uint8
-	if ev.Tags["dir"] == "in" {
-		dir = 1
-	}
-	tab.UpdateBytes(connstate.Tuple{
-		Proto: connstate.ProtoTCP, SrcPort: sport,
-		DstAddr: addr, DstPort: dport,
-	}, dir, nbytes)
-}
-
 // feedConnstate converts an ebpf.net net_connect event into a
 // connstate.ConnectEvent and inserts it.
 func feedConnstate(tab *connstate.Table, classifier *cgroupclass.Classifier, ev model.Event) {
@@ -141,6 +102,15 @@ func feedConnstate(tab *connstate.Table, classifier *cgroupclass.Classifier, ev 
 		Comm:  ev.Comm,
 		Exe:   ev.Image,
 		Tuple: tuple,
+	}
+	if ev.KernelIdentity != nil {
+		ce.StartBootNS = ev.KernelIdentity.StartBootNS
+		ce.BootNS = ev.KernelIdentity.EventBootNS
+	}
+	// The socket's local address (when the record carried it) lets the DB hop
+	// prove a server-side peer address is this client's own (P2b-F).
+	if a, err := netip.ParseAddr(ev.Tags["local_ip"]); err == nil {
+		ce.LocalAddr = a
 	}
 	if classifier != nil && ev.PID != 0 {
 		info := classifier.Classify(ev.PID)

@@ -149,3 +149,26 @@ func TestTracker_CapStopsNewVhosts(t *testing.T) {
 		t.Errorf("a=%d, want 9 after update", id)
 	}
 }
+
+// The minted anchor carries only the URI path (never the query), reads the
+// http_method tag the pipeline sets, and is sanitised.
+func TestMintRequestPathOnlyMethodTagAndSanitised(t *testing.T) {
+	tr := New()
+	fm := &fakeMinter{}
+	ev := model.NewEvent("ebpf", model.SeverityInfo)
+	ev.Tags["http_host"] = "site\x1b[0m.test"
+	ev.Tags["http_uri"] = "/a/b?token=SECRET"
+	ev.Tags["http_method"] = "POST"
+	if _, ok := tr.MintRequest(context.Background(), fm, ev, "f1"); !ok {
+		t.Fatal("not minted")
+	}
+	if fm.last.Tags["path"] != "/a/b" {
+		t.Errorf("path=%q (query must never reach the anchor)", fm.last.Tags["path"])
+	}
+	if fm.last.Tags["method"] != "POST" {
+		t.Errorf("method=%q: MintRequest must read http_method", fm.last.Tags["method"])
+	}
+	if fm.last.Tags["http_host"] != "site.test" {
+		t.Errorf("host=%q", fm.last.Tags["http_host"])
+	}
+}

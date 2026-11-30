@@ -27,23 +27,85 @@ import (
 // attacker's source into the target's CausalSet so PrimarySource
 // becomes Ambiguous.
 type Node struct {
-	PID              uint32
-	PPID             uint32
-	Identity         ProcessIdentity
-	Comm             string
-	Image            string
-	UID              uint32
-	StartNs          uint64
-	Argv             []string
-	CGroupID         uint64
-	Container        string
-	Children         map[ProcessIdentity]struct{}
-	Parent           ProcessIdentity
-	HasParent        bool
-	LineageUncertain bool
-	Workload         *model.WorkloadContext // direct authenticated scope only; never inherited
-	FirstSeen        time.Time
-	LastEvent        time.Time
+	PID       uint32
+	PPID      uint32
+	Identity  ProcessIdentity
+	Comm      string
+	Image     string
+	// ExecImage is the executable path of the kernel exec record that created
+	// or refreshed this node (empty for fork-only nodes and bootstrap nodes).
+	// Used to verify that a log line's pid really is the daemon it names.
+	ExecImage string
+	UID       uint32
+	StartNs   uint64
+	Argv      []string
+	CGroupID  uint64
+	Container string
+	Children  map[ProcessIdentity]struct{}
+	Parent    ProcessIdentity
+	HasParent bool
+	// ClaimedParent is the parent generation reported by the SAME kernel
+	// record as the child (real_parent's leader start time + PID namespace).
+	// Zero StartBootNS means unknown. It never creates an edge by itself: it
+	// only rejects a PPID that now names a different (reused) generation, and
+	// lets a fork record upgrade a legacy pid-only parent node.
+	ClaimedParent ProcessIdentity
+	// ClaimedParentCGroupID is the parent's cgroup from the same kernel record
+	// (fork records only). Required to upgrade a legacy parent node.
+	ClaimedParentCGroupID uint64
+	// ClaimedParentComm is the forking task's comm from the same fork record
+	// (empty for exec records, whose comm is the child's). When set it must
+	// equal a legacy parent's Comm before that parent is upgraded.
+	ClaimedParentComm string
+	// BootstrapStartBootNS is the process start time BootstrapFromProc read
+	// from /proc/<pid>/stat (CLOCK_BOOTTIME, truncated to one clock tick =
+	// BootstrapStartTickNS). Zero means unknown: a legacy node without it is
+	// never upgraded to a kernel generation.
+	BootstrapStartBootNS uint64
+	BootstrapStartTickNS uint64
+	LineageUncertain     bool
+	// PrevParent/PrevProvenance record the parent edge a reconciler repair (or
+	// a parent's retirement) replaced, so kernel-observed evidence is not
+	// silently lost. Empty PrevProvenance means no edge was replaced.
+	PrevParent     ProcessIdentity `json:"prev_parent,omitempty"`
+	PrevProvenance EdgeProvenance  `json:"prev_provenance,omitempty"`
+	// ForkerIdentity is set for a clone(CLONE_PARENT) child: the forking task
+	// (NOT the edge parent). Its causal set is merged into the child in
+	// OnSpawn so taint cannot be shed by forking via CLONE_PARENT.
+	ForkerIdentity ProcessIdentity `json:"forker_identity,omitempty"`
+	// Provenance says how the parent edge was established (observed /
+	// repaired / legacy). Empty when HasParent is false (edge unknown).
+	Provenance EdgeProvenance
+	// Reparented marks an edge to an adopter (init, pid-namespace init or
+	// subreaper) rather than the creator. Such an edge is never claimed to
+	// be the creator and never carries source inheritance.
+	Reparented bool
+	// Synthetic nodes (bootstrap / reconcile) are not kernel spawn events and
+	// are excluded from the attach-ratio event counters.
+	Synthetic bool
+	// DeferParent skips the pid-based parent lookup in OnSpawn; the caller
+	// (the reconciler) attaches a verified edge itself.
+	DeferParent bool
+	// AuditLoginUID/AuditSessionID are the kernel audit login session of this
+	// process (task->loginuid / task->sessionid) as reported by the sensor
+	// (P2b-D). AuditKnown is false when the record carried none (old object,
+	// unset session): never inferred, never inherited from the parent.
+	AuditLoginUID  uint32
+	AuditSessionID uint32
+	AuditKnown     bool
+	// CGroupMoves counts cgroup changes of THIS process observed by the
+	// kernel (PAM/logind/systemd-run moves) that were tolerated without
+	// dropping its edge; see relaxCGroupMoveLocked.
+	CGroupMoves uint32
+	// eventClass remembers how the spawn event that created/refreshed this
+	// node was counted, so a later repair can move the count (never double).
+	eventClass uint8
+	// edgeVerified: the reconciler checked this edge against /proc. Cleared
+	// whenever the edge changes elsewhere (parent retired).
+	edgeVerified bool
+	Workload     *model.WorkloadContext // direct authenticated scope only; never inherited
+	FirstSeen    time.Time
+	LastEvent    time.Time
 
 	// PrimarySource is the authoritative anchor for this process when
 	// CausalSet has exactly one member. When CausalSet.Ambiguous() is
@@ -71,6 +133,20 @@ func (id ProcessIdentity) Valid() bool {
 	return id.PID != 0 && id.BootID != "" && id.StartBootNS != 0
 }
 
+// SameGeneration reports whether two identities name the same process
+// lifetime. Boot, PID and start time must match exactly; the PID namespace
+// must match when both sides report one. A zero namespace means "not
+// reported" (older eBPF objects, non-eBPF producers such as native launch
+// admission), and is tolerated so those producers keep resolving nodes the
+// v3 sensor keyed with a namespace. Two different non-zero namespaces never
+// match.
+func (id ProcessIdentity) SameGeneration(other ProcessIdentity) bool {
+	if id.BootID != other.BootID || id.PID != other.PID || id.StartBootNS != other.StartBootNS {
+		return false
+	}
+	return id.PIDNamespaceID == other.PIDNamespaceID || id.PIDNamespaceID == 0 || other.PIDNamespaceID == 0
+}
+
 // IdentityFromEvent returns only identity established at the kernel sensor
 // boundary. PID/comm/tag values never create a process generation.
 func IdentityFromEvent(ev model.Event) (ProcessIdentity, bool) {
@@ -92,7 +168,28 @@ type Graph struct {
 	admissionDrops   uint64
 	accountingFaults uint64
 	fieldTruncations uint64
+	identityUpgrades uint64
+
+	ctr  lineageCounters
+	proc ProcSource // /proc view for the reconciler; nil disables it
+	// reconcile cursors: rotate through candidates so bounded runs make
+	// progress over the whole tree.
+	reapCursor, repairCursor uint32
+	// deadSeen remembers pids whose /proc entry was a zombie/vanished when
+	// last read, so a pile of unreaped zombies cannot consume every bounded
+	// reconcile pass. Entries expire (deadCacheTTL) because pids are reused.
+	deadSeen map[uint32]time.Time
+	// rejects is the bounded negative cache of reconciler rejections, keyed by
+	// child; see reconcile.go.
+	rejects map[ProcessIdentity]rejectEntry
+	// loss reports evidence-loss counters for Stats (set by the daemon).
+	loss func() LossCounters
 }
+
+const (
+	deadCacheTTL = 30 * time.Second
+	deadCacheMax = 1 << 16
+)
 
 const (
 	graphNodeResource       = "proctree.nodes"
@@ -118,7 +215,7 @@ func NewWithInventory(cap int, inventory *budget.Inventory) (*Graph, error) {
 	if cap <= 0 {
 		cap = 50_000
 	}
-	g := &Graph{nodes: make(map[ProcessIdentity]*Node, 1024), active: make(map[uint32]ProcessIdentity, 1024), cap: cap, inventory: inventory}
+	g := &Graph{nodes: make(map[ProcessIdentity]*Node, 1024), active: make(map[uint32]ProcessIdentity, 1024), cap: cap, inventory: inventory, proc: newOSProcSource()}
 	if inventory == nil {
 		return g, nil
 	}
@@ -168,6 +265,7 @@ func (g *Graph) OnSpawn(n Node) bool {
 	}
 	key := n.Identity
 	n.Parent, n.HasParent = ProcessIdentity{}, false
+	n.Provenance, n.Reparented, n.eventClass = "", false, 0
 	n.Children = make(map[ProcessIdentity]struct{})
 	now := time.Now()
 	preserveExistingFirstSeen := n.FirstSeen.IsZero()
@@ -178,7 +276,7 @@ func (g *Graph) OnSpawn(n Node) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	if previous, ok := g.active[n.PID]; ok && previous != key {
+	if previous, ok := g.active[n.PID]; ok && previous != key && !g.upgradeLegacySelfLocked(previous, key, &n) {
 		if !key.Valid() && previous.Valid() {
 			g.admissionDrops++
 			return false // incomplete telemetry cannot replace a trusted generation
@@ -224,10 +322,29 @@ func (g *Graph) OnSpawn(n Node) bool {
 		if n.Workload == nil {
 			n.Workload = old.Workload
 		}
+		if !n.AuditKnown {
+			n.AuditLoginUID, n.AuditSessionID, n.AuditKnown = old.AuditLoginUID, old.AuditSessionID, old.AuditKnown
+		}
+		if n.ExecImage == "" {
+			n.ExecImage = old.ExecImage
+		}
+		n.CGroupMoves = old.CGroupMoves
 	}
 	parentKey, hasParent := g.active[n.PPID]
+	if n.DeferParent {
+		hasParent = false
+	}
 	parent, parentExists := g.nodes[parentKey]
-	compatible := processScopeCompatible(parent, &n, hasParent) && n.PPID != n.PID
+	if hasParent && parentExists && n.PPID != n.PID {
+		if upgraded, ok := g.upgradeLegacyParentLocked(parentKey, parent, &n); ok {
+			parentKey = upgraded
+		}
+	}
+	verdict := scopeVerdictOf(parent, &n, hasParent)
+	if verdict == verdictScope && parentExists && n.PPID != n.PID {
+		verdict = g.relaxCGroupMoveLocked(parent, parentKey, key, &n, verdict)
+	}
+	compatible := verdict == verdictOK && n.PPID != n.PID
 	if old := g.nodes[key]; old != nil && old.HasParent && (!compatible || old.Parent != parentKey) {
 		if previousParent := g.nodes[old.Parent]; previousParent != nil {
 			delete(previousParent.Children, key)
@@ -240,7 +357,14 @@ func (g *Graph) OnSpawn(n Node) bool {
 		// signed manifests bind exact process references.
 		if !g.wouldCreateCycleLocked(key, parentKey) {
 			n.Parent, n.HasParent = parentKey, true
+			n.Provenance = ProvLegacy
+			if n.Identity.Valid() && n.ClaimedParent.StartBootNS != 0 {
+				// Both generations are kernel-reported and the child's own
+				// record named exactly this parent generation.
+				n.Provenance = ProvObserved
+			}
 			parent.Children[key] = struct{}{}
+			parent.LastEvent = now // a parent still spawning is not idle: keeps it out of the liveness reaper
 			if n.PrimarySource == 0 && parent.PrimarySource != 0 {
 				n.PrimarySource = parent.PrimarySource
 			}
@@ -249,12 +373,48 @@ func (g *Graph) OnSpawn(n Node) bool {
 			}
 		} else {
 			n.LineageUncertain = true
+			verdict = verdictConflict
 		}
 	} else if hasParent && parentExists && n.PPID != n.PID {
 		// An observed but incompatible parent contradicts the claimed edge;
 		// source lineage must not be inferred across it.
 		n.LineageUncertain = true
 	}
+	if old := g.nodes[key]; old != nil && old.HasParent {
+		switch {
+		case n.HasParent && (old.Parent != n.Parent || old.Reparented):
+			// The kernel's current real_parent changed between records: the
+			// new edge is an adopter, not the creator.
+			n.Reparented = true
+		case !n.HasParent:
+			// The new record names a parent we do not hold. The earlier
+			// creator edge is still the better evidence; keep it but flag that
+			// the kernel's current parent is someone else.
+			if prev := g.nodes[old.Parent]; prev != nil && !g.wouldCreateCycleLocked(key, old.Parent) {
+				n.Parent, n.HasParent, n.Provenance, n.Reparented = old.Parent, true, old.Provenance, true
+				prev.Children[key] = struct{}{}
+			}
+		}
+	}
+	if n.ForkerIdentity.Valid() {
+		// clone(CLONE_PARENT): the edge parent is the forker's parent, but the
+		// forker created this process. Merge the forker's provenance so a
+		// tainted forker cannot shed its causal set; PrimarySource stays the
+		// real parent's unless that is empty. An uncertain forker makes the
+		// child uncertain.
+		if fk, ok := g.active[n.ForkerIdentity.PID]; ok && fk != key {
+			if f := g.nodes[fk]; f != nil && f.Identity.SameGeneration(n.ForkerIdentity) {
+				n.CausalSet.Merge(f.CausalSet)
+				if n.PrimarySource == 0 {
+					n.PrimarySource = f.PrimarySource
+				}
+				if f.LineageUncertain {
+					n.LineageUncertain = true
+				}
+			}
+		}
+	}
+	g.countSpawnEventLocked(&n, verdict)
 	// Invariant: if PrimarySource is set, CausalSet must contain it.
 	// This holds whether PrimarySource came from inheritance or from
 	// an explicit spawn-time stamp.
@@ -319,7 +479,7 @@ func (g *Graph) AttributeSourceProcess(id ProcessIdentity, cgroupID uint64, anch
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	n, ok := g.nodes[g.active[id.PID]]
-	if !ok || n == nil || n.Identity != id || cgroupID == 0 || n.CGroupID != cgroupID {
+	if !ok || n == nil || !n.Identity.SameGeneration(id) || cgroupID == 0 || n.CGroupID != cgroupID {
 		return false
 	}
 	if n.LineageUncertain {
@@ -356,7 +516,7 @@ func (g *Graph) MergeCausalSetProcess(id ProcessIdentity, cgroupID uint64, cs so
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	n, ok := g.nodes[g.active[id.PID]]
-	if !ok || n == nil || n.Identity != id || cgroupID == 0 || n.CGroupID != cgroupID {
+	if !ok || n == nil || !n.Identity.SameGeneration(id) || cgroupID == 0 || n.CGroupID != cgroupID {
 		return false
 	}
 	return n.CausalSet.Merge(cs)
@@ -383,7 +543,7 @@ func (g *Graph) SourceOfProcess(id ProcessIdentity, cgroupID uint64) (lineage.Li
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	n, ok := g.nodes[g.active[id.PID]]
-	if !ok || n == nil || n.Identity != id || cgroupID == 0 || n.CGroupID != cgroupID || n.LineageUncertain {
+	if !ok || n == nil || !n.Identity.SameGeneration(id) || cgroupID == 0 || n.CGroupID != cgroupID || n.LineageUncertain {
 		return 0, source.CausalSet{}
 	}
 	return n.PrimarySource, source.NewCausalSet(n.CausalSet.Slice()...)
@@ -398,7 +558,7 @@ func (g *Graph) BindWorkload(id ProcessIdentity, cgroupID uint64, workload *mode
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	n, ok := g.nodes[g.active[id.PID]]
-	if !ok || n == nil || n.Identity != id || n.CGroupID != cgroupID {
+	if !ok || n == nil || !n.Identity.SameGeneration(id) || n.CGroupID != cgroupID {
 		return false
 	}
 	n.Workload = model.CloneWorkloadContext(workload)
@@ -412,7 +572,7 @@ func (g *Graph) WorkloadOfProcess(id ProcessIdentity, cgroupID uint64) (*model.W
 	g.mu.RLock()
 	defer g.mu.RUnlock()
 	n, ok := g.nodes[g.active[id.PID]]
-	if !ok || n == nil || n.Identity != id || n.CGroupID != cgroupID || n.Workload == nil || !n.Workload.Authenticated {
+	if !ok || n == nil || !n.Identity.SameGeneration(id) || n.CGroupID != cgroupID || n.Workload == nil || !n.Workload.Authenticated {
 		return nil, false
 	}
 	return model.CloneWorkloadContext(n.Workload), true
@@ -440,7 +600,7 @@ func (g *Graph) OnExitProcess(id ProcessIdentity, cgroupID uint64) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	n, ok := g.nodes[g.active[id.PID]]
-	if !ok || n == nil || n.Identity != id || n.CGroupID != cgroupID {
+	if !ok || n == nil || !n.Identity.SameGeneration(id) || n.CGroupID != cgroupID {
 		return false
 	}
 	return g.retireLocked(id, false)
@@ -467,7 +627,7 @@ func (g *Graph) TouchProcess(id ProcessIdentity, cgroupID uint64) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	n, ok := g.nodes[g.active[id.PID]]
-	if !ok || n == nil || n.Identity != id || n.CGroupID != cgroupID {
+	if !ok || n == nil || !n.Identity.SameGeneration(id) || n.CGroupID != cgroupID {
 		return false
 	}
 	n.LastEvent = time.Now()
@@ -501,6 +661,8 @@ func (g *Graph) Ancestors(pid uint32, depth int) []model.ProcNode {
 			StartNs:     n.StartNs,
 			Image:       n.Image,
 			FirstAction: n.FirstSeen,
+			ParentEdge:  n.edgeLabel(),
+			Reparented:  n.HasParent && n.Reparented,
 		})
 		if !n.HasParent || n.Parent == cur {
 			break
@@ -520,13 +682,36 @@ type Stats struct {
 	AtCapacity       bool
 	AccountingFaults uint64
 	FieldTruncations uint64
+	// IdentityUpgrades counts legacy pid-only nodes re-keyed with a kernel
+	// generation observed in a fork record.
+	IdentityUpgrades uint64
+	// Lineage is the parent-edge accuracy report (see LineageStats).
+	Lineage LineageStats `json:"lineage"`
+	// Loss are the evidence-loss counters, shown beside the ratios.
+	Loss LossCounters `json:"loss"`
+}
+
+// SetLossReporter installs the evidence-loss source printed with the ratios.
+func (g *Graph) SetLossReporter(f func() LossCounters) {
+	g.mu.Lock()
+	g.loss = f
+	g.mu.Unlock()
 }
 
 // Stats returns bounded graph size and the evidence-loss counters caused by
 // leaf eviction or rejected admission at capacity.
 func (g *Graph) Stats() Stats {
 	g.mu.RLock()
-	defer g.mu.RUnlock()
+	lossFn := g.loss
+	st := g.statsLocked()
+	g.mu.RUnlock()
+	if lossFn != nil {
+		st.Loss = lossFn()
+	}
+	return st
+}
+
+func (g *Graph) statsLocked() Stats {
 	return Stats{
 		NodeCount:        len(g.nodes),
 		EvictionCount:    g.evictionCount,
@@ -535,6 +720,8 @@ func (g *Graph) Stats() Stats {
 		AtCapacity:       len(g.nodes) >= g.cap,
 		AccountingFaults: g.accountingFaults,
 		FieldTruncations: g.fieldTruncations,
+		IdentityUpgrades: g.identityUpgrades,
+		Lineage:          g.lineageStatsLocked(),
 	}
 }
 
@@ -608,24 +795,153 @@ func (g *Graph) wouldCreateCycleLocked(child, parent ProcessIdentity) bool {
 	return true
 }
 
+// scopeVerdict classifies why a (parent, child) pair may or may not be linked.
+type scopeVerdict uint8
+
+const (
+	verdictOK scopeVerdict = iota
+	// verdictNoParent: no parent node held, or identity evidence is missing on
+	// one side (pid-only vs kernel generation): nothing to contradict, nothing
+	// to link.
+	verdictNoParent
+	// verdictConflict: the evidence names a DIFFERENT parent generation (reused
+	// PID, stale parent, child older than parent): a wrong edge was refused.
+	verdictConflict
+	// verdictScope: parent and child are in different pid namespaces / cgroups,
+	// so the pid-keyed lookup must not be trusted across the boundary.
+	verdictScope
+)
+
 func processScopeCompatible(parent, child *Node, hasParent bool) bool {
+	return scopeVerdictOf(parent, child, hasParent) == verdictOK
+}
+
+func scopeVerdictOf(parent, child *Node, hasParent bool) scopeVerdict {
 	if !hasParent || parent == nil || child == nil {
-		return false
+		return verdictNoParent
 	}
 	parentKnown, childKnown := parent.Identity.Valid(), child.Identity.Valid()
 	if !parentKnown && !childKnown {
-		return true
+		return verdictOK
 	}
 	if !parentKnown || !childKnown {
-		return false
+		return verdictNoParent
 	}
-	if parent.Identity.BootID != child.Identity.BootID || parent.Identity.StartBootNS > child.Identity.StartBootNS || parent.CGroupID == 0 || child.CGroupID == 0 || parent.CGroupID != child.CGroupID {
-		return false
+	if parent.Identity.BootID != child.Identity.BootID || parent.Identity.StartBootNS > child.Identity.StartBootNS {
+		return verdictConflict
+	}
+	if parent.CGroupID == 0 || child.CGroupID == 0 || parent.CGroupID != child.CGroupID {
+		return verdictScope
 	}
 	if parent.Identity.PIDNamespaceID == 0 || child.Identity.PIDNamespaceID == 0 || parent.Identity.PIDNamespaceID != child.Identity.PIDNamespaceID {
+		return verdictScope
+	}
+	// When the child's own kernel record names its parent generation, the
+	// active node for PPID must be that generation (PID-reuse guard).
+	if claimed := child.ClaimedParent; claimed.StartBootNS != 0 {
+		if claimed.StartBootNS != parent.Identity.StartBootNS {
+			return verdictConflict
+		}
+		if claimed.PIDNamespaceID != 0 && claimed.PIDNamespaceID != parent.Identity.PIDNamespaceID {
+			return verdictConflict
+		}
+	}
+	return verdictOK
+}
+
+// upgradeLegacyParentLocked re-keys a legacy pid-only parent node (seeded by
+// BootstrapFromProc or a pre-v2 record, so it has no kernel generation) with
+// the parent generation a fork record observed in the same kernel event.
+// Without this, children of daemons that started before xhelix (nginx master,
+// php-fpm master, cron, sshd) could never link: a valid child is never
+// scope-compatible with an identity-less parent. Requires the fork record's
+// parent cgroup and namespace; never overwrites a node that already has a
+// kernel generation. Returns the new key when the upgrade happened.
+//
+// PID-reuse guard: a pid-only node may be stale (its exit was missed and the
+// PID reused), and upgrading it would hand the new process the old one's
+// Image/Comm/PrimarySource/CausalSet. So the claimed generation's start time
+// must match the start time bootstrap read from /proc for THIS node (within
+// one clock tick plus slack), and the fork record's comm, when present, must
+// match. A legacy node with no recorded start time is never upgraded.
+func (g *Graph) upgradeLegacyParentLocked(key ProcessIdentity, parent *Node, child *Node) (ProcessIdentity, bool) {
+	claimed := child.ClaimedParent
+	if parent == nil || parent.Identity.Valid() || !child.Identity.Valid() ||
+		claimed.StartBootNS == 0 || claimed.PIDNamespaceID == 0 || child.ClaimedParentCGroupID == 0 ||
+		parent.PID != child.PPID || claimed.StartBootNS > child.Identity.StartBootNS {
+		return key, false
+	}
+	if !bootstrapStartMatches(parent, claimed.StartBootNS) {
+		return key, false
+	}
+	if child.ClaimedParentComm != "" && child.ClaimedParentComm != parent.Comm {
+		return key, false
+	}
+	newKey := ProcessIdentity{BootID: child.Identity.BootID, PID: parent.PID, StartBootNS: claimed.StartBootNS, PIDNamespaceID: claimed.PIDNamespaceID}
+	if _, exists := g.nodes[newKey]; exists {
+		return key, false
+	}
+	parent.CGroupID = child.ClaimedParentCGroupID
+	g.rekeyLocked(key, newKey)
+	return newKey, true
+}
+
+// rekeyLocked moves the node stored under oldKey to newKey (a legacy pid-only
+// node gaining its kernel generation), repointing its parent's and children's
+// edges. The caller has already verified the two keys name one process
+// lifetime.
+func (g *Graph) rekeyLocked(oldKey, newKey ProcessIdentity) {
+	node := g.nodes[oldKey]
+	delete(g.nodes, oldKey)
+	node.Identity = newKey
+	g.nodes[newKey] = node
+	g.active[node.PID] = newKey
+	if node.HasParent {
+		if grand := g.nodes[node.Parent]; grand != nil {
+			delete(grand.Children, oldKey)
+			grand.Children[newKey] = struct{}{}
+		}
+	}
+	for childKey := range node.Children {
+		if c := g.nodes[childKey]; c != nil && c.HasParent && c.Parent == oldKey {
+			c.Parent = newKey
+		}
+	}
+	g.identityUpgrades++
+}
+
+// upgradeLegacySelfLocked handles an exec/fork record for a pid that the graph
+// holds as a legacy pid-only node (bootstrap or reconcile seeded) whose /proc
+// start time matches the record's generation: same lifetime, so the node is
+// re-keyed in place instead of being retired as a reused PID (which would
+// orphan its children and discard its source).
+func (g *Graph) upgradeLegacySelfLocked(previous, key ProcessIdentity, n *Node) bool {
+	old := g.nodes[previous]
+	if old == nil || previous.Valid() || !key.Valid() || g.nodes[key] != nil || !bootstrapStartMatches(old, key.StartBootNS) {
 		return false
 	}
+	old.CGroupID = n.CGroupID
+	g.rekeyLocked(previous, key)
 	return true
+}
+
+// bootstrapStartSlackNS absorbs clock rounding between the /proc tick value
+// and the eBPF nanosecond value beyond the one-tick truncation.
+const bootstrapStartSlackNS = uint64(time.Millisecond)
+
+// bootstrapStartMatches reports whether claimedNS (eBPF start_boottime, ns)
+// is the start time recorded for legacy node n. /proc truncates to ticks, so
+// the kernel value is in [start, start+tick); slack is allowed both ways.
+func bootstrapStartMatches(n *Node, claimedNS uint64) bool {
+	start, tick := n.BootstrapStartBootNS, n.BootstrapStartTickNS
+	if start == 0 || tick == 0 {
+		return false
+	}
+	lo := uint64(0)
+	if start > bootstrapStartSlackNS {
+		lo = start - bootstrapStartSlackNS
+	}
+	return claimedNS >= lo && claimedNS <= start+tick+bootstrapStartSlackNS
 }
 
 func (g *Graph) retireLocked(id ProcessIdentity, reused bool) bool {
@@ -652,13 +968,19 @@ func (g *Graph) retireLocked(id ProcessIdentity, reused bool) bool {
 			continue
 		}
 		child.LineageUncertain = true
+		child.Reparented = true
+		child.PrevParent, child.PrevProvenance = id, child.Provenance
+		child.edgeVerified = false
 		if initExists && childKey != initKey {
-			child.Parent, child.HasParent = initKey, true
+			// Linux orphan semantics; a subreaper may really have adopted it,
+			// so this is an adopter edge, never a creator claim. The reconciler
+			// re-verifies it against /proc.
+			child.Parent, child.HasParent, child.Provenance = initKey, true, ProvRepaired
 			if init := g.nodes[initKey]; init != nil {
 				init.Children[childKey] = struct{}{}
 			}
 		} else {
-			child.Parent, child.HasParent = ProcessIdentity{}, false
+			child.Parent, child.HasParent, child.Provenance = ProcessIdentity{}, false, ""
 		}
 	}
 	delete(g.nodes, id)
@@ -688,7 +1010,7 @@ func (g *Graph) releaseNodeBudgetLocked(id ProcessIdentity) bool {
 }
 
 func boundNodeFields(n *Node) (bool, bool) {
-	if n == nil || len(n.Identity.BootID) > 64 || len(n.Comm) > maxGraphCommBytes || len(n.Image) > maxGraphImageBytes || len(n.Container) > maxGraphContainerBytes || !validGraphWorkload(n.Workload) {
+	if n == nil || len(n.Identity.BootID) > 64 || len(n.Comm) > maxGraphCommBytes || len(n.Image) > maxGraphImageBytes || len(n.ExecImage) > maxGraphImageBytes || len(n.Container) > maxGraphContainerBytes || !validGraphWorkload(n.Workload) {
 		return false, false
 	}
 	argvBytes := 0

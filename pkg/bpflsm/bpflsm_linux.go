@@ -13,6 +13,36 @@ import (
 	"github.com/cilium/ebpf/link"
 )
 
+type kernelEnforcementCounters struct {
+	ExecAllowed   uint64
+	ExecDenied    uint64
+	SocketAllowed uint64
+	SocketDenied  uint64
+}
+
+func readEnforcementCounters(m *ebpf.Map) (EnforcementCounters, error) {
+	if m == nil {
+		return EnforcementCounters{}, fmt.Errorf("stats map unavailable")
+	}
+	var perCPU []kernelEnforcementCounters
+	zero := uint32(0)
+	if err := m.Lookup(&zero, &perCPU); err != nil {
+		return EnforcementCounters{}, err
+	}
+	return sumEnforcementCounters(perCPU), nil
+}
+
+func sumEnforcementCounters(values []kernelEnforcementCounters) EnforcementCounters {
+	var total EnforcementCounters
+	for _, value := range values {
+		total.ExecAllowed += value.ExecAllowed
+		total.ExecDenied += value.ExecDenied
+		total.SocketAllowed += value.SocketAllowed
+		total.SocketDenied += value.SocketDenied
+	}
+	return total
+}
+
 // loadAndAttach is the Linux-side BPF-LSM load + attach. Called from
 // Apply when Probe() returned true + mode is Load or Enforce.
 //
@@ -36,6 +66,9 @@ func loadAndAttach(progPath string, mode Mode, log *slog.Logger) (*Loader, error
 	spec, err := ebpf.LoadCollectionSpec(progPath)
 	if err != nil {
 		return nil, fmt.Errorf("bpflsm: load spec: %w", err)
+	}
+	if err := validateLSMObjectABI(spec); err != nil {
+		return nil, err
 	}
 
 	coll, err := ebpf.NewCollection(spec)
@@ -61,21 +94,36 @@ func loadAndAttach(progPath string, mode Mode, log *slog.Logger) (*Loader, error
 		closer:  func() error { coll.Close(); return nil },
 		updater: makeDenyUpdater(denyMap),
 		remover: makeDenyRemover(denyMap),
+		status: Status{
+			Exec:          HookStatus{Loaded: true},
+			SocketConnect: HookStatus{Reason: "socket_connect program unavailable in object"},
+		},
 	}
+	loader.status.SocketConnect.Loaded = coll.Programs["xh_lsm_socket_connect"] != nil
 	// LPM prefix trie is optional — present only in objects built after the
 	// prefix-deny feature. Absence degrades gracefully to exact-match only.
 	if prefixMap := coll.Maps["xh_bpflsm_deny_prefix"]; prefixMap != nil {
 		loader.prefixUpdater = makePrefixUpdater(prefixMap)
 	}
-	// IPv4 socket-connect deny map (inline egress prevention). Optional.
-	if ipMap := coll.Maps["xh_bpflsm_deny_ips"]; ipMap != nil {
-		loader.ipUpdater = makeIPUpdater(ipMap)
+	// Destination deny maps are optional for backward compatibility with old
+	// objects. Expose each family separately; a socket hook alone does not
+	// imply that either address family can be denied.
+	ipv4Map := coll.Maps["xh_bpflsm_deny_ips"]
+	ipv6Map := coll.Maps["xh_bpflsm_deny_ipv6"]
+	loader.status.IPv4DenyMap = ipv4Map != nil
+	loader.status.IPv6DenyMap = ipv6Map != nil
+	if ipv4Map != nil || ipv6Map != nil {
+		loader.ipUpdater = makeIPUpdater(ipv4Map, ipv6Map)
+	}
+	loader.statsReader = func() (EnforcementCounters, error) {
+		return readEnforcementCounters(coll.Maps["xh_bpflsm_stats"])
 	}
 
 	if mode == ModeLoad {
 		if log != nil {
 			log.Info("bpflsm: program loaded (mode=load-only, NOT attached)",
-				"program", "xh_lsm_bprm_check",
+				"exec_loaded", loader.status.Exec.Loaded,
+				"socket_connect_loaded", loader.status.SocketConnect.Loaded,
 				"map", "xh_bpflsm_deny_paths")
 		}
 		return loader, nil
@@ -95,51 +143,120 @@ func loadAndAttach(progPath string, mode Mode, log *slog.Logger) (*Loader, error
 
 	// Attach the socket-connect egress-deny hook too, if present. Optional so
 	// an older object still enforces exec-deny.
-	if sc := coll.Programs["xh_lsm_socket_connect"]; sc != nil {
-		scLink, scErr := link.AttachLSM(link.LSMOptions{Program: sc})
-		if scErr != nil {
-			// Non-fatal: keep exec enforcement; log and continue.
-			if log != nil {
-				log.Warn("bpflsm: socket_connect attach failed; exec-deny still active", "err", scErr)
-			}
-		} else {
-			prevCloser := loader.closer
-			loader.closer = func() error {
-				_ = scLink.Close()
-				return prevCloser()
-			}
-		}
-	}
+	attachOptionalSocketHook(loader, coll.Programs["xh_lsm_socket_connect"], func(program *ebpf.Program) (link.Link, error) {
+		return link.AttachLSM(link.LSMOptions{Program: program})
+	}, log)
+	loader.status.Exec.Attached = true
 
 	if log != nil {
 		log.Info("bpflsm: ENFORCE mode active",
-			"programs", "xh_lsm_bprm_check + xh_lsm_socket_connect",
-			"hooks", "security_bprm_check + security_socket_connect",
-			"warning", "synchronous execve + connect deny live — verify operator deny maps")
+			"exec_attached", loader.status.Exec.Attached,
+			"socket_connect_attached", loader.status.SocketConnect.Attached,
+			"socket_connect_reason", loader.status.SocketConnect.Reason,
+			"ipv4_deny_map", loader.status.IPv4DenyMap,
+			"ipv6_deny_map", loader.status.IPv6DenyMap)
 	}
 	return loader, nil
 }
 
-// makeIPUpdater returns a closure that adds an IPv4 destination to the
-// socket-connect deny map. The kernel uses sin_addr.s_addr (network byte
-// order) as the u32 hash key, so we pass the 4 address bytes in network order
-// directly — no host-endianness conversion, no ambiguity. Value 1 = deny.
-func makeIPUpdater(m *ebpf.Map) func(string) error {
+// attachOptionalSocketHook keeps exec enforcement truthful when socket-connect
+// attachment fails. The injectable attach function makes this partial-kernel
+// failure path deterministic in tests without mutating a host kernel.
+func attachOptionalSocketHook(loader *Loader, program *ebpf.Program, attach func(*ebpf.Program) (link.Link, error), log *slog.Logger) {
+	if loader == nil {
+		return
+	}
+	if program == nil {
+		loader.status.SocketConnect = HookStatus{Reason: "socket_connect program unavailable in object"}
+		return
+	}
+	scLink, err := attach(program)
+	if err != nil {
+		loader.status.SocketConnect = HookStatus{Loaded: true, Reason: fmt.Sprintf("attach failed: %v", err)}
+		if log != nil {
+			log.Warn("bpflsm: socket_connect attach failed; exec-deny still active", "err", err)
+		}
+		return
+	}
+	loader.status.SocketConnect = HookStatus{Loaded: true, Attached: true}
+	prevCloser := loader.closer
+	loader.closer = func() error { closeErr := scLink.Close(); return errors.Join(closeErr, prevCloser()) }
+}
+
+// validateLSMObjectABI rejects stale map layouts before creating kernel maps
+// or allowing an operator to believe a family-specific deny entry is usable.
+func validateLSMObjectABI(spec *ebpf.CollectionSpec) error {
+	if spec == nil {
+		return fmt.Errorf("bpflsm: empty object spec")
+	}
+	denyPaths := spec.Maps["xh_bpflsm_deny_paths"]
+	if denyPaths == nil || denyPaths.Type != ebpf.Hash || denyPaths.KeySize != 256 || denyPaths.ValueSize != 4 {
+		return fmt.Errorf("bpflsm: object ABI requires xh_bpflsm_deny_paths hash (key=256,value=4); rebuild xhelix-lsm.o")
+	}
+	stats := spec.Maps["xh_bpflsm_stats"]
+	if stats == nil || stats.Type != ebpf.PerCPUArray || stats.KeySize != 4 || stats.ValueSize != 32 || stats.MaxEntries < 1 {
+		return fmt.Errorf("bpflsm: object ABI requires xh_bpflsm_stats per-CPU array (key=4,value=32,entries>=1); rebuild xhelix-lsm.o")
+	}
+	execProgram := spec.Programs["xh_lsm_bprm_check"]
+	if execProgram == nil || execProgram.Type != ebpf.LSM {
+		return fmt.Errorf("bpflsm: object ABI requires LSM program xh_lsm_bprm_check; rebuild xhelix-lsm.o")
+	}
+	if socketProgram := spec.Programs["xh_lsm_socket_connect"]; socketProgram != nil {
+		if socketProgram.Type != ebpf.LSM {
+			return fmt.Errorf("bpflsm: object ABI xh_lsm_socket_connect is not an LSM program")
+		}
+		if m := spec.Maps["xh_bpflsm_deny_ips"]; m == nil || m.Type != ebpf.Hash || m.KeySize != 4 || m.ValueSize != 4 {
+			return fmt.Errorf("bpflsm: object ABI socket_connect requires IPv4 deny hash (key=4,value=4)")
+		}
+	}
+	if m := spec.Maps["xh_bpflsm_deny_ipv6"]; m != nil && (m.Type != ebpf.Hash || m.KeySize != 16 || m.ValueSize != 4) {
+		return fmt.Errorf("bpflsm: object ABI IPv6 deny map must be hash (key=16,value=4)")
+	}
+	return nil
+}
+
+// makeIPUpdater returns a closure that updates the address-family-specific
+// socket-connect deny map. Both keys are raw network-order address bytes.
+func makeIPUpdater(v4Map, v6Map *ebpf.Map) func(string) error {
 	return func(ip string) error {
-		parsed := net.ParseIP(ip)
-		if parsed == nil {
-			return fmt.Errorf("bpflsm: deny ip %q is not a valid address", ip)
+		key, isIPv4, err := parseIPMapKey(ip)
+		if err != nil {
+			return err
 		}
-		v4 := parsed.To4()
-		if v4 == nil {
-			return fmt.Errorf("bpflsm: deny ip %q is not IPv4 (v6 unsupported)", ip)
+		if isIPv4 {
+			if v4Map == nil {
+				return fmt.Errorf("bpflsm: IPv4 destination deny map unavailable")
+			}
+			if err := v4Map.Update(key, uint32(1), ebpf.UpdateAny); err != nil {
+				return fmt.Errorf("bpflsm: IPv4 map update %q: %w", ip, err)
+			}
+			return nil
 		}
-		key := []byte{v4[0], v4[1], v4[2], v4[3]} // network byte order
-		if err := m.Update(key, uint32(1), ebpf.UpdateAny); err != nil {
-			return fmt.Errorf("bpflsm: ip map update %q: %w", ip, err)
+		if v6Map == nil {
+			return fmt.Errorf("bpflsm: IPv6 destination deny map unavailable")
+		}
+		if err := v6Map.Update(key, uint32(1), ebpf.UpdateAny); err != nil {
+			return fmt.Errorf("bpflsm: IPv6 map update %q: %w", ip, err)
 		}
 		return nil
 	}
+}
+
+// parseIPMapKey returns address bytes in network order and identifies the
+// corresponding BPF map. IPv4-mapped IPv6 strings use the IPv4 map because
+// net.ParseIP.To4 canonicalizes them to their four-byte address.
+func parseIPMapKey(ip string) ([]byte, bool, error) {
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return nil, false, fmt.Errorf("bpflsm: deny ip %q is not a valid address", ip)
+	}
+	if v4 := parsed.To4(); v4 != nil {
+		return []byte{v4[0], v4[1], v4[2], v4[3]}, true, nil
+	}
+	if v6 := parsed.To16(); v6 != nil {
+		return []byte(v6), false, nil
+	}
+	return nil, false, fmt.Errorf("bpflsm: deny ip %q has invalid address encoding", ip)
 }
 
 // makeDenyUpdater returns a closure that adds path strings to the

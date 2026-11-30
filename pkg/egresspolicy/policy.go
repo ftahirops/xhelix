@@ -26,12 +26,13 @@ import (
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/model"
+	"github.com/xhelix/xhelix/pkg/policyselector"
 	"gopkg.in/yaml.v3"
 )
 
 // SchemaVersion is the current Policy file format. Bump when wire format
 // changes incompatibly.
-const SchemaVersion = 2
+const SchemaVersion = 3
 
 // AlgorithmEd25519 is the only signature algorithm supported in v1.
 const AlgorithmEd25519 = "ed25519"
@@ -89,9 +90,9 @@ type Policy struct {
 	ExceptUIDs    []uint32 `yaml:"except_uids,omitempty"    json:"except_uids,omitempty"`
 	ExceptCgroups []string `yaml:"except_cgroups,omitempty" json:"except_cgroups,omitempty"`
 
-	// WorkloadScope binds a policy to the authenticated deployment identity
-	// rather than only to a host binary path/name. It is available in schema 2.
-	WorkloadScope *WorkloadScope `yaml:"workload_scope,omitempty" json:"workload_scope,omitempty"`
+	// WorkloadScope binds a policy to authenticated deployment identity.
+	WorkloadScope *WorkloadScope           `yaml:"workload_scope,omitempty" json:"workload_scope,omitempty"`
+	Selector      *policyselector.Selector `yaml:"selector,omitempty" json:"selector,omitempty"`
 }
 
 // WorkloadScope is an exact signed identity selector. Empty fields and
@@ -158,18 +159,24 @@ func (a Action) String() string {
 
 // Request is the input the pipeline passes to Decide.
 type Request struct {
-	Binary    string
-	UID       uint32
-	Cgroup    string
-	DestIP    net.IP
-	DestPort  uint16
-	Protocol  string
-	SNI       string
-	DNSName   string
-	DestClass string
-	Country   string
-	ASN       string
-	Workload  *model.WorkloadContext
+	Binary               string
+	UID                  uint32
+	Cgroup               string
+	DestIP               net.IP
+	DestPort             uint16
+	Protocol             string
+	SNI                  string
+	DNSName              string
+	DestClass            string
+	Country              string
+	ASN                  string
+	Workload             *model.WorkloadContext
+	PID                  uint32
+	CGroupID             uint64
+	PIDNamespaceID       uint64
+	PIDNamespaceObserved bool
+	Container            string
+	ExecutableSHA256     string
 }
 
 // SignedPolicy wraps a Policy with detached signature.
@@ -198,6 +205,14 @@ func (p Policy) Validate() error {
 	if p.WorkloadScope != nil {
 		if p.SchemaVersion < 2 || !validScopeValue(p.WorkloadScope.Organization) || !validScopeValue(p.WorkloadScope.Tenant) || !validScopeValue(p.WorkloadScope.Application) || !validScopeValue(p.WorkloadScope.DeploymentDigest) || !validScopeValue(p.WorkloadScope.Role) || p.WorkloadScope.Generation == 0 {
 			return errors.New("workload_scope requires exact bounded organization, tenant, application, deployment digest, generation and role")
+		}
+	}
+	if p.Selector != nil && p.SchemaVersion < 3 {
+		return errors.New("selector requires schema_version 3")
+	}
+	if p.Selector != nil {
+		if err := p.Selector.Validate(); err != nil {
+			return fmt.Errorf("selector: %w", err)
 		}
 	}
 	if p.Binary == "" {

@@ -20,12 +20,14 @@ package wire
 
 import (
 	"context"
+	"hash/fnv"
 	"log/slog"
 	"net"
 	"sync/atomic"
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/actionlog"
+	"github.com/xhelix/xhelix/pkg/chainkey"
 	"github.com/xhelix/xhelix/pkg/model"
 	"github.com/xhelix/xhelix/pkg/response"
 	"github.com/xhelix/xhelix/pkg/runtime"
@@ -80,6 +82,10 @@ type PlannerWiring struct {
 	shadowed atomic.Int64
 	executed atomic.Int64
 	rejected atomic.Int64
+
+	// P2b-H: how takeover signals were keyed (chain vs cgroup/pid fallback).
+	keyedChain    atomic.Int64
+	keyedFallback atomic.Int64
 }
 
 // New constructs a fully wired PlannerWiring. The caller supplies
@@ -120,6 +126,11 @@ func (p *PlannerWiring) OnAlert(a model.Alert) {
 	sig := AlertToSignal(a)
 	if sig.Kind == "" {
 		return
+	}
+	if _, ok := lineageIDForAlert(a); ok {
+		p.keyedChain.Add(1)
+	} else {
+		p.keyedFallback.Add(1)
 	}
 	p.Plan.OnSignal(sig)
 }
@@ -186,6 +197,10 @@ type Stats struct {
 	Shadowed int64
 	Executed int64
 	Rejected int64
+	// KeyedByChain / KeyedByFallback count signals keyed by a causal chain vs
+	// by the cgroup/pid fallback (P2b-H).
+	KeyedByChain    int64
+	KeyedByFallback int64
 }
 
 // Stats returns a snapshot of wiring counters.
@@ -194,6 +209,9 @@ func (p *PlannerWiring) Stats() Stats {
 		Shadowed: p.shadowed.Load(),
 		Executed: p.executed.Load(),
 		Rejected: p.rejected.Load(),
+
+		KeyedByChain:    p.keyedChain.Load(),
+		KeyedByFallback: p.keyedFallback.Load(),
 	}
 }
 
@@ -213,8 +231,10 @@ func (p *PlannerWiring) IsActive() bool { return p.active.Load() }
 // well-known RuleIDs become high-confidence signals; unknown rules
 // become SignalRuleHit with weight derived from severity.
 //
-// CGroupID is used as the LineageID proxy. Real lineage tracking
-// is P-RC.4 territory.
+// LineageID (P2b-H): the event's causal chain key (pkg/chainkey: dropped-file
+// link > own chain), hashed into a distinct high-bit namespace, when the event
+// is rooted; otherwise the labelled legacy fallback, the CGroupID (then pid).
+// A fallback signal is never merged into a chain's lineage.
 func AlertToSignal(a model.Alert) takeover.Signal {
 	kind := mapRuleIDToKind(a.RuleID)
 	if kind == "" {
@@ -226,9 +246,12 @@ func AlertToSignal(a model.Alert) takeover.Signal {
 			return takeover.Signal{}
 		}
 	}
-	lid := uint64(a.Event.CGroupID)
-	if lid == 0 {
-		lid = uint64(a.Event.PID) // fall-back so the planner can still aggregate
+	lid, rooted := lineageIDForAlert(a)
+	if !rooted {
+		lid = uint64(a.Event.CGroupID)
+		if lid == 0 {
+			lid = uint64(a.Event.PID) // fall-back so the planner can still aggregate
+		}
 	}
 	return takeover.Signal{
 		LineageID:  lid,
@@ -361,4 +384,34 @@ func lineageToSyntheticAlert(sigs []takeover.Signal) model.Alert {
 		Reason: last.Detail,
 		Mode:   model.ModeDetect,
 	}
+}
+
+// lineageIDForAlert: a verdict.campaign alert has its OWN takeover lineage key
+// (its incident_key, in a separate hash namespace), so a campaign signal never
+// lands on the trigger's chain/cgroup lineage even when the trigger event's
+// dropped_* tags would otherwise root it.
+func lineageIDForAlert(a model.Alert) (uint64, bool) {
+	if a.RuleID == "verdict.campaign" {
+		if k := a.Event.Tags["incident_key"]; k != "" {
+			h := fnv.New64a()
+			_, _ = h.Write([]byte("xhelix.takeover.campaign.v1\x00"))
+			_, _ = h.Write([]byte(k))
+			return h.Sum64()&((uint64(1)<<62)-1) | uint64(1)<<62, true
+		}
+	}
+	return chainLineageID(a.Event)
+}
+
+// chainLineageID hashes the chainkey rooted key into a uint64 that cannot be a
+// cgroup id or pid: bit 62 set, bit 63 clear (pipeline process-generation ids
+// use bit 63). Collision between two chains is 2^-62 per pair.
+func chainLineageID(ev model.Event) (uint64, bool) {
+	r, ok := chainkey.Rooted(&ev)
+	if !ok {
+		return 0, false
+	}
+	h := fnv.New64a()
+	_, _ = h.Write([]byte("xhelix.takeover.chain.v1\x00"))
+	_, _ = h.Write([]byte(r.Key))
+	return h.Sum64()&((uint64(1)<<62)-1) | uint64(1)<<62, true
 }

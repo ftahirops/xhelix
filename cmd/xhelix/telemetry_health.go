@@ -115,7 +115,7 @@ func lossTransitionAlert(t telemetryhealth.Transition) model.Alert {
 
 func isTelemetryHealthAlert(a model.Alert) bool {
 	return a.Event.Sensor == "selfcheck.telemetry" &&
-		(a.RuleID == "selfcheck.telemetry_loss" || a.RuleID == "selfcheck.telemetry_recovered")
+		(a.RuleID == "selfcheck.telemetry_loss" || a.RuleID == "selfcheck.telemetry_recovered" || a.RuleID == floodShedRule)
 }
 
 func rateDetectorHealth(rate *baseline.RateDetector) baseline.RateDetectorStats {

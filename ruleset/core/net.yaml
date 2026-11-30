@@ -134,3 +134,68 @@ remediation: |
   decide between legitimate batch upload (allowlist) vs exfiltration
   (kill+quarantine via response engine).
 test_id: NET-H1
+---
+# Phase L2 reputation rules. Tags are stamped by
+# pkg/domainrep.Service.EnrichEvent (must run before Rules.Eval).
+id: domain_reputation_strong
+category: incident
+desc: Domain contacted or resolved is on a curated threat/phishing list or blocked by two independent filtering resolvers
+severity: high
+mitre: [T1071, T1566, T1568]
+match: |
+  event.tags["domain_rep_strength"] == "strong"
+tags: [c2, phishing, reputation]
+remediation: |
+  `xhelixctl reputation check <domain_rep_name>` shows which lists and
+  oracles agree. Identify the resolving process; feeds lag and
+  oracles can be wrong, so confirm before containment.
+test_id: NET-L2-1
+---
+id: domain_reputation_moderate
+category: weak_signal
+desc: Domain is blocked by one filtering resolver, on a DGA list, or random-looking AND newly registered / unranked
+severity: warn
+mitre: [T1568.002]
+match: |
+  event.tags["domain_rep_strength"] == "moderate"
+tags: [dga, reputation]
+remediation: |
+  Single-source evidence. Check domain_rep_reasons; lexical DGA scores
+  alone are never a verdict (dictionary DGAs evade, short brands trip).
+test_id: NET-L2-2
+---
+id: tls_ja3_known_bad
+category: incident
+desc: TLS client fingerprint (JA3) is on the abuse.ch SSLBL malware list
+severity: high
+mitre: [T1071.001, T1573]
+match: |
+  event.tags["ja3_bad"] == "true"
+tags: [c2, tls, reputation]
+remediation: |
+  SSLBL JA3 data is old (last update 2021) and common TLS stacks can
+  collide; correlate with destination reputation before acting.
+test_id: NET-L2-3
+---
+id: tls_cert_known_bad
+category: incident
+desc: TLS server certificate SHA-1 is on the abuse.ch SSLBL botnet C2 list
+severity: critical
+mitre: [T1071.001, T1573]
+match: |
+  event.tags["tls_cert_bad"] == "true"
+tags: [c2, tls, reputation]
+remediation: Certificate is attributed to a known C&C. Isolate the client process.
+test_id: NET-L2-4
+---
+id: outbound_to_bad_asn
+category: weak_signal
+desc: Destination ASN is on Spamhaus ASN-DROP
+severity: warn
+mitre: [T1071]
+match: |
+  event.tags["outbound"] == "true" &&
+  event.tags["asn_bad"] == "true"
+tags: [c2, reputation]
+remediation: ASN-DROP lists hijacked/criminal networks; correlate with process and destination.
+test_id: NET-L2-5

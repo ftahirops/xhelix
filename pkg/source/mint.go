@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/lineage"
@@ -31,7 +32,26 @@ type Minter struct {
 	ids     *lineage.Minter
 	origins *lineage.Store
 	host    string
+
+	// parents remembers anchor -> parent anchor for anchors minted in this
+	// process so RootOf can climb a sudo/su pivot chain to its session root
+	// without a database round trip. Bounded; RootOf falls back to the store.
+	pmu     sync.Mutex
+	parents map[lineage.LineageID]lineage.LineageID
+	porder  []lineage.LineageID
 }
+
+// ParentHint lets a caller that KNOWS the escalating process (and therefore
+// its session root) name the parent anchor of a sudo/su anchor explicitly.
+// Set with ID 0 means "the escalating process is known and has no resolvable
+// session root": the anchor is minted as a root rather than guessed from the
+// most-recent same-user anchor.
+type ParentHint struct {
+	ID  lineage.LineageID
+	Set bool
+}
+
+const maxParentMemo = 16384
 
 // NewMinter returns a Minter wired against the three collaborators.
 // store may be nil for tests that only care about the in-memory side.
@@ -61,6 +81,18 @@ func NewMinter(store *Store, ids *lineage.Minter, origins *lineage.Store, host s
 // Parent resolution for sudo/su looks up the most recent non-sudo
 // anchor for the same actor within ParentLookbackWindow.
 func (m *Minter) MintFromEvent(ctx context.Context, ev model.Event) (lineage.LineageID, error) {
+	return m.MintFromEventWithParent(ctx, ev, ParentHint{})
+}
+
+// MintWebWithParent mints a KindWeb anchor whose parent is `parent` (the edge
+// connection's ingress anchor, P2b-F).
+func (m *Minter) MintWebWithParent(ctx context.Context, ev model.Event, parent lineage.LineageID) (lineage.LineageID, error) {
+	return m.MintFromEventWithParent(ctx, ev, ParentHint{ID: parent, Set: true})
+}
+
+// MintFromEventWithParent is MintFromEvent with an explicit sudo/su parent
+// (see ParentHint). Non-sudo kinds ignore the hint.
+func (m *Minter) MintFromEventWithParent(ctx context.Context, ev model.Event, hint ParentHint) (lineage.LineageID, error) {
 	kind, ok := kindFromEventTags(ev.Tags)
 	if !ok {
 		return 0, nil
@@ -69,14 +101,23 @@ func (m *Minter) MintFromEvent(ctx context.Context, ev model.Event) (lineage.Lin
 	actor := ev.Tags["user"]
 	parent := lineage.LineageID(0)
 
+	if kind == KindWeb && hint.Set {
+		// P2b-F: a request anchor JOINED to an edge connection names that
+		// connection's ingress anchor as its parent.
+		parent = hint.ID
+	}
 	if kind == KindSudo {
 		// sudo escalates; preserve outer anchor.
 		from := actor
 		if from == "" {
 			from = ev.Tags["from_user"]
 		}
-		p, _ := m.findRecentParent(ctx, from)
-		parent = p
+		if hint.Set {
+			parent = hint.ID
+		} else {
+			p, _ := m.findRecentParent(ctx, from)
+			parent = p
+		}
 		// Identify *target* user as the actor of the new sudo anchor.
 		if t := ev.Tags["target_user"]; t != "" {
 			actor = t
@@ -120,6 +161,9 @@ func (m *Minter) MintFromEvent(ctx context.Context, ev model.Event) (lineage.Lin
 	}
 
 	m.origins.Put(origin)
+	if parent != 0 {
+		m.rememberParent(id, parent)
+	}
 
 	if m.store != nil {
 		a := FromOrigin(origin, parent)
@@ -131,6 +175,41 @@ func (m *Minter) MintFromEvent(ctx context.Context, ev model.Event) (lineage.Lin
 		}
 	}
 	return id, nil
+}
+
+func (m *Minter) rememberParent(id, parent lineage.LineageID) {
+	m.pmu.Lock()
+	defer m.pmu.Unlock()
+	if m.parents == nil {
+		m.parents = make(map[lineage.LineageID]lineage.LineageID)
+	}
+	if len(m.porder) >= maxParentMemo {
+		delete(m.parents, m.porder[0])
+		m.porder = m.porder[1:]
+	}
+	m.parents[id] = parent
+	m.porder = append(m.porder, id)
+}
+
+// RootOf climbs the anchor parent chain (sudo -> ssh) and returns the topmost
+// anchor, at most 8 hops. An anchor with no known parent is its own root.
+func (m *Minter) RootOf(ctx context.Context, id lineage.LineageID) lineage.LineageID {
+	cur := id
+	for i := 0; i < 8 && cur != 0; i++ {
+		m.pmu.Lock()
+		p, ok := m.parents[cur]
+		m.pmu.Unlock()
+		if !ok && m.store != nil {
+			if a, err := m.store.Get(ctx, cur); err == nil {
+				p, ok = a.ParentAnchorID, a.ParentAnchorID != 0
+			}
+		}
+		if !ok || p == 0 || p == cur {
+			return cur
+		}
+		cur = p
+	}
+	return cur
 }
 
 // ParentLookbackWindow is how far back findRecentParent searches when

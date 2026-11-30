@@ -1,0 +1,17 @@
+# Title: HaGeZi's Threat Intelligence Feeds - a serious security boost (recommended)
+# Description: This blocklist targets malware, cryptojacking, scams, spam, and phishing. It blocks domains known for spreading malware, running phishing attacks, and hosting command-and-control servers.
+# Warning: This list is huge and can eat up a lot of memory depending on your ad blocker. If that's an issue, grab the medium or mini version instead. It's too big for the iOS AdGuard mobile app, and AdGuard Home needs at least 2 GB RAM. The RPZ version had to be split into two files because of its size, you need both.
+# Homepage: https://github.com/hagezi/dns-blocklists
+# License: https://github.com/hagezi/dns-blocklists/blob/main/LICENSE
+# Issues: https://github.com/hagezi/dns-blocklists/issues
+# Disclaimer: https://github.com/hagezi/dns-blocklists/blob/main/README.md#disclaimer
+# Expires: 8 hours
+# Last modified: 29 Nov 2026 08:00 UTC
+# Version: 2026.1129.0800.42
+# Syntax: Domains (without subdomains)
+# Number of entries: 876394
+#
+v23.0.xxx
+m.0-f.uk
+news-cnhubei-com.00000006.com
+evil-c2.example-bad.com

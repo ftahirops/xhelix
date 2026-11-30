@@ -4,6 +4,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/chainkey"
 	"github.com/xhelix/xhelix/pkg/incidentgraph"
 	"github.com/xhelix/xhelix/pkg/model"
 )
@@ -30,15 +31,30 @@ func incidentSink(eng incidentgraph.Engine, a model.Alert) {
 	if lineage == 0 {
 		lineage = uint64(ev.PID)
 	}
+	// P2b-H: a rooted chain key wins; anchor/cgroup/pid stay as the labelled
+	// fallback for unrooted alerts.
+	var ck, ckKind, linkedFrom string
+	if r, ok := chainkey.Rooted(&ev); ok {
+		ck, ckKind = r.Key, string(r.Kind)
+		if r.LinkedFrom != "" {
+			linkedFrom = "c:" + r.LinkedFrom
+		}
+	}
+	if a.RuleID == "verdict.campaign" && ev.Tags["incident_key"] != "" {
+		ck, ckKind = ev.Tags["incident_key"], "campaign" // its own incident, never a chain's
+	}
 	eng.ObserveAlert(incidentgraph.Alert{
-		ID:        ev.ID.String(),
-		At:        at,
-		RuleID:    a.RuleID,
-		Severity:  mapSeverity(ev.Severity),
-		Reason:    a.Reason,
-		SourceID:  sourceID,
-		LineageID: lineage,
-		Class:     a.Class,
+		ID:         ev.ID.String(),
+		At:         at,
+		RuleID:     a.RuleID,
+		Severity:   mapSeverity(ev.Severity),
+		Reason:     a.Reason,
+		SourceID:   sourceID,
+		LineageID:  lineage,
+		Class:      a.Class,
+		ChainKey:   ck,
+		KeyKind:    ckKind,
+		LinkedFrom: linkedFrom,
 	})
 }
 

@@ -34,7 +34,7 @@ func TestDaemonEgressCallbacksBindPrepareAndReleaseToProtectedDaemon(t *testing.
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "daemon.sock")
-	receipt := egressguard.WorkloadPolicyReceipt{Binary: "/opt/app/worker", PolicySHA256: strings.Repeat("9", 64), FloorDigest: strings.Repeat("a", 64), CGroupID: 99, Generation: 11, AllowedEntries: 2, ExpectedProgramIDs: [5]uint32{1, 2, 3, 4, 5}, ObservedProgramIDs: [5]uint32{1, 2, 3, 4, 5}}
+	receipt := egressguard.WorkloadPolicyReceipt{Binary: "/opt/app/worker", PolicySHA256: strings.Repeat("9", 64), FloorDigest: strings.Repeat("a", 64), CGroupID: 99, Generation: 11, AllowedEntries: 2, ExpectedProgramIDs: [egressguard.HookCount]uint32{1, 2, 3, 4, 5, 6}, ObservedProgramIDs: [egressguard.HookCount]uint32{1, 2, 3, 4, 5, 6}}
 	var prepared, released atomic.Int32
 	server := localapi.NewServer(path, localapi.OptionAllowUIDs(0))
 	server.RegisterHandler("native.egress.prepare", func(_ context.Context, raw json.RawMessage) (any, error) {
@@ -98,7 +98,7 @@ func TestDaemonEgressPrepareRetriesUncertainAndMalformedReadback(t *testing.T) {
 				t.Fatal(err)
 			}
 			path := filepath.Join(dir, "daemon.sock")
-			receipt := egressguard.WorkloadPolicyReceipt{Binary: "/opt/app/worker", PolicySHA256: strings.Repeat("9", 64), FloorDigest: strings.Repeat("a", 64), CGroupID: 99, Generation: 11, AllowedEntries: 2, ExpectedProgramIDs: [5]uint32{1, 2, 3, 4, 5}, ObservedProgramIDs: [5]uint32{1, 2, 3, 4, 5}}
+			receipt := egressguard.WorkloadPolicyReceipt{Binary: "/opt/app/worker", PolicySHA256: strings.Repeat("9", 64), FloorDigest: strings.Repeat("a", 64), CGroupID: 99, Generation: 11, AllowedEntries: 2, ExpectedProgramIDs: [egressguard.HookCount]uint32{1, 2, 3, 4, 5, 6}, ObservedProgramIDs: [egressguard.HookCount]uint32{1, 2, 3, 4, 5, 6}}
 			var calls atomic.Int32
 			server := localapi.NewServer(path, localapi.OptionAllowUIDs(0))
 			server.RegisterHandler("native.egress.prepare", func(ctx context.Context, _ json.RawMessage) (any, error) {

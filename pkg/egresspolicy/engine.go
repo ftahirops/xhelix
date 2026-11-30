@@ -2,6 +2,8 @@ package egresspolicy
 
 import (
 	"fmt"
+	"github.com/xhelix/xhelix/pkg/model"
+	"github.com/xhelix/xhelix/pkg/policyselector"
 	"net"
 	"strings"
 )
@@ -10,8 +12,9 @@ import (
 // consultee in pkg/pipeline.Handle for net_connect events. nil-safe:
 // a nil engine always returns ActionObserve.
 type Engine struct {
-	store       *Store
-	defaultMode Mode
+	store              *Store
+	defaultMode        Mode
+	kubernetesIdentity policyselector.KubernetesIdentityProvider
 }
 
 // New constructs an Engine over the given store. defaultMode is the
@@ -19,10 +22,16 @@ type Engine struct {
 // the safe default — no behavior change until the operator signs a
 // stricter policy.
 func New(store *Store, defaultMode Mode) *Engine {
+	return NewWithIdentityProvider(store, defaultMode, nil)
+}
+
+// NewWithIdentityProvider enables optional Kubernetes selectors through a
+// trusted adapter. A nil adapter makes Kubernetes-scoped policies nonmatching.
+func NewWithIdentityProvider(store *Store, defaultMode Mode, provider policyselector.KubernetesIdentityProvider) *Engine {
 	if defaultMode == "" {
 		defaultMode = ModeObserve
 	}
-	return &Engine{store: store, defaultMode: defaultMode}
+	return &Engine{store: store, defaultMode: defaultMode, kubernetesIdentity: provider}
 }
 
 // DefaultMode returns the engine's posture for unmatched binaries.
@@ -68,7 +77,7 @@ func (e *Engine) Decide(req Request) Decision {
 	// subjects from the policy. Excluded subjects fall back to
 	// defaultMode (Observe). This matches the principle that an
 	// operator's narrowed policy should never accidentally widen.
-	if !subjectInScope(p, req) {
+	if inScope, scopeReason := subjectInScope(p, req, e.kubernetesIdentity); !inScope {
 		// A signed application-scoped policy must never degrade to the
 		// engine-wide observe default for an unknown or different workload.
 		// Observe-mode policy remains observe-only by explicit operator choice;
@@ -84,7 +93,7 @@ func (e *Engine) Decide(req Request) Decision {
 			Action:   ActionObserve,
 			Mode:     e.defaultMode,
 			PolicyID: p.Binary,
-			Reason:   "subject out of policy scope",
+			Reason:   scopeReason,
 		}
 	}
 
@@ -168,27 +177,36 @@ func (e *Engine) Decide(req Request) Decision {
 
 // subjectInScope applies the Only*/Except* filters in p to req. Empty
 // Only* lists mean "any subject"; populated Except* lists override.
-func subjectInScope(p Policy, req Request) bool {
+func subjectInScope(p Policy, req Request, provider policyselector.KubernetesIdentityProvider) (bool, string) {
 	if p.WorkloadScope != nil {
 		w := req.Workload
 		s := p.WorkloadScope
 		if w == nil || !w.Authenticated || w.Organization != s.Organization || w.Tenant != s.Tenant || w.Application != s.Application || w.DeploymentDigest != s.DeploymentDigest || w.Generation != s.Generation || w.Role != s.Role {
-			return false
+			return false, "authenticated workload identity missing or outside signed policy scope"
+		}
+	}
+	if p.Selector != nil {
+		e := model.Event{PID: req.PID, UID: req.UID, CGroupID: req.CGroupID, Container: req.Container, Image: req.Binary, Workload: req.Workload, Tags: map[string]string{"exe_sha256": req.ExecutableSHA256}}
+		if req.PIDNamespaceObserved {
+			e.KernelIdentity = &model.KernelIdentity{Observed: true, PIDNamespaceID: req.PIDNamespaceID}
+		}
+		if matched, reason := p.Selector.MatchWithProvider(e, provider); !matched {
+			return false, "policy selector did not match: " + reason
 		}
 	}
 	if len(p.OnlyUIDs) > 0 && !containsUID(p.OnlyUIDs, req.UID) {
-		return false
+		return false, "subject uid outside policy scope"
 	}
 	if len(p.OnlyCgroups) > 0 && !containsStringCI(p.OnlyCgroups, req.Cgroup) {
-		return false
+		return false, "subject cgroup outside policy scope"
 	}
 	if containsUID(p.ExceptUIDs, req.UID) {
-		return false
+		return false, "subject uid excluded by policy"
 	}
 	if containsStringCI(p.ExceptCgroups, req.Cgroup) {
-		return false
+		return false, "subject cgroup excluded by policy"
 	}
-	return true
+	return true, ""
 }
 
 // matchRule returns true if req matches all non-empty fields in r

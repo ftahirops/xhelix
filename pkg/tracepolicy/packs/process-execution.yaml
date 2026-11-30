@@ -1,0 +1,24 @@
+version: 1
+name: process-execution
+use_case: Observe process image changes and exits to build a host process activity baseline.
+mode: monitor
+required_hooks: [sched/sched_process_exec, sched/sched_process_exit]
+known_limits:
+  - Reports exec and exit boundaries; it does not prove command intent or detect every in-process code change.
+  - PID and executable identity can be incomplete when kernel telemetry is unavailable.
+benign_controls:
+  - Run a short-lived shell command and verify one exec and one exit are represented.
+  - Restart an approved service and confirm its expected executable path is observed.
+policy:
+  version: 1
+  hooks:
+    - name: process_exec
+      type: tracepoint
+      symbol: sched/sched_process_exec
+      arguments: [pid, filename]
+      max_events_per_second: 1000
+    - name: process_exit
+      type: tracepoint
+      symbol: sched/sched_process_exit
+      arguments: [pid]
+      max_events_per_second: 1000

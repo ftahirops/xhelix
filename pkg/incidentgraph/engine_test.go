@@ -169,3 +169,84 @@ func TestEngine_VerifierResultLiftsConfidence(t *testing.T) {
 		t.Errorf("Confidence=%.2f want >=0.85 for promote", inc.Confidence)
 	}
 }
+
+// P2b-H: a chain-keyed alert is routed ONLY by its chain key. Two chains that
+// share a source anchor and a cgroup (a unit) stay two incidents, and an
+// unrooted alert of the same anchor never merges into either.
+func TestChainKeyedRoutingNeverMergesAcrossChains(t *testing.T) {
+	e := NewEngine(0)
+	at := time.Unix(1000, 0)
+	e.ObserveAlert(Alert{ID: "1", At: at, RuleID: "x", Severity: SeverityHigh, SourceID: 5, LineageID: 9, ChainKey: "c:aaaa", KeyKind: "request"})
+	e.ObserveAlert(Alert{ID: "2", At: at, RuleID: "x", Severity: SeverityHigh, SourceID: 5, LineageID: 9, ChainKey: "c:bbbb", KeyKind: "request"})
+	e.ObserveAlert(Alert{ID: "3", At: at, RuleID: "x", Severity: SeverityHigh, SourceID: 5, LineageID: 9}) // unrooted
+	if e.Size() != 3 {
+		t.Fatalf("3 distinct incidents expected (2 chains + 1 fallback), got %d", e.Size())
+	}
+	// a chain-keyed event enriches only its own chain incident
+	e.Observe(Event{ID: "e1", At: at, SourceID: 5, LineageID: 9, ChainKey: "c:aaaa", Summary: "evA"})
+	var a, b, fb *Incident
+	for _, inc := range e.Snapshot() {
+		inc := inc
+		switch inc.ChainKey {
+		case "c:aaaa":
+			a = &inc
+		case "c:bbbb":
+			b = &inc
+		case "":
+			fb = &inc
+		}
+	}
+	if a == nil || b == nil || fb == nil {
+		t.Fatal("missing incident")
+	}
+	if len(a.Evidence) != 2 || len(b.Evidence) != 1 || len(fb.Evidence) != 1 {
+		t.Fatalf("evidence leaked across routes: a=%d b=%d fb=%d", len(a.Evidence), len(b.Evidence), len(fb.Evidence))
+	}
+	if a.KeyKind != "request" {
+		t.Fatalf("key kind label lost: %q", a.KeyKind)
+	}
+	// an unrooted event with the same anchor never enriches a chain incident
+	e.Observe(Event{ID: "e2", At: at, SourceID: 5, LineageID: 9, Summary: "unrooted"})
+	for _, inc := range e.Snapshot() {
+		if inc.ChainKey == "c:aaaa" && len(inc.Evidence) != 2 {
+			t.Fatal("unrooted event merged into a chain incident")
+		}
+	}
+	// sweeping a chain incident must not clear another incident's anchor route
+	e.(*memEngine).Sweep(at.Add(time.Hour))
+	if e.Size() != 0 {
+		t.Fatalf("all inactive incidents swept, left %d", e.Size())
+	}
+}
+
+// P2b-H review: a side-reference link between a writer's incident and the
+// incident of an executor that kept its OWN chain (or a fallback key). It is a
+// read-only cross reference on both incidents; it never merges or creates.
+func TestLinkedFromIsReadOnlyCrossReference(t *testing.T) {
+	e := NewEngine(0)
+	at := time.Now()
+	e.ObserveAlert(Alert{ID: "w", At: at, RuleID: "r", Severity: SeverityHigh, ChainKey: "c:aaaa", KeyKind: "request"})
+	e.ObserveAlert(Alert{ID: "x", At: at, RuleID: "r", Severity: SeverityHigh, ChainKey: "c:bbbb", KeyKind: "session", LinkedFrom: "c:aaaa"})
+	e.ObserveAlert(Alert{ID: "y", At: at, RuleID: "r", Severity: SeverityHigh, ChainKey: "g:12.34", KeyKind: "fallback_pid", LinkedFrom: "c:aaaa"})
+	if e.Size() != 3 {
+		t.Fatalf("a link must never merge or create incidents: size=%d", e.Size())
+	}
+	var w, x Incident
+	for _, inc := range e.Snapshot() {
+		switch inc.ChainKey {
+		case "c:aaaa":
+			w = inc
+		case "c:bbbb":
+			x = inc
+		}
+	}
+	if len(x.LinkedFrom) != 1 || x.LinkedFrom[0] != "c:aaaa" || x.KeyKind != "session" {
+		t.Fatalf("executor incident: linked_from, key kind unchanged: %+v", x)
+	}
+	if len(w.RelatedFallback) != 2 || w.RelatedFallback[0] != "c:bbbb" || w.RelatedFallback[1] != "g:12.34" {
+		t.Fatalf("writer incident must point back at both: %+v", w.RelatedFallback)
+	}
+	if len(w.LinkedFrom) != 0 {
+		t.Fatalf("writer is not linked from itself: %+v", w.LinkedFrom)
+	}
+}

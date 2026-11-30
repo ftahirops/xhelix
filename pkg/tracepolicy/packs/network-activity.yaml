@@ -1,0 +1,19 @@
+version: 1
+name: network-activity
+use_case: Observe outbound TCP connect attempts and attribute them to the current process.
+mode: monitor
+required_hooks: [tcp_connect]
+known_limits:
+  - Connect attempts do not describe all UDP traffic or application-layer payloads.
+  - Destination attribution can be affected by namespaces, NAT, and unavailable symbols.
+benign_controls:
+  - Connect to a local test listener and confirm the flow is observed without blocking it.
+  - Verify a missing optional hook is reported as unavailable rather than active.
+policy:
+  version: 1
+  hooks:
+    - name: tcp_connect_observe
+      type: kprobe
+      symbol: tcp_connect
+      arguments: [pid, family]
+      max_events_per_second: 1000

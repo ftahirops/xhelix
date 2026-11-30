@@ -206,8 +206,8 @@ func (h *HotStore) writeBatch(rows []model.Event) error {
 		return err
 	}
 	stmt, err := tx.Prepare(`
-		INSERT INTO events (id, ts, sensor, severity, host, pid, comm, image, rule, tags)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+		INSERT INTO events (id, ts, sensor, severity, host, pid, comm, image, rule, tags, chain_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 	if err != nil {
 		_ = tx.Rollback()
 		return err
@@ -216,7 +216,7 @@ func (h *HotStore) writeBatch(rows []model.Event) error {
 		tagJSON, _ := json.Marshal(e.Tags)
 		if _, err := stmt.Exec(
 			e.ID.String(), e.Time.UnixNano(), e.Sensor, e.Severity.String(),
-			e.Host, e.PID, e.Comm, e.Image, e.Rule, string(tagJSON),
+			e.Host, e.PID, e.Comm, e.Image, e.Rule, string(tagJSON), chainIDColumn(e),
 		); err != nil {
 			_ = stmt.Close()
 			_ = tx.Rollback()

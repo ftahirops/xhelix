@@ -73,6 +73,7 @@ observe → sign workflow ships in Week 4; this command set is
 intentionally read-only + keygen for now.`,
 	}
 	cmd.AddCommand(newEgressPolicyListCmd())
+	cmd.AddCommand(newEgressPolicyStatusCmd())
 	cmd.AddCommand(newEgressPolicyShowCmd())
 	cmd.AddCommand(newEgressPolicyReloadCmd())
 	cmd.AddCommand(newEgressPolicyKeygenCmd())
@@ -82,6 +83,57 @@ intentionally read-only + keygen for now.`,
 	cmd.AddCommand(newEgressPolicyEnforceCmd())
 	cmd.AddCommand(newEgressPolicyObserveCmd())
 	cmd.AddCommand(newEgressPolicyRevertCmd())
+	return cmd
+}
+
+func newEgressPolicyStatusCmd() *cobra.Command {
+	var sock string
+	cmd := &cobra.Command{Use: "status", Short: "Show verified runtime policy inventory state", RunE: func(cmd *cobra.Command, _ []string) error {
+		client, err := localapi.Dial(sock)
+		if err != nil {
+			return fmt.Errorf("dial policy API: %w", err)
+		}
+		defer client.Close()
+		var status struct {
+			Generation uint64            `json:"generation"`
+			Loaded     int               `json:"loaded"`
+			Invalid    map[string]string `json:"invalid"`
+			LastError  string            `json:"last_error"`
+			Policies   []struct {
+				Binary           string            `json:"binary"`
+				DesiredMode      egresspolicy.Mode `json:"desired_mode"`
+				Validated        bool              `json:"validated"`
+				Enforcing        bool              `json:"enforcing"`
+				EnforcementState string            `json:"enforcement_state"`
+				Reason           string            `json:"reason"`
+			} `json:"policies"`
+		}
+		if err := client.Call("egress.policy.status", nil, &status); err != nil {
+			return err
+		}
+		fmt.Fprintf(cmd.OutOrStdout(), "Generation: %d\nVerified policies: %d\nInvalid policies: %d\n", status.Generation, status.Loaded, len(status.Invalid))
+		if status.LastError != "" {
+			fmt.Fprintf(cmd.OutOrStdout(), "Last error: %s\n", status.LastError)
+		}
+		for _, p := range status.Policies {
+			fmt.Fprintf(cmd.OutOrStdout(), "Policy: %s desired=%s validated=%t enforcing=%t state=%s", p.Binary, p.DesiredMode, p.Validated, p.Enforcing, p.EnforcementState)
+			if p.Reason != "" {
+				fmt.Fprintf(cmd.OutOrStdout(), " reason=%s", p.Reason)
+			}
+			fmt.Fprintln(cmd.OutOrStdout())
+		}
+		invalidNames := make([]string, 0, len(status.Invalid))
+		for name := range status.Invalid {
+			invalidNames = append(invalidNames, name)
+		}
+		sort.Strings(invalidNames)
+		for _, name := range invalidNames {
+			reason := status.Invalid[name]
+			fmt.Fprintf(cmd.OutOrStdout(), "Invalid: %s: %s\n", name, reason)
+		}
+		return nil
+	}}
+	cmd.Flags().StringVar(&sock, "sock", defaultSock, "daemon LocalAPI socket")
 	return cmd
 }
 

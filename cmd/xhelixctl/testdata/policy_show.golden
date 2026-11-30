@@ -1,0 +1,14 @@
+Policy v1 of web.service  sha256 ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12
+  hash 70c06c033be55f27b8e1dc3ed820b0dd9cc8ce444999833df2b1fbc06f6627c6
+  previous -
+  source: candidate v1 d7ad326ac1a02e3017c8d649ee185dea878d3a644cd7b6675cf9e541e4cb3053 signed by alice, machine machine:0123456789abcdef0123456789abcdef, prepared 2026-11-30T12:01:00Z
+  defaults: egress deny, exec deny, listen deny (anything not listed below is DENIED)
+  allowed (kernel-enforceable once P6 loads it): egress 2  exec 1  listen 0  file 0   |  by tier: SAFE 1  NEUTRAL 1  WARN 1
+  not allowed: rejected 1  deferred 0  accepted-but-unmapped 0   compiler cagepolicy.compile.v2
+  ALLOW egress      SAFE    tcp 10.0.0.5:5432  names=db.internal
+  ALLOW egress      WARN    tcp 203.0.113.9:443
+        why: item 8ef0e94666fd1a5c WARN accepted [explicit] by alice  reason: vendor sync, ticket OPS-1
+        tier reason: tls_no_sni = 3 [WARN]
+  ALLOW exec        NEUTRAL /usr/bin/convert  sha256 eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+        why: item 04e91b32875e8cde NEUTRAL accepted [bulk_neutral] by alice
+  NOT ALLOWED [explicit_deny] WARN    0e9068eb83955067  egress:192.0.2.77|443

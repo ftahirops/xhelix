@@ -169,6 +169,34 @@ vm-egressguard-build: ebpf
 vm-egressguard: vm-egressguard-build
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/vm/run_preflight.py --egressguard
 
+# Caged-server reply regression (docs/NETWORK_ISOLATION_AUDIT_2026-11-29.md §9).
+# Guest-only: production egressguard cage; caged server must reply, cage outbound denied.
+.PHONY: vm-replyproto-build vm-replyproto
+vm-replyproto-build: ebpf
+	bash tests/vm/build_replyproto.sh
+
+vm-replyproto: vm-replyproto-build
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/vm/run_preflight.py --replyproto
+
+# Phase L0 lineage regression (docs/LEARNING_AND_CAUSAL_ENGINE_REVIEW_2026-11-29.md §9.2).
+# Guest-only: production xhelix-progs.o; exec/fork lineage + accept attribution.
+.PHONY: vm-lineage-build vm-lineage
+vm-lineage-build: ebpf
+	bash tests/vm/build_lineage.sh
+
+vm-lineage: vm-lineage-build
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/vm/run_preflight.py --lineage
+
+# Phase L2.5 PID-attributed DNS capture regression (roadmap P2).
+# Guest-only: production xhelix-progs.o with DNS capture on; local responder on
+# 127.0.0.53:53 (UDP+TCP); attribution, spoof rejection, no packet loss.
+.PHONY: vm-dnscapture-build vm-dnscapture
+vm-dnscapture-build: ebpf
+	bash tests/vm/build_dnscapture.sh
+
+vm-dnscapture: vm-dnscapture-build
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/vm/run_preflight.py --dnscapture
+
 docs-pdf:
 	@which pandoc >/dev/null 2>&1 || (echo "pandoc required for PDF generation"; exit 1)
 	@which wkhtmltopdf >/dev/null 2>&1 || (echo "wkhtmltopdf required for PDF generation"; exit 1)

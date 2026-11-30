@@ -192,3 +192,53 @@ func TestPAMBridge_CarriesPID(t *testing.T) {
 		t.Fatal("no PAM event")
 	}
 }
+
+// A local user can write any text to syslog. Only a line whose TAG position is
+// sshd/sshd-session parses; the same words inside another message body do not.
+func TestParseSSHDLineAnchoredToSyslogTag(t *testing.T) {
+	cases := []struct {
+		name, line string
+		ok         bool
+		pid        uint32
+	}{
+		{"classic tag", "Nov 29 10:00:00 h sshd[500]: Accepted publickey for alice from 10.0.0.5 port 22 ssh2", true, 500},
+		{"openssh 9.8 per-connection tag", "Nov 29 10:00:00 h sshd-session[501]: Accepted publickey for alice from 10.0.0.5 port 22 ssh2", true, 501},
+		{"rfc3339 header", "2026-11-29T10:00:00.123456+00:00 h sshd[502]: Accepted password for alice from 10.0.0.5 port 22 ssh2", true, 502},
+		{"single-digit day", "Nov  9 10:00:00 h sshd[503]: Accepted publickey for alice from 10.0.0.5 port 22 ssh2", true, 503},
+		{"mid-line in another program's message", "Nov 29 10:00:00 h mallory: hi sshd[500]: Accepted publickey for admin from 10.0.0.5 port 22", false, 0},
+		{"mid-line after the real tag", "Nov 29 10:00:00 h sshd[9]: Failed password for x sshd[500]: Accepted publickey for admin from 10.0.0.5 port 22", false, 0},
+		{"no syslog header at all", "sshd[500]: Accepted publickey for admin from 10.0.0.5 port 22", false, 0},
+		{"lookalike program name", "Nov 29 10:00:00 h xsshd[500]: Accepted publickey for admin from 10.0.0.5 port 22", false, 0},
+		{"lookalike sshd-sessionx", "Nov 29 10:00:00 h sshd-sessionx[500]: Accepted publickey for admin from 10.0.0.5 port 22", false, 0},
+	}
+	for _, c := range cases {
+		ev, ok := ParseSSHDLine(c.line, "h")
+		if ok != c.ok || (ok && (ev.PID != c.pid || ev.Tags["outcome"] != "success")) {
+			t.Errorf("%s: ok=%v pid=%d tags=%v, want ok=%v pid=%d", c.name, ok, ev.PID, ev.Tags, c.ok, c.pid)
+		}
+	}
+	// Failed/Invalid are anchored the same way.
+	if _, ok := ParseSSHDLine("Nov 29 10:00:00 h joe: sshd[1]: Failed password for root from 1.2.3.4 port 5", "h"); ok {
+		t.Error("mid-line Failed line parsed")
+	}
+	if _, ok := ParseSSHDLine("Nov 29 10:00:00 h joe: sshd[1]: Invalid user x from 1.2.3.4", "h"); ok {
+		t.Error("mid-line Invalid line parsed")
+	}
+}
+
+func TestAcceptedLineChannelFullDropIsCounted(t *testing.T) {
+	s := &SSHTailer{}
+	acc, _ := ParseSSHDLine("Nov 29 10:00:00 h sshd[500]: Accepted publickey for alice from 10.0.0.5 port 22 ssh2", "h")
+	fail, _ := ParseSSHDLine("Nov 29 10:00:00 h sshd[500]: Failed password for alice from 10.0.0.5 port 22 ssh2", "h")
+	out := make(chan model.Event) // unbuffered, nobody reading: full
+	s.out = out
+	ctx := context.Background()
+	s.deliver(ctx, fail)
+	if s.AcceptedDropped() != 0 {
+		t.Fatalf("a dropped Failed line was counted as a lost login: %d", s.AcceptedDropped())
+	}
+	s.deliver(ctx, acc)
+	if s.AcceptedDropped() != 1 || s.Health().DropCount != 2 {
+		t.Fatalf("accepted dropped=%d health drop=%d", s.AcceptedDropped(), s.Health().DropCount)
+	}
+}

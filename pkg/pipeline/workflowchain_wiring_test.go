@@ -83,8 +83,13 @@ func TestStampWorkflowChain_NilDeps_NoPanic(t *testing.T) {
 	p := &Pipeline{} // no ProcTree, no Origins
 	ev := &model.Event{PID: 1, Tags: map[string]string{}}
 	p.stampWorkflowChain(ev)
-	if ev.Tags["chain_id"] == "" {
-		t.Error("chain_id should still be stamped (root 0, unknown type)")
+	// Root 0 is unrooted: the stamp still runs (root_id/phase/learnable are
+	// written) but NO chain_id, so unrooted events never share one chain.
+	if _, ok := ev.Tags["chain_id"]; ok {
+		t.Errorf("unrooted event must not get a chain_id, got %q", ev.Tags["chain_id"])
+	}
+	if ev.Tags["root_id"] != "0" || ev.Tags["learnable"] != "false" {
+		t.Errorf("unrooted stamp incomplete: %v", ev.Tags)
 	}
 }
 

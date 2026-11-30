@@ -54,7 +54,10 @@ func TestEveTailerBoundsOversizedRecordAndSurfacesDecodeLoss(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- tailer.tail(ctx, f, out) }()
 	deadline := time.Now().Add(time.Second)
-	for tailer.LinesRead() != 2 && time.Now().Before(deadline) {
+	// LinesRead is bumped before the record is projected and delivered, so
+	// wait for the delivered event too: cancelling between the two races the
+	// tailer's select on ctx.Done() against the send (flaky under -race).
+	for (tailer.LinesRead() != 2 || len(out) != 1) && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
 	cancel()

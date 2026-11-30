@@ -2,16 +2,21 @@ package ebpf
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"hash/fnv"
 	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"github.com/xhelix/xhelix/pkg/dbsemantic"
+	"github.com/xhelix/xhelix/pkg/dnscapture"
 	"github.com/xhelix/xhelix/pkg/fastcgi"
 	"github.com/xhelix/xhelix/pkg/model"
 )
@@ -74,6 +79,15 @@ type xhEventHdr struct {
 // smaller than this. 6 uint32 fields after the leading uint64.
 const hdrSize = 8 + 4*6 + 8 + 16 // 56
 
+// Kind flag bits (mirror XH_HDR_V2_FLAG / XH_HDR_V3_FLAG in all.bpf.c).
+// v2 appends process_start_boot_ns + event_boot_ns (16 bytes). v3 (only valid
+// together with v2) appends parent_start_boot_ns(8) + pid_ns_inum(4) +
+// parent_pid_ns_inum(4). Payload offsets follow the extended header.
+const (
+	hdrV2Flag = uint32(1) << 31
+	hdrV3Flag = uint32(1) << 30
+)
+
 // defaultBoolTags is the set of boolean-shaped tags that every
 // ebpf.* event pre-populates with "false".
 //
@@ -106,13 +120,28 @@ func Decode(raw []byte) (model.Event, error) {
 	}
 	offset := hdrSize
 	var startBootNS, eventBootNS uint64
-	if h.Kind&(1<<31) != 0 {
-		h.Kind &^= 1 << 31
+	var parentStartBootNS uint64
+	var pidNS, parentPIDNS uint32
+	if h.Kind&hdrV3Flag != 0 && h.Kind&hdrV2Flag == 0 {
+		return model.Event{}, fmt.Errorf("ebpf decode: v3 lineage flag without v2 identity flag")
+	}
+	if h.Kind&hdrV2Flag != 0 {
+		h.Kind &^= hdrV2Flag
 		if len(raw) < hdrSize+16 {
 			return model.Event{}, fmt.Errorf("ebpf decode: truncated v2 identity header")
 		}
 		startBootNS = binary.LittleEndian.Uint64(raw[hdrSize : hdrSize+8])
 		eventBootNS = binary.LittleEndian.Uint64(raw[hdrSize+8 : hdrSize+16])
+		offset += 16
+	}
+	if h.Kind&hdrV3Flag != 0 {
+		h.Kind &^= hdrV3Flag
+		if len(raw) < hdrSize+32 {
+			return model.Event{}, fmt.Errorf("ebpf decode: truncated v3 lineage header")
+		}
+		parentStartBootNS = binary.LittleEndian.Uint64(raw[hdrSize+16 : hdrSize+24])
+		pidNS = binary.LittleEndian.Uint32(raw[hdrSize+24 : hdrSize+28])
+		parentPIDNS = binary.LittleEndian.Uint32(raw[hdrSize+28 : hdrSize+32])
 		offset += 16
 	}
 
@@ -125,7 +154,13 @@ func Decode(raw []byte) (model.Event, error) {
 	ev.CGroupID = h.CGroupID
 	ev.Comm = nullTerm(h.Comm[:])
 	if startBootNS != 0 && eventBootNS >= startBootNS {
-		ev.KernelIdentity = &model.KernelIdentity{StartBootNS: startBootNS, EventBootNS: eventBootNS}
+		ev.KernelIdentity = &model.KernelIdentity{StartBootNS: startBootNS, EventBootNS: eventBootNS, PIDNamespaceID: uint64(pidNS)}
+		// The parent generation must predate the child's; anything else is a
+		// torn read (real_parent changed mid-record) and is reported unknown.
+		if parentStartBootNS != 0 && parentStartBootNS <= startBootNS {
+			ev.KernelIdentity.ParentStartBootNS = parentStartBootNS
+			ev.KernelIdentity.ParentPIDNamespaceID = uint64(parentPIDNS)
+		}
 	}
 	// Pre-populate every documented bool-shaped tag with "false" so
 	// CEL rules that test `event.tags["X"] == "true"` never error
@@ -147,6 +182,14 @@ func Decode(raw []byte) (model.Event, error) {
 		decodeFileOpen(payload, &ev)
 	case KindNetConnect, KindNetBind:
 		decodeNetEvent(payload, &ev)
+	case KindNetAccept:
+		decodeNetAcceptEvent(payload, &ev)
+	case KindProcFork:
+		if err := decodeProcFork(payload, &ev, h); err != nil {
+			return model.Event{}, err
+		}
+	case KindNetClose, KindNetUDPClose:
+		decodeNetCloseEvent(payload, &ev)
 	case KindNetBytes:
 		decodeNetBytesEvent(payload, &ev)
 	case KindNetRawSock:
@@ -164,6 +207,18 @@ func Decode(raw []byte) (model.Event, error) {
 		decodeDBQueryEvent(payload, &ev)
 	case KindFCGIRequest:
 		decodeFCGIRequestEvent(&ev, payload)
+	case KindFCGICtl:
+		decodeFCGICtlEvent(&ev, payload)
+	case KindFCGIUnix:
+		decodeFCGIUnixEvent(&ev, payload)
+	case KindFileWrite:
+		if err := decodeFileWriteEvent(&ev, payload); err != nil {
+			return model.Event{}, err
+		}
+	case KindFileTaintHit:
+		if err := decodeFileTaintHitEvent(&ev, payload); err != nil {
+			return model.Event{}, err
+		}
 	case KindBPFSyscall:
 		decodeBPFSyscall(payload, &ev)
 	case KindPtrace:
@@ -176,6 +231,10 @@ func Decode(raw []byte) (model.Event, error) {
 		ev.Tags["mount"] = "true"
 	case KindProcScrape:
 		decodeProcScrape(payload, &ev)
+	case KindDNSQuery, KindDNSAnswer:
+		if err := decodeDNSEvent(payload, &ev, EventKind(h.Kind)); err != nil {
+			return model.Event{}, err
+		}
 	}
 	return ev, nil
 }
@@ -234,6 +293,163 @@ func decodeProcScrape(b []byte, ev *model.Event) {
 	ev.Tags["proc_scrape"] = "true"
 }
 
+// decodeProcFork re-projects an XH_EV_PROC_FORK record onto the CHILD so the
+// pipeline's process-tree path admits it like any other process event. The
+// header described the forking parent (current task); its generation becomes
+// the child's ParentStartBootNS. Payload:
+//
+//	child_pid(4) | child_pid_ns_inum(4) | child_start_boot_ns(8) | child_cgroup_id(8)
+//
+// A fork record without a kernel generation for either side is rejected:
+// a child node keyed by bare PID would be indistinguishable from PID reuse.
+func decodeProcFork(b []byte, ev *model.Event, h xhEventHdr) error {
+	if len(b) < 24 {
+		return fmt.Errorf("ebpf decode: truncated proc_fork payload")
+	}
+	childPID := binary.LittleEndian.Uint32(b[0:4])
+	childNS := binary.LittleEndian.Uint32(b[4:8])
+	childStart := binary.LittleEndian.Uint64(b[8:16])
+	childCG := binary.LittleEndian.Uint64(b[16:24])
+	parent := ev.KernelIdentity
+	if childPID == 0 || childPID == h.PID || childStart == 0 || parent == nil || parent.StartBootNS == 0 || childStart < parent.StartBootNS || parent.EventBootNS < childStart {
+		return fmt.Errorf("ebpf decode: proc_fork without consistent kernel generations")
+	}
+	ev.PID = childPID
+	ev.TID = childPID
+	ev.ParentPID = h.PID
+	if childCG != 0 {
+		ev.CGroupID = childCG
+	}
+	ki := &model.KernelIdentity{
+		StartBootNS:          childStart,
+		EventBootNS:          parent.EventBootNS,
+		PIDNamespaceID:       uint64(childNS),
+		ParentStartBootNS:    parent.StartBootNS,
+		ParentPIDNamespaceID: parent.PIDNamespaceID,
+		ParentCGroupID:       h.CGroupID,
+	}
+	ev.Tags["parent_cgroup_id"] = strconv.FormatUint(h.CGroupID, 10)
+	// Extended payload: the child's own real_parent. clone(CLONE_PARENT) makes
+	// it the forker's parent, not the forker; the header describes the forker,
+	// so naming it would be a WRONG parent. Use the child's real_parent instead
+	// (its cgroup is not carried, so the legacy-parent upgrade, which requires
+	// it, is deliberately unavailable for such edges).
+	if len(b) >= 40 {
+		realPPID := binary.LittleEndian.Uint32(b[24:28])
+		realNS := binary.LittleEndian.Uint32(b[28:32])
+		realStart := binary.LittleEndian.Uint64(b[32:40])
+		if realPPID != 0 && realPPID != h.PID {
+			if realStart == 0 || realStart > childStart {
+				return fmt.Errorf("ebpf decode: proc_fork real parent without consistent generation")
+			}
+			ev.ParentPID = realPPID
+			ki.ParentStartBootNS = realStart
+			ki.ParentPIDNamespaceID = uint64(realNS)
+			ki.ParentCGroupID = 0
+			delete(ev.Tags, "parent_cgroup_id")
+			ev.Tags["fork_clone_parent"] = "true"
+			// The forker (header process) is NOT the edge parent but its
+			// provenance must still reach the child (no taint laundering).
+			ev.Tags["fork_forker_pid"] = strconv.FormatUint(uint64(h.PID), 10)
+			ev.Tags["fork_forker_start_boot_ns"] = strconv.FormatUint(parent.StartBootNS, 10)
+			ev.Tags["fork_forker_pid_ns"] = strconv.FormatUint(parent.PIDNamespaceID, 10)
+		}
+	}
+	// P2b-D: the child's audit session identity (fork payload bytes 40..48).
+	if len(b) >= 48 {
+		ki.AuditSessionObserved = true
+		ki.AuditLoginUID = binary.LittleEndian.Uint32(b[40:44])
+		ki.AuditSessionID = binary.LittleEndian.Uint32(b[44:48])
+	}
+	ev.KernelIdentity = ki
+	ev.Tags["fork_only"] = "true" // until a later proc_spawn (exec) for the same generation
+	return nil
+}
+
+// decodeNetAcceptEvent parses an XH_EV_NET_ACCEPT payload:
+//
+//	family(4) | daddr(16) | dport(2) | sport(2) | saddr(16)
+//
+// Socket perspective, like the byte/close records: dst_* is the REMOTE peer
+// and src_port is the local (listening) port, so connstate joins all three on
+// one tuple. outbound stays "false"; direction=inbound.
+func decodeNetAcceptEvent(b []byte, ev *model.Event) {
+	if len(b) < 4+16+2+2 {
+		return
+	}
+	family := binary.LittleEndian.Uint32(b[0:4])
+	peer := b[4:20]
+	peerPort := binary.LittleEndian.Uint16(b[20:22])
+	localPort := binary.LittleEndian.Uint16(b[22:24])
+	var local []byte
+	if len(b) >= 4+16+2+2+16 {
+		local = b[24:40]
+	}
+	stampAddrs(ev, family, peer, local, true)
+	ev.Tags["dst_port"] = fmt.Sprintf("%d", peerPort)
+	ev.Tags["peer_ip"] = ev.Tags["dst_ip"]
+	ev.Tags["peer_port"] = ev.Tags["dst_port"]
+	if localPort != 0 {
+		ev.Tags["src_port"] = fmt.Sprintf("%d", localPort)
+		ev.Tags["local_port"] = ev.Tags["src_port"]
+	}
+	ev.Tags["protocol"] = "tcp"
+	ev.Tags["direction"] = "inbound"
+	ev.Tags["accept"] = "true"
+}
+
+// stampAddrs writes the socket-perspective peer (dst_ip) and, when the
+// record carries it, the local address (local_ip). IPv4 lives in bytes
+// [12..15] of the 16-byte network-order buffer; an AF_INET6 record whose
+// address is v4-mapped (::ffff:a.b.c.d) renders as the dotted IPv4 (so a
+// dual-stack socket and an AF_INET socket to the same peer agree) and is
+// flagged dst_v4mapped. An all-zero peer (an unconnected UDP socket whose
+// peer the kernel could not recover) leaves dst_ip unset and sets
+// peer_unknown=true rather than reporting 0.0.0.0/:: as a destination.
+func stampAddrs(ev *model.Event, family uint32, peer, local []byte, keepZeroPeer bool) {
+	switch family {
+	case 2:
+		ev.Tags["family"] = "inet"
+	case 10:
+		ev.Tags["family"] = "inet6"
+	default:
+		ev.Tags["family"] = fmt.Sprintf("%d", family)
+		return
+	}
+	if len(peer) >= 16 {
+		if !keepZeroPeer && allZero(peer[:16]) {
+			ev.Tags["peer_unknown"] = "true"
+		} else {
+			ip, mapped := addrFromBytes(family, peer[:16])
+			ev.Tags["dst_ip"] = ip
+			if mapped {
+				ev.Tags["dst_v4mapped"] = "true"
+			}
+		}
+	}
+	if len(local) >= 16 && !allZero(local[:16]) {
+		ip, _ := addrFromBytes(family, local[:16])
+		ev.Tags["local_ip"] = ip
+	}
+}
+
+func addrFromBytes(family uint32, b []byte) (string, bool) {
+	if family == 2 {
+		return net.IPv4(b[12], b[13], b[14], b[15]).String(), false
+	}
+	ip := net.IP(append([]byte(nil), b[:16]...))
+	return ip.String(), ip.To4() != nil
+}
+
+func allZero(b []byte) bool {
+	for _, x := range b {
+		if x != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func decodeProcSpawn(b []byte, ev *model.Event) {
 	if len(b) < 256 {
 		return
@@ -255,6 +471,23 @@ func decodeProcSpawn(b []byte, ev *model.Event) {
 	if len(b) >= 268 {
 		if binary.LittleEndian.Uint32(b[264:268]) != 0 {
 			ev.Tags["stdout_is_socket"] = "true"
+		}
+	}
+
+	// P2b-D audit session identity (absent in records from older objects).
+	if len(b) >= 276 && ev.KernelIdentity != nil {
+		ev.KernelIdentity.AuditSessionObserved = true
+		ev.KernelIdentity.AuditLoginUID = binary.LittleEndian.Uint32(b[268:272])
+		ev.KernelIdentity.AuditSessionID = binary.LittleEndian.Uint32(b[272:276])
+	}
+
+	// P2b-G: the executed image's inode and whether the kernel found it in the
+	// written-inode map (absent in records from older objects).
+	if len(b) >= 296 {
+		ev.Tags["exe_ino"] = strconv.FormatUint(binary.LittleEndian.Uint64(b[280:288]), 10)
+		ev.Tags["exe_dev"] = strconv.FormatUint(uint64(binary.LittleEndian.Uint32(b[288:292])), 10)
+		if binary.LittleEndian.Uint32(b[292:296]) != 0 {
+			ev.Tags["written_hit"] = "true"
 		}
 	}
 
@@ -281,13 +514,64 @@ func decodeProcSpawn(b []byte, ev *model.Event) {
 	}
 	ev.Tags["path"] = ev.Image
 
-	// argv capture from /proc/<pid>/cmdline.
-	if ev.PID > 0 {
-		if body, err := osReadFile("/proc/" + itoa(int(ev.PID)) + "/cmdline"); err == nil {
+	decodeSpawnArgv(b, ev)
+}
+
+// Spawn argv accounting (process-wide; surfaced through Health).
+var (
+	spawnArgvKernel      atomic.Uint64
+	spawnArgvProc        atomic.Uint64
+	spawnArgvUnavailable atomic.Uint64
+)
+
+// SpawnArgvCounts returns how many proc_spawn records took their argv from the
+// kernel capture, from the /proc fallback, or had none.
+func SpawnArgvCounts() (kernel, proc, unavailable uint64) {
+	return spawnArgvKernel.Load(), spawnArgvProc.Load(), spawnArgvUnavailable.Load()
+}
+
+// spawnArgvOff is the payload offset of the kernel-captured argv
+// (struct xh_proc_spawn: argv_len, argv_flags, argv[XH_ARGV_MAX]).
+const (
+	spawnArgvOff = 296
+	spawnArgvMax = 1024
+)
+
+// decodeSpawnArgv sets argv/argc and argv_source=kernel|proc|unavailable. The
+// kernel copy is taken at exec time, so it survives a process that exits before
+// this record is decoded; /proc/<pid>/cmdline is only a fallback for objects
+// without the capture (or a failed kernel read) and is empty for an exited
+// process.
+func decodeSpawnArgv(b []byte, ev *model.Event) {
+	if len(b) >= spawnArgvOff+8 {
+		n := int(binary.LittleEndian.Uint32(b[spawnArgvOff : spawnArgvOff+4]))
+		flags := binary.LittleEndian.Uint32(b[spawnArgvOff+4 : spawnArgvOff+8])
+		if n > spawnArgvMax {
+			n = spawnArgvMax
+		}
+		if n > 0 && len(b) >= spawnArgvOff+8+n {
+			body := b[spawnArgvOff+8 : spawnArgvOff+8+n]
 			ev.Tags["argv"] = sanitiseArgv(body)
 			ev.Tags["argc"] = itoa(strings.Count(string(body), "\x00"))
+			ev.Tags["argv_source"] = "kernel"
+			if flags&1 != 0 {
+				ev.Tags["argv_truncated"] = "true"
+			}
+			spawnArgvKernel.Add(1)
+			return
 		}
 	}
+	if ev.PID > 0 {
+		if body, err := osReadFile("/proc/" + itoa(int(ev.PID)) + "/cmdline"); err == nil && len(body) > 0 {
+			ev.Tags["argv"] = sanitiseArgv(body)
+			ev.Tags["argc"] = itoa(strings.Count(string(body), "\x00"))
+			ev.Tags["argv_source"] = "proc"
+			spawnArgvProc.Add(1)
+			return
+		}
+	}
+	ev.Tags["argv_source"] = "unavailable"
+	spawnArgvUnavailable.Add(1)
 }
 
 func decodeProcCred(b []byte, ev *model.Event) {
@@ -323,18 +607,11 @@ func decodeNetEvent(b []byte, ev *model.Event) {
 	family := binary.LittleEndian.Uint32(b[0:4])
 	addr := b[4:20]
 	port := binary.LittleEndian.Uint16(b[20:22])
-	switch family {
-	case 2: // AF_INET
-		ip := net.IPv4(addr[12], addr[13], addr[14], addr[15])
-		ev.Tags["dst_ip"] = ip.String()
-		ev.Tags["family"] = "inet"
-	case 10: // AF_INET6
-		ip := net.IP(addr)
-		ev.Tags["dst_ip"] = ip.String()
-		ev.Tags["family"] = "inet6"
-	default:
-		ev.Tags["family"] = fmt.Sprintf("%d", family)
+	var local []byte
+	if len(b) >= 4+16+2+2+16 {
+		local = b[24:40]
 	}
+	stampAddrs(ev, family, addr, local, true)
 	ev.Tags["dst_port"] = fmt.Sprintf("%d", port)
 	// sport is the new field added by T0.4. Older programs (or
 	// the sys_enter_connect tracepoint variant) emit zero, which
@@ -350,8 +627,9 @@ func decodeNetEvent(b []byte, ev *model.Event) {
 }
 
 // decodeNetBytesEvent parses an XH_EV_NET_BYTES payload:
-// family(4) | daddr(16) | dport(2) | sport(2) | bytes(4) | dir(1) | _pad(3).
-// Emitted by kprobe_tcp_sendmsg (dir=0) and kprobe_tcp_recvmsg (dir=1).
+// family(4) | daddr(16) | dport(2) | sport(2) | bytes(4) | dir(1) |
+// quic(1) | protocol(1) | pad(2). Current objects emit successful return
+// bytes; older objects emitted requested entry sizes and omit protocol.
 func decodeNetBytesEvent(b []byte, ev *model.Event) {
 	if len(b) < 4+16+2+2+4+1 {
 		return
@@ -362,24 +640,24 @@ func decodeNetBytesEvent(b []byte, ev *model.Event) {
 	sport := binary.LittleEndian.Uint16(b[22:24])
 	bytes := binary.LittleEndian.Uint32(b[24:28])
 	dir := b[28]
-	// b[29] = _pad[0]: EO.5c QUIC long-header confirmation (udp/443, gated).
+	// b[29] = quic, b[30] = protocol (0 in legacy objects; treated as TCP).
 	quicConfirmed := len(b) > 29 && b[29] == 1
 
-	switch family {
-	case 2:
-		ip := net.IPv4(addr[12], addr[13], addr[14], addr[15])
-		ev.Tags["dst_ip"] = ip.String()
-		ev.Tags["family"] = "inet"
-	case 10:
-		ip := net.IP(addr)
-		ev.Tags["dst_ip"] = ip.String()
-		ev.Tags["family"] = "inet6"
+	var local []byte
+	if len(b) >= 48 {
+		local = b[32:48]
 	}
+	stampAddrs(ev, family, addr, local, false)
 	ev.Tags["dst_port"] = fmt.Sprintf("%d", dport)
 	if sport != 0 {
 		ev.Tags["src_port"] = fmt.Sprintf("%d", sport)
 	}
 	ev.Tags["bytes"] = fmt.Sprintf("%d", bytes)
+	if len(b) > 30 {
+		ev.Tags["byte_count_basis"] = "kernel_successful_return"
+	} else {
+		ev.Tags["byte_count_basis"] = "legacy_requested"
+	}
 	if dir == 0 {
 		ev.Tags["dir"] = "out"
 	} else {
@@ -387,6 +665,47 @@ func decodeNetBytesEvent(b []byte, ev *model.Event) {
 	}
 	if quicConfirmed {
 		ev.Tags["quic_confirmed"] = "1"
+	}
+	if len(b) > 31 && b[31]&1 != 0 {
+		// Unconnected UDP socket: the peer (if any) came from the message's
+		// sockaddr, not from the socket, and no connect() ever named it.
+		ev.Tags["udp_unconnected"] = "true"
+		if b[31]&2 != 0 {
+			// The local port was explicitly bound (SOCK_BINDPORT_LOCK): a
+			// server-style socket, not an ephemeral autobind.
+			ev.Tags["udp_bound"] = "true"
+		}
+	}
+	if len(b) > 30 {
+		switch b[30] {
+		case 6:
+			ev.Tags["protocol"] = "tcp"
+		case 17:
+			ev.Tags["protocol"] = "udp"
+		}
+	}
+}
+
+// decodeNetCloseEvent parses family(4)|protocol(4)|daddr(16)|dport(2)|sport(2)|saddr(16, optional).
+func decodeNetCloseEvent(b []byte, ev *model.Event) {
+	if len(b) < 28 {
+		return
+	}
+	family := binary.LittleEndian.Uint32(b[:4])
+	protocol := binary.LittleEndian.Uint32(b[4:8])
+	addr := b[8:24]
+	var local []byte
+	if len(b) >= 44 {
+		local = b[28:44]
+	}
+	stampAddrs(ev, family, addr, local, false)
+	ev.Tags["dst_port"] = fmt.Sprintf("%d", binary.LittleEndian.Uint16(b[24:26]))
+	ev.Tags["src_port"] = fmt.Sprintf("%d", binary.LittleEndian.Uint16(b[26:28]))
+	switch protocol {
+	case 6:
+		ev.Tags["protocol"] = "tcp"
+	case 17:
+		ev.Tags["protocol"] = "udp"
 	}
 }
 
@@ -444,7 +763,14 @@ func decodeFCGIRequestEvent(ev *model.Event, b []byte) {
 	if len(b) < 4 {
 		return
 	}
-	blen := int(binary.LittleEndian.Uint32(b[:4]))
+	rawLen := binary.LittleEndian.Uint32(b[:4])
+	// Bit 31: the kernel captured fewer bytes than the PARAMS record content
+	// (the 1024-byte cap cut it): HTTP_HOST etc. may be missing.
+	if rawLen&0x80000000 != 0 {
+		ev.Tags["params_truncated"] = "true"
+		rawLen &^= 0x80000000
+	}
+	blen := int(rawLen)
 	data := b[4:]
 	if blen < len(data) {
 		data = data[:blen]
@@ -453,23 +779,59 @@ func decodeFCGIRequestEvent(ev *model.Event, b []byte) {
 	if !ok {
 		return
 	}
-	host := r.Host
+	// Every value is client controlled (nginx forwards HTTP_HOST, REQUEST_URI
+	// verbatim): sanitise + bound here, at ingest. The trusted vhost label is
+	// SERVER_NAME (the configured nginx server_name); HTTP_HOST is the client's
+	// claim and is kept only as a separate tag. Only the URI PATH is kept (the
+	// query string carries tokens/PII).
+	claimed := fastcgi.SanitizeLabel(r.Host, fastcgi.MaxHostLen)
+	host := fastcgi.SanitizeLabel(r.ServerName, fastcgi.MaxHostLen)
 	if host == "" {
-		host = r.ServerName
+		host = claimed
 	}
 	if host != "" {
 		ev.Tags["http_host"] = host
 	}
-	if r.Method != "" {
-		ev.Tags["http_method"] = r.Method
+	if claimed != "" {
+		ev.Tags["http_host_claimed"] = claimed
 	}
-	if r.URI != "" {
-		ev.Tags["http_uri"] = r.URI
+	if m := fastcgi.SanitizeMethod(r.Method); m != "" {
+		ev.Tags["http_method"] = m
 	}
-	if r.Script != "" {
-		ev.Tags["script_filename"] = r.Script
+	if u := fastcgi.SanitizePath(r.URI, fastcgi.MaxPathLen); u != "" {
+		ev.Tags["http_uri"] = u
+	}
+	if sc := fastcgi.SanitizeLabel(r.Script, fastcgi.MaxScriptLen); sc != "" {
+		ev.Tags["script_filename"] = sc
 	}
 	ev.Tags["fidelity"] = "coarse"
+}
+
+// decodeFCGICtlEvent parses an XH_EV_FCGI_CTL payload:
+// rec_type(1) | dir(1) | request_id(2 LE) | flags(1) | have_flags(1) | pad(2).
+// rec_type 1 = BEGIN_REQUEST (worker recv), 3 = END_REQUEST (worker send).
+// The record is a request-boundary marker only; it carries no request identity.
+func decodeFCGICtlEvent(ev *model.Event, b []byte) {
+	ev.Tags["kind"] = "fcgi_ctl"
+	if len(b) < 8 {
+		return
+	}
+	switch b[0] {
+	case 1:
+		ev.Tags["fcgi_ctl"] = "begin"
+		if b[5] != 0 {
+			if b[4]&1 != 0 {
+				ev.Tags["fcgi_keep_conn"] = "true"
+			} else {
+				ev.Tags["fcgi_keep_conn"] = "false"
+			}
+		}
+	case 3:
+		ev.Tags["fcgi_ctl"] = "end"
+	default:
+		return
+	}
+	ev.Tags["fcgi_request_id"] = strconv.FormatUint(uint64(binary.LittleEndian.Uint16(b[2:4])), 10)
 }
 
 // decodeSSLReadEvent parses an XH_EV_SSL_READ payload:
@@ -721,6 +1083,76 @@ func decodeMprotect(b []byte, ev *model.Event) {
 	ev.Severity = model.SeverityCritical
 }
 
+// dnsEventFixed is the fixed part of struct xh_dns_evt after the header:
+// sock_id(8) | total_len(4) | local_port(2) | peer_port(2) | peer_addr(16) |
+// family(1) | proto(1) | seg0_len(2) | seg1_len(2) | pad(2), then data[512]
+// (a query's second iovec segment starts at data[256]).
+const (
+	dnsEventFixed = 40
+	dnsEventData  = 512
+	dnsQuerySeg   = 256
+)
+
+// decodeDNSEvent projects an XH_EV_DNS_QUERY / XH_EV_DNS_ANSWER payload into
+// a typed dnscapture.Record on ev.Raw. Nothing is parsed here beyond the
+// fixed layout: DNS parsing and query/response matching are pkg/dnscapture's.
+func decodeDNSEvent(b []byte, ev *model.Event, kind EventKind) error {
+	if len(b) < dnsEventFixed+dnsEventData {
+		return fmt.Errorf("ebpf decode: truncated dns payload (%d bytes)", len(b))
+	}
+	rec := &dnscapture.Record{
+		SockID:    binary.LittleEndian.Uint64(b[0:8]),
+		Total:     binary.LittleEndian.Uint32(b[8:12]),
+		LocalPort: binary.LittleEndian.Uint16(b[12:14]),
+		PeerPort:  binary.LittleEndian.Uint16(b[14:16]),
+		Proto:     b[33],
+		Comm:      ev.Comm,
+		At:        ev.Time,
+		Proc:      dnscapture.Process{PID: ev.PID, CGroupID: ev.CGroupID},
+	}
+	if ki := ev.KernelIdentity; ki != nil {
+		rec.Proc.StartBootNS, rec.Proc.PIDNS = ki.StartBootNS, ki.PIDNamespaceID
+	}
+	addr := b[16:32]
+	switch b[32] {
+	case 2:
+		rec.Peer, rec.PeerKnown = netip.AddrFrom4([4]byte{addr[12], addr[13], addr[14], addr[15]}), true
+	case 10:
+		var a [16]byte
+		copy(a[:], addr)
+		rec.Peer, rec.PeerKnown = netip.AddrFrom16(a).Unmap(), true
+	}
+	seg0 := int(binary.LittleEndian.Uint16(b[34:36]))
+	seg1 := int(binary.LittleEndian.Uint16(b[36:38]))
+	data := b[dnsEventFixed : dnsEventFixed+dnsEventData]
+	if kind == KindDNSQuery {
+		rec.Dir = dnscapture.DirQuery
+		if seg0 > dnsQuerySeg || seg1 > dnsQuerySeg {
+			return fmt.Errorf("ebpf decode: dns query segments %d/%d exceed %d", seg0, seg1, dnsQuerySeg)
+		}
+		rec.Data = append(append([]byte(nil), data[:seg0]...), data[dnsQuerySeg:dnsQuerySeg+seg1]...)
+	} else {
+		rec.Dir = dnscapture.DirAnswer
+		if seg0 > dnsEventData {
+			return fmt.Errorf("ebpf decode: dns answer length %d exceeds %d", seg0, dnsEventData)
+		}
+		rec.Data = append([]byte(nil), data[:seg0]...)
+	}
+	ev.Raw = rec
+	ev.Tags["protocol"] = "udp"
+	if rec.Proto == dnscapture.ProtoTCP {
+		ev.Tags["protocol"] = "tcp"
+	}
+	if rec.PeerKnown {
+		ev.Tags["dst_ip"] = rec.Peer.String()
+	}
+	ev.Tags["dst_port"] = strconv.Itoa(int(rec.PeerPort))
+	if rec.LocalPort != 0 {
+		ev.Tags["src_port"] = strconv.Itoa(int(rec.LocalPort))
+	}
+	return nil
+}
+
 func nullTerm(b []byte) string {
 	for i, c := range b {
 		if c == 0 {
@@ -734,11 +1166,15 @@ func sensorForKind(k EventKind) string {
 	switch k {
 	case KindProcSpawn, KindProcCred:
 		return "ebpf.proc"
+	case KindProcFork:
+		// Distinct sensor on purpose: rules, LOTL scoring and spawn-burst
+		// counting key on sensor=="ebpf.proc" and must not see every fork.
+		return "ebpf.fork"
 	case KindProcExit:
 		return "ebpf.exit"
 	case KindFileOpen:
 		return "ebpf.file"
-	case KindNetConnect, KindNetBind, KindNetRawSock, KindNetICMP, KindNetBytes:
+	case KindNetConnect, KindNetBind, KindNetRawSock, KindNetICMP, KindNetBytes, KindNetClose, KindNetUDPClose, KindNetAccept:
 		return "ebpf.net"
 	case KindCapSet:
 		return "ebpf.cap"
@@ -756,6 +1192,10 @@ func sensorForKind(k EventKind) string {
 		return "ebpf.memory"
 	case KindProcScrape:
 		return "ebpf.procscrape"
+	case KindDNSQuery, KindDNSAnswer:
+		return "ebpf.dns"
+	case KindFileWrite, KindFileTaintHit:
+		return "ebpf.filechain"
 	}
 	return "ebpf"
 }
@@ -768,4 +1208,74 @@ func severityForKind(k EventKind) model.Severity {
 		return model.SeverityWarn
 	}
 	return model.SeverityNotice
+}
+
+// decodeFCGIUnixEvent parses an XH_EV_FCGI_UNIX payload (P2b-F):
+// sk(8) peer(8) ino(8) dev(4) side(1) pad(3) clen(4) buf_len(4) buf[<=2048]
+// (the kernel emits a 1024-byte or, for long PARAMS, a 2048-byte buffer; only
+// buf_len bytes are read, so both sizes decode here).
+// side 1 (the worker's accepted socket read a PARAMS record) is decoded exactly
+// like a TCP fcgi_request (so the per-request machinery is unchanged) plus the
+// socket-pair identity; side 0 (a client wrote BEGIN+PARAMS) becomes kind
+// "fcgi_client" carrying the PARAMS-derived edge peer. sk/peer/ino are opaque.
+// Only the exact SOCKET-derived PARAMS (REMOTE_ADDR/REMOTE_PORT/SERVER_PORT)
+// are read; HTTP_* headers (e.g. X-Forwarded-For) are never consulted.
+func decodeFCGIUnixEvent(ev *model.Event, b []byte) {
+	const head = 40
+	ev.Tags["kind"] = "fcgi_request"
+	if len(b) < head {
+		return
+	}
+	sk := binary.LittleEndian.Uint64(b[0:8])
+	peer := binary.LittleEndian.Uint64(b[8:16])
+	ino := binary.LittleEndian.Uint64(b[16:24])
+	dev := binary.LittleEndian.Uint32(b[24:28])
+	side := b[28]
+	clen := binary.LittleEndian.Uint32(b[32:36])
+	rawLen := binary.LittleEndian.Uint32(b[36:40])
+	n := int(rawLen &^ 0x80000000)
+	data := b[head:]
+	if n < len(data) {
+		data = data[:n]
+	}
+	ev.Tags["fcgi_transport"] = "unix"
+	ev.Tags["fcgi_sk"] = strconv.FormatUint(sk, 16)
+	ev.Tags["fcgi_peer"] = strconv.FormatUint(peer, 16)
+	ev.Tags["fcgi_ino"] = strconv.FormatUint(ino, 10)
+	ev.Tags["fcgi_dev"] = strconv.FormatUint(uint64(dev), 10)
+	ev.Tags["fcgi_clen"] = strconv.FormatUint(uint64(clen), 10)
+	// Hash the PARAMS CONTENT only: the worker's recv covers content+padding, the
+	// client capture covers content, so both sides hash min(captured, clen).
+	hashed := data
+	if uint64(len(hashed)) > uint64(clen) {
+		hashed = hashed[:clen]
+	}
+	h := sha256.New()
+	var lb [4]byte
+	binary.BigEndian.PutUint32(lb[:], clen)
+	h.Write(lb[:])
+	h.Write(hashed)
+	ev.Tags["fcgi_params_hash"] = hex.EncodeToString(h.Sum(nil))[:32]
+	// reuse the TCP decoder on buf_len|buf (identity tags, truncation flag)
+	decodeFCGIRequestEvent(ev, b[36:])
+	if side != 0 {
+		ev.Tags["fcgi_side"] = "server"
+		return
+	}
+	ev.Tags["kind"] = "fcgi_client"
+	ev.Tags["fcgi_side"] = "client"
+	// ParseParams never returns a name-value pair cut short by the capture, so a
+	// REMOTE_ADDR/REMOTE_PORT/SERVER_PORT that did not fit is simply absent
+	// (the join then refuses no_remote_tuple): a missing field is never guessed
+	// from the ones that survived.
+	r, _ := fastcgi.ParseParams(data)
+	if a, err := netip.ParseAddr(r.RemoteAddr); err == nil && a.Zone() == "" {
+		ev.Tags["fcgi_remote_addr"] = a.Unmap().String()
+		if p, err := strconv.ParseUint(r.RemotePort, 10, 16); err == nil && p != 0 {
+			ev.Tags["fcgi_remote_port"] = strconv.FormatUint(p, 10)
+		}
+	}
+	if p, err := strconv.ParseUint(r.ServerPort, 10, 16); err == nil && p != 0 {
+		ev.Tags["fcgi_server_port"] = strconv.FormatUint(p, 10)
+	}
 }

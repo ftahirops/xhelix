@@ -13,8 +13,10 @@ package webroot
 
 import (
 	"context"
+	"strconv"
 	"sync"
 
+	"github.com/xhelix/xhelix/pkg/fastcgi"
 	"github.com/xhelix/xhelix/pkg/lineage"
 	"github.com/xhelix/xhelix/pkg/model"
 )
@@ -90,10 +92,27 @@ func (t *Tracker) NextSeq(host string) uint64 {
 // is rare and harmless — the alternative (a hard cap) would silently stop
 // minting forever once the process had seen cap distinct requests.
 func (t *Tracker) MintRequest(ctx context.Context, minter Minter, ev model.Event, rid string) (lineage.LineageID, bool) {
+	return t.MintRequestWithParent(ctx, minter, ev, rid, 0, "", 0)
+}
+
+// ParentMinter is a Minter that can record a parent anchor for a web anchor
+// (source.Minter implements it).
+type ParentMinter interface {
+	MintWebWithParent(ctx context.Context, ev model.Event, parent lineage.LineageID) (lineage.LineageID, error)
+}
+
+// MintRequestWithParent is MintRequest for a request JOINED to an edge
+// connection (P2b-F): the minted anchor's parent is the ingress anchor and its
+// origin carries the client ip:port. A zero parent/ip is plain MintRequest.
+func (t *Tracker) MintRequestWithParent(ctx context.Context, minter Minter, ev model.Event, rid string, parent lineage.LineageID, srcIP string, srcPort uint16) (lineage.LineageID, bool) {
 	if minter == nil || rid == "" {
 		return 0, false
 	}
-	host := ev.Tags["http_host"]
+	// http_host is SERVER_NAME when the decoder had it (HTTP_HOST is the
+	// client's claim and never becomes an anchor label). Re-sanitised here:
+	// anything reaching an anchor is bounded and printable no matter which
+	// producer built the event.
+	host := fastcgi.SanitizeLabel(ev.Tags["http_host"], fastcgi.MaxHostLen)
 	if host == "" {
 		return 0, false
 	}
@@ -112,13 +131,30 @@ func (t *Tracker) MintRequest(ctx context.Context, minter Minter, ev model.Event
 	sev.Tags["service"] = "web"
 	sev.Tags["http_host"] = host
 	sev.Tags["request_id"] = rid
-	if uri := ev.Tags["http_uri"]; uri != "" {
+	// Origin.Path is the URI PATH only: the query string carries tokens/PII.
+	if uri := fastcgi.SanitizePath(ev.Tags["http_uri"], fastcgi.MaxPathLen); uri != "" {
 		sev.Tags["path"] = uri
 	}
-	if m := ev.Tags["method"]; m != "" {
+	m := ev.Tags["http_method"]
+	if m == "" {
+		m = ev.Tags["method"]
+	}
+	if m = fastcgi.SanitizeMethod(m); m != "" {
 		sev.Tags["method"] = m
 	}
-	id, err := minter.MintFromEvent(ctx, sev)
+	if srcIP != "" {
+		sev.Tags["src_ip"] = srcIP
+		if srcPort != 0 {
+			sev.Tags["src_port"] = strconv.FormatUint(uint64(srcPort), 10)
+		}
+	}
+	var id lineage.LineageID
+	var err error
+	if pm, ok := minter.(ParentMinter); ok && parent != 0 {
+		id, err = pm.MintWebWithParent(ctx, sev, parent)
+	} else {
+		id, err = minter.MintFromEvent(ctx, sev)
+	}
 	if err != nil || id == 0 {
 		return 0, false
 	}

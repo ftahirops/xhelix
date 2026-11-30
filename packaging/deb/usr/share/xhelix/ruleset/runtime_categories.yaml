@@ -23,6 +23,12 @@ categories:
   ptrace.suspicious: weak_signal
   phishing.brand_lookalike: weak_signal
   beacon.detected: weak_signal
+  # Two distinct sshd "Accepted" lines claim one login/session (log injection
+  # attempt or duplicate): the session chain refuses/revokes, never guesses.
+  identity.ssh_login_forgery_suspected: weak_signal
+  # Threat-listed peer on a flow whose direction is unknown (never proven
+  # outbound): detection kept, tier capped below intel.bad_ip.
+  intel.bad_ip_unknown_direction: weak_signal
   beacon.periodic_callback: weak_signal
   netids.dga: weak_signal
   ml.anomaly: weak_signal
@@ -50,11 +56,21 @@ categories:
   # the bus router (enqueued directly), but is classified hard_deny so the
   # replay tool and any future consumer treat it as always-emit.
   verdict.incident: hard_deny
+  # P2b-H: campaign-level aggregation (several chains sharing a kernel-verified
+  # ingress, each with scored evidence). Evidence only, always emitted.
+  verdict.campaign: hard_deny
   # Self-integrity: xhelix's own tamper-evident chain is off/failed-init.
   # hard_deny so the verdict router always emits it (a disabled chain is a
   # standalone integrity event, not lineage-scored evidence).
   selfcheck.chain_disabled: hard_deny
+  # Operational visibility alarms are standalone and never request enforcement.
+  selfcheck.telemetry_loss: hard_deny
+  selfcheck.telemetry_recovered: hard_deny
   brp.hard_deny: hard_deny
+  # Phase L3: a learned behaviour item tiered CRITICAL (never allowed into
+  # policy). Evidence-only alarm: it opens a learning incident (restricts
+  # learning) and never requests enforcement.
+  learning.critical_item: hard_deny
   egressguard.deny: hard_deny
   policy.global.deny: hard_deny
   policy.app.deny: hard_deny

@@ -280,3 +280,71 @@ func TestTierToState(t *testing.T) {
 		}
 	}
 }
+
+// P2b-H: a rooted event's takeover signal is keyed by its causal chain, not by
+// the cgroup; two chains in one cgroup stay two lineages; an unrooted event
+// keeps the legacy cgroup key and can never equal a chain lineage.
+func TestAlertToSignal_ChainKeyedLineage(t *testing.T) {
+	mk := func(chain string, cg uint64) model.Alert {
+		ev := model.NewEvent("test", model.SeverityHigh)
+		ev.PID, ev.CGroupID = 7, cg
+		if chain != "" {
+			ev.Tags["chain_id"] = chain
+			ev.Tags["root_type"] = "web"
+			ev.Tags["phase"] = "request"
+			ev.Tags["request_id"] = "1"
+		}
+		return model.Alert{Event: ev, RuleID: "lolbin.suspicious"}
+	}
+	a := AlertToSignal(mk("aaaaaaaaaaaaaaaa", 5))
+	b := AlertToSignal(mk("bbbbbbbbbbbbbbbb", 5))
+	u := AlertToSignal(mk("", 5))
+	if a.LineageID == b.LineageID {
+		t.Fatal("two chains in one cgroup must be two lineages")
+	}
+	if u.LineageID != 5 {
+		t.Fatalf("unrooted keeps the cgroup fallback, got %d", u.LineageID)
+	}
+	if a.LineageID == u.LineageID || a.LineageID>>62 != 1 {
+		t.Fatalf("chain lineage must live in its own namespace: %x", a.LineageID)
+	}
+	// a dropped-file link keys the executor's signal on the WRITER's chain
+	d := mk("cccccccccccccccc", 9)
+	d.Event.Tags["dropped_resolution"] = "full"
+	d.Event.Tags["dropped_by_chain_id"] = "aaaaaaaaaaaaaaaa"
+	d.Event.Tags["dropped_op"] = "exec_open"
+	d.Event.Tags["dropped_link_event"] = "true"
+	if got := AlertToSignal(d); got.LineageID != a.LineageID {
+		t.Fatal("executor must score on the writer's chain lineage")
+	}
+	// a campaign alert has its OWN lineage key, even when the trigger event it
+	// was copied from still carries dropped_* tags that would root it
+	c := d
+	c.RuleID = "verdict.campaign"
+	c.Event.Tags = map[string]string{}
+	for k, v := range d.Event.Tags {
+		c.Event.Tags[k] = v
+	}
+	c.Event.Tags["incident_key"] = "ip:203.0.113.9"
+	cs := AlertToSignal(c)
+	if cs.LineageID == a.LineageID || cs.LineageID == 9 {
+		t.Fatalf("campaign signal landed on the trigger's lineage: %x", cs.LineageID)
+	}
+	c2 := c
+	c2.Event.Tags = map[string]string{"incident_key": "ip:203.0.113.9"}
+	if AlertToSignal(c2).LineageID != cs.LineageID {
+		t.Fatal("campaign lineage must depend on incident_key only")
+	}
+}
+
+func TestOnAlert_CountsKeyedByChainVsFallback(t *testing.T) {
+	w, _ := newWiring(t, false, time.Hour)
+	ev := model.NewEvent("test", model.SeverityHigh)
+	ev.PID, ev.CGroupID = 7, 5
+	w.OnAlert(model.Alert{Event: ev, RuleID: "lolbin.suspicious"})
+	ev.Tags["chain_id"] = "aaaaaaaaaaaaaaaa"
+	w.OnAlert(model.Alert{Event: ev, RuleID: "lolbin.suspicious"})
+	if st := w.Stats(); st.KeyedByChain != 1 || st.KeyedByFallback != 1 {
+		t.Fatalf("stats: %+v", st)
+	}
+}

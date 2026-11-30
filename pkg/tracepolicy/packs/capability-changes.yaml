@@ -1,0 +1,19 @@
+version: 1
+name: capability-changes
+use_case: Observe capability-set operations for privilege-change auditing.
+mode: monitor
+required_hooks: [syscalls/sys_enter_capset]
+known_limits:
+  - A syscall entry indicates an attempt; success and effective capability state require follow-up evidence.
+  - Kernel and architecture syscall layouts may affect the argument decoder.
+benign_controls:
+  - Run a capability inspection tool without changing credentials and verify no deny action occurs.
+  - Exercise an authorized service capability transition in a disposable test process.
+policy:
+  version: 1
+  hooks:
+    - name: capset_observe
+      type: tracepoint
+      symbol: syscalls/sys_enter_capset
+      arguments: [pid, capabilities]
+      max_events_per_second: 250

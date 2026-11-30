@@ -31,7 +31,15 @@ type ProcessExecutable struct {
 	Inode      int64
 	Size       int64
 	ChangeNS   int64
+	// Source is "" for a kernel-exec-bound (journaled) record and
+	// SourceProcBootstrap for an in-memory bootstrap binding.
+	Source string
 }
+
+// SourceProcBootstrap marks a binding made for a process that was already
+// running when the daemon started (no exec record was observed). It is kept
+// in memory only — never journaled — so after a restart it is re-derived.
+const SourceProcBootstrap = "proc_bootstrap"
 
 const (
 	maxProcessIdentityBindings = 65536
@@ -63,7 +71,30 @@ func (c *Cache) BindProcessExecutable(id ProcessIdentity, execBootNS uint64, ima
 	if image == nil || !image.Verified || image.Path == "" || len(image.Path) > 4096 || strings.ContainsRune(image.Path, '\x00') || image.Size < 0 || image.Size > MaxHashSize || !sha256HexPattern.MatchString(image.SHA256) {
 		return errors.New("imagecache: verified complete executable digest required")
 	}
-	record := ProcessExecutable{SHA256: image.SHA256, Path: image.Path, ExecBootNS: execBootNS, Device: image.Device, Inode: image.Inode, Size: image.Size, ChangeNS: image.ChangeNS}
+	return c.bindProcessExecutable(id, execBootNS, image, "")
+}
+
+// BindProcessExecutableBootstrap binds a verified digest of a live process's
+// CURRENT image (hashed through /proc/<pid>/exe by ComputeProcessExe) from
+// eventBootNS on. The caller must have verified the process start time and
+// cgroup against the kernel event identity. The binding is memory-only and
+// tagged Source=SourceProcBootstrap; a later kernel exec record of the same
+// process generation supersedes it for events after that exec.
+func (c *Cache) BindProcessExecutableBootstrap(id ProcessIdentity, eventBootNS uint64, image *Image) error {
+	if c == nil {
+		return errors.New("imagecache: nil cache")
+	}
+	if !id.valid() || eventBootNS < id.StartBootNS {
+		return errors.New("imagecache: complete kernel process identity required")
+	}
+	if image == nil || !image.Verified || image.Path == "" || len(image.Path) > 4096 || strings.ContainsRune(image.Path, '\x00') || image.Size < 0 || image.Size > MaxHashSize || !sha256HexPattern.MatchString(image.SHA256) {
+		return errors.New("imagecache: verified complete executable digest required")
+	}
+	return c.bindProcessExecutable(id, eventBootNS, image, SourceProcBootstrap)
+}
+
+func (c *Cache) bindProcessExecutable(id ProcessIdentity, execBootNS uint64, image *Image, source string) error {
+	record := ProcessExecutable{SHA256: image.SHA256, Path: image.Path, ExecBootNS: execBootNS, Device: image.Device, Inode: image.Inode, Size: image.Size, ChangeNS: image.ChangeNS, Source: source}
 
 	c.processMu.Lock()
 	defer c.processMu.Unlock()
@@ -75,12 +106,14 @@ func (c *Cache) BindProcessExecutable(id ProcessIdentity, execBootNS uint64, ima
 	if history == nil && len(c.processImages) >= maxProcessIdentityBindings {
 		return fmt.Errorf("imagecache: process identity capacity %d reached", maxProcessIdentityBindings)
 	}
-	if err := c.persistProcessExecutable(id, execBootNS, image); err != nil {
-		if !errors.Is(err, errProcessJournalCapacity) && !errors.Is(err, budget.ErrCapacityExceeded) {
-			c.processJournalFailed = true
-			c.processImages = make(map[ProcessIdentity]*processImageHistory)
+	if source == "" { // bootstrap bindings are memory-only
+		if err := c.persistProcessExecutable(id, execBootNS, image); err != nil {
+			if !errors.Is(err, errProcessJournalCapacity) && !errors.Is(err, budget.ErrCapacityExceeded) {
+				c.processJournalFailed = true
+				c.processImages = make(map[ProcessIdentity]*processImageHistory)
+			}
+			return fmt.Errorf("imagecache: durable process executable binding failed: %w", err)
 		}
-		return fmt.Errorf("imagecache: durable process executable binding failed: %w", err)
 	}
 	if history == nil {
 		history = &processImageHistory{}

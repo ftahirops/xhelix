@@ -228,17 +228,17 @@ func NewPersistingEngine(base Engine, store *Store) (*PersistingEngine, error) {
 
 func (e *PersistingEngine) Observe(ev Event) {
 	e.Engine.Observe(ev)
-	e.flushFor(ev.SourceID, ev.LineageID)
+	e.flushFor(ev.ChainKey, ev.SourceID, ev.LineageID)
 }
 
 func (e *PersistingEngine) ObserveAlert(a Alert) {
 	e.Engine.ObserveAlert(a)
-	e.flushFor(a.SourceID, a.LineageID)
+	e.flushFor(a.ChainKey, a.SourceID, a.LineageID)
 }
 
 func (e *PersistingEngine) ObserveVerifierResult(ev Event, vr VerifierResult) {
 	e.Engine.ObserveVerifierResult(ev, vr)
-	e.flushFor(ev.SourceID, ev.LineageID)
+	e.flushFor(ev.ChainKey, ev.SourceID, ev.LineageID)
 }
 
 func (e *PersistingEngine) Close(id, reason string) bool {
@@ -253,12 +253,12 @@ func (e *PersistingEngine) Close(id, reason string) bool {
 // mutation. O(1) — resolves via the engine's routing API rather
 // than scanning Snapshot, so per-event cost stays bounded as the
 // open set grows.
-func (e *PersistingEngine) flushFor(sourceID, lineageID uint64) {
+func (e *PersistingEngine) flushFor(chainKey string, sourceID, lineageID uint64) {
 	r, ok := e.Engine.(router)
 	if !ok {
 		return
 	}
-	inc, found := r.RouteSnapshot(sourceID, lineageID)
+	inc, found := r.RouteSnapshot(chainKey, sourceID, lineageID)
 	if !found {
 		return
 	}
@@ -271,5 +271,5 @@ func (e *PersistingEngine) flushFor(sourceID, lineageID uint64) {
 // to expose their routing maps for O(1) persist flush. memEngine
 // satisfies it.
 type router interface {
-	RouteSnapshot(sourceID, lineageID uint64) (Incident, bool)
+	RouteSnapshot(chainKey string, sourceID, lineageID uint64) (Incident, bool)
 }

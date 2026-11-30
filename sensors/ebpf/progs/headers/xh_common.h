@@ -49,6 +49,8 @@ enum xh_event_kind {
     XH_EV_MPROTECT_RWX   = 12,
     XH_EV_NET_BYTES      = 22,
     XH_EV_CANARY_FAIL    = 13,
+    XH_EV_NET_CLOSE      = 26,
+    XH_EV_UDP_CLOSE      = 27,
 };
 
 struct xh_event_hdr {
@@ -103,9 +105,8 @@ struct xh_bpf_syscall_evt {
 };
 
 /* xh_net_bytes_evt — per-socket data-path byte counters emitted by
-   kprobes on tcp_sendmsg / tcp_recvmsg. dir: 0=out, 1=in. bytes is
-   the size argument from the call (kretprobes would give actual
-   transferred bytes; entry probes approximate). */
+   kretprobes after successful TCP/UDP send/receive calls. dir: 0=out,
+   1=in. bytes is the actual positive return value. */
 struct xh_net_bytes_evt {
     struct xh_event_hdr hdr;
     __u32 family;     /* AF_INET / AF_INET6 */
@@ -114,7 +115,9 @@ struct xh_net_bytes_evt {
     __u16 sport;
     __u32 bytes;
     __u8  dir;        /* 0 out, 1 in */
-    __u8  _pad[3];
+    __u8  quic;       /* QUIC confirmed */
+    __u8  protocol;   /* IPPROTO_TCP (6) or IPPROTO_UDP (17) */
+    __u8  _pad[2];
 };
 
 #endif /* XH_COMMON_H */

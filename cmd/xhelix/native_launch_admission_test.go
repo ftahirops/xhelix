@@ -39,7 +39,7 @@ func TestNativeLaunchRequiresExactPrearmedEgressReceipt(t *testing.T) {
 	req.Manifest.Manifest.EgressPolicySHA256 = digest
 	req.Binding.Approval.Binding.ManifestHash = workloadidentity.Hash(req.Manifest)
 	req.Binding.Approval.FloorDigest = floorDigest
-	receipt := egressguard.WorkloadPolicyReceipt{Binary: "/usr/sbin/app", PolicySHA256: digest, FloorDigest: floorDigest, CGroupID: 99, Generation: 9, AllowedEntries: 1, ExpectedProgramIDs: [5]uint32{1, 2, 3, 4, 5}, ObservedProgramIDs: [5]uint32{1, 2, 3, 4, 5}}
+	receipt := egressguard.WorkloadPolicyReceipt{Binary: "/usr/sbin/app", PolicySHA256: digest, FloorDigest: floorDigest, CGroupID: 99, Generation: 9, AllowedEntries: 1, ExpectedProgramIDs: [egressguard.HookCount]uint32{1, 2, 3, 4, 5, 6}, ObservedProgramIDs: [egressguard.HookCount]uint32{1, 2, 3, 4, 5, 6}}
 	req.EgressPolicy = &receipt
 	if err := validateNativeLaunchManifest(req); err != nil {
 		t.Fatal(err)
@@ -208,7 +208,7 @@ func TestNativeEgressReleaseRetriesDurableReleasingStateAfterRestart(t *testing.
 	receipt := egressguard.WorkloadPolicyReceipt{
 		Binary: "/usr/sbin/app", PolicySHA256: strings.Repeat("a", 64), FloorDigest: strings.Repeat("b", 64),
 		CGroupID: 99, Generation: 4, AllowedEntries: 1,
-		ExpectedProgramIDs: [5]uint32{1, 2, 3, 4, 5}, ObservedProgramIDs: [5]uint32{1, 2, 3, 4, 5},
+		ExpectedProgramIDs: [egressguard.HookCount]uint32{1, 2, 3, 4, 5, 6}, ObservedProgramIDs: [egressguard.HookCount]uint32{1, 2, 3, 4, 5, 6},
 	}
 	scope := egresspolicy.WorkloadScope{Organization: "org", Tenant: "tenant", Application: "app", DeploymentDigest: "sha256:" + strings.Repeat("c", 64), Generation: 8, Role: "reader"}
 	runtime := &nativeReleaseRuntime{}

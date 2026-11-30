@@ -25,14 +25,56 @@ import (
 // in-memory map fresh; we deliberately avoid fsnotify to stay
 // dependency-free.
 type Store struct {
-	dir       string
-	publicKey ed25519.PublicKey
-	opMu      sync.Mutex // serializes local reload/save/delete transactions
-	mu        sync.RWMutex
-	policies  map[string]SignedPolicy // key = Policy.Binary
-	invalid   map[string]string       // policy filename => fail-closed load state
-	index     map[string]string       // policy filename => last authorized file digest
-	indexErr  string                  // corrupt/unavailable inventory fails every evaluation closed
+	dir        string
+	publicKey  ed25519.PublicKey
+	opMu       sync.Mutex // serializes local reload/save/delete transactions
+	mu         sync.RWMutex
+	policies   map[string]SignedPolicy // key = Policy.Binary
+	invalid    map[string]string       // policy filename => fail-closed load state
+	index      map[string]string       // policy filename => last authorized file digest
+	indexErr   string                  // corrupt/unavailable inventory fails every evaluation closed
+	generation uint64                  // in-memory policy inventory generation
+}
+
+// RuntimeStatus reports verified policy state without inferring enforcement
+// from policy mode. Generation advances only when a verified inventory changes.
+type RuntimeStatus struct {
+	Generation uint64                `json:"generation"`
+	Loaded     int                   `json:"loaded"`
+	Invalid    map[string]string     `json:"invalid"`
+	LastError  string                `json:"last_error,omitempty"`
+	Policies   []PolicyRuntimeStatus `json:"policies"`
+}
+
+type PolicyRuntimeStatus struct {
+	Binary           string `json:"binary"`
+	DesiredMode      Mode   `json:"desired_mode"`
+	Validated        bool   `json:"validated"`
+	Enforcing        bool   `json:"enforcing"`
+	EnforcementState string `json:"enforcement_state"`
+	Reason           string `json:"reason,omitempty"`
+}
+
+func (s *Store) Status() RuntimeStatus {
+	if s == nil {
+		return RuntimeStatus{LastError: "policy store unavailable"}
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	invalid := make(map[string]string, len(s.invalid))
+	policies := make([]PolicyRuntimeStatus, 0, len(s.policies))
+	for _, policy := range s.policies {
+		policies = append(policies, PolicyRuntimeStatus{Binary: policy.Policy.Binary, DesiredMode: policy.Policy.Mode, Validated: true, Enforcing: false, EnforcementState: "decision_only", Reason: "policy decisions are recorded; no egress enforcement backend is attached to this policy engine"})
+	}
+	sort.Slice(policies, func(i, j int) bool { return policies[i].Binary < policies[j].Binary })
+	last := s.indexErr
+	for name, reason := range s.invalid {
+		invalid[name] = reason
+		if last == "" {
+			last = reason
+		}
+	}
+	return RuntimeStatus{Generation: s.generation, Loaded: len(s.policies), Invalid: invalid, LastError: last, Policies: policies}
 }
 
 const policyIndexName = ".xhelix-policy-index.json"
@@ -456,6 +498,7 @@ func (s *Store) Reload() (int, error) {
 	s.indexErr = ""
 	s.policies = loaded
 	s.invalid = invalid
+	s.generation++
 	s.mu.Unlock()
 	return len(loaded), firstErr
 }
@@ -601,6 +644,7 @@ func (s *Store) Save(sp SignedPolicy) error {
 	for _, policy := range loaded {
 		delete(s.invalid, sanitizeBinary(policy.Policy.Binary)+".yaml")
 	}
+	s.generation++
 	return nil
 }
 
@@ -668,6 +712,7 @@ func (s *Store) Delete(binary string) error {
 	for _, policy := range loaded {
 		delete(s.invalid, sanitizeBinary(policy.Policy.Binary)+".yaml")
 	}
+	s.generation++
 	return nil
 }
 
@@ -756,6 +801,7 @@ func cloneSignedPolicy(sp SignedPolicy) SignedPolicy {
 		scope := *p.WorkloadScope
 		p.WorkloadScope = &scope
 	}
+	p.Selector = p.Selector.Clone()
 	sp.Policy = p
 	return sp
 }

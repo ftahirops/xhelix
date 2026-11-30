@@ -360,7 +360,7 @@ func (e *ebpfBackend) loadPinnedCgroupLinksLocked(cgroupID uint64) ([]link.Link,
 		return nil, err
 	}
 	defer unix.Close(fd)
-	var want [5]uint32
+	var want [HookCount]uint32
 	for i, owned := range loaded {
 		info, err := owned.Info()
 		if err != nil || info.Program == 0 {
@@ -369,7 +369,7 @@ func (e *ebpfBackend) loadPinnedCgroupLinksLocked(cgroupID uint64) ([]link.Link,
 		}
 		want[i] = uint32(info.Program)
 	}
-	var observed [5]uint32
+	var observed [HookCount]uint32
 	for i, hook := range egressHooks {
 		query, err := link.QueryPrograms(link.QueryOptions{Target: fd, Attach: hook.attach, QueryFlags: unix.BPF_F_QUERY_EFFECTIVE})
 		if err != nil || len(query.Programs) != 1 || uint32(query.Programs[0].ID) != want[i] {

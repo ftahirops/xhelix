@@ -1,0 +1,16 @@
+# Title: Newly Registered Domains (NRD)
+# Description: Domains from 7 days ago to yesterday (the last day)
+# Homepage: https://github.com/hagezi/nrd
+# License: https://github.com/hagezi/nrd/blob/main/LICENSE
+# Expires: 8 hours
+# Last modified: 29 Nov 2026 06:57 UTC
+# Version: 2026.1129.0657.02
+# Syntax: Domains (including possible subdomains)
+# Number of entries: 2325496
+#
+0--k.com
+0-012.com
+0-01g.com
+0-1.website
+xjw9qkz2v.com
+freshbrandshop.com

@@ -1,0 +1,19 @@
+version: 1
+name: sensitive-file-access
+use_case: Observe selected file-open activity for sensitive-path auditing and response correlation.
+mode: monitor
+required_hooks: [syscalls/sys_enter_openat]
+known_limits:
+  - openat entry does not prove that the file was opened successfully or read.
+  - Path capture may be truncated and must be correlated with FIM or audit evidence.
+benign_controls:
+  - Read a benign fixture under the configured audit path and verify it appears once.
+  - Read an unrelated temporary file and confirm no enforcement or process interruption occurs.
+policy:
+  version: 1
+  hooks:
+    - name: openat_observe
+      type: tracepoint
+      symbol: syscalls/sys_enter_openat
+      arguments: [pid, path, flags]
+      max_events_per_second: 500

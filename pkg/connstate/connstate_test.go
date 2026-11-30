@@ -1,6 +1,7 @@
 package connstate
 
 import (
+	"github.com/xhelix/xhelix/pkg/dnscapture"
 	"net/netip"
 	"testing"
 	"time"
@@ -52,6 +53,38 @@ func TestOnConnectInsertsAndIndexes(t *testing.T) {
 	byPID := tab.SnapshotByPID(42)
 	if len(byPID) != 1 || byPID[0].Tuple != tup {
 		t.Errorf("byPID index wrong: %+v", byPID)
+	}
+}
+
+func TestUpdateBytesAttributedCreatesUDPFlow(t *testing.T) {
+	tab := New(8)
+	tup := Tuple{
+		Proto: ProtoUDP, SrcPort: 53000,
+		DstAddr: netip.MustParseAddr("2001:db8::53"), DstPort: 53,
+	}
+	now := time.Unix(123, 0)
+	tab.UpdateBytesAttributed(tup, 0, 120, ConnectEvent{
+		Time: now, PID: 42, Comm: "resolver", Exe: "/usr/bin/resolver",
+	})
+	c, ok := tab.Lookup(tup)
+	if !ok {
+		t.Fatal("first UDP byte event did not create a flow")
+	}
+	if c.BytesOut != 120 || c.BytesIn != 0 {
+		t.Fatalf("byte counters = out:%d in:%d, want out:120 in:0", c.BytesOut, c.BytesIn)
+	}
+	if c.PID != 42 || c.Comm != "resolver" || c.Exe != "/usr/bin/resolver" {
+		t.Fatalf("process attribution missing: %+v", c)
+	}
+	// P2b-B: a data record is not evidence of who opened the flow; a connected
+	// UDP socket whose connect() was never seen is unknown, NOT outbound.
+	if c.State != StateEstablished || c.Direction != DirUnknown || c.Origin != OriginUnknown || !c.Preexisting {
+		t.Fatalf("new data-path flow state=%s direction=%s origin=%s preexisting=%v", c.State, c.Direction, c.Origin, c.Preexisting)
+	}
+	tab.UpdateBytesAttributed(tup, 1, 80, ConnectEvent{Time: now.Add(time.Second), PID: 42})
+	c, _ = tab.Lookup(tup)
+	if c.BytesIn != 80 || c.BytesOut != 120 {
+		t.Fatalf("updated counters = out:%d in:%d", c.BytesOut, c.BytesIn)
 	}
 }
 
@@ -220,9 +253,9 @@ func TestRecordDNSEnrichesNextConnect(t *testing.T) {
 
 func TestRecordDNSIgnoresEmpty(t *testing.T) {
 	tab := New(0)
-	tab.RecordDNS(0, "x", []string{"1.2.3.4"})        // pid 0
-	tab.RecordDNS(1, "", []string{"1.2.3.4"})         // empty qname
-	tab.RecordDNS(1, "x", nil)                         // no IPs
+	tab.RecordDNS(0, "x", []string{"1.2.3.4"}) // pid 0
+	tab.RecordDNS(1, "", []string{"1.2.3.4"})  // empty qname
+	tab.RecordDNS(1, "x", nil)                 // no IPs
 
 	tab.OnConnect(ConnectEvent{PID: 1, Tuple: mkTuple("10.0.0.5", 1, "1.2.3.4", 443)})
 	c, _ := tab.Lookup(mkTuple("10.0.0.5", 1, "1.2.3.4", 443))
@@ -258,5 +291,89 @@ func TestAttachALPN(t *testing.T) {
 	tab.AttachALPN(tup, "h2")
 	if c, _ := tab.Lookup(tup); c.ALPN != "grpc" {
 		t.Fatalf("alpn overwritten: %q", c.ALPN)
+	}
+}
+
+func TestRecordDNSAnswerGenerationAndRetention(t *testing.T) {
+	tab := New(0)
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	tab.now = func() time.Time { return now }
+	tab.RecordDNSAnswer(42, 1000, "api.example.com", []string{"203.0.113.10"}, 90*time.Second)
+
+	// Another generation of pid 42 (pid reuse) must not inherit the name.
+	reused := mkTuple("10.0.0.5", 40000, "203.0.113.10", 443)
+	tab.OnConnect(ConnectEvent{PID: 42, StartBootNS: 2000, Tuple: reused, Time: now})
+	if c, _ := tab.Lookup(reused); c.DNSName != "" {
+		t.Fatalf("name crossed process generations: %q", c.DNSName)
+	}
+	// Same generation, within TTL+grace (90s > the legacy 60s): named.
+	same := mkTuple("10.0.0.5", 40001, "203.0.113.10", 443)
+	tab.OnConnect(ConnectEvent{PID: 42, StartBootNS: 1000, Tuple: same, Time: now.Add(80 * time.Second)})
+	if c, _ := tab.Lookup(same); c.DNSName != "api.example.com" {
+		t.Fatalf("name within retention: %q", c.DNSName)
+	}
+	// After retention: not named.
+	late := mkTuple("10.0.0.5", 40002, "203.0.113.10", 443)
+	tab.OnConnect(ConnectEvent{PID: 42, StartBootNS: 1000, Tuple: late, Time: now.Add(91 * time.Second)})
+	if c, _ := tab.Lookup(late); c.DNSName != "" {
+		t.Fatalf("name after retention: %q", c.DNSName)
+	}
+}
+
+func TestRecordDNSAnswerHardCapCountsEvictions(t *testing.T) {
+	tab := New(0)
+	var evicted uint64
+	for i := 0; i < maxDNSHints+10; i++ {
+		ip := netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)}).String()
+		evicted += tab.RecordDNSAnswer(uint32(7+i/1000), 1, "n.example.com", []string{ip}, time.Hour) // many generations: each under its quota
+	}
+	st := tab.Stats()
+	if st.DNSHints > maxDNSHints || evicted != 10 || st.DNSHintEvicted != 10 {
+		t.Fatalf("hints=%d evicted=%d stats=%d", st.DNSHints, evicted, st.DNSHintEvicted)
+	}
+}
+
+// Review fix 3c: with the retention the dnscapture tracker hands out
+// (max(TTL+Grace, Horizon+60s) = 11m for a 60s TTL), a connect 8 minutes
+// after a 60s-TTL answer is still named.
+func TestHintStillNamedAtMinuteEight(t *testing.T) {
+	tab := New(0)
+	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	tab.now = func() time.Time { return now }
+	retention := dnscapture.New(dnscapture.Config{}).HintRetention(60 * time.Second)
+	tab.RecordDNSAnswer(42, 1000, "api.example.com", []string{"203.0.113.10"}, retention)
+	c := mkTuple("10.0.0.5", 40000, "203.0.113.10", 443)
+	tab.OnConnect(ConnectEvent{PID: 42, StartBootNS: 1000, Tuple: c, Time: now.Add(8 * time.Minute)})
+	tab.now = func() time.Time { return now.Add(8 * time.Minute) }
+	if got, _ := tab.Lookup(c); got.DNSName != "api.example.com" {
+		t.Fatalf("name lost before the attribution horizon ended: %q", got.DNSName)
+	}
+}
+
+// Review fix 4: one process generation exceeding its hint quota loses only
+// ITS hints; another generation's hints survive and nothing is "evicted".
+func TestHintQuotaPerGenerationIsolated(t *testing.T) {
+	tab := New(0)
+	tab.SetDNSHintQuota(8)
+	var evicted, over uint64
+	tab.RecordDNSAnswer(5, 50, "victim.example.com", []string{"198.51.100.5"}, time.Hour)
+	for i := 0; i < 100; i++ {
+		ip := netip.AddrFrom4([4]byte{10, 9, byte(i >> 8), byte(i)}).String()
+		e, o := tab.RecordDNSAnswerQuota(6, 60, "flood.example.com", []string{ip}, time.Hour)
+		evicted += e
+		over += o
+	}
+	st := tab.Stats()
+	if over != 92 || st.DNSHintOverQuota != 92 || evicted != 0 || st.DNSHintEvicted != 0 {
+		t.Fatalf("over=%d evicted=%d stats=%+v", over, evicted, st)
+	}
+	if st.DNSHints != 9 {
+		t.Fatalf("hints %d, want 8 flooder + 1 victim", st.DNSHints)
+	}
+	tab.mu.RLock()
+	got := tab.lookupDNSHintLocked(5, 50, netip.MustParseAddr("198.51.100.5"), time.Now())
+	tab.mu.RUnlock()
+	if got != "victim.example.com" {
+		t.Fatalf("victim hint lost: %q", got)
 	}
 }

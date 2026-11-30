@@ -302,6 +302,29 @@ func TestClassifyEvent_ProcEnviron(t *testing.T) {
 	}
 }
 
+func TestClassifyEvent_EBPFProcEnvironUsesDecoderTags(t *testing.T) {
+	ev := model.NewEvent("ebpf.procscrape", model.SeverityWarn)
+	ev.Tags["proc_scrape"] = "true"
+	ev.Tags["scrape_kind"] = "environ"
+	c, ok := ClassifyEvent(ev)
+	if !ok || c != SecretProcEnviron {
+		t.Fatalf("decoded eBPF environ scrape should classify as proc_environ, got %v %q", ok, c)
+	}
+}
+
+func TestClassifyEvent_EBPFNonEnvironProcScrapeIsNotEnvironmentTaint(t *testing.T) {
+	for _, kind := range []string{"maps", "mem", "status", "cmdline", "auxv"} {
+		t.Run(kind, func(t *testing.T) {
+			ev := model.NewEvent("ebpf.procscrape", model.SeverityWarn)
+			ev.Tags["proc_scrape"] = "true"
+			ev.Tags["scrape_kind"] = kind
+			if c, ok := ClassifyEvent(ev); ok {
+				t.Fatalf("scrape kind %q incorrectly classified as proc environ: %q", kind, c)
+			}
+		})
+	}
+}
+
 func TestClassifyEvent_FileReadShadow(t *testing.T) {
 	ev := model.NewEvent("ebpf.file", model.SeverityInfo)
 	ev.Tags["kind"] = "file_open"

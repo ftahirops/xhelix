@@ -72,6 +72,20 @@ struct {
 	__type(value, struct egress_allow_value);
 } xh_egress_allows SEC(".maps");
 
+/* Per-socket mark for TCP connections a caged server ACCEPTED (set by
+ * xh_egress_sockops on PASSIVE_ESTABLISHED). Reply packets on such sockets
+ * are inbound-initiated, so they skip the default-deny allow-tuple lookup in
+ * the packet hook. Deny rows and CLOSED/malformed policy still apply.
+ * VM-proven: tests/vm/replyproto (docs/NETWORK_ISOLATION_AUDIT_2026-11-29.md §9). */
+#define EGRESS_INBOUND_MARK 1
+
+struct {
+	__uint(type, BPF_MAP_TYPE_SK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, __u32);
+} xh_egress_inbound SEC(".maps");
+
 static __always_inline int egress_allowed(struct egress_deny_key *key)
 {
 	struct egress_deny_key candidate = *key;
@@ -112,7 +126,8 @@ static __always_inline int egress_allowed(struct egress_deny_key *key)
  * cgroup, so fail closed there rather than falling back to current task state.
  */
 static __always_inline int egress_allowed_skb(struct __sk_buff *skb,
-						     struct egress_deny_key *key)
+						     struct egress_deny_key *key,
+						     int inbound)
 {
 	__u64 now = bpf_ktime_get_ns();
 	int saw_cgroup = 0;
@@ -130,9 +145,13 @@ static __always_inline int egress_allowed_skb(struct __sk_buff *skb,
 			struct egress_policy_state snapshot = *policy;
 			if (snapshot.state != EGRESS_POLICY_ACTIVE || !snapshot.generation || snapshot.pad)
 				return 0;
-			struct egress_allow_value *allow = bpf_map_lookup_elem(&xh_egress_allows, key);
-			if (!allow || allow->generation != snapshot.generation)
-				return 0;
+			/* Inbound-accepted TCP replies are not cage-initiated egress, so
+			 * they need no allow tuple; an ACTIVE policy is still required. */
+			if (!inbound) {
+				struct egress_allow_value *allow = bpf_map_lookup_elem(&xh_egress_allows, key);
+				if (!allow || allow->generation != snapshot.generation)
+					return 0;
+			}
 			struct egress_policy_state *confirm = bpf_map_lookup_elem(&xh_egress_policies, &cgroup_id);
 			if (!confirm || confirm->state != snapshot.state || confirm->generation != snapshot.generation || confirm->pad)
 				return 0;
@@ -236,6 +255,28 @@ static __always_inline int egress_skb_endpoint(struct __sk_buff *skb,
 	return -1;
 }
 
+/* A TCP packet is inbound-initiated when it comes from a LISTEN socket
+ * (SYN-ACK/RST answering a peer SYN; on 6.8 the SYN-ACK is attributed to the
+ * listener's full socket, see ERRORS.md 2026-11-29) or from a socket marked
+ * by xh_egress_sockops as passively established. Everything else, including
+ * raw sockets and cage-initiated connects, is not inbound. */
+static __always_inline int egress_skb_inbound(struct __sk_buff *skb,
+					      struct egress_deny_key *key)
+{
+	if (key->protocol != 6)
+		return 0;
+	struct bpf_sock *sk = skb->sk;
+	if (!sk)
+		return 0;
+	struct bpf_sock *full = bpf_sk_fullsock(sk);
+	if (!full || full->protocol != 6)
+		return 0;
+	if (full->state == BPF_TCP_LISTEN)
+		return 1;
+	__u32 *mark = bpf_sk_storage_get(&xh_egress_inbound, full, 0, 0);
+	return mark && *mark == EGRESS_INBOUND_MARK;
+}
+
 SEC("cgroup_skb/egress")
 int xh_egress_skb(struct __sk_buff *skb)
 {
@@ -245,7 +286,23 @@ int xh_egress_skb(struct __sk_buff *skb)
 		return 0;
 	if (parsed <= 0)
 		return egress_policy_present_skb(skb) ? 0 : (parsed == 0 ? 1 : 0);
-	return egress_allowed_skb(skb, &key);
+	return egress_allowed_skb(skb, &key, egress_skb_inbound(skb, &key));
+}
+
+/* Marks TCP sockets accepted by a caged listener (3WHS completed on a
+ * passive open). Attached only beneath the dedicated cgroup root. */
+SEC("sockops")
+int xh_egress_sockops(struct bpf_sock_ops *skops)
+{
+	if (skops->op != BPF_SOCK_OPS_PASSIVE_ESTABLISHED_CB)
+		return 1;
+	struct bpf_sock *sk = skops->sk;
+	if (!sk)
+		return 1;
+	__u32 *mark = bpf_sk_storage_get(&xh_egress_inbound, sk, 0, BPF_SK_STORAGE_GET_F_CREATE);
+	if (mark)
+		*mark = EGRESS_INBOUND_MARK;
+	return 1;
 }
 
 SEC("cgroup/connect4")

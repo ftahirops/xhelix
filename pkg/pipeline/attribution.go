@@ -45,6 +45,30 @@ func processIdentity(e model.Event) (proctree.ProcessIdentity, bool) {
 	return proctree.IdentityFromEvent(e)
 }
 
+// claimedParentFromEvent returns the parent generation the kernel record
+// reported alongside the child's own generation (v3 lineage header). The
+// parent cgroup is only known for fork records, where the header described
+// the forking parent itself. Zero values mean unknown.
+func claimedParentFromEvent(e model.Event, child proctree.ProcessIdentity) (proctree.ProcessIdentity, uint64) {
+	k := e.KernelIdentity
+	if k == nil || !k.Observed || k.ParentStartBootNS == 0 || e.ParentPID == 0 {
+		return proctree.ProcessIdentity{}, 0
+	}
+	return proctree.ProcessIdentity{BootID: child.BootID, PID: e.ParentPID, StartBootNS: k.ParentStartBootNS, PIDNamespaceID: k.ParentPIDNamespaceID}, k.ParentCGroupID
+}
+
+// forkerIdentityFromEvent returns the forking task of a clone(CLONE_PARENT)
+// record (decoder tags). Zero when absent or malformed.
+func forkerIdentityFromEvent(e model.Event, child proctree.ProcessIdentity) proctree.ProcessIdentity {
+	pid, e1 := strconv.ParseUint(e.Tags["fork_forker_pid"], 10, 32)
+	start, e2 := strconv.ParseUint(e.Tags["fork_forker_start_boot_ns"], 10, 64)
+	ns, _ := strconv.ParseUint(e.Tags["fork_forker_pid_ns"], 10, 64)
+	if e1 != nil || e2 != nil || pid == 0 || start == 0 {
+		return proctree.ProcessIdentity{}
+	}
+	return proctree.ProcessIdentity{BootID: child.BootID, PID: uint32(pid), StartBootNS: start, PIDNamespaceID: ns}
+}
+
 func secretProcessGeneration(e model.Event) (secrettaint.ProcessGeneration, bool) {
 	k := e.KernelIdentity
 	if e.PID == 0 || e.CGroupID == 0 || k == nil || !k.Observed || k.BootID == "" || k.StartBootNS == 0 || k.EventBootNS < k.StartBootNS {

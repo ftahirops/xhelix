@@ -58,8 +58,8 @@ type KernelReadback struct {
 	ExpiryMatches         bool
 	EntryUnexpired        bool
 	HooksExpectedAttached bool
-	ExpectedProgramIDs    [5]uint32
-	ObservedProgramIDs    [5]uint32
+	ExpectedProgramIDs    [HookCount]uint32
+	ObservedProgramIDs    [HookCount]uint32
 	HookOwnershipMatches  bool
 }
 
@@ -75,7 +75,7 @@ func (r KernelReadback) Verified() bool {
 		if r.HooksExpectedAttached {
 			return nonzeroProgramIDs(r.ExpectedProgramIDs) && r.ExpectedProgramIDs == r.ObservedProgramIDs
 		}
-		return r.ObservedProgramIDs == [5]uint32{}
+		return r.ObservedProgramIDs == [HookCount]uint32{}
 	default:
 		return false
 	}
@@ -107,8 +107,8 @@ type DefaultDenyPolicyReceipt struct {
 	Generation         uint64
 	AllowedEntries     int
 	PolicyActive       bool
-	ExpectedProgramIDs [5]uint32
-	ObservedProgramIDs [5]uint32
+	ExpectedProgramIDs [HookCount]uint32
+	ObservedProgramIDs [HookCount]uint32
 }
 
 // WorkloadPolicyReceipt binds a kernel-verified default-deny generation to the
@@ -121,8 +121,8 @@ type WorkloadPolicyReceipt struct {
 	CGroupID           uint64    `json:"cgroup_id"`
 	Generation         uint64    `json:"generation"`
 	AllowedEntries     int       `json:"allowed_entries"`
-	ExpectedProgramIDs [5]uint32 `json:"expected_program_ids"`
-	ObservedProgramIDs [5]uint32 `json:"observed_program_ids"`
+	ExpectedProgramIDs [HookCount]uint32 `json:"expected_program_ids"`
+	ObservedProgramIDs [HookCount]uint32 `json:"observed_program_ids"`
 }
 
 // Verified requires the exact effective hook set and complete identity binding.
@@ -197,7 +197,7 @@ type mapEntryObservation struct {
 	expires uint64
 }
 
-func verifyInstalledReadback(key [48]byte, expiry, now uint64, entry mapEntryObservation, expectedHooks, observedHooks [5]uint32) KernelReadback {
+func verifyInstalledReadback(key [48]byte, expiry, now uint64, entry mapEntryObservation, expectedHooks, observedHooks [HookCount]uint32) KernelReadback {
 	r := KernelReadback{
 		Status:                ReadbackFailed,
 		Key:                   key,
@@ -217,7 +217,7 @@ func verifyInstalledReadback(key [48]byte, expiry, now uint64, entry mapEntryObs
 	return r
 }
 
-func verifyRemovedReadback(key [48]byte, entry mapEntryObservation, hooksExpectedAttached bool, expectedHooks, observedHooks [5]uint32) KernelReadback {
+func verifyRemovedReadback(key [48]byte, entry mapEntryObservation, hooksExpectedAttached bool, expectedHooks, observedHooks [HookCount]uint32) KernelReadback {
 	r := KernelReadback{
 		Status:                ReadbackFailed,
 		Key:                   key,
@@ -229,7 +229,7 @@ func verifyRemovedReadback(key [48]byte, entry mapEntryObservation, hooksExpecte
 	if hooksExpectedAttached {
 		r.HookOwnershipMatches = nonzeroProgramIDs(expectedHooks) && expectedHooks == observedHooks
 	} else {
-		r.HookOwnershipMatches = observedHooks == [5]uint32{}
+		r.HookOwnershipMatches = observedHooks == [HookCount]uint32{}
 	}
 	if !entry.present && r.HookOwnershipMatches {
 		r.Status = ReadbackRemoved
@@ -237,7 +237,12 @@ func verifyRemovedReadback(key [48]byte, entry mapEntryObservation, hooksExpecte
 	return r
 }
 
-func nonzeroProgramIDs(ids [5]uint32) bool {
+// HookCount is the number of cgroup programs a default-deny cage owns:
+// connect4/6, sendmsg4/6, cgroup_skb egress and the sockops inbound marker.
+// Receipts carry exactly one program ID per hook.
+const HookCount = 6
+
+func nonzeroProgramIDs(ids [HookCount]uint32) bool {
 	for _, id := range ids {
 		if id == 0 {
 			return false

@@ -5,7 +5,7 @@ import "testing"
 func TestVerifyInstalledReadback(t *testing.T) {
 	var key [48]byte
 	key[0] = 7
-	hooks := [5]uint32{11, 12, 13, 14, 15}
+	hooks := [HookCount]uint32{11, 12, 13, 14, 15, 16}
 	good := mapEntryObservation{present: true, key: key, expires: 500}
 
 	tests := []struct {
@@ -13,7 +13,7 @@ func TestVerifyInstalledReadback(t *testing.T) {
 		entry    mapEntryObservation
 		expiry   uint64
 		now      uint64
-		observed [5]uint32
+		observed [HookCount]uint32
 		want     bool
 	}{
 		{name: "exact live key and owned hooks", entry: good, expiry: 500, now: 499, observed: hooks, want: true},
@@ -21,8 +21,8 @@ func TestVerifyInstalledReadback(t *testing.T) {
 		{name: "different key", entry: mapEntryObservation{present: true, key: [48]byte{8}, expires: 500}, expiry: 500, now: 499, observed: hooks},
 		{name: "different expiry", entry: mapEntryObservation{present: true, key: key, expires: 501}, expiry: 500, now: 499, observed: hooks},
 		{name: "expired entry", entry: good, expiry: 500, now: 500, observed: hooks},
-		{name: "wrong effective program id", entry: good, expiry: 500, now: 499, observed: [5]uint32{11, 12, 13, 14, 99}},
-		{name: "missing effective hook", entry: good, expiry: 500, now: 499, observed: [5]uint32{11, 12, 13, 14, 0}},
+		{name: "wrong effective program id", entry: good, expiry: 500, now: 499, observed: [HookCount]uint32{11, 12, 13, 14, 15, 99}},
+		{name: "missing effective hook", entry: good, expiry: 500, now: 499, observed: [HookCount]uint32{11, 12, 13, 14, 15, 0}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -40,20 +40,20 @@ func TestVerifyInstalledReadback(t *testing.T) {
 func TestVerifyRemovedReadback(t *testing.T) {
 	var key [48]byte
 	key[0] = 7
-	hooks := [5]uint32{11, 12, 13, 14, 15}
+	hooks := [HookCount]uint32{11, 12, 13, 14, 15, 16}
 	tests := []struct {
 		name          string
 		entry         mapEntryObservation
 		attached      bool
-		expectedHooks [5]uint32
-		observedHooks [5]uint32
+		expectedHooks [HookCount]uint32
+		observedHooks [HookCount]uint32
 		want          bool
 	}{
 		{name: "last entry absent and hooks detached", want: true},
 		{name: "other entry remains with hooks owned", attached: true, expectedHooks: hooks, observedHooks: hooks, want: true},
 		{name: "removed key still present", entry: mapEntryObservation{present: true, key: key, expires: 500}, want: false},
 		{name: "last entry removed but hook remains", observedHooks: hooks, want: false},
-		{name: "remaining hook ownership changed", attached: true, expectedHooks: hooks, observedHooks: [5]uint32{11, 12, 13, 14, 99}, want: false},
+		{name: "remaining hook ownership changed", attached: true, expectedHooks: hooks, observedHooks: [HookCount]uint32{11, 12, 13, 14, 15, 99}, want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

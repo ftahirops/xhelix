@@ -78,14 +78,14 @@ func (b *captureBackend) VerifyRemoved(uint64, Endpoint) (KernelReadback, error)
 }
 
 func testInstalledReadback() KernelReadback {
-	ids := [5]uint32{1, 2, 3, 4, 5}
+	ids := [HookCount]uint32{1, 2, 3, 4, 5, 6}
 	return KernelReadback{Status: ReadbackInstalled, EntryPresent: true, ExpiryMatches: true, EntryUnexpired: true, HooksExpectedAttached: true, ExpectedProgramIDs: ids, ObservedProgramIDs: ids, HookOwnershipMatches: true}
 }
 
 func testRemovedReadback(attached bool) KernelReadback {
 	r := KernelReadback{Status: ReadbackRemoved, HookOwnershipMatches: true, HooksExpectedAttached: attached}
 	if attached {
-		ids := [5]uint32{1, 2, 3, 4, 5}
+		ids := [HookCount]uint32{1, 2, 3, 4, 5, 6}
 		r.ExpectedProgramIDs, r.ObservedProgramIDs = ids, ids
 	}
 	return r

@@ -9,9 +9,9 @@
 //
 // Architectural distinction (build spec §6.6.2):
 //
-//   source graph     — provenance + lineage reconstruction for ONE anchor
-//   incident graph   — correlated multi-chain attack story across events
-//                      and possibly multiple anchors
+//	source graph     — provenance + lineage reconstruction for ONE anchor
+//	incident graph   — correlated multi-chain attack story across events
+//	                   and possibly multiple anchors
 //
 // The two are distinct stores with distinct shapes. Incidentgraph
 // CONSUMES source-graph queries; it does NOT replace them.
@@ -63,8 +63,8 @@ type EvidenceRef struct {
 	EventID   string    `json:"event_id,omitempty"`
 	AlertID   string    `json:"alert_id,omitempty"`
 	GraphNode string    `json:"graph_node,omitempty"`
-	Kind      string    `json:"kind"`               // "event" / "alert" / "verifier_result"
-	Summary   string    `json:"summary"`            // one-line operator hint
+	Kind      string    `json:"kind"`    // "event" / "alert" / "verifier_result"
+	Summary   string    `json:"summary"` // one-line operator hint
 	At        time.Time `json:"at"`
 }
 
@@ -82,6 +82,22 @@ type Incident struct {
 	Confidence float64        `json:"confidence"`
 	Intent     IntentCategory `json:"intent"`
 	Summary    string         `json:"summary"`
+
+	// ChainKey / KeyKind (P2b-H): the pkg/chainkey incident key this
+	// incident is routed by ("" for legacy anchor/cgroup/pid incidents) and
+	// its label. A chain-keyed incident is routed ONLY by its chain key:
+	// source-anchor / lineage routes never merge into it.
+	ChainKey string `json:"chain_key,omitempty"`
+	KeyKind  string `json:"key_kind,omitempty"`
+
+	// LinkedFrom / RelatedFallback (P2b-H review): READ-ONLY cross references,
+	// never a merge. LinkedFrom lists the writer chain keys ("c:...") this
+	// incident's events are connected to by a kernel-verified dropped-file fact
+	// while keeping their own key. RelatedFallback lists, on the writer's
+	// incident, the keys of incidents that point back at it (including
+	// fallback-keyed ones). Both bounded.
+	LinkedFrom      []string `json:"linked_from,omitempty"`
+	RelatedFallback []string `json:"related_fallback,omitempty"`
 
 	// SourceIDs links the incident back to the originating source
 	// anchors (sshd login, HTTP request, cron fire). Multiple anchors
@@ -165,26 +181,35 @@ type observableEvent struct {
 	AssetClass  string
 	SecretTaint string
 	Tags        map[string]string
+	// ChainKey/KeyKind: chainkey.Rooted key of the event ("" when unrooted;
+	// the engine then routes by SourceID/LineageID exactly as before).
+	ChainKey string
+	KeyKind  string
 }
 
 // observableAlert is the minimal alert view.
 type observableAlert struct {
-	ID          string
-	At          time.Time
-	RuleID      string
-	Severity    Severity
-	Reason      string
-	SourceID    uint64
-	LineageID   uint64
-	Class       int
+	ID        string
+	At        time.Time
+	RuleID    string
+	Severity  Severity
+	Reason    string
+	SourceID  uint64
+	LineageID uint64
+	Class     int
+	ChainKey  string
+	KeyKind   string
+	// LinkedFrom: writer chain key this alert is related to by a dropped-file
+	// fact while keeping its own key ("" = none). Read-only reference.
+	LinkedFrom string
 }
 
 // observableVerifierResult is the minimal verifier-output view.
 type observableVerifierResult struct {
-	Outcome    string // "benign" / "suspicious" / "promote"
-	Score      float64
-	TopDomain  string
-	Reason     string
+	Outcome   string // "benign" / "suspicious" / "promote"
+	Score     float64
+	TopDomain string
+	Reason    string
 }
 
 // Public wrappers so callers can construct the observable types

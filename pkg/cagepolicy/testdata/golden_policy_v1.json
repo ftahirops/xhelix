@@ -1,0 +1,236 @@
+{
+  "format": "xhelix.cage.policy",
+  "format_version": 1,
+  "policy_version": 1,
+  "unit": "web.service",
+  "sha256": "ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12",
+  "rubric": "l3.v3",
+  "source": {
+    "candidate_hash": "2b0dc182ec2888c424429b165e31f15e2b28cc2c5ad0344df384bd3eb55001af",
+    "candidate_revision": 1,
+    "candidate_signer": "alice",
+    "machine_id": "machine:0123456789abcdef0123456789abcdef",
+    "review_id": "rev0000000000001",
+    "candidate_prepared_at": "2026-11-30T12:01:00Z"
+  },
+  "defaults": {
+    "egress": "deny",
+    "exec": "deny",
+    "listen": "deny"
+  },
+  "egress_allow": [
+    {
+      "dst_ip": "10.0.0.5",
+      "port": 5432,
+      "proto": "tcp",
+      "names": [
+        "db.internal"
+      ],
+      "basis": [
+        {
+          "item_id": "19ca53393429ec0c",
+          "key": "egress:10.0.0.5|5432",
+          "tier": "SAFE",
+          "mode": "bulk_safe",
+          "decided_by": "alice",
+          "evidence_hash": "88ab21050ccd1ed0b3c44cc2933c65a2e0192e59f57d99a09c9018058b205ffb"
+        }
+      ]
+    },
+    {
+      "dst_ip": "203.0.113.9",
+      "port": 443,
+      "proto": "tcp",
+      "basis": [
+        {
+          "item_id": "8ef0e94666fd1a5c",
+          "key": "egress:203.0.113.9|443",
+          "tier": "WARN",
+          "mode": "explicit",
+          "owner_reason": "vendor sync, ticket OPS-1",
+          "decided_by": "alice",
+          "evidence_hash": "c5700cb6b5d61db326f43fe98709303620ce4d2981e7fce46238856d49449d58",
+          "tier_reasons": [
+            {
+              "signal": "tls_no_sni",
+              "value": "3",
+              "effect": "WARN"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "dst_ip": "93.184.216.34",
+      "port": 443,
+      "proto": "tcp",
+      "names": [
+        "example.com",
+        "www.example.com"
+      ],
+      "snis": [
+        "example.com"
+      ],
+      "basis": [
+        {
+          "item_id": "fbb67ca064a89e5f",
+          "key": "egress:93.184.216.34|443",
+          "tier": "NEUTRAL",
+          "mode": "bulk_neutral",
+          "decided_by": "alice",
+          "evidence_hash": "f3f8b9ac51cbc681b978fa614f7f70aad0e74047794b9edb83c9a7c812e059bf"
+        }
+      ]
+    }
+  ],
+  "egress_named_not_enforceable": [],
+  "exec_allow": [
+    {
+      "path": "/usr/bin/convert",
+      "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "basis": [
+        {
+          "item_id": "04e91b32875e8cde",
+          "key": "exec:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee|/usr/bin/convert",
+          "tier": "SAFE",
+          "mode": "bulk_safe",
+          "decided_by": "alice",
+          "evidence_hash": "d8025a07fad96ecce289d58782953880d2b39a89bfbacc8089e1ca48b17f3e11"
+        }
+      ]
+    }
+  ],
+  "listen_allow": [
+    {
+      "proto": "tcp",
+      "port": 8080,
+      "basis": [
+        {
+          "item_id": "bab4724af8fb7282",
+          "key": "listen:tcp:8080",
+          "tier": "SAFE",
+          "mode": "bulk_safe",
+          "decided_by": "alice",
+          "evidence_hash": "8b8be8bdc73783e859f212a8cb321a59fd2a0e9b7dfbf42d0b760357d35a9307"
+        }
+      ]
+    },
+    {
+      "proto": "tcp",
+      "port": 8080,
+      "peer_class": "lan",
+      "basis": [
+        {
+          "item_id": "a0f969ce6c04567d",
+          "key": "inbound:tcp:8080|lan|day",
+          "tier": "NEUTRAL",
+          "mode": "explicit",
+          "decided_by": "alice",
+          "evidence_hash": "e0e0f3315ac1fd7c8aa40830c904da300100b8945b0cfe422a5f09b02432d81b"
+        }
+      ]
+    }
+  ],
+  "file_allow": [
+    {
+      "class": "webroot",
+      "op": "write",
+      "basis": [
+        {
+          "item_id": "6e2e7b1d370c00fb",
+          "key": "file_class:write:webroot",
+          "tier": "NEUTRAL",
+          "mode": "bulk_neutral",
+          "decided_by": "alice",
+          "evidence_hash": "cccb151420cf1158eedacdf95f8ed441f34d510f06be3c30271fbf77b3db49d0"
+        }
+      ]
+    },
+    {
+      "path": "/etc/ssl/private/site.key",
+      "op": "read",
+      "basis": [
+        {
+          "item_id": "cb26da2d74285451",
+          "key": "file:/etc/ssl/private/site.key",
+          "tier": "WARN",
+          "mode": "explicit",
+          "owner_reason": "web server loads its key",
+          "decided_by": "alice",
+          "evidence_hash": "3cbb277e26acb66354fce0b8cd69f15fe9c59b595fe1ca68008eb6b91ccaab92"
+        }
+      ]
+    }
+  ],
+  "record_only": [
+    {
+      "kind": "db",
+      "key": "db:pg|select",
+      "basis": [
+        {
+          "item_id": "86c55f5162255db4",
+          "key": "db:pg|select",
+          "tier": "SAFE",
+          "mode": "bulk_safe",
+          "decided_by": "alice",
+          "evidence_hash": "53375480c312e351067b93c09a63aaf34584b53b8e7f43b20bd8e690b8fb7819"
+        }
+      ]
+    }
+  ],
+  "accepted_but_unmapped_not_allowed": [
+    {
+      "item_id": "ed107ff86909f2c4",
+      "kind": "egress",
+      "key": "egress:198.51.100.4|9000",
+      "tier": "NEUTRAL",
+      "why": "egress item without a tcp/udp protocol: cannot be an exact kernel tuple"
+    }
+  ],
+  "not_allowed": [
+    {
+      "item_id": "0e9068eb83955067",
+      "kind": "egress",
+      "key": "egress:192.0.2.77|443",
+      "tier": "WARN",
+      "marker": "explicit_deny",
+      "decided_by": "alice"
+    }
+  ],
+  "deferred_not_allowed": [
+    {
+      "item_id": "3c1282e87d1db7bb",
+      "kind": "exec",
+      "key": "exec:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff|/tmp/x",
+      "tier": "WARN",
+      "marker": "learn_block",
+      "decided_by": "alice"
+    }
+  ],
+  "candidate_counts": {
+    "NEUTRAL:accepted": 4,
+    "SAFE:accepted": 4,
+    "WARN:accepted": 2,
+    "WARN:deferred_not_allowed": 1,
+    "WARN:not_allowed": 1,
+    "accepted": 10,
+    "deferred_not_allowed": 1,
+    "not_allowed": 1,
+    "owner_added": 0,
+    "total": 12
+  },
+  "allowed_by_tier": {
+    "NEUTRAL": 3,
+    "SAFE": 3,
+    "WARN": 2
+  },
+  "allowed_by_kind": {
+    "egress": 3,
+    "exec": 1,
+    "file": 2,
+    "inbound": 2
+  },
+  "compiler_version": "cagepolicy.compile.v2",
+  "created_at": "2026-11-30T12:01:00Z",
+  "hash": "f3f83e6af3dfa2e8b1cd2392ef7ed15f533b61522d8276cf15aa738bd9554b5c"
+}

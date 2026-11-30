@@ -35,7 +35,7 @@ func TestMode_StringValues(t *testing.T) {
 }
 
 func TestDefaultDenyPolicyReceiptRequiresActiveExactHookReadback(t *testing.T) {
-	var ids [5]uint32
+	var ids [HookCount]uint32
 	for i := range ids {
 		ids[i] = uint32(i + 10)
 	}
@@ -115,7 +115,7 @@ func (b *workloadPolicyTestBackend) VerifyWorkloadPolicyReceipt(receipt Workload
 }
 
 func TestWorkloadPolicyReceiptBindsIdentityAndExactHookReadback(t *testing.T) {
-	var ids [5]uint32
+	var ids [HookCount]uint32
 	for i := range ids {
 		ids[i] = uint32(i + 1)
 	}
@@ -143,7 +143,7 @@ func TestWorkloadPolicyReceiptBindsIdentityAndExactHookReadback(t *testing.T) {
 }
 
 func TestGuardWorkloadPolicyInstallAndRemoveRequireExactVerifiedReceipt(t *testing.T) {
-	var ids [5]uint32
+	var ids [HookCount]uint32
 	for i := range ids {
 		ids[i] = uint32(i + 1)
 	}

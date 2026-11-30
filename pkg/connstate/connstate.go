@@ -19,6 +19,7 @@
 package connstate
 
 import (
+	"container/list"
 	"fmt"
 	"net/netip"
 	"sort"
@@ -91,6 +92,11 @@ const (
 	DirUnknown  Direction = 0
 	DirOutbound Direction = 1
 	DirInbound  Direction = 2
+	// DirBidirectional: an unconnected UDP flow on an ephemeral (not
+	// explicitly bound) local port whose first datagram was a receive and
+	// that this process later sent to as well. Heuristic: outbound-CAPABLE
+	// (consumers may use it) but NOT proven outbound.
+	DirBidirectional Direction = 3
 )
 
 // String returns a stable lowercase token.
@@ -100,6 +106,8 @@ func (d Direction) String() string {
 		return "outbound"
 	case DirInbound:
 		return "inbound"
+	case DirBidirectional:
+		return "bidirectional"
 	}
 	return "unknown"
 }
@@ -152,14 +160,52 @@ type Conn struct {
 	// list, not the negotiated one — treat as a strong hint.
 	ALPN string
 
-	// Counters (best-effort; eBPF doesn't yet emit byte counts —
-	// these get populated by the conntrack reconciler in Phase 2).
+	// Sampled counters from eBPF send/receive return probes. Successful
+	// return bytes below the sensor's 64-byte emission threshold are omitted;
+	// missed probes, map admission failures, and unavailable symbols also
+	// make these totals lower bounds rather than complete interface totals.
 	BytesOut uint64
 	BytesIn  uint64
 
 	OpenedAt time.Time
 	LastSeen time.Time
 	ClosedAt time.Time
+
+	// FromConnect: the row was created by a connect() event, so the flow
+	// was tracked from its SYN (a row first created by a byte or accept
+	// event joined mid-flow and may have missed the ClientHello).
+	FromConnect bool
+
+	// Origin is how the flow began, from kernel evidence only: a connect
+	// event, an accept event, or unknown. Direction is derived from Origin
+	// and from nothing else (never from ports or byte direction).
+	Origin Origin
+	// OriginBasis names the evidence: connect_event, accept_event,
+	// udp_first_send / udp_first_recv (unconnected UDP: first observed
+	// datagram), or preexisting (a data/close record arrived for a flow
+	// whose connect/accept xhelix never saw; Origin stays unknown).
+	OriginBasis string
+	// Preexisting: the row was first created by a byte/close record with no
+	// connect/accept seen (socket predates the sensor, or the event was lost).
+	Preexisting bool
+	// StartBootNS is the generation of the process that first owned the row.
+	StartBootNS uint64
+	// OpenedBootNS is the KERNEL time (CLOCK_BOOTTIME ns) of the record that
+	// first created the row (0 = unknown). Unlike OpenedAt (wall clock of the
+	// pipeline) it is comparable with other kernel event times.
+	OpenedBootNS uint64
+	// LocalAddr is the socket's local address when the record carried it
+	// (not part of the key).
+	LocalAddr netip.Addr
+
+	// Recovered: the origin was restored from the long-TTL origin index after
+	// the row had been swept/evicted (not derived from this record).
+	Recovered bool
+
+	counted flowCounted   // unexported: which counters this row already fed
+	gel     *list.Element // global recency list node
+	tier    uint8         // eviction tier list gel lives in (see evict.go)
+	pel     *list.Element // per-process recency list node
 }
 
 // IntelVerdict is set by external enrichment (pkg/intel). We carry
@@ -183,8 +229,27 @@ type Table struct {
 	cap int
 	now func() time.Time
 
+	// Bounded O(1) eviction state (see evict.go).
+	lru       [3]*list.List         // rows by eviction tier, front = most recent
+	procLRU   map[uint32]*list.List // pid -> its rows, front = most recent
+	procQuota int                   // max rows per process (0 = default)
+	unbound   map[unboundKey]*Conn  // pid+peer -> still-unbound connect row
+	oidx      originIndex           // long-TTL origin memory
+	evict     evictCounters
+
 	closed  uint64 // count of terminated flows since boot
 	dropped uint64 // count of inserts dropped due to cap pressure
+
+	fc     flowCounters // P2b-B flow-origin counters (guarded by mu)
+	aud    auditCounters
+	loss   func() LossCounters
+	dedupe func() ConnectDedupeStats
+
+	dnsHintEvicted uint64 // live DNS hints evicted by the hard cap
+	dnsHintGen     map[dnsGenKey]int
+	dnsHintQuota   int       // hints per process generation (0 = defaultDNSHintsPerGen)
+	dnsHintOver    uint64    // hints refused because one process generation hit its quota
+	dnsHintPruned  time.Time // last opportunistic prune
 }
 
 // New returns a Table with the given soft cap (cap<=0 -> 100000).
@@ -197,6 +262,11 @@ func New(cap int) *Table {
 		byPID: make(map[uint32]map[Tuple]*Conn, 256),
 		cap:   cap,
 		now:   time.Now,
+
+		lru:     [3]*list.List{list.New(), list.New(), list.New()},
+		procLRU: make(map[uint32]*list.List, 256),
+		unbound: make(map[unboundKey]*Conn, 64),
+		oidx:    newOriginIndex(),
 	}
 }
 
@@ -214,95 +284,22 @@ type ConnectEvent struct {
 	Unit        string
 	UserID      string
 	Tuple       Tuple
-}
-
-// OnConnect inserts (or refreshes) an outbound flow in StateNew. If
-// the tuple already exists, fields that arrive later in the flow's
-// life (process attribution from /proc, exe sha from imagecache)
-// are merged in instead of overwriting the row.
-func (t *Table) OnConnect(e ConnectEvent) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	now := e.Time
-	if now.IsZero() {
-		now = t.now()
-	}
-
-	c, ok := t.conns[e.Tuple]
-	if !ok {
-		if len(t.conns) >= t.cap {
-			if !t.evictOneLocked(now) {
-				t.dropped++
-				return
-			}
-		}
-		c = &Conn{
-			Tuple:     e.Tuple,
-			Direction: DirOutbound,
-			State:     StateNew,
-			OpenedAt:  now,
-		}
-		t.conns[e.Tuple] = c
-		t.indexInsertLocked(c)
-	}
-	c.LastSeen = now
-	prevPID := c.PID
-	mergeAttribution(c, e.PID, e.PPID, e.Comm, e.Exe, e.ExeSHA,
-		e.CGroupClass, e.Unit, e.UserID)
-	if prevPID == 0 && c.PID != 0 {
-		t.indexInsertLocked(c)
-	}
-	if c.State == StateUnknown {
-		c.State = StateNew
-	}
-	// DNS qname attribution from recent RecordDNS hints.
-	if c.DNSName == "" && c.PID != 0 && c.Tuple.DstAddr.IsValid() {
-		if q := t.lookupDNSHintLocked(c.PID, c.Tuple.DstAddr, now); q != "" {
-			c.DNSName = q
-		}
-	}
+	// StartBootNS is the connecting process generation (0 = unknown); a
+	// DNS hint recorded for another generation of the same pid never applies.
+	StartBootNS uint64
+	// BootNS is the kernel time of this record (0 = unknown).
+	BootNS uint64
+	// LocalAddr is the socket's local address when the record carried it
+	// (informational; it is not part of the Tuple key).
+	LocalAddr netip.Addr
+	// UDPBound: the socket's local port was explicitly bound by the process
+	// (kernel SOCK_BINDPORT_LOCK), i.e. a server-style socket, not an
+	// ephemeral autobind. Only meaningful for unconnected-UDP data records.
+	UDPBound bool
 }
 
 // AcceptEvent is the input shape for inbound accept() events.
 type AcceptEvent = ConnectEvent
-
-// OnAccept inserts (or refreshes) an inbound flow in StateEstablished
-// (accept() returns when the handshake is already complete).
-func (t *Table) OnAccept(e AcceptEvent) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-
-	now := e.Time
-	if now.IsZero() {
-		now = t.now()
-	}
-
-	c, ok := t.conns[e.Tuple]
-	if !ok {
-		if len(t.conns) >= t.cap {
-			if !t.evictOneLocked(now) {
-				t.dropped++
-				return
-			}
-		}
-		c = &Conn{
-			Tuple:     e.Tuple,
-			Direction: DirInbound,
-			State:     StateEstablished,
-			OpenedAt:  now,
-		}
-		t.conns[e.Tuple] = c
-		t.indexInsertLocked(c)
-	}
-	c.LastSeen = now
-	prevPID := c.PID
-	mergeAttribution(c, e.PID, e.PPID, e.Comm, e.Exe, e.ExeSHA,
-		e.CGroupClass, e.Unit, e.UserID)
-	if prevPID == 0 && c.PID != 0 {
-		t.indexInsertLocked(c)
-	}
-}
 
 // OnEstablished promotes an existing flow into StateEstablished. The
 // conntrack reconciler calls this when it sees ESTABLISHED in
@@ -312,21 +309,7 @@ func (t *Table) OnEstablished(tup Tuple, when time.Time) {
 	defer t.mu.Unlock()
 	if c, ok := t.conns[tup]; ok {
 		c.State = StateEstablished
-		c.LastSeen = when
-	}
-}
-
-// OnClose transitions a flow to StateClosed. The row is not deleted
-// immediately — it stays in the table for at least RetainAfter so
-// the UI can still render "recently closed."
-func (t *Table) OnClose(tup Tuple, when time.Time) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if c, ok := t.conns[tup]; ok {
-		c.State = StateClosed
-		c.LastSeen = when
-		c.ClosedAt = when
-		t.closed++
+		t.touchLocked(c, when)
 	}
 }
 
@@ -336,7 +319,7 @@ func (t *Table) OnReset(tup Tuple, when time.Time) {
 	defer t.mu.Unlock()
 	if c, ok := t.conns[tup]; ok {
 		c.State = StateReset
-		c.LastSeen = when
+		t.touchLocked(c, when)
 		c.ClosedAt = when
 		t.closed++
 	}
@@ -350,36 +333,6 @@ func (t *Table) AttachDNS(tup Tuple, qname string) {
 	defer t.mu.Unlock()
 	if c, ok := t.conns[tup]; ok && c.DNSName == "" {
 		c.DNSName = qname
-	}
-}
-
-// UpdateBytes increments the byte counters on a matching flow.
-// dir=0 → bytes are outbound; dir=1 → inbound. If no exact tuple
-// match exists, falls back to (proto, dst, port) lookup and updates
-// the first hit. Cheap & silent — never errors.
-func (t *Table) UpdateBytes(tup Tuple, dir uint8, bytes uint64) {
-	if bytes == 0 {
-		return
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if c, ok := t.conns[tup]; ok {
-		if dir == 0 {
-			c.BytesOut += bytes
-		} else {
-			c.BytesIn += bytes
-		}
-		return
-	}
-	for k, c := range t.conns {
-		if k.Proto == tup.Proto && k.DstAddr == tup.DstAddr && k.DstPort == tup.DstPort {
-			if dir == 0 {
-				c.BytesOut += bytes
-			} else {
-				c.BytesIn += bytes
-			}
-			return
-		}
 	}
 }
 
@@ -443,8 +396,46 @@ func (t *Table) AttachALPN(tup Tuple, alpn string) {
 // Mappings expire after dnsAttributionTTL. Safe to call from the
 // DNS observation path before the connect arrives.
 func (t *Table) RecordDNS(pid uint32, qname string, ips []string) {
+	t.RecordDNSAnswer(pid, 0, qname, ips, dnsAttributionTTL)
+}
+
+// RecordDNSAnswer is RecordDNS for a kernel-attributed answer (Phase L2.5):
+// the hint is bound to the process generation (startBootNS, 0 = unknown)
+// and valid for retention (answer TTL + grace). A hint is never applied to
+// a connect from a different generation of the same pid. The hint table is
+// hard-capped; it returns how many live hints were evicted to make room
+// (a name that may now be missing: callers treat it as attribution loss).
+func (t *Table) RecordDNSAnswer(pid uint32, startBootNS uint64, qname string, ips []string, retention time.Duration) (evicted uint64) {
+	evicted, _ = t.RecordDNSAnswerQuota(pid, startBootNS, qname, ips, retention)
+	return evicted
+}
+
+// SetDNSHintQuota sets the per-process-generation hint quota (<=0: default).
+func (t *Table) SetDNSHintQuota(n int) {
+	t.mu.Lock()
+	t.dnsHintQuota = n
+	t.mu.Unlock()
+}
+
+// defaultDNSHintsPerGen bounds the live name hints of one process
+// generation so a single flooder cannot evict everyone else's hints.
+const defaultDNSHintsPerGen = 1024
+
+type dnsGenKey struct {
+	pid   uint32
+	start uint64
+}
+
+// RecordDNSAnswerQuota is RecordDNSAnswer plus per-generation accounting:
+// overQuota counts hints REFUSED because this process generation already
+// holds its quota of live hints. That is not global loss: the caller
+// invalidates only that process's attribution. evicted (global cap) is.
+func (t *Table) RecordDNSAnswerQuota(pid uint32, startBootNS uint64, qname string, ips []string, retention time.Duration) (evicted, overQuota uint64) {
 	if pid == 0 || qname == "" || len(ips) == 0 {
-		return
+		return 0, 0
+	}
+	if retention <= 0 {
+		retention = dnsAttributionTTL
 	}
 	now := t.now()
 	t.mu.Lock()
@@ -452,18 +443,72 @@ func (t *Table) RecordDNS(pid uint32, qname string, ips []string) {
 	if t.dnsHints == nil {
 		t.dnsHints = make(map[dnsHintKey]dnsHintEntry, 64)
 	}
-	for _, ip := range ips {
-		t.dnsHints[dnsHintKey{pid: pid, ip: ip}] = dnsHintEntry{qname: qname, at: now}
+	if t.dnsHintGen == nil {
+		t.dnsHintGen = make(map[dnsGenKey]int, 64)
 	}
-	// Opportunistic sweep — keep the map bounded.
-	if len(t.dnsHints) > 4096 {
+	quota := t.dnsHintQuota
+	if quota <= 0 {
+		quota = defaultDNSHintsPerGen
+	}
+	gen := dnsGenKey{pid, startBootNS}
+	for _, ip := range ips {
+		key := dnsHintKey{pid: pid, ip: ip}
+		_, exists := t.dnsHints[key]
+		if !exists && t.dnsHintGen[gen] >= quota {
+			// Drop expired hints (at most every 5s), then re-check.
+			if now.Sub(t.dnsHintPruned) > 5*time.Second {
+				t.dnsHintPruned = now
+				t.pruneDNSHintsLocked(now)
+			}
+			if t.dnsHintGen[gen] >= quota {
+				overQuota++
+				t.dnsHintOver++
+				continue
+			}
+		}
+		if !exists && len(t.dnsHints) >= maxDNSHints {
+			t.pruneDNSHintsLocked(now)
+			for len(t.dnsHints) >= maxDNSHints {
+				for victim, ve := range t.dnsHints {
+					t.delHintLocked(victim, ve)
+					evicted++
+					break
+				}
+			}
+		}
+		if old, ok := t.dnsHints[key]; ok {
+			t.delHintLocked(key, old)
+		}
+		t.dnsHints[key] = dnsHintEntry{qname: qname, at: now, expires: now.Add(retention), start: startBootNS}
+		t.dnsHintGen[gen]++
+	}
+	t.dnsHintEvicted += evicted
+	// Opportunistic sweep — keep the map small (at most every 5s, so a
+	// large table is not rescanned on every answer).
+	if len(t.dnsHints) > 4096 && now.Sub(t.dnsHintPruned) > 5*time.Second {
+		t.dnsHintPruned = now
 		t.pruneDNSHintsLocked(now)
+	}
+	return evicted, overQuota
+}
+
+func (t *Table) delHintLocked(k dnsHintKey, e dnsHintEntry) {
+	delete(t.dnsHints, k)
+	g := dnsGenKey{k.pid, e.start}
+	if n := t.dnsHintGen[g] - 1; n > 0 {
+		t.dnsHintGen[g] = n
+	} else {
+		delete(t.dnsHintGen, g)
 	}
 }
 
 // dnsAttributionTTL is the recency window for matching a pid's
-// recent DNS answer against its next outbound connect.
+// recent DNS answer against its next outbound connect (legacy
+// RecordDNS callers without an answer TTL).
 const dnsAttributionTTL = 60 * time.Second
+
+// maxDNSHints hard-caps the (pid, ip) → name hint table.
+const maxDNSHints = 65536
 
 type dnsHintKey struct {
 	pid uint32
@@ -471,11 +516,13 @@ type dnsHintKey struct {
 }
 
 type dnsHintEntry struct {
-	qname string
-	at    time.Time
+	qname   string
+	at      time.Time
+	expires time.Time
+	start   uint64 // process generation (0 = unknown)
 }
 
-func (t *Table) lookupDNSHintLocked(pid uint32, ip netip.Addr, now time.Time) string {
+func (t *Table) lookupDNSHintLocked(pid uint32, start uint64, ip netip.Addr, now time.Time) string {
 	if t.dnsHints == nil {
 		return ""
 	}
@@ -484,17 +531,20 @@ func (t *Table) lookupDNSHintLocked(pid uint32, ip netip.Addr, now time.Time) st
 	if !ok {
 		return ""
 	}
-	if now.Sub(e.at) > dnsAttributionTTL {
-		delete(t.dnsHints, key)
+	if now.After(e.expires) {
+		t.delHintLocked(key, e)
 		return ""
+	}
+	if e.start != 0 && start != 0 && e.start != start {
+		return "" // pid reuse: another process generation's answer
 	}
 	return e.qname
 }
 
 func (t *Table) pruneDNSHintsLocked(now time.Time) {
 	for k, e := range t.dnsHints {
-		if now.Sub(e.at) > dnsAttributionTTL {
-			delete(t.dnsHints, k)
+		if now.After(e.expires) {
+			t.delHintLocked(k, e)
 		}
 	}
 }
@@ -560,11 +610,18 @@ func (t *Table) Lookup(tup Tuple) (Conn, bool) {
 
 // Stats is the small status struct the TUI renders.
 type Stats struct {
-	Live      int
-	ByState   map[State]int
-	ByClass   map[cgroupclass.Class]int
-	Closed    uint64
-	Dropped   uint64
+	Live    int
+	ByState map[State]int
+	ByClass map[cgroupclass.Class]int
+	Closed  uint64
+	Dropped uint64
+	// DNSHints / DNSHintEvicted: live (pid, ip) → name hints and hints
+	// evicted by the hard cap (Phase L2.5 attribution loss).
+	DNSHints       int
+	DNSHintEvicted uint64
+	// DNSHintOverQuota counts hints refused because one process generation
+	// hit its per-generation quota (NOT global loss).
+	DNSHintOverQuota uint64
 }
 
 // Stats returns a current count snapshot.
@@ -577,6 +634,10 @@ func (t *Table) Stats() Stats {
 		ByClass: make(map[cgroupclass.Class]int, 5),
 		Closed:  t.closed,
 		Dropped: t.dropped,
+
+		DNSHints:         len(t.dnsHints),
+		DNSHintEvicted:   t.dnsHintEvicted,
+		DNSHintOverQuota: t.dnsHintOver,
 	}
 	for _, c := range t.conns {
 		s.ByState[c.State]++
@@ -598,6 +659,11 @@ func (t *Table) Sweep(now time.Time, retainAfter, idleTimeout time.Duration) int
 		switch c.State {
 		case StateClosed, StateReset, StateTimeout:
 			if now.Sub(c.LastSeen) >= retainAfter {
+				if c.State == StateTimeout {
+					// Idle-expired, never seen closing: remember its origin so
+					// a later burst on the same flow keeps its direction.
+					t.stashOriginLocked(c)
+				}
 				t.removeLocked(tup)
 				removed++
 			}
@@ -605,6 +671,7 @@ func (t *Table) Sweep(now time.Time, retainAfter, idleTimeout time.Duration) int
 			if idleTimeout > 0 && now.Sub(c.LastSeen) >= idleTimeout {
 				c.State = StateTimeout
 				c.ClosedAt = now
+				t.reclassLocked(c)
 				t.closed++
 				// Mark for next sweep — don't delete now so the UI
 				// shows the transition once.
@@ -614,7 +681,8 @@ func (t *Table) Sweep(now time.Time, retainAfter, idleTimeout time.Duration) int
 	return removed
 }
 
-// indexInsertLocked adds c to the byPID index. Caller holds t.mu.
+// indexInsertLocked adds c to the byPID index (and the per-process recency
+// list and unbound-connect index). Caller holds t.mu.
 func (t *Table) indexInsertLocked(c *Conn) {
 	if c.PID == 0 {
 		return
@@ -625,13 +693,26 @@ func (t *Table) indexInsertLocked(c *Conn) {
 		t.byPID[c.PID] = m
 	}
 	m[c.Tuple] = c
+	t.procListInsertLocked(c)
+	if c.Tuple.SrcPort == 0 {
+		t.unbound[unboundKey{c.PID, c.Tuple.DstAddr, c.Tuple.DstPort}] = c
+	}
 }
 
 // indexRemoveLocked removes a Tuple from the byPID index.
 func (t *Table) indexRemoveLocked(pid uint32, tup Tuple) {
+	if tup.SrcPort == 0 {
+		k := unboundKey{pid, tup.DstAddr, tup.DstPort}
+		if u, ok := t.unbound[k]; ok && u.Tuple == tup {
+			delete(t.unbound, k)
+		}
+	}
 	m, ok := t.byPID[pid]
 	if !ok {
 		return
+	}
+	if c := m[tup]; c != nil {
+		t.procListRemoveLocked(pid, c)
 	}
 	delete(m, tup)
 	if len(m) == 0 {
@@ -646,36 +727,10 @@ func (t *Table) removeLocked(tup Tuple) {
 	}
 	delete(t.conns, tup)
 	t.indexRemoveLocked(c.PID, tup)
-}
-
-// evictOneLocked drops the oldest closed entry, or — if no closed
-// entries exist — the oldest established entry. Returns true if
-// an eviction happened.
-func (t *Table) evictOneLocked(now time.Time) bool {
-	var (
-		oldestClosed   *Conn
-		oldestAny      *Conn
-	)
-	for _, c := range t.conns {
-		switch c.State {
-		case StateClosed, StateReset, StateTimeout:
-			if oldestClosed == nil || c.LastSeen.Before(oldestClosed.LastSeen) {
-				oldestClosed = c
-			}
-		}
-		if oldestAny == nil || c.LastSeen.Before(oldestAny.LastSeen) {
-			oldestAny = c
-		}
+	if c.gel != nil {
+		t.lru[c.tier].Remove(c.gel)
+		c.gel = nil
 	}
-	if oldestClosed != nil {
-		t.removeLocked(oldestClosed.Tuple)
-		return true
-	}
-	if oldestAny != nil {
-		t.removeLocked(oldestAny.Tuple)
-		return true
-	}
-	return false
 }
 
 // mergeAttribution fills empty fields on c without overwriting

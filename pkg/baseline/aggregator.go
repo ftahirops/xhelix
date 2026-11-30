@@ -78,6 +78,30 @@ type Window struct {
 	SensitivePaths map[string]uint64 `json:"sensitive_paths,omitempty"` // "/etc/shadow" etc → count
 	BinarySHAs     map[string]uint64 `json:"binary_shas,omitempty"`     // exe_sha256 → count
 	ListenPorts    map[string]uint64 `json:"listen_ports,omitempty"`    // "tcp:443" → count
+
+	// Phase L1 unit-learning detail. Populated only by an aggregator with
+	// Config.UnitLearning; all fields are additive and omitempty so windows
+	// written before L1 still decode unchanged. Hour-of-day activity is the
+	// window's Hour itself (one window per profile-hour).
+	NetOut                map[string]*NetOutStat `json:"net_out,omitempty"`         // "ip|port"
+	NetIn                 map[string]*NetInStat  `json:"net_in,omitempty"`          // "proto:port|class|bucket"
+	Execs                 map[string]*ExecStat   `json:"execs,omitempty"`           // "sha|path"
+	FileAccess            map[string]uint64      `json:"file_access,omitempty"`     // "read:config" → opens
+	SensitiveFiles        map[string]*FileStat   `json:"sensitive_files,omitempty"` // exact path (sensitive classes only)
+	SecretAccess          map[string]uint64      `json:"secret_access,omitempty"`   // "secret_file|/etc/shadow" → count
+	DBOps                 map[string]uint64      `json:"db_ops,omitempty"`          // "mysql|SELECT|wp_posts" → count
+	ExePaths              map[string]uint64      `json:"exe_paths,omitempty"`       // kernel exec path(s) of the digest
+	ShaSources            map[string]uint64      `json:"sha_sources,omitempty"`     // exec_bound / fork_inherited
+	UnattributedFlowBytes uint64                 `json:"unattributed_flow_bytes,omitempty"`
+	DroppedFeatures       map[string]uint64      `json:"dropped_features,omitempty"`
+	IncompleteReasons     []string               `json:"incomplete_reasons,omitempty"`
+	Validity              *WindowValidity        `json:"validity,omitempty"`
+	// Phase L3: detector sources active for every event of this window
+	// (pkg/tier flag names + "flags_v1"). Absent on pre-L3 windows, whose
+	// per-item flags are therefore "signal unavailable".
+	SignalSources []string `json:"signal_sources,omitempty"`
+	signalMask    UnitSignal
+	signalMaskSet bool
 }
 
 // sensitivePathPrefixes lists path prefixes whose writes/opens we
@@ -122,6 +146,26 @@ type Aggregator struct {
 	attributionExcluded    uint64
 	observedEvents         uint64
 	observedFeatures       uint64
+
+	// Unit-learning state (Config.UnitLearning only).
+	unitSkipped    map[string]uint64
+	unitObserved   uint64
+	lossLast       *LossSample
+	lossBoundary   map[int64]*LossSample
+	lossDegraded   []lossDegraded
+	lossOutOfOrder uint64
+	unitNoDigest   map[string]uint64 // per-unit events skipped for lack of a verified digest
+	unitAttrLoss   uint64            // attribution state the pipeline had to evict
+
+	unitTaint           map[unitHourKey]string // per-(unit,hour) unlearnable unit events
+	unitUnattributed    uint64                 // UnattributedLossCounter
+	unitCgroups         map[uint64]string      // kernel cgroup id -> unit (from verified observations)
+	unitFlushed         map[key]struct{}       // flushed (profile, hour) keys
+	unitFlushCutoff     int64                  // windows with hour < cutoff have left memory
+	unitProfileOverflow map[string]uint64
+	unitWindowDrops     uint64
+	unitLateWindows     uint64
+	unitGate            unitGateCache
 }
 
 type key struct {
@@ -147,6 +191,23 @@ type Config struct {
 	// IgnoreBinaries skips events from these comms entirely. Useful
 	// to drop the daemon's own activity from baselines. Default empty.
 	IgnoreBinaries map[string]bool
+
+	// UnitLearning switches this aggregator to Phase L1 per-(systemd unit,
+	// exe sha256) learning, fed only through ObserveUnit. It is a separate,
+	// explicitly gated, lower-assurance admission: it does not require
+	// signed workload intent and never produces AuthenticatedSubject
+	// profiles. Defaults when set: MaxKeysPerWindow 256.
+	UnitLearning bool
+	// SubjectGate is consulted per unit event (e.g. persistent learning
+	// incidents scoped to the unit). A non-nil error excludes the window.
+	// Results are cached per (subject, UTC second).
+	SubjectGate func(*Subject, time.Time) error
+	// SubjectRangeGate is consulted when a unit window is finalized, over
+	// the window's whole hour, so events observed before an incident opened
+	// (later in the same hour) are not counted as clean evidence. It is
+	// called with the aggregator lock held (lock order: aggregator ->
+	// gate); it must not call back into the aggregator.
+	SubjectRangeGate func(subject *Subject, from, to time.Time) error
 }
 
 // NewAggregator returns an aggregator with sane defaults.
@@ -158,6 +219,9 @@ type Config struct {
 // normal" — the aggregator is the general feature-vector record,
 // the LOLBin tracker is a specific behavioural rule on top.
 func NewAggregator(cfg Config) *Aggregator {
+	if cfg.UnitLearning && cfg.MaxKeysPerWindow <= 0 {
+		cfg.MaxKeysPerWindow = unitDefaultMaxKeys
+	}
 	if cfg.KeepHours <= 0 {
 		cfg.KeepHours = 2
 	}
@@ -201,6 +265,10 @@ func (a *Aggregator) ObserveWithAdmission(e model.Event, admission LearningAdmis
 }
 
 func (a *Aggregator) observe(e model.Event, admission *LearningAdmission) {
+	if a.cfg.UnitLearning {
+		// Unit aggregators accept only ObserveUnit's typed context.
+		return
+	}
 	binary := e.Image
 	if binary == "" {
 		binary = e.Comm
@@ -389,6 +457,9 @@ func (a *Aggregator) FlushReady(now time.Time) []*Window {
 	a.flushQ = nil
 	for _, w := range out {
 		w.truncateTopN(a.cfg.MaxKeysPerWindow)
+		if a.cfg.UnitLearning {
+			a.finalizeUnitValidity(w, false)
+		}
 		a.release(w)
 	}
 	return out
@@ -403,6 +474,13 @@ func (a *Aggregator) FlushAll() []*Window {
 	for _, w := range a.tracks {
 		w.truncateTopN(a.cfg.MaxKeysPerWindow)
 		out = append(out, w)
+	}
+	if a.cfg.UnitLearning {
+		now := time.Now().UTC()
+		for _, w := range out {
+			a.finalizeUnitValidity(w, hourEnd(w.Hour).After(now))
+			a.noteUnitFlushedLocked(w)
+		}
 	}
 	for id, st := range a.runtime {
 		a.rejectRuntime(st)
@@ -432,6 +510,30 @@ type Stats struct {
 	OpenWindows int
 	QueuedFlush int
 	Binaries    int
+
+	// Unit learning (zero unless Config.UnitLearning).
+	UnitLearning   bool              `json:",omitempty"`
+	UnitObserved   uint64            `json:",omitempty"`
+	UnitSkipped    map[string]uint64 `json:",omitempty"`
+	LossSamples    bool              `json:",omitempty"`
+	LossSampleAt   time.Time         `json:",omitempty"`
+	LossOutOfOrder uint64            `json:",omitempty"`
+	// UnitNoDigest counts, per service unit, events that resolved to the unit
+	// but had no verified executable digest (process started before the
+	// daemon, digest/bind failure, evicted fork image). They are NOT learned.
+	UnitNoDigest        map[string]uint64 `json:",omitempty"`
+	UnitAttributionLoss uint64            `json:",omitempty"`
+	// UnitUnattributed: unit events whose unit could not be determined
+	// (loss counter for every unit). UnitTaintedHours: (unit, hour) pairs
+	// currently tainted by unlearnable events. UnitProfileOverflow: events
+	// dropped by the per-unit profile cap. UnitWindowDrops: events dropped
+	// at window capacity (per-unit taint). UnitLateWindows: windows re-opened
+	// after their (profile, hour) was flushed (always incomplete).
+	UnitUnattributed    uint64            `json:",omitempty"`
+	UnitTaintedHours    int               `json:",omitempty"`
+	UnitProfileOverflow map[string]uint64 `json:",omitempty"`
+	UnitWindowDrops     uint64            `json:",omitempty"`
+	UnitLateWindows     uint64            `json:",omitempty"`
 }
 
 func (a *Aggregator) Stats() Stats {
@@ -441,22 +543,34 @@ func (a *Aggregator) Stats() Stats {
 	for k := range a.tracks {
 		bins[k.binary] = struct{}{}
 	}
-	return Stats{
+	st := Stats{
 		SourceLearningExcluded: a.sourceLearningExcluded, AttributionExcluded: a.attributionExcluded, RuntimeActive: len(a.runtime), RuntimeDropped: a.runtimeDropped, RuntimeCompleted: a.runtimeCompleted, MemoryBytes: a.memoryBytes, ObservedEvents: a.observedEvents, ObservedFeatures: a.observedFeatures, DroppedEvents: a.droppedEvents, DroppedFeatures: a.droppedFeatures,
 		OpenWindows: len(a.tracks),
 		QueuedFlush: len(a.flushQ),
 		Binaries:    len(bins),
 	}
+	a.unitStatsLocked(&st)
+	return st
 }
 
 // maybeFlushOldUnlocked moves windows older than KeepHours into the
 // flush queue. Caller must hold a.mu.
 func (a *Aggregator) maybeFlushOldUnlocked(now time.Time) {
 	cutoff := now.Add(-time.Duration(a.cfg.KeepHours) * time.Hour).Unix()
+	if a.cfg.UnitLearning {
+		// Windows of hours before the cutoff are flushed now; taints for
+		// them can no longer reach a window (see taintUnitLocked).
+		if cutoff > a.unitFlushCutoff {
+			a.unitFlushCutoff = cutoff
+		}
+	}
 	for k, w := range a.tracks {
 		if k.hour < cutoff {
 			a.flushQ = append(a.flushQ, w)
 			delete(a.tracks, k)
+			if a.cfg.UnitLearning {
+				a.noteUnitFlushedLocked(w)
+			}
 		}
 	}
 }

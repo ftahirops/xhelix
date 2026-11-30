@@ -4,6 +4,12 @@
 
 preset: server
 
+# Optional Prometheus scrape endpoint. It binds only to loopback and exports
+# fixed-label telemetry counters; enable only when a local scraper is configured.
+telemetry_metrics:
+  enabled: false
+  listen: 127.0.0.1:9464
+
 logging:
   level: info
   format: text
@@ -26,6 +32,12 @@ sensors:
   # Sensor planes below activate as phases land.
   ebpf:
     enabled: false       # Phase 1
+  # Phase L2.5 PID-attributed DNS capture (needs ebpf.enabled). Observe-only;
+  # bounded; answers are accepted only when they match the same socket's query.
+  dns_capture:
+    enabled: true
+    # rate_per_cpu: 2048          # kernel capture events / s / CPU
+    # attribution_horizon: 10m    # dns_attribution needs an answer this recent
   fim:
     enabled: false       # Phase 2
     package_diff: true

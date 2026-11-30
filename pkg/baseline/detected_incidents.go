@@ -1,6 +1,7 @@
 package baseline
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
 	"strings"
@@ -12,8 +13,46 @@ import (
 
 const maxDetectedEvidence = 64
 
+// CriticalItemRule is the Phase L3 detector: a learned item tiered
+// CRITICAL. Its incidents are scoped to the systemd unit (application =
+// unit, no organization/tenant: unit identity is kernel-derived and
+// lower-assurance) and carry one "critical-item:<sha256>" evidence ID per
+// (unit, reason class) and release epoch, so a flood of CRITICAL items
+// collapses into a bounded set and never saturates the incident.
+const CriticalItemRule = "learning.critical_item"
+
+// covers reports whether the incident restricts subject. The unit-scoped
+// CRITICAL-item incident never matches unattributed (legacy, empty
+// application) subjects: it is about one systemd unit, not "anything that
+// cannot prove it is elsewhere". Other rules keep IncidentScope.matches.
+func (r LearningIncident) covers(subject *Subject) bool {
+	if r.DetectedRule == CriticalItemRule && (subject == nil || subject.Application == "") {
+		return false
+	}
+	return r.Scope.matches(subject)
+}
+
+// criticalEpochEvidence binds a (unit, reason class) evidence ID to the
+// most recent reviewed release of the unit's CRITICAL-item incident, so a
+// still-CRITICAL item re-escalates into a NEW incident after a release
+// (evidence IDs are unique across incidents) while repeats inside one
+// epoch collapse.
+func criticalEpochEvidence(records []LearningIncident, scope IncidentScope, base string) string {
+	epoch := ""
+	for _, r := range records {
+		if r.DetectedRule == CriticalItemRule && r.Scope == scope && !r.ReleasedAt.IsZero() {
+			epoch = r.ID
+		}
+	}
+	if epoch == "" {
+		return base
+	}
+	h := sha256.Sum256([]byte("xhelix.l3.critical-item.epoch.v1\x00" + base + "\x00" + epoch))
+	return "critical-item:" + hex.EncodeToString(h[:])
+}
+
 func detectedRule(rule string) bool {
-	return rule == "runtime.module_sensitive_access" || rule == "baseline.database_volume" || rule == "baseline.database_shape.novelty"
+	return rule == "runtime.module_sensitive_access" || rule == "baseline.database_volume" || rule == "baseline.database_shape.novelty" || rule == CriticalItemRule
 }
 func validDetectedEvidence(rule, id string) bool {
 	prefix := "runtime-report:"
@@ -21,6 +60,8 @@ func validDetectedEvidence(rule, id string) bool {
 		prefix = "database-volume:"
 	} else if rule == "baseline.database_shape.novelty" {
 		prefix = "database-shape:"
+	} else if rule == CriticalItemRule {
+		prefix = "critical-item:"
 	}
 	if !strings.HasPrefix(id, prefix) {
 		return false
@@ -39,7 +80,11 @@ func validateDetectedIncident(r LearningIncident) error {
 		}
 		return nil
 	}
-	if !detectedRule(r.DetectedRule) || r.Scope.Kind != "application" || r.Scope.Organization == "" || r.Scope.Tenant == "" || r.Actor != "detector:"+r.DetectedRule || len(r.EvidenceIDs) == 0 || len(r.EvidenceIDs) > maxDetectedEvidence || r.EvidenceIDs[0] != r.EvidenceID {
+	qualifiedScope := r.Scope.Organization != "" && r.Scope.Tenant != ""
+	if r.DetectedRule == CriticalItemRule {
+		qualifiedScope = r.Scope.Organization == "" && r.Scope.Tenant == "" && strings.HasSuffix(r.Scope.Application, ".service")
+	}
+	if !detectedRule(r.DetectedRule) || r.Scope.Kind != "application" || !qualifiedScope || r.Actor != "detector:"+r.DetectedRule || len(r.EvidenceIDs) == 0 || len(r.EvidenceIDs) > maxDetectedEvidence || r.EvidenceIDs[0] != r.EvidenceID {
 		return fmt.Errorf("invalid detected incident")
 	}
 	seen := map[string]bool{}
@@ -68,10 +113,34 @@ func cloneLearningIncident(r LearningIncident) LearningIncident {
 // Replay of retained evidence, including released history, does not reopen it.
 // This only tightens learning; it never performs host/process/network actions.
 func (s *Scorer) RestrictDetectedBehavior(subject *Subject, rule, evidenceID string, observedFrom time.Time) (LearningIncident, error) {
-	if !qualifiedDatabaseSubject(subject) || !detectedRule(rule) || !validDetectedEvidence(rule, evidenceID) || observedFrom.IsZero() {
+	// The unit-scoped CRITICAL-item rule has its own entry point
+	// (RestrictCriticalItem); it is never an org/tenant subject restriction.
+	if !qualifiedDatabaseSubject(subject) || !detectedRule(rule) || rule == CriticalItemRule || !validDetectedEvidence(rule, evidenceID) || observedFrom.IsZero() {
 		return LearningIncident{}, fmt.Errorf("authenticated bounded detector scope/evidence required")
 	}
 	scope := IncidentScope{Kind: "application", Organization: subject.Organization, Tenant: subject.Tenant, Application: subject.Application}
+	return s.restrictDetected(scope, rule, evidenceID, observedFrom)
+}
+
+// RestrictCriticalItem opens (or extends) the unit-scoped learning incident
+// for a learned item the Phase L3 tier engine marked CRITICAL. The incident
+// covers every executable digest of the unit, so readiness blocks and new
+// unit windows are excluded until a signed, reviewed release. evidenceID is
+// the (unit, reason class) ID (CriticalItemEvidenceID); it is bound to the
+// current release epoch here. Repeats within an epoch never reopen or
+// duplicate the incident, and the incident never enters the unreleasable
+// evidence-overflow state: beyond maxDetectedEvidence classes it simply
+// stays open. After a reviewed release a still-CRITICAL item opens a NEW
+// incident. It only tightens learning; it never performs host/process/
+// network actions.
+func (s *Scorer) RestrictCriticalItem(unit, evidenceID string, observedFrom time.Time) (LearningIncident, error) {
+	if !strings.HasSuffix(unit, ".service") || len(unit) > maxUnitNameBytes || !cleanKey(unit) || !validDetectedEvidence(CriticalItemRule, evidenceID) || observedFrom.IsZero() {
+		return LearningIncident{}, fmt.Errorf("unit and bounded critical-item evidence required")
+	}
+	return s.restrictDetected(IncidentScope{Kind: "application", Application: unit}, CriticalItemRule, evidenceID, observedFrom)
+}
+
+func (s *Scorer) restrictDetected(scope IncidentScope, rule, evidenceID string, observedFrom time.Time) (LearningIncident, error) {
 	if err := scope.validate(); err != nil {
 		return LearningIncident{}, err
 	}
@@ -79,6 +148,10 @@ func (s *Scorer) RestrictDetectedBehavior(subject *Subject, rule, evidenceID str
 	defer s.mu.Unlock()
 	if s.incidentErr != nil {
 		return LearningIncident{}, s.incidentErr
+	}
+	base := evidenceID
+	if rule == CriticalItemRule {
+		evidenceID = criticalEpochEvidence(s.incidents.Records, scope, base)
 	}
 	// Known evidence cannot reopen a restriction. Saturated cases cannot be
 	// released through the ordinary API, so repeated floods need no disk I/O.
@@ -103,6 +176,9 @@ func (s *Scorer) RestrictDetectedBehavior(subject *Subject, rule, evidenceID str
 	defer unlock()
 	if err := s.loadIncidentsLocked(); err != nil {
 		return LearningIncident{}, err
+	}
+	if rule == CriticalItemRule {
+		evidenceID = criticalEpochEvidence(s.incidents.Records, scope, base)
 	}
 	active := -1
 	for i, r := range s.incidents.Records {
@@ -130,6 +206,11 @@ func (s *Scorer) RestrictDetectedBehavior(subject *Subject, rule, evidenceID str
 		if incident.EvidenceOverflow {
 			return incident, nil
 		} // saturated scopes cannot be released
+		if rule == CriticalItemRule && len(incident.EvidenceIDs) >= maxDetectedEvidence {
+			// Never saturate: the open incident already restricts the
+			// whole unit; it stays releasable through the reviewed path.
+			return incident, nil
+		}
 		if observedFrom.Before(incident.OpenedAt) {
 			incident.OpenedAt = observedFrom
 		}
@@ -153,7 +234,7 @@ func (s *Scorer) RestrictDetectedBehavior(subject *Subject, rule, evidenceID str
 	}
 	if s.approvedRevision == 0 {
 		for key, b := range s.baselines {
-			if scope.matches(b.subject) {
+			if incident.covers(b.subject) {
 				s.deleteProfileLocked(key)
 			}
 		}

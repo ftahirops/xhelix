@@ -178,6 +178,22 @@ func (d *Detector) Note(pid uint32, comm, image string, uid uint32, dstIP net.IP
 	d.mu.Unlock()
 }
 
+// Watches reports whether Note would queue this connect for the no-SNI
+// check (TLS port, comm and destination not allowlisted). It does not
+// require the detector to be running.
+func (d *Detector) Watches(comm string, dstIP net.IP, dstPort uint16) bool {
+	if d == nil {
+		return false
+	}
+	if _, ok := d.tlsPorts[dstPort]; !ok {
+		return false
+	}
+	if _, ok := d.allowComms[comm]; ok {
+		return false
+	}
+	return !d.cidrAllowed(dstIP)
+}
+
 func (d *Detector) cidrAllowed(ip net.IP) bool {
 	for _, n := range d.allowCIDRs {
 		if n.Contains(ip) {

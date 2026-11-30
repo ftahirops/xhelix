@@ -43,7 +43,23 @@ enum xh_event_kind {
     XH_EV_PROC_SCRAPE    = 23,
     XH_EV_DB_QUERY       = 24,
     XH_EV_FCGI_REQUEST   = 25,
+    XH_EV_NET_CLOSE      = 26,
+    XH_EV_UDP_CLOSE      = 27,
+    XH_EV_NET_ACCEPT     = 28,
+    XH_EV_PROC_FORK      = 29,
+    XH_EV_DNS_QUERY      = 30,
+    XH_EV_DNS_ANSWER     = 31,
+    XH_EV_FCGI_CTL       = 32,
+    XH_EV_FCGI_UNIX      = 33,
+    XH_EV_FILE_WRITE     = 34,
+    XH_EV_FILE_TAINT_HIT = 35,
 };
+
+/* Kind flag bits. Bit 31 marks the v2 process-generation extension; bit 30
+   (always set together with bit 31) marks the v3 lineage extension that adds
+   the parent generation and both PID-namespace inode numbers. */
+#define XH_HDR_V2_FLAG (1U << 31)
+#define XH_HDR_V3_FLAG (1U << 30)
 
 struct xh_event_hdr {
     __u64 ts_ns;
@@ -58,17 +74,54 @@ struct xh_event_hdr {
     /* kind bit 31 explicitly versions this extended header. */
     __u64 process_start_boot_ns;
     __u64 event_boot_ns;
+    /* v3 lineage extension (kind bit 30). parent_* describe real_parent's
+       thread-group leader; pid_ns_inum is the PID namespace the current
+       process itself lives in (task_active_pid_ns), NOT
+       nsproxy->pid_ns_for_children, which diverges after unshare(CLONE_NEWPID). */
+    __u64 parent_start_boot_ns;
+    __u32 pid_ns_inum;
+    __u32 parent_pid_ns_inum;
 };
 
-_Static_assert(sizeof(struct xh_event_hdr) == 72, "xh_event_hdr v2 layout");
+_Static_assert(sizeof(struct xh_event_hdr) == 88, "xh_event_hdr v3 layout");
 
+#define XH_ARGV_MAX 1024
 struct xh_proc_spawn {
     struct xh_event_hdr hdr;
     char  filename[XH_PATH_MAX];
     __u32 from_memfd;
     __u32 stdin_is_socket;
     __u32 stdout_is_socket;
+    /* P2b-D audit session identity of the exec'ing task: task->loginuid.val
+       and task->sessionid, set by pam_loginuid at login and inherited across
+       fork/exec/sudo/su. 0xFFFFFFFF in either = unset or not compiled in. */
+    __u32 audit_loginuid;
+    __u32 audit_sessionid;
+    /* P2b-G: the executed image's inode (current->mm->exe_file, i.e. the
+       interpreter for a script exec) and whether it is in xh_written_inodes
+       (valid generation, younger than the configured max age). */
+    __u64 exe_ino;
+    __u32 exe_dev;
+    __u32 written_hit;
+    /* argv captured in the kernel at exec time (current->mm->arg_start..arg_end,
+       read from the NEW image's stack right after the exec committed), so a
+       process that exits before userspace decodes the record keeps its argv.
+       argv_len is the number of valid bytes in argv (NUL separated, as in
+       /proc/<pid>/cmdline); 0 = not captured (userspace falls back to /proc).
+       argv_flags bit0 = the argument area was longer than XH_ARGV_MAX. */
+    __u32 argv_len;
+    __u32 argv_flags;
+    char  argv[XH_ARGV_MAX];
 };
+
+/* Payload offsets decoded by sensors/ebpf/decoder.go (relative to hdr end). */
+_Static_assert(__builtin_offsetof(struct xh_proc_spawn, from_memfd) == 88 + 256, "spawn from_memfd layout");
+_Static_assert(__builtin_offsetof(struct xh_proc_spawn, audit_loginuid) == 88 + 268, "spawn audit layout");
+_Static_assert(__builtin_offsetof(struct xh_proc_spawn, exe_ino) == 88 + 280, "spawn exe_ino layout");
+_Static_assert(__builtin_offsetof(struct xh_proc_spawn, written_hit) == 88 + 292, "spawn written_hit layout");
+_Static_assert(__builtin_offsetof(struct xh_proc_spawn, argv_len) == 88 + 296, "spawn argv_len layout");
+_Static_assert(__builtin_offsetof(struct xh_proc_spawn, argv) == 88 + 304, "spawn argv layout");
+_Static_assert(sizeof(struct xh_proc_spawn) == 88 + 304 + XH_ARGV_MAX, "spawn payload size");
 
 struct xh_proc_exit_evt {
     struct xh_event_hdr hdr;
@@ -81,6 +134,17 @@ struct xh_net_evt {
     __u8  daddr[16];
     __u16 dport;
     __u16 sport;   // local source port; 0 when emitter doesn't know
+    __u8  saddr[16]; // local address (v4 in [12..15]); zero when unknown
+};
+
+struct xh_net_close_evt {
+    struct xh_event_hdr hdr;
+    __u32 family;
+    __u32 protocol;
+    __u8 daddr[16];
+    __u16 dport;
+    __u16 sport;
+    __u8 saddr[16]; // local address (v4 in [12..15])
 };
 
 struct xh_bpf_syscall_evt {
@@ -88,10 +152,48 @@ struct xh_bpf_syscall_evt {
     __u32 cmd;
 };
 
-/* Per-socket data-path byte counters. dir = 0 (out, tcp_sendmsg)
-   or 1 (in, tcp_recvmsg). bytes is the size argument from the call;
-   entry probes approximate (return-probes would give exact bytes
-   transferred). Coarse aggregation lives in userspace. */
+/* Inbound TCP accept, emitted from the return of inet_csk_accept in the
+   accepting task's context. Prefix matches xh_net_evt (daddr/dport = remote
+   peer, sport = local port) so userspace joins it with byte/close events
+   that use the same socket-perspective tuple. */
+struct xh_net_accept_evt {
+    struct xh_event_hdr hdr;
+    __u32 family;
+    __u8  daddr[16];
+    __u16 dport;
+    __u16 sport;
+    __u8  saddr[16];
+};
+
+/* New thread group created by fork/clone without CLONE_THREAD. hdr describes
+   the forking PARENT (current); the child_* fields describe the new process. */
+struct xh_proc_fork_evt {
+    struct xh_event_hdr hdr;
+    __u32 child_pid;
+    __u32 child_pid_ns_inum;
+    __u64 child_start_boot_ns;
+    __u64 child_cgroup_id;
+    /* The child's real_parent, read from the child task. Equals the header's
+       process for a plain fork; differs for clone(CLONE_PARENT) (the parent is
+       then the forking task's own parent). Zero fields = unknown. */
+    __u32 real_ppid;
+    __u32 real_parent_pid_ns_inum;
+    __u64 real_parent_start_boot_ns;
+    /* P2b-D: the CHILD's audit session identity (inherited from the forker at
+       copy_process time). 0xFFFFFFFF = unset or not compiled in. */
+    __u32 child_audit_loginuid;
+    __u32 child_audit_sessionid;
+};
+
+/* Payload offsets decoded by sensors/ebpf/decoder.go (relative to hdr end). */
+_Static_assert(__builtin_offsetof(struct xh_proc_fork_evt, child_start_boot_ns) == 88 + 8, "fork payload layout");
+_Static_assert(__builtin_offsetof(struct xh_proc_fork_evt, real_ppid) == 88 + 24, "fork real-parent layout");
+_Static_assert(__builtin_offsetof(struct xh_proc_fork_evt, child_audit_loginuid) == 88 + 40, "fork audit layout");
+_Static_assert(sizeof(struct xh_proc_fork_evt) == 88 + 48, "fork payload size");
+_Static_assert(__builtin_offsetof(struct xh_net_accept_evt, saddr) == 88 + 24, "accept payload layout");
+
+/* Per-socket byte counters emitted by kretprobes after successful
+   TCP/UDP send and receive calls. */
 struct xh_net_bytes_evt {
     struct xh_event_hdr hdr;
     __u32 family;
@@ -100,8 +202,14 @@ struct xh_net_bytes_evt {
     __u16 sport;
     __u32 bytes;
     __u8  dir;
-    __u8  _pad[3];
+	__u8  quic;
+	__u8  protocol;
+	__u8  _pad;
+	__u8  saddr[16]; /* local address (v4 in [12..15]); offset 32 */
 };
+_Static_assert(__builtin_offsetof(struct xh_net_bytes_evt, saddr) == 88 + 32, "net_bytes payload layout");
+_Static_assert(__builtin_offsetof(struct xh_net_close_evt, saddr) == 88 + 28, "net_close payload layout");
+_Static_assert(__builtin_offsetof(struct xh_net_evt, saddr) == 88 + 24, "net payload layout");
 
 /* xh_dbquery_evt — the leading bytes of an outbound write to a backing-store
    port (3306/5432/6379), for the SP-3 coarse DB semantic adapter. Userspace
@@ -125,6 +233,71 @@ struct xh_fcgi_evt {
     __u32 buf_len;          // bytes captured (kernel-side capped at XH_FCGI_BUF_MAX)
     __u8  buf[XH_FCGI_BUF_MAX];
 };
+
+/* xh_fcgi_ctl_evt — FastCGI request-boundary markers (P2b-E). A BEGIN_REQUEST
+   record header read by the worker (recv, dir=0) opens a request; an
+   END_REQUEST record at the tail of a worker send (dir=1) closes it. Fixed
+   8-byte payload: the pipeline's per-worker request state machine consumes
+   them in ring order. */
+struct xh_fcgi_ctl_evt {
+    struct xh_event_hdr hdr;
+    __u8  rec_type;     // 1 = FCGI_BEGIN_REQUEST, 3 = FCGI_END_REQUEST
+    __u8  dir;          // 0 = recv (worker read it), 1 = send (worker wrote it)
+    __u16 request_id;   // FastCGI requestId, host byte order
+    __u8  flags;        // BEGIN_REQUEST flags (FCGI_KEEP_CONN = 1); valid iff have_flags
+    __u8  have_flags;
+    __u16 pad;
+};
+
+/* xh_fcgi_unix_evt — FastCGI PARAMS over an AF_UNIX stream socket (P2b-F).
+   side 1 = SERVER: the worker's accepted socket read a PARAMS record (same
+   framing-validated capture as the TCP path). side 0 = CLIENT: a process wrote
+   BEGIN_REQUEST+PARAMS as the head of a write to a socket whose peer is the
+   configured FastCGI listener (this is nginx's write; any process connecting to
+   the socket produces one, userspace decides who it is). sk / peer / ino are
+   OPAQUE kernel identities (socket pointers; the listener's socket-file inode):
+   they are only compared, never dereferenced. A client's {sk, peer} equals the
+   server's {peer, sk} for one connection. clen = the PARAMS record content
+   length; buf_len bit 31 = the capture is shorter than clen. */
+struct xh_fcgi_unix_evt {
+    struct xh_event_hdr hdr;
+    __u64 sk;
+    __u64 peer;
+    __u64 ino;
+    __u32 dev;
+    __u8  side;
+    __u8  _pad[3];
+    __u32 clen;
+    __u32 buf_len;
+    __u8  buf[XH_FCGI_BUF_MAX];
+};
+_Static_assert(__builtin_offsetof(struct xh_fcgi_unix_evt, sk) == 88, "fcgi unix layout");
+_Static_assert(__builtin_offsetof(struct xh_fcgi_unix_evt, buf) == 88 + 40, "fcgi unix buf layout");
+_Static_assert(sizeof(struct xh_fcgi_unix_evt) == 88 + 40 + XH_FCGI_BUF_MAX, "fcgi unix size");
+
+/* The 1024-byte capture cut off REMOTE_ADDR/REMOTE_PORT when a long
+   QUERY_STRING/REQUEST_URI/DOCUMENT_URI precedes them in fastcgi.conf order
+   (client-controlled -> an attribution DoS). Captures that need more than
+   XH_FCGI_BUF_MAX bytes are emitted as this LARGER record of the SAME kind and
+   layout prefix (userspace reads buf_len, never the struct size), so a typical
+   request still costs one 1128-byte ring record; only the long-query requests
+   cost 2152. Both ends cap at XH_FCGI_UNIX_BIG_MAX and hash the same bounded
+   prefix (clen + captured bytes). */
+#define XH_FCGI_UNIX_BIG_MAX 2048
+struct xh_fcgi_unix_big_evt {
+    struct xh_event_hdr hdr;
+    __u64 sk;
+    __u64 peer;
+    __u64 ino;
+    __u32 dev;
+    __u8  side;
+    __u8  _pad[3];
+    __u32 clen;
+    __u32 buf_len;
+    __u8  buf[XH_FCGI_UNIX_BIG_MAX];
+};
+_Static_assert(__builtin_offsetof(struct xh_fcgi_unix_big_evt, buf) == 88 + 40, "fcgi unix big buf layout");
+_Static_assert(sizeof(struct xh_fcgi_unix_big_evt) == 88 + 40 + XH_FCGI_UNIX_BIG_MAX, "fcgi unix big size");
 
 struct xh_ptrace_evt {
     struct xh_event_hdr hdr;
@@ -193,10 +366,24 @@ struct {
 } xh_events SEC(".maps");
 
 /* Count attempts and reserve failures at the producer, before userspace can
-   observe a record. Ring-buffer exhaustion does not surface as a Read error. */
+   observe a record. Ring-buffer exhaustion does not surface as a Read error.
+   Index 0 = reserve attempts, 1 = reserve/admission drops, 2 = fork events
+   suppressed by the per-CPU fork rate guard (evidence loss, not a ring drop).
+   3 = DNS captures suppressed by the per-CPU DNS rate guard, 4 = DNS capture
+   context/socket map admission failures (both: DNS attribution loss).
+   5/6/7 = per-priority ring-buffer loss (see xh_reserve_lo): 5 = LOW events
+   shed at admission because the ring is more than half full (headroom kept
+   for HIGH events), 6 = LOW reserve failures, 7 = HIGH reserve failures (the
+   evasion signal). Index 1 stays the aggregate of 5+6+7. */
+#define XH_STAT_FORK_RATE_LIMITED 2
+#define XH_STAT_LOW_SHED          5
+#define XH_STAT_LOW_RESERVE_FAIL  6
+#define XH_STAT_HIGH_RESERVE_FAIL 7
+#define XH_STAT_DNS_RATE_LIMITED  3
+#define XH_STAT_DNS_ADMISSION     4
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-    __uint(max_entries, 2);
+    __uint(max_entries, 8);
     __type(key, __u32);
     __type(value, __u64);
 } xh_reserve_stats SEC(".maps");
@@ -257,17 +444,39 @@ struct {
 
 // ---------------------------------------------------------------- helpers
 
-static __always_inline void *xh_reserve(__u64 size) {
-    __u32 attempted = 0, dropped = 1;
-    __u64 *count = bpf_map_lookup_elem(&xh_reserve_stats, &attempted);
+static __always_inline void xh_rb_inc(__u32 idx) {
+    __u64 *count = bpf_map_lookup_elem(&xh_reserve_stats, &idx);
     if (count) __sync_fetch_and_add(count, 1);
+}
+
+/* Priority-aware reserve. xh_reserve() is the HIGH class (exec, connect,
+   accept, privilege/module/ptrace/bpf/mount, DNS, FastCGI, ...): it only
+   fails when the whole ring is full. xh_reserve_lo() is the LOW (bulk) class
+   (plain file-chain write, net bytes, SSL read, net close): it is shed
+   while the ring is more than half full, so a flood of bulk events can never
+   consume the headroom a later HIGH event needs. Honest limit: a flood of
+   HIGH events (e.g. exec storm) can still fill the ring; that is counted in
+   index 7. */
+static __always_inline void *xh_reserve_prio(__u64 size, int low) {
+    xh_rb_inc(0);
+    if (low) {
+        __u64 avail = bpf_ringbuf_query(&xh_events, BPF_RB_AVAIL_DATA);
+        __u64 total = bpf_ringbuf_query(&xh_events, BPF_RB_RING_SIZE);
+        if (avail * 2 > total) {
+            xh_rb_inc(1);
+            xh_rb_inc(XH_STAT_LOW_SHED);
+            return 0;
+        }
+    }
     void *event = bpf_ringbuf_reserve(&xh_events, size, 0);
     if (!event) {
-        count = bpf_map_lookup_elem(&xh_reserve_stats, &dropped);
-        if (count) __sync_fetch_and_add(count, 1);
+        xh_rb_inc(1);
+        xh_rb_inc(low ? XH_STAT_LOW_RESERVE_FAIL : XH_STAT_HIGH_RESERVE_FAIL);
     }
     return event;
 }
+static __always_inline void *xh_reserve(__u64 size) { return xh_reserve_prio(size, 0); }
+static __always_inline void *xh_reserve_lo(__u64 size) { return xh_reserve_prio(size, 1); }
 
 static __always_inline int xh_is_self(void) {
     __u32 zero = 0;
@@ -280,6 +489,64 @@ static __always_inline int xh_is_panic(void) {
     __u32 zero = 0;
     __u8 *p = bpf_map_lookup_elem(&xh_panic, &zero);
     return p && *p;
+}
+
+/* Socket peer + local address into two 16-byte network-order buffers (v4 in
+   [12..15], v6 verbatim; an AF_INET6 socket bound to a v4-mapped peer carries
+   ::ffff:a.b.c.d in skc_v6_daddr). Every v4 read goes through a __u32
+   temporary: BPF_CORE_READ_INTO copies sizeof(*dst) bytes, so passing
+   &buf[12] (a __u8 *) copies ONE byte (the xh_emit_net_close IPv4 bug).
+   Both buffers are zeroed first. */
+static __always_inline void xh_sock_addrs(struct sock *sk, __u16 family,
+                                          __u8 (*peer)[16], __u8 (*local)[16]) {
+    __builtin_memset(*peer, 0, 16);
+    __builtin_memset(*local, 0, 16);
+    if (family == 2) {
+        __u32 d4 = 0, l4 = 0;
+        BPF_CORE_READ_INTO(&d4, sk, __sk_common.skc_daddr);
+        BPF_CORE_READ_INTO(&l4, sk, __sk_common.skc_rcv_saddr);
+        __builtin_memcpy(&(*peer)[12], &d4, 4);
+        __builtin_memcpy(&(*local)[12], &l4, 4);
+    } else if (bpf_core_field_exists(sk->__sk_common.skc_v6_daddr)) {
+        /* guarded: a kernel built without CONFIG_IPV6 has no skc_v6_* fields
+           and an unguarded CO-RE read there makes the whole object fail to load */
+        BPF_CORE_READ_INTO(peer, sk, __sk_common.skc_v6_daddr.in6_u.u6_addr8);
+        BPF_CORE_READ_INTO(local, sk, __sk_common.skc_v6_rcv_saddr.in6_u.u6_addr8);
+    }
+}
+
+/* Unconnected UDP: the socket carries no peer, so take it from the message's
+   sockaddr (msg_name): the destination on send (still valid at return), the
+   source the kernel filled on receive. Only called when the socket's own peer
+   is empty. v4 peers on an AF_INET6 socket are reported v4-mapped. */
+static __always_inline void xh_udp_msg_peer(struct msghdr *msg, __u16 sk_family,
+                                            __u8 (*peer)[16], __u16 *dport) {
+    void *name = NULL;
+    if (!msg) return;
+    BPF_CORE_READ_INTO(&name, msg, msg_name);
+    if (!name) return;
+    __u16 fam = 0;
+    if (bpf_probe_read_kernel(&fam, sizeof(fam), name) != 0) return;
+    if (fam == 2) {
+        struct sockaddr_in sin = {};
+        if (bpf_probe_read_kernel(&sin, sizeof(sin), name) != 0) return;
+        __builtin_memset(*peer, 0, 16);
+        if (sk_family == 10) { (*peer)[10] = 0xff; (*peer)[11] = 0xff; }
+        __builtin_memcpy(&(*peer)[12], &sin.sin_addr.s_addr, 4);
+        *dport = bpf_ntohs(sin.sin_port);
+    } else if (fam == 10 && sk_family == 10) {
+        struct sockaddr_in6 sin6 = {};
+        if (bpf_probe_read_kernel(&sin6, sizeof(sin6), name) != 0) return;
+        __builtin_memcpy(*peer, &sin6.sin6_addr, 16);
+        *dport = bpf_ntohs(sin6.sin6_port);
+    }
+}
+
+static __always_inline int xh_addr_empty(__u8 (*a)[16]) {
+    __u64 x, y;
+    __builtin_memcpy(&x, &(*a)[0], 8);
+    __builtin_memcpy(&y, &(*a)[8], 8);
+    return (x | y) == 0;
 }
 
 static __always_inline int xh_deepcapture_on(void) {
@@ -326,10 +593,34 @@ static __always_inline __u8 xh_quic_peek(struct msghdr *msg) {
     return 0;
 }
 
+/* xh_task_pidns_inum returns the inode number of the PID namespace the task
+   itself lives in: task->thread_pid->numbers[thread_pid->level].ns->ns.inum
+   (the kernel's task_active_pid_ns()). nsproxy->pid_ns_for_children is
+   deliberately NOT used: after unshare(CLONE_NEWPID) it names the namespace
+   of future children, not of the caller. Returns 0 (unknown) on any failure. */
+#define XH_MAX_PID_NS_LEVEL 32
+/* __noinline: a BPF-to-BPF subprogram. Inlining this walk into every
+   xh_fill_hdr caller raised register pressure enough that clang spilled
+   verifier-tracked bounds in later code (kprobe_tcp_sendmsg's DB capture
+   length became "unbounded memory access" on 6.8). */
+static __noinline __u32 xh_task_pidns_inum(struct task_struct *task) {
+    if (!task) return 0;
+    struct pid *p = BPF_CORE_READ(task, thread_pid);
+    if (!p) return 0;
+    unsigned int level = BPF_CORE_READ(p, level);
+    if (level > XH_MAX_PID_NS_LEVEL) return 0;
+    struct upid up = {};
+    const void *slot = (const void *)p + bpf_core_field_offset(struct pid, numbers) +
+                       (__u64)level * bpf_core_type_size(struct upid);
+    if (bpf_probe_read_kernel(&up, sizeof(up), slot) != 0) return 0;
+    if (!up.ns) return 0;
+    return BPF_CORE_READ(up.ns, ns.inum);
+}
+
 static __always_inline void xh_fill_hdr(struct xh_event_hdr *h, __u32 kind) {
     h->ts_ns = bpf_ktime_get_ns();
     h->event_boot_ns = bpf_ktime_get_boot_ns();
-    h->kind  = kind | (1U << 31);
+    h->kind  = kind | XH_HDR_V2_FLAG | XH_HDR_V3_FLAG;
     __u64 id = bpf_get_current_pid_tgid();
     h->pid = id >> 32;
     h->tid = (__u32)id;
@@ -340,18 +631,717 @@ static __always_inline void xh_fill_hdr(struct xh_event_hdr *h, __u32 kind) {
     bpf_get_current_comm(h->comm, sizeof(h->comm));
     struct task_struct *task = (struct task_struct *)bpf_get_current_task();
     h->process_start_boot_ns = 0;
+    h->parent_start_boot_ns = 0;
+    h->pid_ns_inum = 0;
+    h->parent_pid_ns_inum = 0;
     if (task) {
         struct task_struct *leader = BPF_CORE_READ(task, group_leader);
         if (leader)
             h->process_start_boot_ns = BPF_CORE_READ(leader, start_boottime);
+        h->pid_ns_inum = xh_task_pidns_inum(task);
         struct task_struct *parent = BPF_CORE_READ(task, real_parent);
         if (parent) {
             h->ppid = BPF_CORE_READ(parent, tgid);
+            struct task_struct *pleader = BPF_CORE_READ(parent, group_leader);
+            if (pleader)
+                h->parent_start_boot_ns = BPF_CORE_READ(pleader, start_boottime);
+            h->parent_pid_ns_inum = xh_task_pidns_inum(parent);
         }
     }
 }
 
+/* Audit session identity (task->loginuid / task->sessionid). Both fields only
+   exist under CONFIG_AUDIT; the CO-RE existence guard keeps the object
+   loadable on a kernel without them (reported as unset). */
+#define XH_AUDIT_UNSET 0xFFFFFFFFu
+static __always_inline void xh_audit_session(struct task_struct *t, __u32 *loginuid, __u32 *sid) {
+    *loginuid = XH_AUDIT_UNSET;
+    *sid = XH_AUDIT_UNSET;
+    if (!t) return;
+    if (bpf_core_field_exists(t->loginuid))
+        *loginuid = BPF_CORE_READ(t, loginuid.val);
+    if (bpf_core_field_exists(t->sessionid))
+        *sid = BPF_CORE_READ(t, sessionid);
+}
+
 // ---------------------------------------------------------------- programs
+
+
+/* ===================================================================
+   P2b-G file chains: download -> write -> exec.
+
+   xh_written_inodes records, per (s_dev, i_ino), the WRITER's kernel identity
+   when a process opens a regular file for writing and the file is in a
+   droppable location class (an ancestor directory is in xh_fc_class_dirs) or
+   already carries an exec bit; a chmod that adds an exec bit upgrades/creates
+   the entry with the chmod-er. Lookups happen on (a) exec (tracepoint, via
+   mm->exe_file), (b) every non-write security_file_open (exec-open of a
+   script/binary, interpreter reads) and (c) mmap(PROT_EXEC) of a file. Only a
+   HIT emits an event; untainted files never do. Entries are validated by
+   i_generation (an inode number reused by a new file never inherits the old
+   writer) and by age (xh_fc_cfg.max_age_ns, boot clock).
+   No file CONTENT is ever read. The class walk compares directory inode
+   numbers, never strings. */
+/* Class walk depth. A bounded UNROLLED loop (not bpf_loop): it verifies and runs
+   unchanged on the 5.15 floor and on 6.x, and the walk exits at the mount root
+   or at the first class directory, so the cost is the file's real depth. Files
+   deeper than this are a class miss (counted); mount roots under a class dir
+   are armed as class dirs by userspace so a separate mount does not end the
+   walk early. */
+#define XH_FC_ANC_DEPTH       32
+#define XH_FC_CLASS_UNKNOWN   255
+#define XH_FC_REEMIT_NS       250000000ULL
+#define XH_FC_WRITE_EVT_PER_WINDOW_PER_CPU 4096
+#define XH_FC_WINDOW_NS       1000000000ULL
+
+#define XH_FC_F_REWRITTEN      0x01
+#define XH_FC_F_CHMOD_X        0x02
+#define XH_FC_F_WRITER_UNKNOWN 0x04
+#define XH_FC_F_EXEC_AT_WRITE  0x08
+#define XH_FC_F_MULTI_WRITER   0x10
+
+#define XH_FC_OP_EXEC_OPEN 0
+#define XH_FC_OP_READ_OPEN 1
+#define XH_FC_OP_MMAP_EXEC 2
+#define XH_FC_OP_WRITE     1
+#define XH_FC_OP_CHMOD     2
+#define XH_FC_OP_FLOOD     3
+
+enum xh_fc_stat {
+    XH_FC_S_WRITES_SEEN = 0,
+    XH_FC_S_INSERTS,
+    XH_FC_S_UPDATES,
+    XH_FC_S_CLASS_MISS,
+    XH_FC_S_MAP_ERR,
+    XH_FC_S_HITS,
+    XH_FC_S_HIT_DEDUP,
+    XH_FC_S_AGE_EXPIRED,
+    XH_FC_S_STALE_GEN,
+    XH_FC_S_CHMOD_SEEN,
+    XH_FC_S_CHMOD_UPGRADE,
+    XH_FC_S_CHMOD_INSERT,
+    XH_FC_S_WRITE_EVENTS,
+    XH_FC_S_WRITE_RATELIMITED,
+    XH_FC_S_SPAWN_HIT,
+    XH_FC_S_REWRITTEN,
+    XH_FC_S_WRITE_RESERVE_FAIL,
+    XH_FC_S_HIT_RESERVE_FAIL,
+    XH_FC_S_EXEC_AT_WRITE,
+    XH_FC_S_MMAP_EXEC_HITS,
+    XH_FC_S_PROT_INSERTS,           /* entries stored in the protected map */
+    XH_FC_S_PROT_FULL,              /* protected insert refused: map full */
+    XH_FC_S_PROT_BUDGET,            /* protected insert refused: writer budget */
+    XH_FC_S_NEW_PLAIN,              /* new key inserted in the plain LRU */
+    XH_FC_S_MOVED_TO_PROT,          /* plain entry promoted (deleted from LRU) */
+    XH_FC_S_FLOOD_DROPPED,          /* insert dropped: writer over its budget */
+    XH_FC_S_FLOOD_EVENTS,           /* write_flood events emitted */
+    XH_FC_S_READ_PREFILTERED,       /* read hits not emitted: reader exe not an interpreter/copier */
+    XH_FC_S_EXECS_NOT_IN_MAP,       /* exec of a file under a class dir that is in neither map */
+    XH_FC_S_MAX = 32,
+};
+
+struct xh_fc_key {
+    __u64 ino;
+    __u32 dev;
+    __u32 _pad;
+};
+
+struct xh_fc_val {
+    __u64 first_write_ns;   /* boot clock */
+    __u64 last_write_ns;
+    __u64 writer_start;     /* writer thread-group leader start_boottime */
+    __u64 writer_cgroup;
+    __u64 chmod_start;
+    __u32 writer_pid;
+    __u32 writer_pidns;
+    __u32 chmod_pid;
+    __u32 chmod_pidns;
+    __u32 gen;              /* inode->i_generation */
+    __u32 flags;
+    __u32 class_idx;
+    __u32 _pad;
+};
+_Static_assert(sizeof(struct xh_fc_val) == 72, "xh_fc_val layout");
+
+struct xh_fc_cfg_t {
+    __u32 enabled;
+    __u32 reader_filter;    /* 1 = read hits only for readers whose exe inode is in xh_fc_reader_exes */
+    __u64 max_age_ns;
+};
+
+struct xh_fc_seen_key {
+    __u64 ino;
+    __u64 start;
+    __u32 dev;
+    __u32 pid;
+    __u32 op;
+    __u32 _pad;
+};
+
+struct xh_fc_write_evt {
+    struct xh_event_hdr hdr;      /* the WRITER (or chmod-er) */
+    __u64 ino;
+    __u32 dev;
+    __u32 gen;
+    __u64 first_write_ns;
+    __u64 last_write_ns;
+    __u32 flags;
+    __u32 op;
+    __u32 class_idx;
+    __u32 _pad;
+};
+_Static_assert(sizeof(struct xh_fc_write_evt) == 88 + 48, "file_write payload size");
+
+struct xh_fc_hit_evt {
+    struct xh_event_hdr hdr;      /* the READER / EXECUTOR */
+    __u64 ino;
+    __u32 dev;
+    __u32 gen;
+    __u64 first_write_ns;
+    __u64 last_write_ns;
+    __u64 writer_start;
+    __u64 writer_cgroup;
+    __u64 chmod_start;
+    __u32 writer_pid;
+    __u32 writer_pidns;
+    __u32 chmod_pid;
+    __u32 chmod_pidns;
+    __u32 flags;
+    __u32 op;
+    __u32 class_idx;
+    __u32 _pad;
+    __u64 now_ns;
+    char  path[XH_PATH_MAX];
+};
+_Static_assert(__builtin_offsetof(struct xh_fc_hit_evt, writer_pid) == 88 + 56, "file_taint_hit layout");
+_Static_assert(__builtin_offsetof(struct xh_fc_hit_evt, now_ns) == 88 + 88, "file_taint_hit now layout");
+_Static_assert(sizeof(struct xh_fc_hit_evt) == 88 + 96 + 256, "file_taint_hit payload size");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 65536);
+    __type(key, struct xh_fc_key);
+    __type(value, struct xh_fc_val);
+} xh_written_inodes SEC(".maps");
+
+/* PROTECTED entries: files that carry (or gain) an exec bit. A plain LRU entry
+   is evictable by ordinary class-directory churn (~70k distinct writes in /tmp,
+   a build, an apt upgrade); these are not: a non-LRU hash, bounded, with its own
+   per-writer insert budget, cleaned by TTL from userspace. A full map refuses
+   the insert (xh_fc_stats.prot_full) rather than evicting. */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 16384);
+    __type(key, struct xh_fc_key);
+    __type(value, struct xh_fc_val);
+} xh_fc_protected SEC(".maps");
+
+/* Executable inodes (s_dev, i_ino) whose plain READ of a tracked file counts:
+   interpreters and copiers resolved by userspace from the canonical reader
+   list. Keyed by inode, never by comm (a comm is attacker-set). */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 512);
+    __type(key, struct xh_fc_key);
+    __type(value, __u8);
+} xh_fc_reader_exes SEC(".maps");
+
+/* Per writer generation insert budget per minute (class writes and protected
+   inserts), so one process cannot evict the table by itself. */
+struct xh_fc_bkey {
+    __u64 start;
+    __u32 pid;
+    __u32 _pad;
+};
+struct xh_fc_bval {
+    __u64 window_start;
+    __u32 writes;
+    __u32 prot;
+    __u32 flooded;
+    __u32 _pad;
+};
+#define XH_FC_WRITER_BUDGET     4096
+#define XH_FC_PROT_BUDGET       8192
+#define XH_FC_BUDGET_WINDOW_NS  60000000000ULL
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 8192);
+    __type(key, struct xh_fc_bkey);
+    __type(value, struct xh_fc_bval);
+} xh_fc_budget SEC(".maps");
+
+/* Droppable-class directories: (s_dev, i_ino) of each directory -> class idx.
+   Userspace resolves the configured globs and refreshes them. */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 1024);
+    __type(key, struct xh_fc_key);
+    __type(value, __u32);
+} xh_fc_class_dirs SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct xh_fc_cfg_t);
+} xh_fc_cfg SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, XH_FC_S_MAX);
+    __type(key, __u32);
+    __type(value, __u64);
+} xh_fc_stats SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 16);
+    __type(key, __u32);
+    __type(value, __u64);
+} xh_fc_class_writes SEC(".maps");
+
+/* Dedupe: a (writer, inode) pair re-emits a file_write at most every
+   XH_FC_REEMIT_NS; a (reader, inode, op) triple emits one hit ever. */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 16384);
+    __type(key, struct xh_fc_seen_key);
+    __type(value, __u64);
+} xh_fc_write_seen SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 16384);
+    __type(key, struct xh_fc_seen_key);
+    __type(value, __u8);
+} xh_fc_hit_seen SEC(".maps");
+
+struct xh_fc_rl_t {
+    __u64 window_start_ns;
+    __u64 count;
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct xh_fc_rl_t);
+} xh_fc_rl SEC(".maps");
+
+static __always_inline void xh_fc_stat(__u32 idx) {
+    __u64 *c = bpf_map_lookup_elem(&xh_fc_stats, &idx);
+    if (c) *c += 1;
+}
+
+static __always_inline int xh_fc_write_admit(void) {
+    __u32 zero = 0;
+    struct xh_fc_rl_t *rl = bpf_map_lookup_elem(&xh_fc_rl, &zero);
+    if (!rl) return 1;
+    __u64 now = bpf_ktime_get_ns();
+    if (now - rl->window_start_ns >= XH_FC_WINDOW_NS) {
+        rl->window_start_ns = now;
+        rl->count = 0;
+    }
+    if (rl->count >= XH_FC_WRITE_EVT_PER_WINDOW_PER_CPU) {
+        xh_fc_stat(XH_FC_S_WRITE_RATELIMITED);
+        return 0;
+    }
+    rl->count++;
+    return 1;
+}
+
+/* Filesystems whose "regular files" are never droppers (and are written
+   constantly): skipped before any other work. */
+static __always_inline int xh_fc_pseudo_fs(struct super_block *sb) {
+    __u64 m = BPF_CORE_READ(sb, s_magic);
+    return m == 0x9fa0 /* proc */ || m == 0x62656572 /* sysfs */ ||
+           m == 0x63677270 /* cgroup2 */ || m == 0x27e0eb /* cgroup */ ||
+           m == 0x64626720 /* debugfs */ || m == 0x74726163 /* tracefs */ ||
+           m == 0x1cd1 /* devpts */ || m == 0xcafe4a11 /* bpf */ ||
+           m == 0x73636673 /* securityfs */;
+}
+
+/* Walk the parent chain of dentry d (not d itself) up to the filesystem root;
+   report the class of the first ancestor directory present in xh_fc_class_dirs. */
+static __always_inline int xh_fc_class_of(struct dentry *d, __u32 dev, __u32 *cls) {
+    struct xh_fc_key k = {};
+    k.dev = dev;
+#pragma unroll
+    for (int i = 0; i < XH_FC_ANC_DEPTH; i++) {
+        if (!d) return 0;
+        struct dentry *p = BPF_CORE_READ(d, d_parent);
+        if (!p) return 0;
+        struct inode *pi = BPF_CORE_READ(p, d_inode);
+        if (pi) {
+            k.ino = BPF_CORE_READ(pi, i_ino);
+            __u32 *v = bpf_map_lookup_elem(&xh_fc_class_dirs, &k);
+            if (v) { *cls = *v; return 1; }
+        }
+        if (p == d) return 0;
+        d = p;
+    }
+    return 0;
+}
+
+/* Valid, non-expired entry for the key, or NULL (stats say why). */
+/* Protected map first, then the plain LRU. *prot reports which one held it. */
+static __always_inline struct xh_fc_val *xh_fc_lookup(struct xh_fc_key *k, int *prot) {
+    struct xh_fc_val *v = bpf_map_lookup_elem(&xh_fc_protected, k);
+    if (v) { if (prot) *prot = 1; return v; }
+    if (prot) *prot = 0;
+    return bpf_map_lookup_elem(&xh_written_inodes, k);
+}
+
+static __always_inline struct xh_fc_val *xh_fc_valid(struct xh_fc_key *k, __u32 gen, __u64 now) {
+    struct xh_fc_val *v = xh_fc_lookup(k, NULL);
+    if (!v) return NULL;
+    if (v->gen != gen) { xh_fc_stat(XH_FC_S_STALE_GEN); return NULL; }
+    __u32 zero = 0;
+    struct xh_fc_cfg_t *cfg = bpf_map_lookup_elem(&xh_fc_cfg, &zero);
+    if (cfg && cfg->max_age_ns && now - v->last_write_ns > cfg->max_age_ns) {
+        xh_fc_stat(XH_FC_S_AGE_EXPIRED);
+        return NULL;
+    }
+    return v;
+}
+
+static __always_inline void xh_fc_identity(struct task_struct *task, __u32 *pid, __u64 *start, __u32 *pidns, __u64 *cg) {
+    *pid = bpf_get_current_pid_tgid() >> 32;
+    *start = 0;
+    *pidns = 0;
+    *cg = bpf_get_current_cgroup_id();
+    if (task) {
+        struct task_struct *leader = BPF_CORE_READ(task, group_leader);
+        if (leader) *start = BPF_CORE_READ(leader, start_boottime);
+        *pidns = xh_task_pidns_inum(task);
+    }
+}
+
+static __always_inline void xh_fc_emit_write(struct xh_fc_key *k, struct xh_fc_val *v, __u32 op, __u64 now) {
+    struct xh_fc_seen_key sk = {};
+    sk.ino = k->ino; sk.dev = k->dev; sk.op = op;
+    sk.pid = bpf_get_current_pid_tgid() >> 32;
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    struct task_struct *leader = task ? BPF_CORE_READ(task, group_leader) : NULL;
+    if (leader) sk.start = BPF_CORE_READ(leader, start_boottime);
+    __u64 *last = bpf_map_lookup_elem(&xh_fc_write_seen, &sk);
+    if (last && now - *last < XH_FC_REEMIT_NS) return;
+    bpf_map_update_elem(&xh_fc_write_seen, &sk, &now, BPF_ANY);
+    if (!xh_fc_write_admit()) return;
+    /* only a plain write is LOW (reconstructible: the later taint-hit record
+       carries the writer identity itself). chmod (dropper step) is HIGH. */
+    struct xh_fc_write_evt *e = xh_reserve_prio(sizeof(*e), op == XH_FC_OP_WRITE);
+    if (!e) { xh_fc_stat(XH_FC_S_WRITE_RESERVE_FAIL); return; }
+    xh_fill_hdr(&e->hdr, XH_EV_FILE_WRITE);
+    e->ino = k->ino; e->dev = k->dev; e->gen = v->gen;
+    e->first_write_ns = v->first_write_ns;
+    e->last_write_ns = v->last_write_ns;
+    e->flags = v->flags; e->op = op; e->class_idx = v->class_idx; e->_pad = 0;
+    bpf_ringbuf_submit(e, 0);
+    xh_fc_stat(XH_FC_S_WRITE_EVENTS);
+}
+
+/* Per-writer-generation insert budget. kind 0 = plain class write, 1 =
+   protected insert. Returns 1 to admit. The FIRST refusal in a window sets
+   *first so the caller emits a write_flood event for that writer (first refusal
+   and every 256th in the window). The counters
+   are not atomic across CPUs: the budget is approximate by design. */
+static __always_inline int xh_fc_budget_take(__u32 pid, __u64 start, __u64 now, int kind, int *first) {
+    struct xh_fc_bkey bk = {};
+    bk.pid = pid; bk.start = start;
+    struct xh_fc_bval *b = bpf_map_lookup_elem(&xh_fc_budget, &bk);
+    if (!b) {
+        struct xh_fc_bval nb = {};
+        nb.window_start = now;
+        bpf_map_update_elem(&xh_fc_budget, &bk, &nb, BPF_NOEXIST);
+        b = bpf_map_lookup_elem(&xh_fc_budget, &bk);
+        if (!b) return 1;
+    }
+    if (now - b->window_start >= XH_FC_BUDGET_WINDOW_NS) {
+        b->window_start = now; b->writes = 0; b->prot = 0; b->flooded = 0;
+    }
+    if (kind == 0) {
+        if (b->writes >= XH_FC_WRITER_BUDGET) goto refuse;
+        b->writes++;
+        return 1;
+    }
+    if (b->prot >= XH_FC_PROT_BUDGET) goto refuse;
+    b->prot++;
+    return 1;
+refuse:
+    /* the first refusal of a window and every 256th after it report: one event
+       can be lost to ring pressure, and a flooder is by definition the thing
+       creating that pressure */
+    b->flooded++;
+    if (b->flooded == 1 || (b->flooded & 255) == 0) *first = 1;
+    return 0;
+}
+
+static __always_inline void xh_fc_emit_flood(__u64 now) {
+    struct xh_fc_write_evt *e = xh_reserve(sizeof(*e));
+    if (!e) { xh_fc_stat(XH_FC_S_WRITE_RESERVE_FAIL); return; }
+    xh_fill_hdr(&e->hdr, XH_EV_FILE_WRITE);
+    e->ino = 0; e->dev = 0; e->gen = 0;
+    e->first_write_ns = now; e->last_write_ns = now;
+    e->flags = 0; e->op = XH_FC_OP_FLOOD; e->class_idx = XH_FC_CLASS_UNKNOWN; e->_pad = 0;
+    bpf_ringbuf_submit(e, 0);
+    xh_fc_stat(XH_FC_S_FLOOD_EVENTS);
+}
+
+/* Store nv: exec-bit / chmod+x entries go to the protected map (budgeted, never
+   LRU-evicted); everything else to the plain LRU. was_prot: the key currently
+   lives in the protected map (updates stay there, no budget). want_prot: the
+   caller allows promotion. Returns 0 on success, 1 when the insert was dropped
+   for a writer over budget (flood event emitted). */
+static __always_inline int xh_fc_store(struct xh_fc_key *k, struct xh_fc_val *nv, int was_prot, int in_plain, int want_prot,
+                                       __u32 pid, __u64 start, __u64 now) {
+    if (was_prot || (want_prot && (nv->flags & (XH_FC_F_EXEC_AT_WRITE | XH_FC_F_CHMOD_X)))) {
+        int first = 0;
+        if (was_prot || xh_fc_budget_take(pid, start, now, 1, &first)) {
+            if (bpf_map_update_elem(&xh_fc_protected, k, nv, BPF_ANY) == 0) {
+                if (!was_prot) xh_fc_stat(XH_FC_S_PROT_INSERTS);
+                if (in_plain) {
+                    bpf_map_delete_elem(&xh_written_inodes, k);
+                    xh_fc_stat(XH_FC_S_MOVED_TO_PROT);
+                }
+                return 0;
+            }
+            xh_fc_stat(XH_FC_S_PROT_FULL);
+        } else {
+            xh_fc_stat(XH_FC_S_PROT_BUDGET);
+            xh_fc_stat(XH_FC_S_FLOOD_DROPPED);
+            if (first) xh_fc_emit_flood(now);
+            return 1;
+        }
+    }
+    if (bpf_map_update_elem(&xh_written_inodes, k, nv, BPF_ANY) != 0) {
+        xh_fc_stat(XH_FC_S_MAP_ERR);
+        return 1;
+    }
+    if (!in_plain) xh_fc_stat(XH_FC_S_NEW_PLAIN);
+    return 0;
+}
+
+/* Reader/executor hit: one event per (reader generation, inode, op). */
+static __always_inline struct xh_fc_hit_evt *xh_fc_hit_begin(struct xh_fc_key *k, struct xh_fc_val *v, __u32 op, __u64 now) {
+    struct xh_fc_seen_key sk = {};
+    sk.ino = k->ino; sk.dev = k->dev; sk.op = op;
+    sk.pid = bpf_get_current_pid_tgid() >> 32;
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    struct task_struct *leader = task ? BPF_CORE_READ(task, group_leader) : NULL;
+    if (leader) sk.start = BPF_CORE_READ(leader, start_boottime);
+    __u8 one = 1;
+    if (bpf_map_update_elem(&xh_fc_hit_seen, &sk, &one, BPF_NOEXIST) != 0) {
+        xh_fc_stat(XH_FC_S_HIT_DEDUP);
+        return NULL;
+    }
+    struct xh_fc_hit_evt *e = xh_reserve(sizeof(*e));
+    if (!e) { xh_fc_stat(XH_FC_S_HIT_RESERVE_FAIL); return NULL; }
+    xh_fill_hdr(&e->hdr, XH_EV_FILE_TAINT_HIT);
+    e->ino = k->ino; e->dev = k->dev; e->gen = v->gen;
+    e->first_write_ns = v->first_write_ns;
+    e->last_write_ns = v->last_write_ns;
+    e->writer_start = v->writer_start;
+    e->writer_cgroup = v->writer_cgroup;
+    e->chmod_start = v->chmod_start;
+    e->writer_pid = v->writer_pid;
+    e->writer_pidns = v->writer_pidns;
+    e->chmod_pid = v->chmod_pid;
+    e->chmod_pidns = v->chmod_pidns;
+    e->flags = v->flags;
+    e->op = op;
+    e->class_idx = v->class_idx;
+    e->_pad = 0;
+    e->now_ns = now;
+    e->path[0] = 0;
+    return e;
+}
+
+/* The current task's executable inode is in xh_fc_reader_exes. Fails OPEN when
+   the exe cannot be read (userspace then classifies the reader itself). */
+static __always_inline int xh_fc_reader_allowed(void) {
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    if (!task) return 1;
+    struct mm_struct *mm = BPF_CORE_READ(task, mm);
+    struct file *ef = mm ? BPF_CORE_READ(mm, exe_file) : NULL;
+    struct inode *ei = ef ? BPF_CORE_READ(ef, f_inode) : NULL;
+    struct super_block *esb = ei ? BPF_CORE_READ(ei, i_sb) : NULL;
+    if (!esb) return 1;
+    struct xh_fc_key rk = {};
+    rk.ino = BPF_CORE_READ(ei, i_ino);
+    rk.dev = BPF_CORE_READ(esb, s_dev);
+    return bpf_map_lookup_elem(&xh_fc_reader_exes, &rk) != NULL;
+}
+
+SEC("fentry/security_file_open")
+int BPF_PROG(xh_fc_file_open, struct file *file) {
+    __u32 zero = 0;
+    struct xh_fc_cfg_t *cfg = bpf_map_lookup_elem(&xh_fc_cfg, &zero);
+    if (!cfg || !cfg->enabled) return 0;
+    struct inode *inode = BPF_CORE_READ(file, f_inode);
+    if (!inode) return 0;
+    umode_t mode = BPF_CORE_READ(inode, i_mode);
+    if ((mode & 0170000) != 0100000) return 0;      /* regular files only */
+    struct super_block *sb = BPF_CORE_READ(inode, i_sb);
+    if (!sb || xh_fc_pseudo_fs(sb)) return 0;
+    if (xh_is_self()) return 0;
+    struct xh_fc_key key = {};
+    key.ino = BPF_CORE_READ(inode, i_ino);
+    key.dev = BPF_CORE_READ(sb, s_dev);
+    __u32 gen = BPF_CORE_READ(inode, i_generation);
+    __u32 fmode = BPF_CORE_READ(file, f_mode);
+    __u64 now = bpf_ktime_get_boot_ns();
+
+    if (fmode & 0x2 /* FMODE_WRITE */) {
+        xh_fc_stat(XH_FC_S_WRITES_SEEN);
+        struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+        struct xh_fc_val nv = {};
+        int oprot = 0;
+        struct xh_fc_val *old = xh_fc_lookup(&key, &oprot);
+        __u32 pid, pidns; __u64 start, cg;
+        xh_fc_identity(task, &pid, &start, &pidns, &cg);
+        if (old && old->gen == gen) {
+            if (old->writer_pid == pid && old->writer_start == start && !(old->flags & XH_FC_F_WRITER_UNKNOWN)) {
+                old->last_write_ns = now;                  /* same writer: cheap in-place refresh */
+                xh_fc_stat(XH_FC_S_UPDATES);
+                xh_fc_emit_write(&key, old, XH_FC_OP_WRITE, now);
+                return 0;
+            }
+            nv = *old;
+            nv.flags |= XH_FC_F_MULTI_WRITER;
+            nv.flags &= ~XH_FC_F_WRITER_UNKNOWN;
+            nv.class_idx = old->class_idx;
+        } else {
+            __u32 cls = XH_FC_CLASS_UNKNOWN;
+            int inclass = xh_fc_class_of(BPF_CORE_READ(file, f_path.dentry), key.dev, &cls);
+            int exec_bit = (mode & 0111) != 0;
+            if (!inclass && !exec_bit) { xh_fc_stat(XH_FC_S_CLASS_MISS); return 0; }
+            nv.first_write_ns = now;
+            nv.gen = gen;
+            nv.class_idx = cls;
+            if (exec_bit) {
+                nv.flags |= XH_FC_F_EXEC_AT_WRITE;      /* the file already carried an exec bit when opened for write */
+                if (!inclass) xh_fc_stat(XH_FC_S_EXEC_AT_WRITE);
+            } else {
+                /* plain class write: per-writer insert budget (a flooder cannot
+                   evict the table by itself) */
+                int first = 0;
+                if (!xh_fc_budget_take(pid, start, now, 0, &first)) {
+                    xh_fc_stat(XH_FC_S_FLOOD_DROPPED);
+                    if (first) xh_fc_emit_flood(now);
+                    return 0;
+                }
+            }
+        }
+        if (BPF_CORE_READ(inode, i_size) > 0) { nv.flags |= XH_FC_F_REWRITTEN; xh_fc_stat(XH_FC_S_REWRITTEN); }
+        nv.last_write_ns = now;
+        nv.writer_pid = pid; nv.writer_start = start; nv.writer_pidns = pidns; nv.writer_cgroup = cg;
+        if (xh_fc_store(&key, &nv, oprot, old != NULL && !oprot, 1, pid, start, now)) return 0;
+        xh_fc_stat(XH_FC_S_INSERTS);
+        __u32 ci = nv.class_idx;
+        if (ci < 16) {
+            __u64 *cw = bpf_map_lookup_elem(&xh_fc_class_writes, &ci);
+            if (cw) *cw += 1;
+        }
+        xh_fc_emit_write(&key, &nv, XH_FC_OP_WRITE, now);
+        return 0;
+    }
+
+    /* non-write open: exec-open (script/binary) or a read */
+    struct xh_fc_val *v = xh_fc_valid(&key, gen, now);
+    if (!v) return 0;
+    __u32 fflags = BPF_CORE_READ(file, f_flags);
+    __u32 op = ((fmode & 0x20) || (fflags & 0x20)) ? XH_FC_OP_EXEC_OPEN : XH_FC_OP_READ_OPEN; /* FMODE_EXEC / __FMODE_EXEC */
+    if (op == XH_FC_OP_READ_OPEN && cfg->reader_filter && !xh_fc_reader_allowed()) {
+        /* ring pressure: a read by something that is not a canonical
+           interpreter/copier (decided by its exe INODE, never its comm) */
+        xh_fc_stat(XH_FC_S_READ_PREFILTERED);
+        return 0;
+    }
+    struct xh_fc_hit_evt *e = xh_fc_hit_begin(&key, v, op, now);
+    if (!e) return 0;
+    bpf_d_path(&file->f_path, e->path, sizeof(e->path));
+    bpf_ringbuf_submit(e, 0);
+    xh_fc_stat(XH_FC_S_HITS);
+    return 0;
+}
+
+#define XH_PROT_EXEC 0x4
+SEC("fentry/security_mmap_file")
+int BPF_PROG(xh_fc_mmap_file, struct file *file, unsigned long prot, unsigned long flags) {
+    if (!file || !(prot & XH_PROT_EXEC)) return 0;
+    __u32 zero = 0;
+    struct xh_fc_cfg_t *cfg = bpf_map_lookup_elem(&xh_fc_cfg, &zero);
+    if (!cfg || !cfg->enabled) return 0;
+    struct inode *inode = BPF_CORE_READ(file, f_inode);
+    if (!inode) return 0;
+    struct super_block *sb = BPF_CORE_READ(inode, i_sb);
+    if (!sb) return 0;
+    struct xh_fc_key key = {};
+    key.ino = BPF_CORE_READ(inode, i_ino);
+    key.dev = BPF_CORE_READ(sb, s_dev);
+    __u64 now = bpf_ktime_get_boot_ns();
+    struct xh_fc_val *v = xh_fc_valid(&key, BPF_CORE_READ(inode, i_generation), now);
+    if (!v) return 0;
+    if (xh_is_self()) return 0;
+    struct xh_fc_hit_evt *e = xh_fc_hit_begin(&key, v, XH_FC_OP_MMAP_EXEC, now);
+    if (!e) return 0;
+    bpf_ringbuf_submit(e, 0);
+    xh_fc_stat(XH_FC_S_HITS);
+    xh_fc_stat(XH_FC_S_MMAP_EXEC_HITS);
+    return 0;
+}
+
+SEC("fentry/security_path_chmod")
+int BPF_PROG(xh_fc_path_chmod, const struct path *path, umode_t mode) {
+    if (!(mode & 0111)) return 0;
+    __u32 zero = 0;
+    struct xh_fc_cfg_t *cfg = bpf_map_lookup_elem(&xh_fc_cfg, &zero);
+    if (!cfg || !cfg->enabled) return 0;
+    if (xh_is_self()) return 0;
+    struct dentry *d = BPF_CORE_READ(path, dentry);
+    if (!d) return 0;
+    struct inode *inode = BPF_CORE_READ(d, d_inode);
+    if (!inode) return 0;
+    umode_t imode = BPF_CORE_READ(inode, i_mode);
+    if ((imode & 0170000) != 0100000) return 0;
+    struct super_block *sb = BPF_CORE_READ(inode, i_sb);
+    if (!sb || xh_fc_pseudo_fs(sb)) return 0;
+    xh_fc_stat(XH_FC_S_CHMOD_SEEN);
+    struct xh_fc_key key = {};
+    key.ino = BPF_CORE_READ(inode, i_ino);
+    key.dev = BPF_CORE_READ(sb, s_dev);
+    __u32 gen = BPF_CORE_READ(inode, i_generation);
+    __u64 now = bpf_ktime_get_boot_ns();
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    __u32 pid, pidns; __u64 start, cg;
+    xh_fc_identity(task, &pid, &start, &pidns, &cg);
+    struct xh_fc_val nv = {};
+    int oprot = 0;
+    struct xh_fc_val *old = xh_fc_lookup(&key, &oprot);
+    int want_prot = 1;
+    if (old && old->gen == gen) {
+        nv = *old;
+        xh_fc_stat(XH_FC_S_CHMOD_UPGRADE);
+    } else {
+        /* chmod +x of a file nothing tracked (writer unknown): protected only
+           when it lies under a class directory, so a package manager's thousands
+           of chmods elsewhere cannot fill the protected map. */
+        __u32 cls = XH_FC_CLASS_UNKNOWN;
+        int inclass = xh_fc_class_of(d, key.dev, &cls);
+        nv.first_write_ns = now;
+        nv.last_write_ns = now;
+        nv.gen = gen;
+        nv.class_idx = cls;
+        nv.flags |= XH_FC_F_WRITER_UNKNOWN;
+        want_prot = inclass;
+        xh_fc_stat(XH_FC_S_CHMOD_INSERT);
+    }
+    nv.flags |= XH_FC_F_CHMOD_X;
+    nv.chmod_pid = pid; nv.chmod_start = start; nv.chmod_pidns = pidns;
+    if (xh_fc_store(&key, &nv, oprot, old != NULL && !oprot, want_prot, pid, start, now)) return 0;
+    xh_fc_emit_write(&key, &nv, XH_FC_OP_CHMOD, now);
+    return 0;
+}
 
 char LICENSE[] SEC("license") = "GPL";
 
@@ -407,6 +1397,61 @@ int tp_proc_spawn(struct trace_event_raw_sched_process_exec *ctx) {
     struct task_struct *task = (struct task_struct *)bpf_get_current_task();
     e->stdin_is_socket  = fd_is_socket(task, 0);
     e->stdout_is_socket = fd_is_socket(task, 1);
+    xh_audit_session(task, &e->audit_loginuid, &e->audit_sessionid);
+
+    /* P2b-G: is the executed image a recently written file? */
+    e->exe_ino = 0;
+    e->exe_dev = 0;
+    e->written_hit = 0;
+    {
+        __u32 zero = 0;
+        struct xh_fc_cfg_t *fcfg = bpf_map_lookup_elem(&xh_fc_cfg, &zero);
+        if (fcfg && fcfg->enabled && task) {
+            struct mm_struct *mm = BPF_CORE_READ(task, mm);
+            struct file *ef = mm ? BPF_CORE_READ(mm, exe_file) : NULL;
+            struct inode *ei = ef ? BPF_CORE_READ(ef, f_inode) : NULL;
+            struct super_block *esb = ei ? BPF_CORE_READ(ei, i_sb) : NULL;
+            if (esb) {
+                struct xh_fc_key ek = {};
+                ek.ino = BPF_CORE_READ(ei, i_ino);
+                ek.dev = BPF_CORE_READ(esb, s_dev);
+                e->exe_ino = ek.ino;
+                e->exe_dev = ek.dev;
+                if (xh_fc_valid(&ek, BPF_CORE_READ(ei, i_generation), bpf_ktime_get_boot_ns())) {
+                    e->written_hit = 1;
+                    xh_fc_stat(XH_FC_S_SPAWN_HIT);
+                } else {
+                    /* An exec of a file under a droppable class dir that is in
+                       NEITHER map (written before start, evicted, entry expired,
+                       insert dropped): the denominator of a "missed" metric. */
+                    __u32 ecls = 0;
+                    if (xh_fc_class_of(BPF_CORE_READ(ef, f_path.dentry), ek.dev, &ecls))
+                        xh_fc_stat(XH_FC_S_EXECS_NOT_IN_MAP);
+                }
+            }
+        }
+    }
+
+    /* argv from the new image's argument area. The pages were just filled by
+       the exec itself, so the read is resident; a failed read leaves
+       argv_len = 0 and userspace falls back to /proc (and says so). */
+    e->argv_len = 0;
+    e->argv_flags = 0;
+    if (task) {
+        struct mm_struct *amm = BPF_CORE_READ(task, mm);
+        if (amm) {
+            __u64 as = BPF_CORE_READ(amm, arg_start);
+            __u64 ae = BPF_CORE_READ(amm, arg_end);
+            if (ae > as) {
+                __u64 span = ae - as;
+                __u32 n = XH_ARGV_MAX;
+                if (span > XH_ARGV_MAX) e->argv_flags = 1; else n = (__u32)span;
+                if (n > XH_ARGV_MAX) n = XH_ARGV_MAX;
+                if (n > 0 && bpf_probe_read_user(e->argv, n, (const void *)as) == 0)
+                    e->argv_len = n;
+            }
+        }
+    }
 
     bpf_ringbuf_submit(e, 0);
     return 0;
@@ -419,6 +1464,117 @@ int tp_proc_exit(struct trace_event_raw_sched_process_template *ctx) {
     if (!e) return 0;
     xh_fill_hdr(&e->hdr, XH_EV_PROC_EXIT);
     e->exit_code = 0;
+    bpf_ringbuf_submit(e, 0);
+    return 0;
+}
+
+/* Fork visibility. raw_tp (not the classic tracepoint) because the classic
+   sched_process_fork record carries only TIDs; the raw args give the child
+   task_struct, needed to filter threads and read the child's own generation,
+   PID namespace and cgroup (CLONE_INTO_CGROUP can place it elsewhere).
+   Only new thread groups are emitted (CLONE_THREAD children are skipped).
+   A per-CPU fixed-window guard bounds fork storms; suppressed events are
+   counted in xh_reserve_stats[XH_STAT_FORK_RATE_LIMITED]. */
+#define XH_FORK_MAX_PER_WINDOW_PER_CPU 4096
+/* Loader-settable limit (read-only data, rewritten before load from
+   sensors/ebpf Config.ForkRatePerCPU). 0 keeps the production default above;
+   it exists so a disposable VM can lower it and prove the guard trips. */
+const volatile __u32 xh_fork_limit_override = 0;
+#define XH_FORK_WINDOW_NS 1000000000ULL
+struct xh_fork_rl {
+    __u64 window_start_ns;
+    __u64 count;
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct xh_fork_rl);
+} xh_fork_rl_map SEC(".maps");
+
+static __always_inline int xh_fork_admit(void) {
+    __u32 zero = 0;
+    struct xh_fork_rl *rl = bpf_map_lookup_elem(&xh_fork_rl_map, &zero);
+    if (!rl) return 1;
+    __u64 now = bpf_ktime_get_ns();
+    if (now - rl->window_start_ns >= XH_FORK_WINDOW_NS) {
+        rl->window_start_ns = now;
+        rl->count = 0;
+    }
+    __u32 limit = xh_fork_limit_override;
+    if (!limit) limit = XH_FORK_MAX_PER_WINDOW_PER_CPU;
+    if (rl->count >= limit) {
+        __u32 idx = XH_STAT_FORK_RATE_LIMITED;
+        __u64 *c = bpf_map_lookup_elem(&xh_reserve_stats, &idx);
+        if (c) __sync_fetch_and_add(c, 1);
+        return 0;
+    }
+    rl->count++;
+    return 1;
+}
+
+SEC("raw_tp/sched_process_fork")
+int raw_tp_proc_fork(struct bpf_raw_tracepoint_args *ctx) {
+    if (xh_is_self()) return 0;
+    struct task_struct *child = (struct task_struct *)ctx->args[1];
+    if (!child) return 0;
+    __u32 child_pid = BPF_CORE_READ(child, pid);
+    __u32 child_tgid = BPF_CORE_READ(child, tgid);
+    if (child_pid == 0 || child_pid != child_tgid) return 0; /* thread, not a process */
+    if (!xh_fork_admit()) return 0;
+    struct xh_proc_fork_evt *e = xh_reserve(sizeof(*e));
+    if (!e) return 0;
+    xh_fill_hdr(&e->hdr, XH_EV_PROC_FORK);
+    e->child_pid = child_tgid;
+    e->child_pid_ns_inum = xh_task_pidns_inum(child);
+    e->child_start_boot_ns = BPF_CORE_READ(child, start_boottime);
+    e->child_cgroup_id = BPF_CORE_READ(child, cgroups, dfl_cgrp, kn, id);
+    e->real_ppid = 0;
+    e->real_parent_pid_ns_inum = 0;
+    e->real_parent_start_boot_ns = 0;
+    xh_audit_session(child, &e->child_audit_loginuid, &e->child_audit_sessionid);
+    struct task_struct *rp = BPF_CORE_READ(child, real_parent);
+    if (rp) {
+        e->real_ppid = BPF_CORE_READ(rp, tgid);
+        struct task_struct *rl = BPF_CORE_READ(rp, group_leader);
+        if (rl)
+            e->real_parent_start_boot_ns = BPF_CORE_READ(rl, start_boottime);
+        e->real_parent_pid_ns_inum = xh_task_pidns_inum(rp);
+    }
+    bpf_ringbuf_submit(e, 0);
+    return 0;
+}
+
+/* Inbound accept attribution. kretprobe on inet_csk_accept:
+   - runs in the accept()ing task's context, so the header names the server
+     process (sock:inet_sock_set_state SYN_RECV->ESTABLISHED fires from the
+     softirq that processes the final ACK, i.e. an arbitrary current task);
+   - only the return value is read, so it is independent of the 6.8 vs 6.10+
+     argument-list change (proto_accept_arg);
+   - an absent symbol fails only this attach, never the whole object load
+     (fexit would fail NewCollection on a kernel lacking the BTF target).
+   Limit: kretprobe instances are finite; many threads blocked inside accept()
+   at once can exhaust them and miss returns (kernel-side nmissed). */
+SEC("kretprobe/inet_csk_accept")
+int kretprobe_inet_csk_accept(struct pt_regs *ctx) {
+    if (xh_is_self()) return 0;
+    struct sock *sk = (struct sock *)PT_REGS_RC(ctx);
+    if (!sk) return 0;
+    __u16 family = 0;
+    BPF_CORE_READ_INTO(&family, sk, __sk_common.skc_family);
+    if (family != 2 && family != 10) return 0;
+    __u16 proto = BPF_CORE_READ(sk, sk_protocol);
+    if (proto != 6 /* IPPROTO_TCP */) return 0;
+
+    struct xh_net_accept_evt *e = xh_reserve(sizeof(*e));
+    if (!e) return 0;
+    xh_fill_hdr(&e->hdr, XH_EV_NET_ACCEPT);
+    e->family = family;
+    xh_sock_addrs(sk, family, &e->daddr, &e->saddr);
+    __u16 dport = 0;
+    BPF_CORE_READ_INTO(&dport, sk, __sk_common.skc_dport);
+    e->dport = bpf_ntohs(dport);
+    BPF_CORE_READ_INTO(&e->sport, sk, __sk_common.skc_num);
     bpf_ringbuf_submit(e, 0);
     return 0;
 }
@@ -451,6 +1607,7 @@ int tp_sys_enter_connect(struct trace_event_raw_sys_enter *ctx) {
         e->dport = bpf_ntohs(sin6.sin6_port);
     }
     e->sport = 0;
+    __builtin_memset(e->saddr, 0, sizeof(e->saddr));
     bpf_ringbuf_submit(e, 0);
     return 0;
 }
@@ -459,9 +1616,14 @@ int tp_sys_enter_connect(struct trace_event_raw_sys_enter *ctx) {
 // local port to the socket, so we can read sk->__sk_common.skc_num
 // (host byte order) and emit a full 4-tuple. This complements the
 // sys_enter_connect tracepoint above; both events carry kind=
-// NET_CONNECT but downstream dedupes by (pid, dst_ip, dst_port)
-// using arrival time. The kprobe variant has sport > 0; the
-// tracepoint variant has sport == 0.
+// NET_CONNECT. NOTE: pkg/pipeline/connect_dedupe.go (pipeline.dedupe_connect,
+// default on) recognises the second record of one connect() (same process
+// generation + thread + dst) at the top of Handle and withholds it from rules
+// and every other consumer; its src_port/local_ip reach the connstate row
+// (rebind of the unbound sport==0 row). A lone record of either kind is still
+// evaluated (tracepoint-only: failed/UDP connect; kprobe-only: lost tracepoint,
+// TCP fast open).
+// The kprobe variant has sport > 0; the tracepoint variant has sport == 0.
 SEC("kprobe/tcp_connect")
 int kprobe_tcp_connect(struct pt_regs *ctx) {
     if (xh_is_self()) return 0;
@@ -476,21 +1638,10 @@ int kprobe_tcp_connect(struct pt_regs *ctx) {
     if (!e) return 0;
     xh_fill_hdr(&e->hdr, XH_EV_NET_CONNECT);
     e->family = family;
-    __builtin_memset(e->daddr, 0, 16);
-
-    if (family == 2) {
-        __u32 daddr = 0;
-        __u16 dport = 0;
-        BPF_CORE_READ_INTO(&daddr, sk, __sk_common.skc_daddr);
-        BPF_CORE_READ_INTO(&dport, sk, __sk_common.skc_dport);
-        __builtin_memcpy(e->daddr + 12, &daddr, 4);
-        e->dport = bpf_ntohs(dport);
-    } else {
-        BPF_CORE_READ_INTO(&e->daddr, sk, __sk_common.skc_v6_daddr.in6_u.u6_addr8);
-        __u16 dport = 0;
-        BPF_CORE_READ_INTO(&dport, sk, __sk_common.skc_dport);
-        e->dport = bpf_ntohs(dport);
-    }
+    xh_sock_addrs(sk, family, &e->daddr, &e->saddr);
+    __u16 dport = 0;
+    BPF_CORE_READ_INTO(&dport, sk, __sk_common.skc_dport);
+    e->dport = bpf_ntohs(dport);
 
     __u16 sport_host = 0;
     BPF_CORE_READ_INTO(&sport_host, sk, __sk_common.skc_num);
@@ -509,6 +1660,8 @@ int tp_sys_enter_bind(struct trace_event_raw_sys_enter *ctx) {
     e->family = 0;
     e->dport  = 0;
     e->sport  = 0;
+    __builtin_memset(e->daddr, 0, sizeof(e->daddr));
+    __builtin_memset(e->saddr, 0, sizeof(e->saddr));
     bpf_ringbuf_submit(e, 0);
     return 0;
 }
@@ -592,7 +1745,7 @@ int up_ssl_read_ret(struct pt_regs *ctx) {
     __u32 cap = (__u32)ret;
     if (cap > XH_SSL_BUF_MAX) cap = XH_SSL_BUF_MAX;
 
-    struct xh_sslread_evt *e = xh_reserve(sizeof(*e));
+    struct xh_sslread_evt *e = xh_reserve_lo(sizeof(*e));
     if (!e) return 0;
     xh_fill_hdr(&e->hdr, XH_EV_SSL_READ);
     e->buf_len = cap;
@@ -846,15 +1999,69 @@ int tp_sys_enter_mprotect(struct trace_event_raw_sys_enter *ctx) {
     return 0;
 }
 
-/* tcp_sendmsg / tcp_recvmsg kprobes — emit a short event per call
-   carrying the requested byte count, dst tuple, and direction. The
-   threshold filter (size >= 64) skips keepalives + tiny ACKs that
-   would otherwise drown the ringbuf on busy hosts. */
+struct xh_netbytes_ctx {
+    __u64 sk;
+    __u8 dir;
+    __u8 quic;
+    __u8 protocol;
+    __u8 _pad[5];
+    __u64 msg; /* struct msghdr * of the call (UDP peer recovery), 0 for TCP */
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 32768);
+    __type(key, __u64); /* pid_tgid */
+    __type(value, struct xh_netbytes_ctx);
+} xh_netbytes_ctx_map SEC(".maps");
+
+/* Save call context at entry and emit only after a successful return. Failed
+   or short writes therefore don't inflate byte totals. */
+static __always_inline void xh_save_netbytes_ctx(struct sock *sk,
+                                                  __u8 dir, __u8 quic,
+                                                  __u8 protocol,
+                                                  struct msghdr *msg) {
+    if (xh_is_self() || !sk) return;
+    __u64 key = bpf_get_current_pid_tgid();
+    struct xh_netbytes_ctx c = {
+        .sk = (__u64)sk, .dir = dir, .quic = quic, .protocol = protocol,
+        .msg = (__u64)msg,
+    };
+    if (bpf_map_update_elem(&xh_netbytes_ctx_map, &key, &c, BPF_ANY) != 0) {
+        __u32 dropped = 1;
+        __u64 *count = bpf_map_lookup_elem(&xh_reserve_stats, &dropped);
+        if (count) __sync_fetch_and_add(count, 1);
+    }
+}
+
+static __always_inline void xh_emit_net_bytes(struct sock *sk,
+                                               __u32 size, __u8 dir,
+                                               __u8 quic, __u8 protocol,
+                                               struct msghdr *msg);
+
+static __always_inline void xh_emit_netbytes_return(struct pt_regs *ctx) {
+    __u64 key = bpf_get_current_pid_tgid();
+    struct xh_netbytes_ctx *saved = bpf_map_lookup_elem(&xh_netbytes_ctx_map, &key);
+    if (!saved) return;
+    struct xh_netbytes_ctx c = *saved;
+    bpf_map_delete_elem(&xh_netbytes_ctx_map, &key);
+    /* tcp/udp send/recvmsg return int: in a kretprobe the upper half of rax is
+       not sign-extended, so a failed call (-EAGAIN = 0xfffffff5) reads as a
+       ~4 GB success unless truncated to 32 bits first. */
+    int actual = (int)PT_REGS_RC(ctx);
+    if (actual <= 0) return;
+    xh_emit_net_bytes((struct sock *)c.sk, (__u32)actual, c.dir,
+                      c.quic, c.protocol, (struct msghdr *)c.msg);
+}
+
+/* Return-value event helper. Emit every successful positive return so byte
+   accounting does not silently omit small writes/receives. Ring-buffer loss
+   remains bounded and is surfaced through the normal telemetry-loss counter. */
 static __always_inline void xh_emit_net_bytes(struct sock *sk,
                                               __u32 size, __u8 dir,
-                                              __u8 quic) {
+                                              __u8 quic, __u8 protocol,
+                                              struct msghdr *msg) {
     if (xh_is_self()) return;
-    if (size < 64) return;
+    if (size == 0) return;
     if (!sk) return;
 
     __u16 family = 0;
@@ -862,33 +2069,34 @@ static __always_inline void xh_emit_net_bytes(struct sock *sk,
     if (family != 2 && family != 10) return;
 
     struct xh_net_bytes_evt *e =
-        xh_reserve(sizeof(*e));
+        xh_reserve_lo(sizeof(*e));
     if (!e) return;
     xh_fill_hdr(&e->hdr, XH_EV_NET_BYTES);
     e->family = family;
-    __builtin_memset(e->daddr, 0, 16);
-
-    if (family == 2) {
-        __u32 daddr = 0;
-        __u16 dport = 0;
-        BPF_CORE_READ_INTO(&daddr, sk, __sk_common.skc_daddr);
-        BPF_CORE_READ_INTO(&dport, sk, __sk_common.skc_dport);
-        __builtin_memcpy(e->daddr + 12, &daddr, 4);
-        e->dport = bpf_ntohs(dport);
-    } else {
-        BPF_CORE_READ_INTO(&e->daddr, sk,
-                           __sk_common.skc_v6_daddr.in6_u.u6_addr8);
-        __u16 dport = 0;
-        BPF_CORE_READ_INTO(&dport, sk, __sk_common.skc_dport);
-        e->dport = bpf_ntohs(dport);
+    xh_sock_addrs(sk, family, &e->daddr, &e->saddr);
+    __u16 dport = 0;
+    BPF_CORE_READ_INTO(&dport, sk, __sk_common.skc_dport);
+    dport = bpf_ntohs(dport);
+    __u8 unconnected = 0;
+    if (protocol == 17 && dport == 0 && xh_addr_empty(&e->daddr)) {
+        unconnected = 1; /* no kernel peer: unconnected UDP, peer from msg_name */
+        xh_udp_msg_peer(msg, family, &e->daddr, &dport);
+        /* bit1: the process explicitly bound the local port (kernel
+           SOCK_BINDPORT_LOCK = 8 in sk_userlocks; an autobound/ephemeral
+           port leaves it clear): a server-style socket, so a first receive
+           on it is not evidence the process connected out. */
+        __u64 ul = BPF_CORE_READ_BITFIELD_PROBED(sk, sk_userlocks);
+        if (ul & 8) unconnected |= 2;
     }
+    e->dport = dport;
     __u16 sport_host = 0;
     BPF_CORE_READ_INTO(&sport_host, sk, __sk_common.skc_num);
     e->sport = sport_host;
     e->bytes = size;
     e->dir = dir;
-    e->_pad[0] = quic; /* 1 = QUIC long-header confirmed (EO.5c) */
-    e->_pad[1] = e->_pad[2] = 0;
+    e->quic = quic; /* 1 = QUIC long-header confirmed (EO.5c) */
+    e->protocol = protocol;
+    e->_pad = unconnected; /* flags: bit0 = unconnected UDP, bit1 = local port explicitly bound */
     bpf_ringbuf_submit(e, 0);
 }
 
@@ -935,13 +2143,88 @@ static __always_inline void xh_maybe_capture_db(struct sock *sk,
    pre-filter) AND buf[0]==1 (v1 record magic). Coarse ceiling (intended):
    ITER_UBUF single-segment / first iovec only, same as xh_maybe_capture_db —
    multi-segment ITER_IOVEC reads resolve base NULL and are skipped. */
+/* The FastCGI port set is CONFIGURABLE (sensors.fcgi.ports) and shared with the
+   userspace pipeline: userspace populates xh_fcgi_ports at load; an empty map
+   means no FastCGI capture at all (never a silent hard-coded default here). */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 64);
+    __type(key, __u16);
+    __type(value, __u8);
+} xh_fcgi_ports SEC(".maps");
+
 static __always_inline int xh_is_fcgi_port(__u16 p) {
-    return p == 9000 || p == 9001 || p == 9002 || p == 9003;
+    return bpf_map_lookup_elem(&xh_fcgi_ports, &p) != NULL;
+}
+
+/* FastCGI framing counters (per-CPU, summed by userspace). Refusals are counted,
+   never guessed. */
+enum {
+    XH_FCGI_ST_CONTENT_SKIP = 0,   // recvs consumed as record content/padding (never parsed as headers)
+    XH_FCGI_ST_LOOKALIKE    = 1,   // ...of which began like a BEGIN_REQUEST header (forged / coincidental)
+    XH_FCGI_ST_DESYNC       = 2,   // framing lost (spanning recv, invalid header): nothing parsed until END/close/new socket
+    XH_FCGI_ST_DESYNC_SKIP  = 3,   // recvs ignored while desynced
+    XH_FCGI_ST_BEGIN_REFUSED= 4,   // BEGIN-shaped header refused (not a valid framed 8-byte body)
+    XH_FCGI_ST_END_REFUSED  = 5,   // send tail looked like END_REQUEST but was not at a record boundary
+    XH_FCGI_ST_PARAMS_TRUNC = 6,   // PARAMS capture shorter than the record content
+    XH_FCGI_ST_FRAME_ADMIT  = 7,   // frame-state map admission failed
+    XH_FCGI_ST_UNIX_SERVER_RECV = 8,  // recvs on a worker socket whose listener is in the unix allow set
+    XH_FCGI_ST_UNIX_CLIENT_CAP  = 9,  // client BEGIN+PARAMS captures emitted
+    XH_FCGI_ST_UNIX_CLIENT_REF  = 10, // gated client writes that did not frame as BEGIN+PARAMS
+    XH_FCGI_ST_MAX          = 11,
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, XH_FCGI_ST_MAX);
+    __type(key, __u32);
+    __type(value, __u64);
+} xh_fcgi_stats SEC(".maps");
+
+static __always_inline void xh_fcgi_count(__u32 idx) {
+    __u64 *c = bpf_map_lookup_elem(&xh_fcgi_stats, &idx);
+    if (c) (*c)++;
 }
 
 struct xh_fcgi_ctx {
     __u64 buf_addr;   // destination user buffer (msg_iter first iovec base)
+    __u64 sk;         // the socket (framing state is per thread+socket)
+    __u64 peer;       // unix only: opaque peer socket id
+    __u64 ino;        // unix only: listener socket-file inode
+    __u32 dev;        // unix only: s_dev of that inode's superblock
+    __u8  is_unix;
+    __u8  _pad[3];
+    __u64 gen;        // unix only: inode number of the socket itself (generation of a reused sock pointer)
 };
+
+/* Per-thread request-stream FRAMING state (recv side). Server-side FastCGI
+   reads are framed by record headers [ver=1][type][id:2][clen:2][pad][rsv]; a
+   record's content+padding bytes are CONTENT and are never parsed as headers
+   (an attacker-controlled POST body can therefore never forge BEGIN_REQUEST).
+   A BEGIN is peeked only when a full 8-byte header was consumed AT a record
+   boundary. LRU-bounded; reset on a new socket, on a validated END_REQUEST
+   write, on EOF and on tcp_close. */
+struct xh_fcgi_frame {
+    __u64 sk;
+    __u32 remaining;   // content+padding bytes of the current record not yet read
+    __u32 clen;        // content length of the current PARAMS record
+    __u8  hbuf[8];     // partially read header
+    __u8  hhave;
+    __u8  want_cap;    // next content recv of the current record is PARAMS: capture
+    __u8  desync;
+    __u8  is_unix;     // P2b-F: AF_UNIX server socket (emit XH_EV_FCGI_UNIX)
+    __u64 peer;
+    __u64 ino;
+    __u64 gen;
+    __u32 dev;
+    __u32 pad2;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 8192);
+    __type(key, __u64);                 // pid_tgid
+    __type(value, struct xh_fcgi_frame);
+} xh_fcgi_frame_map SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
@@ -962,76 +2245,749 @@ static __always_inline void xh_stash_fcgi_recv(struct sock *sk,
     BPF_CORE_READ_INTO(&dport, sk, __sk_common.skc_dport);
     dport = bpf_ntohs(dport);
     BPF_CORE_READ_INTO(&sport, sk, __sk_common.skc_num); // local port, host order
-    if (!xh_is_fcgi_port(dport) && !xh_is_fcgi_port(sport)) return;
+    /* Server side only: the worker's LOCAL port is the FastCGI port. A recv on a
+       socket the worker opened toward a remote port 9000-9003 is a response from
+       a peer the worker chose to contact, never a request boundary (P2b-E: a
+       compromised app could otherwise feed itself forged PARAMS). */
+    if (!xh_is_fcgi_port(sport)) return;
+    (void)dport;
 
     void *base = (void *)BPF_CORE_READ(msg, msg_iter.__ubuf_iovec.iov_base);
     if (!base) return; // multi-segment ITER_IOVEC or unknown layout — skip
 
     __u64 key = bpf_get_current_pid_tgid();
-    struct xh_fcgi_ctx c = { .buf_addr = (__u64)base };
+    struct xh_fcgi_ctx c = { .buf_addr = (__u64)base, .sk = (__u64)sk };
     bpf_map_update_elem(&xh_fcgi_ctx_map, &key, &c, BPF_ANY);
 }
 
-/* xh_fcgi_want_map — pid_tgid → 1 when the previous recv on this thread was a
-   non-empty FastCGI PARAMS record HEADER, so the NEXT recv on this thread is
-   that record's name-value CONTENT (which carries HTTP_HOST / REQUEST_URI /
-   SCRIPT_FILENAME). php-fpm reads the 8-byte record header and the record
-   content in SEPARATE recv() calls, so the content never begins with the
-   version byte — gating on "version==1" alone only ever sees headers. */
+/* xh_emit_fcgi_ctl — emit one request-boundary marker (P2b-E). */
+static __always_inline void xh_emit_fcgi_ctl(__u8 rec_type, __u8 dir, __u16 request_id,
+                                             __u8 flags, __u8 have_flags) {
+    struct xh_fcgi_ctl_evt *e = xh_reserve(sizeof(*e));
+    if (!e) return;
+    xh_fill_hdr(&e->hdr, XH_EV_FCGI_CTL);
+    e->rec_type = rec_type;
+    e->dir = dir;
+    e->request_id = request_id;
+    e->flags = flags;
+    e->have_flags = have_flags;
+    e->pad = 0;
+    bpf_ringbuf_submit(e, 0);
+}
+
+/* xh_fcgi_capture_end — at tcp_sendmsg entry, if the worker (local port in the
+   FastCGI set) writes a buffer that ENDS with an FCGI_END_REQUEST record
+   (version 1, type 3, contentLength 8, no padding), emit an end marker — but
+   only when that record sits at a RECORD BOUNDARY of the response stream: the
+   write is walked from its start record by record (STDOUT/STDERR only, at most
+   16 records, lengths taken from the headers) and must land exactly 16 bytes
+   before the end. Bytes inside a STDOUT record (attacker-influenced response
+   content) are skipped by length and so can never be taken for END_REQUEST. A
+   write that begins mid-record, holds more than 16 records, or whose walk does
+   not land on the tail is REFUSED and counted (XH_FCGI_ST_END_REFUSED): the
+   request then closes on the socket close / next BEGIN instead. Residual: a
+   response write that starts inside a record (a huge STDOUT record split over
+   several writes) is not recognised. A validated END also resets the recv-side
+   framing for this thread (the request is over; the next recv is a fresh
+   BEGIN). Single ITER_UBUF segment only (multi-iovec writes are skipped). */
+static __always_inline void xh_fcgi_end_body(struct sock *sk, void *base, __u32 size);
+static __always_inline void xh_fcgi_capture_end(struct sock *sk, struct msghdr *msg,
+                                                __u32 size) {
+    if (size < 16 || xh_is_self() || !sk || !msg) return;
+    __u16 family = 0;
+    BPF_CORE_READ_INTO(&family, sk, __sk_common.skc_family);
+    if (family != 2 && family != 10) return;
+    __u16 sport = 0;
+    BPF_CORE_READ_INTO(&sport, sk, __sk_common.skc_num);
+    if (!xh_is_fcgi_port(sport)) return;
+    void *base = (void *)BPF_CORE_READ(msg, msg_iter.__ubuf_iovec.iov_base);
+    if (!base) return;
+    xh_fcgi_end_body(sk, base, size);
+}
+
+static __always_inline void xh_fcgi_end_body(struct sock *sk, void *base, __u32 size) {
+    __u8 t[8] = {};
+    if (bpf_probe_read_user(t, sizeof(t), (void *)((__u8 *)base + size - 16)) != 0) return;
+    if (t[0] != 1 || t[1] != 3 || t[4] != 0 || t[5] != 8 || t[6] != 0) return;
+
+    __u32 tail = size - 16;
+    __u32 off = 0;
+    int ok = 0;
+#pragma unroll
+    for (int i = 0; i < 17; i++) {
+        if (off == tail) { ok = 1; break; }
+        if (off > tail || off + 8 > size) break;
+        __u8 h[8] = {};
+        if (bpf_probe_read_user(h, sizeof(h), (void *)((__u8 *)base + off)) != 0) break;
+        if (h[0] != 1 || (h[1] != 6 && h[1] != 7)) break;
+        off += 8 + (((__u32)h[4] << 8) | (__u32)h[5]) + (__u32)h[6];
+    }
+    if (!ok) {
+        xh_fcgi_count(XH_FCGI_ST_END_REFUSED);
+        return;
+    }
+    __u64 key = bpf_get_current_pid_tgid();
+    struct xh_fcgi_frame *f = bpf_map_lookup_elem(&xh_fcgi_frame_map, &key);
+    if (f && f->sk == (__u64)sk) bpf_map_delete_elem(&xh_fcgi_frame_map, &key);
+    xh_emit_fcgi_ctl(3, 1, ((__u16)t[2] << 8) | (__u16)t[3], 0, 0);
+}
+
+/* xh_fcgi_emit_params — emit the captured PARAMS content (first `cap` bytes of
+   the user buffer at `src`). buf_len bit 31 flags that the record content was
+   longer than what could be captured (params_truncated). */
+static __always_inline void xh_fcgi_emit_params_unix(struct xh_fcgi_frame *f, void *src, __u64 cap, __u64 clen);
+static __always_inline void xh_fcgi_emit_params(struct xh_fcgi_frame *f, void *src, __u64 cap, __u64 clen) {
+    if (cap == 0) return;
+    if (f && f->is_unix) { xh_fcgi_emit_params_unix(f, src, cap, clen); return; }
+    if (cap > XH_FCGI_BUF_MAX) cap = XH_FCGI_BUF_MAX;
+    /* rd in [1, XH_FCGI_BUF_MAX]: the mask form keeps the verifier's bound
+       through the stack spill of cap. */
+    __u64 rd = ((cap - 1) & (XH_FCGI_BUF_MAX - 1)) + 1;
+    struct xh_fcgi_evt *e = xh_reserve(sizeof(*e));
+    if (!e) return;
+    xh_fill_hdr(&e->hdr, XH_EV_FCGI_REQUEST);
+    e->buf_len = (__u32)rd;
+    if (clen > rd) {
+        e->buf_len |= 0x80000000u;
+        xh_fcgi_count(XH_FCGI_ST_PARAMS_TRUNC);
+    }
+    __builtin_memset(e->buf, 0, sizeof(e->buf));
+    bpf_probe_read_user(e->buf, rd, src);
+    bpf_ringbuf_submit(e, 0);
+}
+
+/* xh_fcgi_recv_return — the framing state machine (see struct xh_fcgi_frame). */
+static __always_inline void xh_fcgi_recv_return(__u64 key, const struct xh_fcgi_ctx *c, int ret) {
+    __u64 sk = c->sk, base = c->buf_addr;
+    struct xh_fcgi_frame *f = bpf_map_lookup_elem(&xh_fcgi_frame_map, &key);
+    if (ret == 0) { // EOF: the stream is over
+        if (f) bpf_map_delete_elem(&xh_fcgi_frame_map, &key);
+        return;
+    }
+    if (ret < 0) return; // EAGAIN etc.: nothing was consumed, framing unchanged
+    /* The framing state is only ever picked up for the SAME connection: the
+       socket pointer alone is not an identity (slab reuse hands a closed
+       socket's address to the next connection), so the peer pointer, the
+       listener inode/device and the socket's own inode number must match too;
+       any difference starts a fresh state. */
+    if (!f || f->sk != sk || f->peer != c->peer || f->ino != c->ino || f->dev != c->dev ||
+        f->gen != c->gen || f->is_unix != c->is_unix) {
+        struct xh_fcgi_frame z = {};
+        z.sk = sk;
+        z.is_unix = c->is_unix;
+        z.peer = c->peer;
+        z.ino = c->ino;
+        z.dev = c->dev;
+        z.gen = c->gen;
+        if (bpf_map_update_elem(&xh_fcgi_frame_map, &key, &z, BPF_ANY) != 0) {
+            xh_fcgi_count(XH_FCGI_ST_FRAME_ADMIT);
+            return;
+        }
+        f = bpf_map_lookup_elem(&xh_fcgi_frame_map, &key);
+        if (!f) return;
+    }
+    if (f->desync) { xh_fcgi_count(XH_FCGI_ST_DESYNC_SKIP); return; }
+
+    __u32 n = (__u32)ret;
+    if (f->remaining > 0) {
+        /* Inside a record's content/padding: never parse. */
+        if (n > f->remaining) { // spans into the next header: cannot frame
+            f->desync = 1; f->remaining = 0; f->want_cap = 0;
+            xh_fcgi_count(XH_FCGI_ST_DESYNC);
+            return;
+        }
+        xh_fcgi_count(XH_FCGI_ST_CONTENT_SKIP);
+        __u8 h[8] = {};
+        if (n >= 6 && bpf_probe_read_user(h, sizeof(h), (void *)base) == 0 &&
+            h[0] == 1 && h[1] == 1 && h[4] == 0 && h[5] == 8)
+            xh_fcgi_count(XH_FCGI_ST_LOOKALIKE);
+        if (f->want_cap) {
+            f->want_cap = 0;
+            xh_fcgi_emit_params(f, (void *)base, n, f->clen);
+        }
+        f->remaining -= n;
+        return;
+    }
+
+    /* At a record boundary: accumulate the 8-byte header (it may arrive short). */
+    __u32 need = 8 - (__u32)f->hhave;
+    __u32 take = n < need ? n : need;
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+        if ((__u32)i >= take) break;
+        __u8 b = 0;
+        if (bpf_probe_read_user(&b, 1, (void *)(base + i)) != 0) { f->desync = 1; return; }
+        f->hbuf[((__u32)f->hhave + i) & 7] = b;
+    }
+    f->hhave += (__u8)take;
+    if (f->hhave < 8) return; // partial header; still at the boundary
+    f->hhave = 0;
+
+    __u8 ver = f->hbuf[0], typ = f->hbuf[1], rsv = f->hbuf[7];
+    if (ver != 1 || typ == 0 || typ > 11 || rsv != 0) { // not a record header: framing unknown
+        f->desync = 1;
+        xh_fcgi_count(XH_FCGI_ST_DESYNC);
+        return;
+    }
+    __u32 clen = ((__u32)f->hbuf[4] << 8) | (__u32)f->hbuf[5];
+    __u32 rec = clen + (__u32)f->hbuf[6];
+    __u32 extra = n - take; // bytes of THIS recv after the header
+    if (extra > rec) { // header + more than its record: cannot frame
+        f->desync = 1;
+        xh_fcgi_count(XH_FCGI_ST_DESYNC);
+        return;
+    }
+    f->remaining = rec - extra;
+    f->clen = clen;
+    f->want_cap = 0;
+    if (typ == 1) { // BEGIN_REQUEST: only a well-formed 8-byte body at a boundary counts
+        if (clen != 8 || f->hbuf[6] != 0) { xh_fcgi_count(XH_FCGI_ST_BEGIN_REFUSED); return; }
+        __u8 flags = 0, have = 0;
+        if (extra >= 3 && bpf_probe_read_user(&flags, 1, (void *)(base + take + 2)) == 0) have = 1;
+        xh_emit_fcgi_ctl(1, 0, ((__u16)f->hbuf[2] << 8) | (__u16)f->hbuf[3], flags, have);
+    } else if (typ == 4 && clen > 0) { // PARAMS: capture the content recv
+        if (extra > 0) xh_fcgi_emit_params(f, (void *)(base + take), extra, clen);
+        else f->want_cap = 1;
+    }
+}
+
+/* ------------------------------------------------------ L2.5 DNS capture
+   PID-attributed DNS queries/answers (docs/LEARNING_AND_CAUSAL_ENGINE_REVIEW
+   _2026-11-29.md §12, roadmap P2). Observe-only kprobes on the socket
+   send/recv paths: they run in the sending/receiving task's own syscall
+   context, so the event header names the process the bytes were delivered
+   to (kernel identity: pid + start time + pid ns + cgroup). Nothing here can
+   drop or alter a packet.
+
+   Bounds: only peers on port 53; a recv is captured only on a socket that
+   sent a DNS query in the last XH_DNS_SOCK_TTL_NS (xh_dns_socks); at most a
+   512-byte prefix per recv and 2x256 bytes per query; a per-CPU rate guard;
+   disabled unless userspace sets xh_dnscap_cfg_map. Header sanity only (QR
+   bit on UDP): userspace (pkg/dnscapture) parses with dnsmessage and matches
+   response to query by (process generation, socket, id, question, peer). */
+#define XH_DNS_BUF  512
+#define XH_DNS_QSEG 256
+#define XH_DNS_SOCK_TTL_NS (30ULL * 1000000000ULL)
+#define XH_DNS_DEFAULT_RATE 2048
+
+struct xh_dns_evt {
+    struct xh_event_hdr hdr;
+    __u64 sock_id;          // struct sock address: correlation key only
+    __u32 total_len;        // answer: recv return; query: send size
+    __u16 local_port;       // host order (0 before autobind)
+    __u16 peer_port;        // host order
+    __u8  peer_addr[16];    // v4 at [12..16]
+    __u8  family;           // 2 / 10; 0 = peer unknown
+    __u8  proto;            // 6 / 17
+    __u16 seg0_len;         // bytes at data[0..]
+    __u16 seg1_len;         // query only: bytes at data[XH_DNS_QSEG..]
+    __u16 _pad;
+    __u8  data[XH_DNS_BUF];
+};
+_Static_assert(__builtin_offsetof(struct xh_dns_evt, data) == 88 + 40, "dns payload layout");
+_Static_assert(sizeof(struct xh_dns_evt) == 88 + 40 + XH_DNS_BUF, "dns event size");
+
+struct xh_dnscap_cfg {
+    __u32 enabled;
+    __u32 rate_per_cpu;     // events per second per CPU (0 = default)
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct xh_dnscap_cfg);
+} xh_dnscap_cfg_map SEC(".maps");
+
+/* sock address -> boot-ns of its last DNS query. */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 16384);
+    __type(key, __u64);
+    __type(value, __u64);
+} xh_dns_socks SEC(".maps");
+
+struct xh_dns_recv {
+    __u64 sk;
+    __u64 msg;
+    __u64 base;
+    __u64 len;
+    __u8  proto;
+    __u8  _pad[7];
+};
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 8192);
     __type(key, __u64);                 // pid_tgid
+    __type(value, struct xh_dns_recv);
+} xh_dns_recv_ctx SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, struct xh_fork_rl);
+} xh_dns_rl_map SEC(".maps");
+
+static __always_inline void xh_stat_inc(__u32 idx) {
+    __u64 *c = bpf_map_lookup_elem(&xh_reserve_stats, &idx);
+    if (c) __sync_fetch_and_add(c, 1);
+}
+
+static __always_inline int xh_dnscap_rate(__u32 *rate) {
+    __u32 zero = 0;
+    struct xh_dnscap_cfg *c = bpf_map_lookup_elem(&xh_dnscap_cfg_map, &zero);
+    if (!c || !c->enabled) return 0;
+    *rate = c->rate_per_cpu ? c->rate_per_cpu : XH_DNS_DEFAULT_RATE;
+    return 1;
+}
+
+static __always_inline int xh_dns_admit(__u32 rate) {
+    __u32 zero = 0;
+    struct xh_fork_rl *rl = bpf_map_lookup_elem(&xh_dns_rl_map, &zero);
+    if (!rl) return 1;
+    __u64 now = bpf_ktime_get_ns();
+    if (now - rl->window_start_ns >= XH_FORK_WINDOW_NS) {
+        rl->window_start_ns = now;
+        rl->count = 0;
+    }
+    if (rl->count >= rate) {
+        xh_stat_inc(XH_STAT_DNS_RATE_LIMITED);
+        return 0;
+    }
+    rl->count++;
+    return 1;
+}
+
+/* First two user segments of an iov_iter (ITER_UBUF / ITER_IOVEC; enum values
+   resolved by CO-RE). Kernel-buffer iterators (kvec/bvec) are skipped. */
+static __always_inline int xh_iter_segs(struct msghdr *msg, __u64 *b0, __u64 *l0,
+                                        __u64 *b1, __u64 *l1) {
+    *b0 = 0; *l0 = 0; *b1 = 0; *l1 = 0;
+    if (!msg) return 0;
+    __u8 it = 0;
+    BPF_CORE_READ_INTO(&it, msg, msg_iter.iter_type);
+    __u64 off = 0;
+    BPF_CORE_READ_INTO(&off, msg, msg_iter.iov_offset);
+    if (bpf_core_enum_value_exists(enum iter_type, ITER_UBUF) &&
+        it == bpf_core_enum_value(enum iter_type, ITER_UBUF)) {
+        __u64 base = 0, count = 0;
+        BPF_CORE_READ_INTO(&base, msg, msg_iter.__ubuf_iovec.iov_base);
+        BPF_CORE_READ_INTO(&count, msg, msg_iter.count);
+        if (!base) return 0;
+        *b0 = base + off;
+        *l0 = count;
+        return 1;
+    }
+    if (it != bpf_core_enum_value(enum iter_type, ITER_IOVEC)) return 0;
+    const struct iovec *iov = 0;
+    BPF_CORE_READ_INTO(&iov, msg, msg_iter.__iov);
+    if (!iov) return 0;
+    __u64 nr = 0;
+    BPF_CORE_READ_INTO(&nr, msg, msg_iter.nr_segs);
+    struct iovec v = {};
+    if (bpf_probe_read_kernel(&v, sizeof(v), iov) != 0) return 0;
+    if (!v.iov_base || off > v.iov_len) return 0;
+    *b0 = (__u64)v.iov_base + off;
+    *l0 = v.iov_len - off;
+    if (nr > 1) {
+        struct iovec v1 = {};
+        if (bpf_probe_read_kernel(&v1, sizeof(v1), iov + 1) == 0 && v1.iov_base) {
+            *b1 = (__u64)v1.iov_base;
+            *l1 = v1.iov_len;
+        }
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------ P2b-F FastCGI over AF_UNIX
+   php-fpm on Ubuntu listens on /run/php/phpX.Y-fpm.sock. The SAME framing state
+   machine (xh_fcgi_recv_return) runs on the worker's accepted AF_UNIX stream
+   socket, gated by a userspace-populated allow set of LISTENER SOCKET-FILE
+   INODES (xh_fcgi_unix_ids; BPF cannot glob, userspace resolves
+   sensors.fcgi.unix_paths to inodes and refreshes the set). Identities:
+     server socket  u->path = the listener's bound path (copied at connect), so
+                    path.dentry->d_inode->i_ino is the listener inode;
+     client socket  never bound: own path.dentry is NULL, its PEER (the server
+                    socket) carries the listener inode.
+   sk / peer pointers are OPAQUE ids (compared in userspace, never dereferenced);
+   a connection is one {client.sk, client.peer} == {server.peer, server.sk}.
+   Hooks: unix_stream_recvmsg / unix_stream_sendmsg (proto_ops of SOCK_STREAM
+   AF_UNIX; every read/recv/readv/recvmsg/write/sendmsg/writev funnels there on
+   6.8; SOCK_SEQPACKET/DGRAM FastCGI is not used by php-fpm/nginx). */
+/* Allow set key: the listener's (device, inode). An inode number alone is only
+   unique per filesystem, so the superblock's s_dev (kernel encoding,
+   major<<20|minor) is part of the key. */
+struct xh_unix_key {
+    __u64 ino;
+    __u32 dev;
+    __u32 _pad;
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 256);
+    __type(key, struct xh_unix_key);
     __type(value, __u8);
-} xh_fcgi_want_map SEC(".maps");
+} xh_fcgi_unix_ids SEC(".maps");
+
+/* xh_fcgi_unix_enabled[0] is 1 iff userspace has at least one listener in the
+   allow set. All three unix programs test it FIRST (before any CO-RE read or
+   other map lookup), so on a host with no FastCGI-over-unix listener every
+   dbus/systemd/docker.sock send/recv exits after one array lookup. */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u32);
+} xh_fcgi_unix_enabled SEC(".maps");
+
+static __always_inline int xh_fcgi_unix_on(void) {
+    __u32 zero = 0;
+    __u32 *on = bpf_map_lookup_elem(&xh_fcgi_unix_enabled, &zero);
+    return on && *on;
+}
+
+static __always_inline __u64 xh_unix_path_ino(struct sock *sk, __u32 *dev) {
+    struct unix_sock *u = (struct unix_sock *)sk;
+    struct dentry *d = BPF_CORE_READ(u, path.dentry);
+    if (!d) return 0;
+    struct inode *i = BPF_CORE_READ(d, d_inode);
+    if (!i) return 0;
+    if (dev) {
+        struct super_block *sb = BPF_CORE_READ(i, i_sb);
+        *dev = sb ? (__u32)BPF_CORE_READ(sb, s_dev) : 0;
+    }
+    return (__u64)BPF_CORE_READ(i, i_ino);
+}
+
+static __always_inline int xh_unix_ino_allowed(__u64 ino, __u32 dev) {
+    if (ino == 0) return 0;
+    struct xh_unix_key k = {};
+    k.ino = ino;
+    k.dev = dev;
+    return bpf_map_lookup_elem(&xh_fcgi_unix_ids, &k) != NULL;
+}
+
+/* One emit path for both ends. cap <= XH_FCGI_BUF_MAX uses the 1128-byte record,
+   larger captures (up to XH_FCGI_UNIX_BIG_MAX) the 2152-byte one. */
+static __always_inline void xh_fcgi_unix_emit(__u8 side, __u64 sk, __u64 peer, __u64 ino, __u32 dev,
+                                              __u64 clen, void *src, __u64 cap) {
+    if (cap == 0) return;
+    if (cap > XH_FCGI_UNIX_BIG_MAX) cap = XH_FCGI_UNIX_BIG_MAX;
+    if (cap > XH_FCGI_BUF_MAX) {
+        __u64 rd = ((cap - 1) & (XH_FCGI_UNIX_BIG_MAX - 1)) + 1;
+        struct xh_fcgi_unix_big_evt *e = xh_reserve(sizeof(*e));
+        if (!e) return;
+        xh_fill_hdr(&e->hdr, XH_EV_FCGI_UNIX);
+        e->sk = sk; e->peer = peer; e->ino = ino; e->dev = dev;
+        e->side = side;
+        e->_pad[0] = e->_pad[1] = e->_pad[2] = 0;
+        e->clen = (__u32)clen;
+        e->buf_len = (__u32)rd;
+        if (clen > rd) e->buf_len |= 0x80000000u;
+        /* clang will not lower a 2048-byte memset for BPF: zero in 8-byte words */
+        __u64 *w = (__u64 *)e->buf;
+#pragma unroll
+        for (int i = 0; i < XH_FCGI_UNIX_BIG_MAX / 8; i++) { w[i] = 0; asm volatile("" ::: "memory"); } /* barrier: keep clang from re-forming a memset call */
+        bpf_probe_read_user(e->buf, rd, src);
+        bpf_ringbuf_submit(e, 0);
+        return;
+    }
+    __u64 rd = ((cap - 1) & (XH_FCGI_BUF_MAX - 1)) + 1;
+    struct xh_fcgi_unix_evt *e = xh_reserve(sizeof(*e));
+    if (!e) return;
+    xh_fill_hdr(&e->hdr, XH_EV_FCGI_UNIX);
+    e->sk = sk; e->peer = peer; e->ino = ino; e->dev = dev;
+    e->side = side;
+    e->_pad[0] = e->_pad[1] = e->_pad[2] = 0;
+    e->clen = (__u32)clen;
+    e->buf_len = (__u32)rd;
+    if (clen > rd) e->buf_len |= 0x80000000u;
+    __builtin_memset(e->buf, 0, sizeof(e->buf));
+    bpf_probe_read_user(e->buf, rd, src);
+    bpf_ringbuf_submit(e, 0);
+}
+
+static __always_inline void xh_fcgi_emit_params_unix(struct xh_fcgi_frame *f, void *src, __u64 cap, __u64 clen) {
+    if (cap == 0) return;
+    if (clen > cap || clen > XH_FCGI_UNIX_BIG_MAX) xh_fcgi_count(XH_FCGI_ST_PARAMS_TRUNC);
+    xh_fcgi_unix_emit(1, f->sk, f->peer, f->ino, f->dev, clen, src, cap);
+}
+
+/* unix_stream_recvmsg entry: a recv on the worker's accepted socket. */
+static __always_inline void xh_fcgi_unix_stash(struct socket *sock, struct msghdr *msg) {
+    if (!xh_fcgi_unix_on()) return;          // no FastCGI listener armed: nothing else runs
+    if (xh_is_self() || !sock || !msg) return;
+    struct sock *sk = BPF_CORE_READ(sock, sk);
+    if (!sk) return;
+    __u32 dev = 0;
+    __u64 ino = xh_unix_path_ino(sk, &dev);
+    if (!xh_unix_ino_allowed(ino, dev)) return;   // server side only: own path = listener's
+    __u64 b0, l0, b1, l1;
+    if (!xh_iter_segs(msg, &b0, &l0, &b1, &l1) || !b0) return;
+    xh_fcgi_count(XH_FCGI_ST_UNIX_SERVER_RECV);
+    __u64 key = bpf_get_current_pid_tgid();
+    struct xh_fcgi_ctx c = {};
+    c.buf_addr = b0; c.sk = (__u64)sk; c.ino = ino; c.dev = dev; c.is_unix = 1;
+    c.peer = (__u64)BPF_CORE_READ((struct unix_sock *)sk, peer);
+    c.gen = (__u64)BPF_CORE_READ(sock, file, f_inode, i_ino); // the socket's own inode: a reused sk pointer is a NEW socket
+    bpf_map_update_elem(&xh_fcgi_ctx_map, &key, &c, BPF_ANY);
+}
+
+/* unix_stream_sendmsg entry. Server role (own path ino in the set): the
+   worker's response write -> END_REQUEST detection (same validated walk as TCP).
+   Client role (own path NULL, PEER's ino in the set): the head of the write must
+   frame as BEGIN_REQUEST(id, clen 8) then a PARAMS record of the same id; emit
+   that PARAMS content (nginx writes both in one buffer; a split write is
+   refused and counted, never guessed). */
+static __always_inline void xh_fcgi_unix_send(struct socket *sock, struct msghdr *msg, __u32 size) {
+    if (!xh_fcgi_unix_on()) return;          // no FastCGI listener armed: nothing else runs
+    if (xh_is_self() || !sock || !msg || size < 16) return;
+    struct sock *sk = BPF_CORE_READ(sock, sk);
+    if (!sk) return;
+    __u32 dev = 0;
+    __u64 own = xh_unix_path_ino(sk, &dev);
+    __u64 b0, l0, b1, l1;
+    if (own != 0) {
+        if (!xh_unix_ino_allowed(own, dev)) return;
+        if (!xh_iter_segs(msg, &b0, &l0, &b1, &l1) || !b0 || l0 < size) return;
+        xh_fcgi_end_body(sk, (void *)b0, size);
+        return;
+    }
+    struct sock *peer = BPF_CORE_READ((struct unix_sock *)sk, peer);
+    if (!peer) return;
+    __u32 pdev = 0;
+    __u64 pino = xh_unix_path_ino(peer, &pdev);
+    if (!xh_unix_ino_allowed(pino, pdev)) return;
+    if (size < 32 || !xh_iter_segs(msg, &b0, &l0, &b1, &l1) || !b0 || l0 < 32) {
+        xh_fcgi_count(XH_FCGI_ST_UNIX_CLIENT_REF);
+        return;
+    }
+    __u8 h[24] = {};
+    if (bpf_probe_read_user(h, sizeof(h), (void *)b0) != 0) return;
+    /* BEGIN_REQUEST: ver 1, type 1, clen 8, no padding; then PARAMS: ver 1,
+       type 4, SAME requestId, content > 0. */
+    if (h[0] != 1 || h[1] != 1 || h[4] != 0 || h[5] != 8 || h[6] != 0 || h[7] != 0 ||
+        h[16] != 1 || h[17] != 4 || h[18] != h[2] || h[19] != h[3] || h[23] != 0) {
+        xh_fcgi_count(XH_FCGI_ST_UNIX_CLIENT_REF);
+        return;
+    }
+    __u32 clen = ((__u32)h[20] << 8) | (__u32)h[21];
+    if (clen == 0) { xh_fcgi_count(XH_FCGI_ST_UNIX_CLIENT_REF); return; }
+    __u64 avail = l0 - 24;
+    __u64 cap = clen < avail ? clen : avail;
+    if (cap > XH_FCGI_UNIX_BIG_MAX) cap = XH_FCGI_UNIX_BIG_MAX;
+    if (cap == 0) { xh_fcgi_count(XH_FCGI_ST_UNIX_CLIENT_REF); return; }
+    xh_fcgi_unix_emit(0, (__u64)sk, (__u64)peer, pino, pdev, clen, (void *)(b0 + 24), cap);
+    xh_fcgi_count(XH_FCGI_ST_UNIX_CLIENT_CAP);
+}
+
+/* Peer of a socket: the connected peer, else the kernel sockaddr in
+   msg->msg_name (sendto/recvfrom). Returns the address family (2/10) or 0. */
+static __always_inline __u8 xh_dns_peer(struct sock *sk, struct msghdr *msg,
+                                        __u8 addr[16], __u16 *port) {
+    __u16 family = 0, dport = 0;
+    BPF_CORE_READ_INTO(&family, sk, __sk_common.skc_family);
+    BPF_CORE_READ_INTO(&dport, sk, __sk_common.skc_dport);
+    __builtin_memset(addr, 0, 16);
+    if (dport != 0) {
+        *port = bpf_ntohs(dport);
+        if (family == 2) {
+            __u32 a4 = 0;
+            BPF_CORE_READ_INTO(&a4, sk, __sk_common.skc_daddr);
+            __builtin_memcpy(addr + 12, &a4, 4);
+            return 2;
+        }
+        if (family == 10) {
+            BPF_CORE_READ_INTO(addr, sk, __sk_common.skc_v6_daddr.in6_u.u6_addr8);
+            return 10;
+        }
+        return 0;
+    }
+    if (!msg) return 0;
+    void *name = 0;
+    BPF_CORE_READ_INTO(&name, msg, msg_name);
+    if (!name) return 0;
+    struct sockaddr_in6 sa = {};
+    if (bpf_probe_read_kernel(&sa, sizeof(sa), name) != 0) return 0;
+    *port = bpf_ntohs(sa.sin6_port); /* same offset in sockaddr_in */
+    if (sa.sin6_family == 2) {
+        __builtin_memcpy(addr + 12, (__u8 *)&sa + 4, 4);
+        return 2;
+    }
+    if (sa.sin6_family == 10) {
+        __builtin_memcpy(addr, &sa.sin6_addr, 16);
+        return 10;
+    }
+    return 0;
+}
+
+static __always_inline void xh_dns_fill(struct xh_dns_evt *e, struct sock *sk, __u32 kind,
+                                        __u8 family, __u8 addr[16], __u16 port,
+                                        __u8 proto, __u32 total) {
+    xh_fill_hdr(&e->hdr, kind);
+    e->sock_id = (__u64)sk;
+    e->total_len = total;
+    __u16 lport = 0;
+    BPF_CORE_READ_INTO(&lport, sk, __sk_common.skc_num);
+    e->local_port = lport;
+    e->peer_port = port;
+    __builtin_memcpy(e->peer_addr, addr, 16);
+    e->family = family;
+    e->proto = proto;
+    e->seg0_len = 0;
+    e->seg1_len = 0;
+    e->_pad = 0;
+}
+
+/* Query side (send-path kprobe entry): the user buffer already holds the
+   query. Marks the socket as a DNS client socket for the recv side. */
+static __noinline void xh_dns_capture_query(struct sock *sk, struct msghdr *msg,
+                                            __u32 size, __u8 proto) {
+    if (!sk || !msg) return;
+    __u32 rate = 0;
+    if (!xh_dnscap_rate(&rate) || xh_is_self()) return;
+    __u8 addr[16];
+    __u16 port = 0;
+    __u8 family = xh_dns_peer(sk, msg, addr, &port);
+    if (!family || port != 53) return;
+    __u64 b0, l0, b1, l1;
+    if (!xh_iter_segs(msg, &b0, &l0, &b1, &l1)) return;
+    if (proto == 17) {
+        __u8 h[4] = {};
+        if (l0 < 12 || bpf_probe_read_user(h, sizeof(h), (void *)b0) != 0) return;
+        if (h[2] & 0x80) return; /* QR set: not a query */
+    }
+    __u64 key = (__u64)sk, now = bpf_ktime_get_boot_ns();
+    if (bpf_map_update_elem(&xh_dns_socks, &key, &now, BPF_ANY) != 0)
+        xh_stat_inc(XH_STAT_DNS_ADMISSION);
+    if (!xh_dns_admit(rate)) return;
+    struct xh_dns_evt *e = xh_reserve(sizeof(*e));
+    if (!e) return;
+    xh_dns_fill(e, sk, XH_EV_DNS_QUERY, family, addr, port, proto, size);
+    __u32 c0 = l0 > XH_DNS_QSEG ? XH_DNS_QSEG : (__u32)l0;
+    if (c0 > XH_DNS_QSEG) c0 = XH_DNS_QSEG;
+    if (bpf_probe_read_user(e->data, c0, (void *)b0) == 0)
+        e->seg0_len = c0;
+    if (b1 && l0 < size) {
+        __u32 c1 = l1 > XH_DNS_QSEG ? XH_DNS_QSEG : (__u32)l1;
+        if (c1 > XH_DNS_QSEG) c1 = XH_DNS_QSEG;
+        if (bpf_probe_read_user(e->data + XH_DNS_QSEG, c1, (void *)b1) == 0)
+            e->seg1_len = c1;
+    }
+    bpf_ringbuf_submit(e, 0);
+}
+
+/* Recv-path kprobe entry: stash the destination buffer for the return probe,
+   only for sockets that recently sent a DNS query. */
+static __always_inline void xh_dns_stash_recv(struct sock *sk, struct msghdr *msg, __u8 proto) {
+    /* Capture disabled: nothing below may cost anything. */
+    __u32 rate = 0;
+    if (!xh_dnscap_rate(&rate)) return;
+    /* A context still present for this thread means its kretprobe never ran
+       (kretprobe maxactive exhausted / missed return). Drop it so the next
+       return cannot consume a stale buffer, and count the loss. */
+    __u64 tid = bpf_get_current_pid_tgid();
+    if (bpf_map_lookup_elem(&xh_dns_recv_ctx, &tid)) {
+        bpf_map_delete_elem(&xh_dns_recv_ctx, &tid);
+        xh_stat_inc(XH_STAT_DNS_ADMISSION);
+    }
+    if (!sk || !msg) return;
+    /* Cheapest filter first: a connected socket (every TCP socket) whose peer
+       is not port 53 is never a DNS client socket. */
+    __u16 dport = 0;
+    BPF_CORE_READ_INTO(&dport, sk, __sk_common.skc_dport);
+    if (dport != 0 && bpf_ntohs(dport) != 53) return;
+    if (xh_is_self()) return;
+    __u64 key = (__u64)sk;
+    __u64 *last = bpf_map_lookup_elem(&xh_dns_socks, &key);
+    if (!last) return;
+    if (bpf_ktime_get_boot_ns() - *last > XH_DNS_SOCK_TTL_NS) return;
+    struct xh_dns_recv r = { .sk = (__u64)sk, .msg = (__u64)msg, .proto = proto };
+    __u64 b1, l1;
+    if (!xh_iter_segs(msg, &r.base, &r.len, &b1, &l1)) return;
+    if (bpf_map_update_elem(&xh_dns_recv_ctx, &tid, &r, BPF_ANY) != 0)
+        xh_stat_inc(XH_STAT_DNS_ADMISSION);
+}
+
+/* Recv-path return: copy what was actually delivered (≤512 bytes). */
+static __noinline void xh_dns_recv_return(long ret_reg) {
+    /* tcp/udp_recvmsg return int: the upper register half is undefined, so a
+       negative errno (-EAGAIN...) would look like a huge positive value. */
+    long ret = (int)ret_reg;
+    __u32 rate = 0;
+    if (!xh_dnscap_rate(&rate)) return;
+    __u64 tid = bpf_get_current_pid_tgid();
+    struct xh_dns_recv *c = bpf_map_lookup_elem(&xh_dns_recv_ctx, &tid);
+    if (!c) return;
+    struct xh_dns_recv r = *c;
+    bpf_map_delete_elem(&xh_dns_recv_ctx, &tid);
+    if (ret <= 0) return;
+    if (ret > 0xffff) { /* not a DNS message: count, never silently skip */
+        xh_stat_inc(XH_STAT_DNS_ADMISSION);
+        return;
+    }
+    struct sock *sk = (struct sock *)r.sk;
+    __u8 addr[16];
+    __u16 port = 0;
+    __u8 family = xh_dns_peer(sk, (struct msghdr *)r.msg, addr, &port);
+    if (!family || port != 53) return;
+    __u32 cap = (__u32)ret;
+    if (cap > r.len) cap = (__u32)r.len;
+    if (r.proto == 17) {
+        __u8 h[4] = {};
+        if (cap < 12 || bpf_probe_read_user(h, sizeof(h), (void *)r.base) != 0) return;
+        if (!(h[2] & 0x80)) return; /* QR clear: not a response */
+    }
+    if (!xh_dns_admit(rate)) return;
+    struct xh_dns_evt *e = xh_reserve(sizeof(*e));
+    if (!e) return;
+    xh_dns_fill(e, sk, XH_EV_DNS_ANSWER, family, addr, port, r.proto, (__u32)ret);
+    if (cap > XH_DNS_BUF) cap = XH_DNS_BUF;
+    if (bpf_probe_read_user(e->data, cap, (void *)r.base) == 0)
+        e->seg0_len = cap;
+    bpf_ringbuf_submit(e, 0);
+}
+
+SEC("kprobe/udpv6_sendmsg")
+int kprobe_udpv6_sendmsg(struct pt_regs *ctx) {
+    xh_save_netbytes_ctx((struct sock *)PT_REGS_PARM1(ctx), 0, 0, 17 /* UDP */, (struct msghdr *)PT_REGS_PARM2(ctx));
+    xh_dns_capture_query((struct sock *)PT_REGS_PARM1(ctx), (struct msghdr *)PT_REGS_PARM2(ctx),
+                         (__u32)PT_REGS_PARM3(ctx), 17);
+    return 0;
+}
+
+SEC("kprobe/udpv6_recvmsg")
+int kprobe_udpv6_recvmsg(struct pt_regs *ctx) {
+    xh_save_netbytes_ctx((struct sock *)PT_REGS_PARM1(ctx), 1, 0, 17 /* UDP */, (struct msghdr *)PT_REGS_PARM2(ctx));
+    xh_dns_stash_recv((struct sock *)PT_REGS_PARM1(ctx), (struct msghdr *)PT_REGS_PARM2(ctx), 17);
+    return 0;
+}
+
+SEC("kretprobe/udpv6_recvmsg")
+int kretprobe_udpv6_recvmsg(struct pt_regs *ctx) {
+    xh_emit_netbytes_return(ctx);
+    xh_dns_recv_return(PT_REGS_RC(ctx));
+    return 0;
+}
+
+SEC("kretprobe/udpv6_sendmsg")
+int kretprobe_udpv6_sendmsg(struct pt_regs *ctx) {
+    xh_emit_netbytes_return(ctx);
+    return 0;
+}
 
 SEC("kretprobe/tcp_recvmsg")
 int kretprobe_tcp_recvmsg(struct pt_regs *ctx) {
+    xh_emit_netbytes_return(ctx);
+    xh_dns_recv_return(PT_REGS_RC(ctx));
     __u64 key = bpf_get_current_pid_tgid();
     struct xh_fcgi_ctx *c = bpf_map_lookup_elem(&xh_fcgi_ctx_map, &key);
     if (!c) return 0;
-    __u64 base = c->buf_addr;
+    struct xh_fcgi_ctx cc = *c;
     bpf_map_delete_elem(&xh_fcgi_ctx_map, &key);
+    if (cc.is_unix) return 0; // a unix stash left by a skipped return must never frame a TCP recv
 
-    int ret = (int)PT_REGS_RC(ctx);
-    if (ret <= 0) {
-        bpf_map_delete_elem(&xh_fcgi_want_map, &key); // failed recv resets state
-        return 0;
-    }
-
-    /* Two-phase capture. php-fpm reads a FastCGI record's 8-byte header and its
-       content in separate recv() calls, so the content (the name-value block
-       carrying HTTP_HOST) does NOT start with the version byte. If the previous
-       recv on this thread was a non-empty PARAMS header, THIS recv is that
-       content — capture it. */
-    __u8 *want = bpf_map_lookup_elem(&xh_fcgi_want_map, &key);
-    if (want) {
-        bpf_map_delete_elem(&xh_fcgi_want_map, &key);
-        __u32 cap = (__u32)ret;
-        if (cap > XH_FCGI_BUF_MAX) cap = XH_FCGI_BUF_MAX;
-        struct xh_fcgi_evt *e = xh_reserve(sizeof(*e));
-        if (!e) return 0;
-        xh_fill_hdr(&e->hdr, XH_EV_FCGI_REQUEST);
-        e->buf_len = cap;
-        __builtin_memset(e->buf, 0, sizeof(e->buf));
-        bpf_probe_read_user(e->buf, cap, (void *)base);
-        bpf_ringbuf_submit(e, 0);
-        return 0;
-    }
-
-    /* Otherwise: is this a non-empty PARAMS record header? A v1 FastCGI header
-       is [version=1][type][requestId:2][contentLength:2][paddingLen][reserved].
-       type 4 = FCGI_PARAMS. If it declares content, the NEXT recv is that
-       content. Peek 6 header bytes; never emit the header itself. */
-    __u8 hdr[6] = {};
-    if (bpf_probe_read_user(hdr, sizeof(hdr), (void *)base) != 0) return 0;
-    if (hdr[0] == 1 && hdr[1] == 4) {
-        __u16 clen = ((__u16)hdr[4] << 8) | (__u16)hdr[5];
-        if (clen > 0) {
-            __u8 one = 1;
-            bpf_map_update_elem(&xh_fcgi_want_map, &key, &one, BPF_ANY);
-        }
-    }
+    xh_fcgi_recv_return(key, &cc, (int)PT_REGS_RC(ctx));
     return 0;
 }
 
@@ -1040,18 +2996,98 @@ int kprobe_tcp_sendmsg(struct pt_regs *ctx) {
     struct sock *sk = (struct sock *)PT_REGS_PARM1(ctx);
     struct msghdr *msg = (struct msghdr *)PT_REGS_PARM2(ctx);
     __u32 size = (__u32)PT_REGS_PARM3(ctx);
-    xh_emit_net_bytes(sk, size, 0 /* out */, 0);
+    xh_save_netbytes_ctx(sk, 0 /* out */, 0, 6 /* TCP */, NULL);
     xh_maybe_capture_db(sk, msg, size);
+    xh_fcgi_capture_end(sk, msg, size);
+    xh_dns_capture_query(sk, msg, size, 6);
     return 0;
+}
+
+SEC("kprobe/unix_stream_recvmsg")
+int kprobe_unix_stream_recvmsg(struct pt_regs *ctx) {
+    xh_fcgi_unix_stash((struct socket *)PT_REGS_PARM1(ctx), (struct msghdr *)PT_REGS_PARM2(ctx));
+    return 0;
+}
+
+SEC("kretprobe/unix_stream_recvmsg")
+int kretprobe_unix_stream_recvmsg(struct pt_regs *ctx) {
+    if (!xh_fcgi_unix_on()) return 0;        // no FastCGI listener armed: one array lookup, nothing else
+    __u64 key = bpf_get_current_pid_tgid();
+    struct xh_fcgi_ctx *c = bpf_map_lookup_elem(&xh_fcgi_ctx_map, &key);
+    if (!c) return 0;
+    struct xh_fcgi_ctx cc = *c;
+    bpf_map_delete_elem(&xh_fcgi_ctx_map, &key);
+    if (!cc.is_unix) return 0;
+    xh_fcgi_recv_return(key, &cc, (int)PT_REGS_RC(ctx));
+    return 0;
+}
+
+SEC("kprobe/unix_stream_sendmsg")
+int kprobe_unix_stream_sendmsg(struct pt_regs *ctx) {
+    xh_fcgi_unix_send((struct socket *)PT_REGS_PARM1(ctx), (struct msghdr *)PT_REGS_PARM2(ctx),
+                      (__u32)PT_REGS_PARM3(ctx));
+    return 0;
+}
+
+static __always_inline int xh_emit_net_close(struct sock *sk, __u32 protocol) {
+    if (xh_is_self() || !sk) return 0;
+    struct xh_net_close_evt *e = xh_reserve_lo(sizeof(*e));
+    if (!e) return 0;
+    __u16 family = 0;
+    BPF_CORE_READ_INTO(&family, sk, __sk_common.skc_family);
+    if (family != 2 && family != 10) {
+        bpf_ringbuf_discard(e, 0);
+        return 0;
+    }
+    xh_fill_hdr(&e->hdr, XH_EV_NET_CLOSE);
+    e->family = family;
+    e->protocol = protocol;
+    xh_sock_addrs(sk, family, &e->daddr, &e->saddr);
+    __u16 dport = 0;
+    BPF_CORE_READ_INTO(&dport, sk, __sk_common.skc_dport);
+    e->dport = bpf_ntohs(dport);
+    BPF_CORE_READ_INTO(&e->sport, sk, __sk_common.skc_num);
+    bpf_ringbuf_submit(e, 0);
+    return 0;
+}
+
+SEC("kprobe/tcp_close")
+int kprobe_tcp_close(struct pt_regs *ctx) {
+    struct sock *sk = (struct sock *)PT_REGS_PARM1(ctx);
+    __u64 fkey = bpf_get_current_pid_tgid();
+    struct xh_fcgi_frame *ff = bpf_map_lookup_elem(&xh_fcgi_frame_map, &fkey);
+    if (ff && ff->sk == (__u64)sk) bpf_map_delete_elem(&xh_fcgi_frame_map, &fkey);
+    return xh_emit_net_close(sk, 6);
+}
+
+/* udp_destroy_sock is called by the UDP protocol destructor when the socket
+   is released. It is an optional symbol and each kernel's attachment result
+   is reported by the loader's per-program coverage status. */
+SEC("kprobe/udp_destroy_sock")
+int kprobe_udp_destroy_sock(struct pt_regs *ctx) {
+    return xh_emit_net_close((struct sock *)PT_REGS_PARM1(ctx), 17);
+}
+
+/* AF_INET6 UDP sockets are released through udpv6_destroy_sock, which does not
+   call udp_destroy_sock; without this hook a v6 UDP socket's close is never seen. */
+SEC("kprobe/udpv6_destroy_sock")
+int kprobe_udpv6_destroy_sock(struct pt_regs *ctx) {
+    return xh_emit_net_close((struct sock *)PT_REGS_PARM1(ctx), 17);
 }
 
 SEC("kprobe/tcp_recvmsg")
 int kprobe_tcp_recvmsg(struct pt_regs *ctx) {
     struct sock *sk = (struct sock *)PT_REGS_PARM1(ctx);
     struct msghdr *msg = (struct msghdr *)PT_REGS_PARM2(ctx);
-    __u32 size = (__u32)PT_REGS_PARM3(ctx);
-    xh_emit_net_bytes(sk, size, 1 /* in */, 0);
+    xh_save_netbytes_ctx(sk, 1 /* in */, 0, 6 /* TCP */, NULL);
     xh_stash_fcgi_recv(sk, msg);
+    xh_dns_stash_recv(sk, msg, 6);
+    return 0;
+}
+
+SEC("kretprobe/tcp_sendmsg")
+int kretprobe_tcp_sendmsg(struct pt_regs *ctx) {
+    xh_emit_netbytes_return(ctx);
     return 0;
 }
 
@@ -1061,7 +3097,6 @@ int kprobe_tcp_recvmsg(struct pt_regs *ctx) {
 SEC("kprobe/udp_sendmsg")
 int kprobe_udp_sendmsg(struct pt_regs *ctx) {
     struct sock *sk = (struct sock *)PT_REGS_PARM1(ctx);
-    __u32 size = (__u32)PT_REGS_PARM3(ctx);
     __u8 quic = 0;
     /* EO.5c: gated payload peek — only when DeepCapture is enabled, and
        only for udp/443, to confirm QUIC vs other UDP. Default off → no-op. */
@@ -1073,15 +3108,29 @@ int kprobe_udp_sendmsg(struct pt_regs *ctx) {
             quic = xh_quic_peek(msg);
         }
     }
-    xh_emit_net_bytes(sk, size, 0, quic);
+    xh_save_netbytes_ctx(sk, 0, quic, 17 /* UDP */, (struct msghdr *)PT_REGS_PARM2(ctx));
+    xh_dns_capture_query(sk, (struct msghdr *)PT_REGS_PARM2(ctx), (__u32)PT_REGS_PARM3(ctx), 17);
     return 0;
 }
 
 SEC("kprobe/udp_recvmsg")
 int kprobe_udp_recvmsg(struct pt_regs *ctx) {
     struct sock *sk = (struct sock *)PT_REGS_PARM1(ctx);
-    __u32 size = (__u32)PT_REGS_PARM3(ctx);
-    xh_emit_net_bytes(sk, size, 1, 0);
+    xh_save_netbytes_ctx(sk, 1, 0, 17 /* UDP */, (struct msghdr *)PT_REGS_PARM2(ctx));
+    xh_dns_stash_recv(sk, (struct msghdr *)PT_REGS_PARM2(ctx), 17);
+    return 0;
+}
+
+SEC("kretprobe/udp_sendmsg")
+int kretprobe_udp_sendmsg(struct pt_regs *ctx) {
+    xh_emit_netbytes_return(ctx);
+    return 0;
+}
+
+SEC("kretprobe/udp_recvmsg")
+int kretprobe_udp_recvmsg(struct pt_regs *ctx) {
+    xh_emit_netbytes_return(ctx);
+    xh_dns_recv_return(PT_REGS_RC(ctx));
     return 0;
 }
 

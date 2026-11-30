@@ -48,6 +48,12 @@ type Store struct {
 	mu          sync.Mutex
 	currentDay  string // "2026-05-04"
 	currentFile *os.File
+	// maxDayBytes bounds one day's file (0 = unbounded, the legacy default).
+	// Windows over budget are dropped and counted in Stats().Dropped and
+	// DayCapped so the loss is visible (unit learning feeds it into the
+	// clean-window loss sample).
+	maxDayBytes int64
+	dayBytes    int64
 
 	// Counters are atomic so writeOne() (running on the store
 	// goroutine) and Stats() (running on the caller's goroutine —
@@ -60,7 +66,15 @@ type Store struct {
 		rotated  atomic.Uint64
 		dropped  atomic.Uint64
 		writeErr atomic.Uint64
+		capped   atomic.Uint64
 	}
+}
+
+// SetMaxDayBytes bounds each day's JSONL file. Call before Start.
+func (s *Store) SetMaxDayBytes(n int64) {
+	s.mu.Lock()
+	s.maxDayBytes = n
+	s.mu.Unlock()
 }
 
 // NewStore opens (or creates) the directory and returns an unstarted
@@ -165,6 +179,8 @@ type StoreStats struct {
 	Dropped  uint64
 	WriteErr uint64
 	OpenFile string
+	// DayCapped counts windows dropped by SetMaxDayBytes (also in Dropped).
+	DayCapped uint64
 }
 
 func (s *Store) Stats() StoreStats {
@@ -176,6 +192,7 @@ func (s *Store) Stats() StoreStats {
 		Dropped:  s.stats.dropped.Load(),
 		WriteErr: s.stats.writeErr.Load(),
 	}
+	out.DayCapped = s.stats.capped.Load()
 	s.mu.Lock()
 	if s.currentFile != nil {
 		out.OpenFile = s.currentFile.Name()
@@ -238,11 +255,19 @@ func (s *Store) writeOne(w *Window) {
 		s.log.Warn("baseline: ensureFile", "err", err)
 		return
 	}
+	if s.maxDayBytes > 0 && s.dayBytes+int64(len(body)) > s.maxDayBytes {
+		if s.stats.capped.Add(1) == 1 {
+			s.log.Warn("baseline: daily store budget reached; dropping windows", "dir", s.dir, "max_day_bytes", s.maxDayBytes)
+		}
+		s.stats.dropped.Add(1)
+		return
+	}
 	if _, err := s.currentFile.Write(body); err != nil {
 		s.stats.writeErr.Add(1)
 		s.log.Warn("baseline: write", "err", err)
 		return
 	}
+	s.dayBytes += int64(len(body))
 	s.stats.written.Add(1)
 }
 
@@ -272,6 +297,10 @@ func (s *Store) ensureFileLocked(day string) error {
 	}
 	s.currentFile = f
 	s.currentDay = day
+	s.dayBytes = 0
+	if st, err := f.Stat(); err == nil {
+		s.dayBytes = st.Size()
+	}
 	return nil
 }
 

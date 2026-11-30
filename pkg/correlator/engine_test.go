@@ -143,3 +143,70 @@ func TestCorrelationExpires(t *testing.T) {
 		t.Errorf("rule should not have fired after window; fires=%d", fires.Load())
 	}
 }
+
+// P2b-H: group_by [incident_key] scopes a sequence to one causal chain. A step-1
+// event of a DIFFERENT chain (same cgroup/pid) or of an unrooted process must
+// not complete another chain's session.
+func TestGroupByIncidentKeyScopesToChain(t *testing.T) {
+	var fires atomic.Uint64
+	eng, _ := New(func(model.Alert) { fires.Add(1) })
+	rule := Rule{ID: "chain_seq", SeverityRaw: "high", Window: time.Minute, GroupBy: []string{"incident_key"},
+		Steps: []Step{
+			{Select: `event.sensor == "ebpf.proc" && event.comm == "curl"`, Within: time.Minute},
+			{Select: `event.sensor == "ebpf.net"`, Within: time.Minute},
+		}}
+	if err := eng.Load([]Rule{rule}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	now := time.Now()
+	mk := func(sensor, comm, chain string, at time.Duration) model.Event {
+		e := model.NewEvent(sensor, model.SeverityInfo)
+		e.Time = now.Add(at)
+		e.Comm = comm
+		e.PID, e.CGroupID = 5, 9
+		if chain != "" {
+			e.Tags["chain_id"] = chain
+		}
+		return e
+	}
+	eng.Ingest(ctx, mk("ebpf.proc", "curl", "aaaaaaaaaaaaaaaa", 0))
+	eng.Ingest(ctx, mk("ebpf.net", "x", "bbbbbbbbbbbbbbbb", time.Second)) // other chain
+	eng.Ingest(ctx, mk("ebpf.net", "x", "", 2*time.Second))              // unrooted, same cgroup+pid
+	if fires.Load() != 0 {
+		t.Fatalf("other chain / unrooted event completed a chain's session (%d)", fires.Load())
+	}
+	eng.Ingest(ctx, mk("ebpf.net", "x", "aaaaaaaaaaaaaaaa", 3*time.Second))
+	if fires.Load() != 1 {
+		t.Fatalf("the same chain must complete it, fires=%d", fires.Load())
+	}
+	// an unrooted event opens a session only in its own FALLBACK namespace
+	// (cgroup key), which no chain event can ever advance...
+	eng.Ingest(ctx, mk("ebpf.proc", "curl", "", 4*time.Second))
+	if eng.SessionCount() != 1 {
+		t.Fatalf("fallback-keyed session expected, sessions=%d", eng.SessionCount())
+	}
+	eng.Ingest(ctx, mk("ebpf.net", "x", "aaaaaaaaaaaaaaaa", 5*time.Second))
+	if fires.Load() != 1 {
+		t.Fatalf("a chain event must not advance the fallback session, fires=%d", fires.Load())
+	}
+	// ...and an event with no usable identity at all opens nothing.
+	e := model.NewEvent("ebpf.proc", model.SeverityInfo)
+	e.Time, e.Comm = now.Add(6*time.Second), "curl"
+	before := eng.SessionCount()
+	eng.Ingest(ctx, e)
+	if eng.SessionCount() != before {
+		t.Fatal("a key-less event must not open a chain-scoped session")
+	}
+}
+
+func TestIncidentKeyNeverGroupsSensorBuckets(t *testing.T) {
+	ev := model.NewEvent("fim", model.SeverityWarn) // no pid, cgroup, chain
+	if v := groupValue(ev, "incident_key"); v != "" {
+		t.Fatalf("identity-less alerts of one sensor are not a causal group, got %q", v)
+	}
+	ev.CGroupID = 9
+	if v := groupValue(ev, "incident_key"); v != "cg:9" {
+		t.Fatalf("labelled cgroup fallback unchanged: %q", v)
+	}
+}

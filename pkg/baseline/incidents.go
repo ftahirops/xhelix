@@ -396,7 +396,7 @@ func (s *Scorer) learningIncidentLocked(subject *Subject, start, end time.Time) 
 		return s.incidentErr
 	}
 	for _, r := range s.incidents.Records {
-		if !r.Scope.matches(subject) {
+		if !r.covers(subject) {
 			continue
 		}
 		if r.ReleasedAt.IsZero() || start.IsZero() || end.IsZero() || (end.After(r.OpenedAt) && start.Before(r.ReleasedAt)) {

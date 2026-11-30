@@ -152,6 +152,69 @@ tags: [post_exploitation, dropper]
 remediation: Inspect the URL the downloader contacted and the dropped binary.
 test_id: K-04
 ---
+# P2b-G file chains: these two rules read the KERNEL-recorded writer of the
+# executed file (dropped_* tags stamped from the written-inode map, never from
+# event-supplied data). Evidence only; package managers, compilers and build
+# tools are tagged dropped_benign_writer by the engine and never match.
+id: dropped_file_exec
+category: weak_signal
+desc: A process executed (or loaded/interpreted) a file that another tracked process wrote within the file-chain window
+severity: warn
+mitre: [T1105, T1059]
+match: |
+  event.sensor == "ebpf.proc" &&
+  event.tags["kind"] == "proc_spawn" &&
+  "dropped_by_pid" in event.tags &&
+  event.tags["dropped_inherited"] == "false" &&
+  !("dropped_benign_writer" in event.tags)
+tags: [dropper, file_chain]
+remediation: |
+  The exec carries dropped_by_pid/start/exe (the writer's kernel
+  generation), dropped_age_s and dropped_path. Build tools and installers
+  are filtered by writer; a compiler or script you ran yourself still shows
+  up here as a weak signal only.
+test_id: FC-01
+---
+id: dropped_file_exec_web_request
+category: incident
+desc: A file written while serving a network-active web request chain was later executed
+severity: high
+mitre: [T1105, T1190, T1059]
+match: |
+  event.sensor == "ebpf.proc" &&
+  event.tags["kind"] == "proc_spawn" &&
+  ("dropped_by_request_id" in event.tags || "dropped_origin_request_id" in event.tags) &&
+  (("dropped_writer_net" in event.tags && event.tags["dropped_writer_net"] == "true") ||
+   ("dropped_origin_net" in event.tags && event.tags["dropped_origin_net"] == "true")) &&
+  event.tags["dropped_inherited"] == "false" &&
+  !("dropped_benign_writer" in event.tags)
+tags: [dropper, file_chain, web]
+remediation: |
+  The writer (or, for a copied file, the chain's ORIGIN: dropped_origin_request_id,
+  kept past the hop limit) was a process serving web request
+  dropped_by_request_id (ingress dropped_by_ingress_ip) that had also made an
+  outbound connection, and the file it wrote was executed afterwards. Inspect
+  the request and the writer.
+test_id: FC-02
+---
+id: filechain_write_flood
+category: weak_signal
+desc: A process created files in a droppable location faster than any dropper needs (per-writer insert budget exceeded); the file-chain tracker stopped recording its writes
+severity: warn
+mitre: [T1070, T1105]
+match: |
+  event.sensor == "ebpf.filechain" &&
+  event.tags["kind"] == "file_write" &&
+  "filechain_write_flood" in event.tags &&
+  !("filechain_write_flood_benign_writer" in event.tags)
+tags: [file_chain, evasion]
+remediation: |
+  Ordinary churn (build trees, package installs, caches) is exempt only when
+  the writer is a verified canonical package manager/compiler. A flooder can
+  be trying to evict the written-inode table before running a dropper:
+  inspect the writing process (this event's pid/exe) and what it executed.
+test_id: FC-03
+---
 # ─── P-AB.7 backbone-persistence pack ──────────────────────────
 id: ssh_tunnel_listener
 category: weak_signal

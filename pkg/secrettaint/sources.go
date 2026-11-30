@@ -35,7 +35,9 @@ func ClassifyEvent(ev model.Event) (SecretClass, bool) {
 	// Procfs /environ scraping — the dedicated procscrape sensor + the
 	// rule engine both flag this. We pick up the procscrape sensor's
 	// output here.
-	if ev.Sensor == "procscrape" || ev.Tags["proc_scrape"] == "environ" {
+	if ev.Sensor == "procscrape" ||
+		(ev.Sensor == "proc_scrape" || ev.Sensor == "ebpf.procscrape") && ev.Tags["scrape_kind"] == "environ" ||
+		ev.Tags["proc_scrape"] == "environ" {
 		return SecretProcEnviron, true
 	}
 

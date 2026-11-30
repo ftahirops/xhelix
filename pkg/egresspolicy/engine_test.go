@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/xhelix/xhelix/pkg/model"
+	"github.com/xhelix/xhelix/pkg/policyselector"
 	"gopkg.in/yaml.v3"
 )
 
@@ -712,4 +713,56 @@ func TestStoreWatcherStops(t *testing.T) {
 	cancel()
 	stop() // must not panic on double-stop
 	stop()
+}
+
+func TestSignedPolicySelectorIsAppliedAtRuntime(t *testing.T) {
+	selector := &policyselector.Selector{
+		Include: policyselector.Scope{PIDs: []uint32{44}, CgroupIDs: []uint64{77}, Executables: []string{"/srv/app"}},
+		Exclude: policyselector.Scope{PIDs: []uint32{45}},
+	}
+	p := Policy{SchemaVersion: SchemaVersion, Binary: "/srv/app", Mode: ModeAllowAny, Selector: selector}
+	store, _ := newTestStoreWithPolicy(t, p)
+	engine := New(store, ModeObserve)
+	request := Request{Binary: "/srv/app", PID: 44, CGroupID: 77}
+	if got := engine.Decide(request); got.Action != ActionAllow {
+		t.Fatalf("matching selector decision=%+v", got)
+	}
+	request.PID = 45
+	if got := engine.Decide(request); got.Action != ActionObserve || got.Reason != "policy selector did not match: excluded" {
+		t.Fatalf("excluded identity widened into policy: %+v", got)
+	}
+	request.PID = 44
+	request.CGroupID = 0
+	if got := engine.Decide(request); got.Action != ActionObserve {
+		t.Fatalf("missing cgroup identity matched selector: %+v", got)
+	}
+}
+
+type fixtureKubernetesIdentity struct {
+	identity policyselector.KubernetesIdentity
+	ok       bool
+}
+
+func (f fixtureKubernetesIdentity) ResolveKubernetes(model.Event) (policyselector.KubernetesIdentity, bool) {
+	return f.identity, f.ok
+}
+
+func TestKubernetesSelectorRequiresProviderAndReportsUnsupported(t *testing.T) {
+	p := Policy{SchemaVersion: SchemaVersion, Binary: "/srv/kube-app", Mode: ModeAllowAny, Selector: &policyselector.Selector{Include: policyselector.Scope{KubernetesNamespace: "payments", KubernetesLabels: map[string]string{"app": "api"}}}}
+	store, _ := newTestStoreWithPolicy(t, p)
+	req := Request{Binary: "/srv/kube-app", PID: 9}
+	if got := New(store, ModeObserve).Decide(req); got.Action != ActionObserve || !strings.Contains(got.Reason, "unsupported_identity") {
+		t.Fatalf("missing Kubernetes provider not reported fail-closed: %+v", got)
+	}
+	provider := fixtureKubernetesIdentity{ok: true, identity: policyselector.KubernetesIdentity{Namespace: "payments", Labels: map[string]string{"app": "api"}}}
+	if got := NewWithIdentityProvider(store, ModeObserve, provider).Decide(req); got.Action != ActionAllow {
+		t.Fatalf("trusted provider identity did not match: %+v", got)
+	}
+}
+
+func TestSelectorCannotBeSilentlyDroppedByOlderSchema(t *testing.T) {
+	p := Policy{SchemaVersion: 2, Binary: "/bin/app", Mode: ModeAllowAny, Selector: &policyselector.Selector{Include: policyselector.Scope{PIDs: []uint32{1}}}}
+	if err := p.Validate(); err == nil || !strings.Contains(err.Error(), "schema_version 3") {
+		t.Fatalf("old policy schema accepted a selector it may ignore: %v", err)
+	}
 }

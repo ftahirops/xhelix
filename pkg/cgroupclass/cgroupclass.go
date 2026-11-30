@@ -73,6 +73,9 @@ type Classifier struct {
 type cacheEntry struct {
 	info Info
 	used time.Time
+	// cgroupID is the kernel cgroup id of the event that caused (or last
+	// validated) this entry; 0 = unknown (entry made by Classify).
+	cgroupID uint64
 }
 
 // New returns a Classifier with the given soft cap (cap<=0 -> 4096).
@@ -119,6 +122,38 @@ func (c *Classifier) Classify(pid uint32) Info {
 		c.evictLocked()
 	}
 	c.cache[pid] = cacheEntry{info: info, used: c.now()}
+	c.mu.Unlock()
+	return info
+}
+
+// ClassifyCgroup is Classify validated against the kernel event's cgroup id.
+// A cached entry recorded under a different (or unknown) cgroup id is
+// re-read from /proc, so PID reuse or a cgroup migration cannot keep
+// attributing a pid to a stale unit. cgroupID 0 behaves like Classify.
+//
+// Residual: the re-read reflects /proc at read time; a process that exited
+// before the read is ClassKernel, and a migration racing the read is not
+// detected (the kernel cgroup id is not compared with the path's inode).
+func (c *Classifier) ClassifyCgroup(pid uint32, cgroupID uint64) Info {
+	if cgroupID == 0 {
+		return c.Classify(pid)
+	}
+	c.mu.Lock()
+	if e, ok := c.cache[pid]; ok && e.cgroupID == cgroupID {
+		e.used = c.now()
+		c.cache[pid] = e
+		c.mu.Unlock()
+		return e.info
+	}
+	c.mu.Unlock()
+
+	info := readAndParse(pid, c.read)
+
+	c.mu.Lock()
+	if _, exists := c.cache[pid]; !exists && len(c.cache) >= c.cap {
+		c.evictLocked()
+	}
+	c.cache[pid] = cacheEntry{info: info, used: c.now(), cgroupID: cgroupID}
 	c.mu.Unlock()
 	return info
 }
