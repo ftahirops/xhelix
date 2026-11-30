@@ -3831,7 +3831,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			sensorCoverage = append(sensorCoverage, map[string]any{
 				"name": sensor.Name(), "healthy": h.Healthy, "reason": h.Reason,
 				"object_path": h.ObjectPath, "attached_programs": h.AttachedPrograms,
-				"skipped_programs": h.SkippedPrograms, "programs": h.Programs,
+				"skipped_programs": h.SkippedPrograms, "programs": h.Programs, "kinds": h.Kinds,
 			})
 		}
 		bpflsmStatus := currentBPFLSMStatus(bpflsmLoader, bpflsm.ParseMode(cfg.Hardening.BPFLSM.Mode), bpflsmLoadError, bpflsm.Probe)

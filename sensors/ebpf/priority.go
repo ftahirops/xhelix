@@ -141,36 +141,72 @@ func (l *lanes) lowAdmissible() bool {
 	return l.pending.Load() == 0 && (l.lowLimit == 0 || len(l.out) < l.lowLimit)
 }
 
-// offerLow sends a LOW event or sheds it. Never blocks.
-func (l *lanes) offerLow(ev model.Event) {
+// offerLow sends a LOW event or sheds it. Never blocks. It reports whether the
+// event was shed.
+func (l *lanes) offerLow(ev model.Event) (shed bool) {
 	if !l.lowAdmissible() {
 		l.dropLow.Add(1)
-		return
+		return true
 	}
 	select {
 	case l.out <- ev:
+		return false
 	default:
 		l.dropLow.Add(1)
+		return true
 	}
 }
 
 // offerHigh sends a HIGH event. Direct when nothing is queued ahead of it
-// (preserves order), otherwise through the overflow lane. Never blocks.
-func (l *lanes) offerHigh(ev model.Event) {
+// (preserves order), otherwise through the overflow lane. Never blocks. It
+// reports whether the event was lost.
+func (l *lanes) offerHigh(ev model.Event) (dropped bool) {
 	if l.pending.Load() == 0 {
 		select {
 		case l.out <- ev:
-			return
+			return false
 		default:
 		}
 	}
 	l.pending.Add(1)
 	select {
 	case l.highQ <- ev:
+		return false
 	default:
 		l.pending.Add(-1)
 		l.dropHigh.Add(1)
+		return true
 	}
+}
+
+// kindStats is cheap permanent per-kind accounting at the reader (three relaxed
+// atomics per record, no allocation). Kinds >= maxKinds are folded into the last
+// slot so a malformed kind can never index out of range.
+const maxKinds = 64
+
+type kindStats struct {
+	recv    [maxKinds]atomic.Uint64
+	shed    [maxKinds]atomic.Uint64
+	dropped [maxKinds]atomic.Uint64
+}
+
+func kindSlot(k EventKind) int {
+	if k >= maxKinds {
+		return maxKinds - 1
+	}
+	return int(k)
+}
+
+func (s *kindStats) snapshot() []sensors.KindCount {
+	var out []sensors.KindCount
+	for i := 0; i < maxKinds; i++ {
+		r, sh, d := s.recv[i].Load(), s.shed[i].Load(), s.dropped[i].Load()
+		if r == 0 && sh == 0 && d == 0 {
+			continue
+		}
+		out = append(out, sensors.KindCount{Kind: EventKind(i).String(), Received: r, Shed: sh, Dropped: d})
+	}
+	return out
 }
 
 // floodTracker turns per-class shed counters into a bounded alarm: at most one

@@ -46,6 +46,7 @@ type linuxBackend struct {
 	readerFailed   atomic.Bool
 
 	lanes    *lanes        // consumer-side priority lanes (set in Start)
+	kinds    kindStats     // per-record-kind reader accounting
 	kernLow  atomic.Uint64 // LOW shed at kernel admission + LOW reserve failures
 	kernHigh atomic.Uint64 // HIGH reserve failures (evasion signal)
 	floodMu  sync.Mutex
@@ -174,6 +175,7 @@ func (b *linuxBackend) Health() sensors.Health {
 	defer b.mu.Unlock()
 	h := b.status
 	h.Programs = append([]sensors.ProgramHealth(nil), b.status.Programs...)
+	h.Kinds = b.kinds.snapshot()
 	h.KernelLossKnown = b.readKernelCounters()
 	h.ProcessAncestryAvailable = b.lineageABI.Load()
 	if h.ProcessAncestryAvailable {
@@ -894,11 +896,15 @@ func (b *linuxBackend) readLoop(ctx context.Context, reader *ringbuf.Reader) {
 			return
 		}
 		b.received.Add(1)
+		rk, _ := rawKind(rec.RawSample)
+		slot := kindSlot(rk)
+		b.kinds.recv[slot].Add(1)
 		low := isLowPriorityRecord(rec.RawSample)
 		if low && !b.lanes.lowAdmissible() {
 			// Shed before decoding: the consumer is already behind and this is
 			// a bulk kind; HIGH events keep their reserved headroom.
 			b.lanes.dropLow.Add(1)
+			b.kinds.shed[slot].Add(1)
 			continue
 		}
 		ev, err := Decode(rec.RawSample)
@@ -918,9 +924,11 @@ func (b *linuxBackend) readLoop(ctx context.Context, reader *ringbuf.Reader) {
 		}
 		b.last.Store(time.Now().UnixNano())
 		if low {
-			b.lanes.offerLow(ev)
-		} else {
-			b.lanes.offerHigh(ev)
+			if b.lanes.offerLow(ev) {
+				b.kinds.shed[slot].Add(1)
+			}
+		} else if b.lanes.offerHigh(ev) {
+			b.kinds.dropped[slot].Add(1)
 		}
 	}
 }

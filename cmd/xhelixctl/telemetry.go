@@ -3,12 +3,14 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
 	"github.com/xhelix/xhelix/pkg/baseline"
 	"github.com/xhelix/xhelix/pkg/localapi"
 	"github.com/xhelix/xhelix/pkg/telemetryhealth"
+	"github.com/xhelix/xhelix/sensors"
 )
 
 func newTelemetryCmd() *cobra.Command {
@@ -30,11 +32,14 @@ func newTelemetryCmd() *cobra.Command {
 				Alerts          json.RawMessage            `json:"alerts"`
 				RateDetector    baseline.RateDetectorStats `json:"rate_detector"`
 				SensorCoverage  []struct {
-					Name     string `json:"name"`
-					Healthy  bool   `json:"healthy"`
-					Reason   string `json:"reason"`
+					Name     string              `json:"name"`
+					Healthy  bool                `json:"healthy"`
+					Reason   string              `json:"reason"`
+					Kinds    []sensors.KindCount `json:"kinds"`
 					Programs []struct {
 						Name     string `json:"name"`
+						Hook     string `json:"hook,omitempty"`
+						State    string `json:"state"`
 						Loaded   bool   `json:"loaded"`
 						Attached bool   `json:"attached"`
 						Skipped  bool   `json:"skipped"`
@@ -66,6 +71,14 @@ func newTelemetryCmd() *cobra.Command {
 			}
 			if err := client.Call("telemetry.health", nil, &report); err != nil {
 				return err
+			}
+			// The daemon reports each program as {name, hook, state, reason}
+			// (sensors.ProgramHealth); derive the boolean view from state.
+			for i := range report.SensorCoverage {
+				progs := report.SensorCoverage[i].Programs
+				for j := range progs {
+					progs[j].Loaded, progs[j].Attached, progs[j].Skipped = programFlags(progs[j].State)
+				}
 			}
 			if asJSON {
 				return json.NewEncoder(cmd.OutOrStdout()).Encode(report)
@@ -107,6 +120,15 @@ func newTelemetryCmd() *cobra.Command {
 					fmt.Fprintf(w, "%s\t%s\t%s\t%t\t%t\t%s\t%s\n", sensor.Name, state, program.Name, program.Loaded, program.Attached, status, program.Reason)
 				}
 			}
+			for _, sensor := range report.SensorCoverage {
+				if len(sensor.Kinds) == 0 {
+					continue
+				}
+				fmt.Fprintf(w, "\n%s KIND\tRECEIVED\tSHED(LOW)\tDROPPED(HIGH)\n", strings.ToUpper(sensor.Name))
+				for _, k := range sensor.Kinds {
+					fmt.Fprintf(w, "%s\t%d\t%d\t%d\n", k.Kind, k.Received, k.Shed, k.Dropped)
+				}
+			}
 			if report.BPFLSM.Mode != "" {
 				fmt.Fprintf(w, "\nBPF-LSM DESIRED\tACTUAL\tEXEC\tSOCKET_CONNECT\tREASON\n%s\t%s\t%s\t%s\t%s\n", report.BPFLSM.DesiredMode, report.BPFLSM.Mode, hookState(report.BPFLSM.Exec.Loaded, report.BPFLSM.Exec.Attached, report.BPFLSM.Exec.Reason), hookState(report.BPFLSM.SocketConnect.Loaded, report.BPFLSM.SocketConnect.Attached, report.BPFLSM.SocketConnect.Reason), report.BPFLSM.Reason)
 				if report.BPFLSM.CountersKnown {
@@ -120,6 +142,21 @@ func newTelemetryCmd() *cobra.Command {
 	cmd.Flags().BoolVar(&asJSON, "json", false, "print machine-readable health")
 	root.AddCommand(cmd)
 	return root
+}
+
+// programFlags maps a sensors.ProgramHealth.State to the loaded/attached/skipped
+// view. "attached" implies loaded. States that are neither (not_loaded, failed,
+// n/a_*) report all false and are shown with their reason.
+func programFlags(state string) (loaded, attached, skipped bool) {
+	switch state {
+	case "attached":
+		return true, true, false
+	case "loaded":
+		return true, false, false
+	case "skipped":
+		return false, false, true
+	}
+	return false, false, false
 }
 
 func hookState(loaded, attached bool, reason string) string {

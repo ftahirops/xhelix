@@ -97,6 +97,19 @@ type Health struct {
 	SpawnArgvProc        uint64
 	SpawnArgvUnavailable uint64
 	Programs             []ProgramHealth
+	// Kinds is the per-record-kind ring-buffer accounting at the Go reader:
+	// how many records of each kind arrived and how many were shed or dropped
+	// by the consumer lanes. It answers "which kind is flooding" without
+	// guessing. Only kinds seen at least once are listed.
+	Kinds []KindCount
+}
+
+// KindCount is one record kind's reader-side accounting (cumulative).
+type KindCount struct {
+	Kind     string `json:"kind"`
+	Received uint64 `json:"received"`
+	Shed     uint64 `json:"shed"`    // LOW records shed before/at the consumer channel
+	Dropped  uint64 `json:"dropped"` // HIGH records lost (lane exhausted)
 }
 
 // FloodAlarm describes one flood-shed alarm: how many LOW-priority events were

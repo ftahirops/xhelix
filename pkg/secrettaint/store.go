@@ -60,7 +60,19 @@ type generationEntry struct {
 	state    TaintState
 	classes  map[SecretClass]struct{}
 	lastSeen uint64 // CLOCK_BOOTTIME nanoseconds, stable within current boot
+	// persistedSeen is lastSeen as last written to the durable journal. A pure
+	// liveness refresh (state and classes unchanged) is only re-journaled once
+	// lastSeen has advanced by touchPersistInterval: every journal write is a
+	// synchronous(FULL) commit (fsync), and this refresh runs on the pipeline's
+	// single dispatch goroutine for every event of a tracked process.
+	persistedSeen uint64
 }
+
+// touchPersistInterval bounds how stale the journaled lastSeen of an otherwise
+// unchanged generation may get. A restart then ages such a generation by at most
+// this much earlier, which can only move it toward tracking_overflow (uncertain),
+// never toward clean.
+var touchPersistInterval = 30 * time.Second
 
 // processGenerationBase identifies one host process lifetime while allowing
 // cgroup membership to be tracked as a separately checked binding. A cgroup
@@ -314,16 +326,22 @@ func (s *memStore) attachGenerationToLineageLocked(generation ProcessGeneration,
 		return false
 	}
 	if state := s.generations[generation]; state != nil {
+		changed := false
 		if lineageEntry.state > state.state {
 			state.state = lineageEntry.state
+			changed = true
 		}
 		for class := range lineageEntry.classes {
-			state.classes[class] = struct{}{}
+			if _, ok := state.classes[class]; !ok {
+				state.classes[class] = struct{}{}
+				changed = true
+			}
 		}
 		if now, err := secretBootNS(); err == nil && now > state.lastSeen {
 			state.lastSeen = now
 		}
-		if s.durable != nil {
+		if s.durable != nil && (changed ||
+			state.lastSeen-state.persistedSeen >= uint64(s.touchInterval())) {
 			if err := s.durable.put(generation, state); err != nil {
 				s.persistenceErr = err
 				return false
@@ -836,4 +854,15 @@ func AllTainted(s Store) []uint64 {
 		out = append(out, l)
 	}
 	return out
+}
+
+// touchInterval is the minimum lastSeen advance that justifies re-journaling an
+// otherwise unchanged generation: touchPersistInterval, never more than an
+// eighth of the TTL so a short-TTL store still persists liveness in time.
+func (s *memStore) touchInterval() time.Duration {
+	d := touchPersistInterval
+	if s.maxAge > 0 && s.maxAge/8 < d {
+		d = s.maxAge / 8
+	}
+	return d
 }

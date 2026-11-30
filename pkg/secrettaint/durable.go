@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -28,6 +29,7 @@ const (
 type generationDB struct {
 	db         *sql.DB
 	maxEntries int
+	puts       atomic.Uint64 // journal write attempts (each committed one is an fsync)
 }
 
 type generationDiskEntry struct {
@@ -214,7 +216,7 @@ func (s *memStore) loadGenerationEntries(nowBootNS uint64) error {
 			_ = rows.Close()
 			return errors.New("invalid secret classes in taint journal")
 		}
-		e := &generationEntry{state: TaintState(state), classes: make(map[SecretClass]struct{}, len(classes)), lastSeen: last}
+		e := &generationEntry{state: TaintState(state), classes: make(map[SecretClass]struct{}, len(classes)), lastSeen: last, persistedSeen: last}
 		for _, class := range classes {
 			e.classes[class] = struct{}{}
 		}
@@ -255,6 +257,7 @@ func (d *generationDB) put(g ProcessGeneration, e *generationEntry) error {
 	if !canonicalClassesForState(classes, e.state) {
 		return errors.New("invalid secret-taint classes")
 	}
+	d.puts.Add(1)
 	classJSON, err := json.Marshal(classes)
 	if err != nil {
 		return err
@@ -276,7 +279,11 @@ func (d *generationDB) put(g ProcessGeneration, e *generationEntry) error {
 	if count > d.maxEntries || byteCount > maxGenerationJournalBytes {
 		return errors.New("secret-taint generation journal capacity exceeded")
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	e.persistedSeen = e.lastSeen
+	return nil
 }
 
 func (d *generationDB) delete(g ProcessGeneration) error {

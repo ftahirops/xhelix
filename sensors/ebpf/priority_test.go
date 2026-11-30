@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/model"
+	"github.com/xhelix/xhelix/sensors"
 )
 
 func TestIsLowPriorityKind(t *testing.T) {
@@ -174,5 +175,41 @@ func TestBackendDropAggregatesIncludeLanes(t *testing.T) {
 	h := b.Health()
 	if h.DropConsumerLow != 3 || h.DropConsumerHigh != 2 || h.HighPriorityDropsTotal != 2 || h.DropConsumerFull != 6 {
 		t.Fatalf("health=%+v", h)
+	}
+}
+
+func TestOfferReportsShedAndKindStatsSnapshot(t *testing.T) {
+	out := make(chan model.Event, 4)
+	l := newLanes(out, 2)
+	// lowLimit = 3: three LOW events fit, the fourth is shed.
+	for i := 0; i < 3; i++ {
+		if l.offerLow(model.Event{}) {
+			t.Fatalf("LOW #%d shed while the channel was under the limit", i)
+		}
+	}
+	if !l.offerLow(model.Event{}) {
+		t.Fatal("LOW above the 75% limit must be reported as shed")
+	}
+	if l.dropLow.Load() != 1 {
+		t.Fatalf("dropLow = %d, want 1", l.dropLow.Load())
+	}
+
+	var ks kindStats
+	ks.recv[kindSlot(KindNetBytes)].Add(10)
+	ks.shed[kindSlot(KindNetBytes)].Add(7)
+	ks.recv[kindSlot(KindProcSpawn)].Add(2)
+	ks.recv[kindSlot(EventKind(9999))].Add(1) // out-of-range kind folds into the last slot
+	got := ks.snapshot()
+	if len(got) != 3 {
+		t.Fatalf("snapshot = %+v, want 3 kinds with traffic", got)
+	}
+	var nb sensors.KindCount
+	for _, k := range got {
+		if k.Kind == KindNetBytes.String() {
+			nb = k
+		}
+	}
+	if nb.Received != 10 || nb.Shed != 7 {
+		t.Fatalf("net_bytes = %+v", nb)
 	}
 }

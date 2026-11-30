@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 )
 
@@ -61,5 +62,34 @@ func TestBuildAndVerify(t *testing.T) {
 	}
 	if drifts[0].Reason != "sha-mismatch" {
 		t.Errorf("reason = %q, want sha-mismatch", drifts[0].Reason)
+	}
+}
+
+// A build spanning several batches must persist every file, and a second build
+// of unchanged files must verify clean.
+func TestBuildBatchesAcrossTransactions(t *testing.T) {
+	dir := t.TempDir()
+	const n = 2*upsertBatchSize + 37
+	for i := 0; i < n; i++ {
+		if err := os.WriteFile(filepath.Join(dir, "f"+strconv.Itoa(i)), []byte(strconv.Itoa(i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bs, err := Open(filepath.Join(t.TempDir(), "fim.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bs.Close()
+	got, err := bs.Build(context.Background(), []string{dir})
+	if err != nil || got != n {
+		t.Fatalf("Build = %d, %v; want %d", got, err, n)
+	}
+	var rows int
+	if err := bs.db.QueryRow(`SELECT COUNT(*) FROM entries`).Scan(&rows); err != nil || rows != n {
+		t.Fatalf("rows = %d, %v; want %d", rows, err, n)
+	}
+	drift, err := bs.Verify(context.Background(), []string{dir})
+	if err != nil || len(drift) != 0 {
+		t.Fatalf("Verify drift=%v err=%v", drift, err)
 	}
 }

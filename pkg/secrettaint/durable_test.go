@@ -312,3 +312,54 @@ func TestPersistentStoreEnforcesJournalCustodyAndBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Every journal write is an fsync on the pipeline's single dispatch goroutine.
+// Re-reading the state of an already-tracked generation must not re-journal it
+// on each event (it did, one fsync per event, and starved the sensor consumer).
+func TestStateForGenerationDoesNotJournalPerEvent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "secret-taint.sqlite")
+	boot := "01234567-89ab-cdef-0123-456789abcdef"
+	nowBoot, err := secretBootNS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := openPersistentStore(path, 24*time.Hour, 64, boot, nowBoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ms := st
+
+	touched := ProcessGeneration{BootID: boot, PID: 4001, StartBootNS: nowBoot + 1, PIDNamespaceID: 9, CGroupID: 44}
+	if !st.ObserveTouchForGeneration(Touch{LineageID: 91, SecretClass: SecretCloudCreds, At: time.Now()}, touched) {
+		t.Fatal("touch not committed")
+	}
+	// A process that pre-dates the daemon: first sight journals one unmatched
+	// (tracking_overflow) record, later events must not.
+	preexisting := ProcessGeneration{BootID: boot, PID: 4002, StartBootNS: nowBoot - 5, PIDNamespaceID: 9, CGroupID: 45}
+
+	st.StateForGeneration(touched, true, 91)
+	st.StateForGeneration(preexisting, true, 92)
+	base := ms.durable.puts.Load()
+	for i := 0; i < 5000; i++ {
+		if got := st.StateForGeneration(touched, true, 91); got != TaintSecretTouched {
+			t.Fatalf("touched state %s", got)
+		}
+		if got := st.StateForGeneration(preexisting, true, 92); got != TaintTrackingOverflow {
+			t.Fatalf("preexisting state %s", got)
+		}
+	}
+	if extra := ms.durable.puts.Load() - base; extra > 2 {
+		t.Fatalf("10000 unchanged state reads caused %d journal writes, want <= 2 (liveness throttle)", extra)
+	}
+
+	// A real state change must still be journaled immediately.
+	before := ms.durable.puts.Load()
+	st.PromoteOutboundRestricted(91, time.Now(), "test promotion")
+	if got := st.StateForGeneration(touched, true, 91); got != TaintOutboundRestricted {
+		t.Fatalf("promotion not applied: %s", got)
+	}
+	if ms.durable.puts.Load() == before {
+		t.Fatal("promotion was not journaled")
+	}
+}

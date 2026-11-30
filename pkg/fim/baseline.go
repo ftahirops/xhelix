@@ -94,6 +94,19 @@ func (b *Baseline) Close() error { return b.db.Close() }
 // Build is safe to re-run; it is idempotent given the same files.
 func (b *Baseline) Build(ctx context.Context, paths []string) (int, error) {
 	count := 0
+	// One transaction per batch, not per file: with the default synchronous
+	// level every autocommitted upsert is an fsync, so a large walk issued
+	// ~140 fsyncs/s and kept the host's ext4 journal saturated for every other
+	// writer (the daemon's own pipeline included).
+	batch := make([]Entry, 0, upsertBatchSize)
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		err := b.upsertBatch(ctx, batch)
+		batch = batch[:0]
+		return err
+	}
 	for _, root := range paths {
 		err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
@@ -113,15 +126,20 @@ func (b *Baseline) Build(ctx context.Context, paths []string) (int, error) {
 			if err != nil {
 				return nil // best-effort
 			}
-			if err := b.upsert(ctx, ent); err != nil {
-				return err
-			}
+			batch = append(batch, ent)
 			count++
+			if len(batch) >= upsertBatchSize {
+				return flush()
+			}
 			return nil
 		})
 		if err != nil && !os.IsNotExist(err) {
+			_ = flush()
 			return count, fmt.Errorf("walk %s: %w", root, err)
 		}
+	}
+	if err := flush(); err != nil {
+		return count, fmt.Errorf("flush baseline: %w", err)
 	}
 	return count, nil
 }
@@ -174,10 +192,18 @@ func (b *Baseline) Verify(ctx context.Context, paths []string) ([]Drift, error) 
 	return drifts, nil
 }
 
-func (b *Baseline) upsert(ctx context.Context, e Entry) error {
+const upsertBatchSize = 500
+
+// upsertBatch writes entries in a single transaction (one commit, one fsync).
+func (b *Baseline) upsertBatch(ctx context.Context, entries []Entry) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	_, err := b.db.ExecContext(ctx, `
+	tx, err := b.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.PrepareContext(ctx, `
 		INSERT INTO entries (path, inode, mtime_ns, size, mode, uid, gid,
 		                     sha256, symlink, last_seen)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -186,10 +212,19 @@ func (b *Baseline) upsert(ctx context.Context, e Entry) error {
 		  size=excluded.size, mode=excluded.mode, uid=excluded.uid,
 		  gid=excluded.gid, sha256=excluded.sha256,
 		  symlink=excluded.symlink, last_seen=excluded.last_seen
-	`,
-		e.Path, e.Inode, e.Mtime.UnixNano(), e.Size, e.Mode,
-		e.UID, e.GID, e.SHA256, e.Symlink, time.Now().UnixNano())
-	return err
+	`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	now := time.Now().UnixNano()
+	for _, e := range entries {
+		if _, err := stmt.ExecContext(ctx, e.Path, e.Inode, e.Mtime.UnixNano(), e.Size, e.Mode,
+			e.UID, e.GID, e.SHA256, e.Symlink, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func readEntry(path string, info os.FileInfo) (Entry, error) {
