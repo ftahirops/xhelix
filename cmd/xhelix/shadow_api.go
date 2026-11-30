@@ -81,6 +81,13 @@ func shadowLoss(members []sensors.Sensor, attrLoss func() uint64) shadowgate.Los
 		if h.AttachedPrograms > 0 && (!h.Healthy || !h.KernelLossKnown) {
 			l.Unhealthy++
 		}
+		// F4: a kernel program that was skipped at attach time is partial
+		// coverage; the aggregate drop total catches loss no itemised
+		// counter explains. Only kernel-telemetry sensors feed them.
+		if h.AttachedPrograms > 0 || h.SkippedPrograms > 0 {
+			l.Skipped += uint64(h.SkippedPrograms)
+			l.DropAggregate += h.DropCount
+		}
 	}
 	if attrLoss != nil {
 		l.AttrLoss = attrLoss()
@@ -123,7 +130,7 @@ var shadowSignerFn = shadowAttestSigner
 // attestation key. It is a SEPARATE key from the forensics chain key and the
 // UI key: it can attest gate reports and nothing else.
 func shadowAttestSigner() (cagepolicy.KeySigner, error) {
-	priv, err := loadOrGenerateEd25519Key(filepath.Join(daemonStateDir, shadowAttestKey))
+	priv, err := loadOrCreateAttestKey(filepath.Join(daemonStateDir, shadowAttestKey))
 	if err != nil {
 		return cagepolicy.KeySigner{}, err
 	}

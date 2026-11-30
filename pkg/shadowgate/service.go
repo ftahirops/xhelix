@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -65,6 +67,10 @@ type Service struct {
 	// byUnit is the copy-on-write snapshot the event path reads.
 	byUnit atomic.Pointer[map[string][]*instance]
 	insts  []*instance
+	// retired are stopped/expired instances that still hold evidence_lost
+	// marks that are not yet durable (F2): retried each tick, consulted by
+	// every report, never forgotten while pending.
+	retired []*instance
 
 	cgMu    sync.RWMutex
 	cgUnits map[string]string // cgroup path -> unit ("" = not a learnable unit)
@@ -225,10 +231,19 @@ func (s *Service) Start(unit, sha string, version int) (Record, bool, error) {
 	if err != nil {
 		return Record{}, false, err
 	}
+	sameVersion := 0
 	for _, d := range recs {
-		if r, err := d.loadRecord(); err == nil && r.PolicyVersion == version && r.PolicyHash != p.Hash {
-			return Record{}, false, fmt.Errorf("the policy hash of v%d changed since an earlier shadow of it began: refusing", version)
+		if r, err := d.loadRecord(); err == nil && r.PolicyVersion == version {
+			if r.PolicyHash != p.Hash {
+				return Record{}, false, fmt.Errorf("the policy hash of v%d changed since an earlier shadow of it began: refusing", version)
+			}
+			sameVersion++
 		}
+	}
+	// F1: shadow records are EVIDENCE and are never evicted; the number of
+	// start/stop cycles is capped instead.
+	if sameVersion >= MaxRecordsPerTarget || len(recs) >= MaxRecordsPerUnitSHA {
+		return Record{}, false, fmt.Errorf("refusing to start: %d shadow records of v%d (%d for this binary) already exist and shadow evidence is never evicted; compile a new policy version to start a fresh soak", sameVersion, version, len(recs))
 	}
 	now := s.cfg.Clock.Wall()
 	id := recordID(version, p.Hash, now)
@@ -253,22 +268,7 @@ func (s *Service) Start(unit, sha string, version int) (Record, bool, error) {
 	i.openWindow(now, s.cfg.Clock.Mono(), "partial_hour")
 	s.insts = append(s.insts, i)
 	s.publish()
-	s.prune(unit, sha)
 	return r, true, nil
-}
-
-// prune keeps the newest MaxRecordsPerTarget records of (unit, sha); only
-// STOPPED records are ever removed.
-func (s *Service) prune(unit, sha string) {
-	recs, _ := listRecords(s.cfg.Dir, unit, sha)
-	for n, d := range recs {
-		if n < MaxRecordsPerTarget {
-			continue
-		}
-		if r, err := d.loadRecord(); err == nil && r.State == StateStopped {
-			os.RemoveAll(d.dir)
-		}
-	}
 }
 
 // Stop ends the active shadow of (unit, sha). Its open window is closed as
@@ -280,15 +280,27 @@ func (s *Service) Stop(unit, sha, reason string) (Record, error) {
 		if i.rec.Unit == unit && i.rec.SHA == sha {
 			now := s.cfg.Clock.Wall()
 			loss, lerr := s.lossNow()
+			if strings.TrimSpace(reason) == "" {
+				reason = "operator: no reason given"
+			}
 			i.closeWindow(now, loss, lerr, "shadow_stopped", nil)
 			i.stop(now, review.CleanText(reason, 120))
 			r := i.snapshotRecord()
+			s.retire(i)
 			s.insts = append(s.insts[:n], s.insts[n+1:]...)
 			s.publish()
 			return r, nil
 		}
 	}
 	return Record{}, fmt.Errorf("no active shadow for this unit and binary")
+}
+
+// retire keeps a finished instance reachable while it has non-durable
+// evidence_lost marks. Called under s.mu.
+func (s *Service) retire(i *instance) {
+	if len(i.lostPending) > 0 {
+		s.retired = append(s.retired, i)
+	}
 }
 
 // ActiveCount is the number of active shadows.
@@ -312,8 +324,17 @@ func (s *Service) Tick() {
 	for _, i := range s.insts {
 		if i.tick(now, mono, loss, lerr) {
 			done = append(done, i)
+			s.retire(i)
 		}
 	}
+	var still []*instance
+	for _, i := range s.retired {
+		i.flushLost(now)
+		if len(i.lostPending) > 0 {
+			still = append(still, i)
+		}
+	}
+	s.retired = still
 	if len(done) > 0 {
 		var keep []*instance
 		for _, i := range s.insts {
@@ -387,32 +408,22 @@ func (s *Service) ObserveUnitEvent(ev model.Event, obs baseline.UnitObservation)
 		return
 	}
 	sha := obs.ExeSHA256
-	var o Observation
-	var judged, converted bool
+	// F3: the cage is per unit cgroup, so EVERY process in the unit's cgroup
+	// (any binary, any depth) is judged against the policy; the event's own
+	// exe sha is no longer the judgement key. The record stays bound to the
+	// unit's MAIN binary sha (i.rec.SHA).
+	o, judged := Convert(&ev, &obs)
 	for _, i := range insts {
 		switch {
 		case sha == i.rec.SHA:
-			if !converted {
-				o, judged = Convert(&ev, &obs)
-				converted = true
-			}
 			if obs.ExePath != "" {
 				i.learnExePath(obs.ExePath)
 			}
-			if judged {
-				i.observe(o, ev.Time)
-			}
-		case sha == "":
-			// attributable to the unit, but not to a binary: never guessed
-			if !converted {
-				o, judged = Convert(&ev, &obs)
-				converted = true
-			}
-			if judged {
-				i.unattributed()
-			}
-		default:
-			i.otherBinary(&ev, &obs)
+		case sha != "":
+			i.noteOtherBinary(&obs)
+		}
+		if judged {
+			i.observe(o, ev.Time, sha != i.rec.SHA)
 		}
 	}
 }
@@ -436,7 +447,11 @@ type instance struct {
 	lastMono     time.Duration
 	holes        []string
 	sawUnhealthy bool
+	sawSkipped   bool
 	reset        bool
+	lastLoss     Loss
+	lastLossOK   bool
+	lostPending  []string // evidence_lost marks not yet durable (F2); tick-owned
 	prevHash     string
 	lastHour     time.Time
 	lastErr      string
@@ -487,17 +502,24 @@ func (i *instance) beginWindow(now time.Time, mono time.Duration, startReason st
 	if late {
 		i.holes = appendHole(i.holes, "partial_hour")
 	}
-	i.sawUnhealthy, i.reset = false, false
+	i.sawUnhealthy, i.sawSkipped, i.reset = false, false, false
 	i.lastWall, i.lastMono = now, mono
 	loss, err := i.svc.lossNow()
 	i.baseLoss, i.baseOK = loss, err == nil
+	i.lastLoss, i.lastLossOK = loss, err == nil
+	if err == nil && loss.Skipped > 0 {
+		i.sawSkipped = true
+	}
 }
 
-func (i *instance) observe(o Observation, at time.Time) {
+func (i *instance) observe(o Observation, at time.Time, child bool) {
 	v := i.eval.Eval(o)
 	ki := kindIndex(o.Kind)
 	i.mu.RLock()
 	a := i.cur
+	if child && o.Kind == KindExec {
+		a.childExecs.Add(1)
+	}
 	switch v.Result {
 	case Allowed:
 		a.evaluated[ki].Add(1)
@@ -514,15 +536,30 @@ func (i *instance) observe(o Observation, at time.Time) {
 		a.unexpected.Add(1)
 		a.block(v, o.Kind, at)
 	default:
+		// a judgeable kind inside the unit's cgroup that cannot be judged
+		// (F5): counted, listed and bounded by MaxUnattributedJudgeable
 		a.unattributed.Add(1)
+		a.unattributedJudgeable(describeUnjudged(o))
 	}
 	i.mu.RUnlock()
 }
 
-func (i *instance) unattributed() {
-	i.mu.RLock()
-	i.cur.unattributed.Add(1)
-	i.mu.RUnlock()
+func describeUnjudged(o Observation) string {
+	q := func(s string) string {
+		if s == "" {
+			return "?"
+		}
+		return clean(s)
+	}
+	switch o.Kind {
+	case KindExec:
+		return "exec:" + q(o.SHA) + "|" + q(o.Path)
+	case KindEgress:
+		return "egress:" + q(o.Addr.String()) + "|" + strconv.Itoa(int(o.Port))
+	case KindListen:
+		return "listen:" + q(protoName(o.Proto)) + ":" + strconv.Itoa(int(o.Port))
+	}
+	return "file:" + q(o.FilePath)
 }
 
 func (i *instance) learnExePath(p string) {
@@ -537,17 +574,11 @@ func (i *instance) learnExePath(p string) {
 	}
 }
 
-// otherBinary handles an event of the same unit running a DIFFERENT binary:
-// usually a child (counted, never judged: the learned profile of that child
-// is another (unit, sha)); but the SAME path now running another sha256 is a
-// replaced binary (package upgrade or tampering) and ends the shadow's
-// validity.
-func (i *instance) otherBinary(ev *model.Event, obs *baseline.UnitObservation) {
-	if isExecEvent(ev) && obs.ParentSHA256 == i.rec.SHA {
-		i.mu.RLock()
-		i.cur.childExecs.Add(1)
-		i.mu.RUnlock()
-	}
+// noteOtherBinary handles an event of the same unit running a DIFFERENT
+// binary. The event itself is judged by observe; here only the replaced-binary
+// rule remains: the SAME path now running another sha256 is a replaced binary
+// (package upgrade or tampering) and ends the shadow's validity.
+func (i *instance) noteOtherBinary(obs *baseline.UnitObservation) {
 	if p := i.exePath.Load(); p != nil && obs.ExePath == *p && obs.ExePath != "" {
 		if i.replaced.CompareAndSwap(false, true) {
 			i.dirty.Store(true)
@@ -558,6 +589,7 @@ func (i *instance) otherBinary(ev *model.Event, obs *baseline.UnitObservation) {
 // tick returns true when the instance has finished (expired) and must be
 // removed.
 func (i *instance) tick(now time.Time, mono time.Duration, loss Loss, lerr error) bool {
+	i.flushLost(now)
 	// persist the mutable record fields learned on the event path
 	if i.dirty.Swap(false) {
 		i.recMu.Lock()
@@ -590,8 +622,23 @@ func (i *instance) tick(now time.Time, mono time.Duration, loss Loss, lerr error
 	i.lastWall, i.lastMono = now, mono
 	if lerr != nil {
 		i.holes = appendHole(i.holes, "loss_unavailable")
-	} else if loss.Unhealthy > 0 {
-		i.sawUnhealthy = true
+		i.lastLossOK = false
+	} else {
+		if loss.Unhealthy > 0 {
+			i.sawUnhealthy = true
+		}
+		if loss.Skipped > 0 {
+			i.sawSkipped = true
+		}
+		// per-tick monotonicity: a sensor restart that zeroes the counters
+		// and regrows them past the window base within the window is
+		// invisible to the base/end comparison alone
+		if i.lastLossOK {
+			if _, rs := loss.Sub(i.lastLoss); rs {
+				i.reset = true
+			}
+		}
+		i.lastLoss, i.lastLossOK = loss, true
 	}
 	if now.Sub(i.rec.StartedAt) > MaxRecordDays*24*time.Hour {
 		i.closeWindow(now, loss, lerr, "shadow_expired", nil)
@@ -635,26 +682,83 @@ func (i *instance) closeWindow(now time.Time, loss Loss, lerr error, extraHole s
 	}
 	reset := i.reset
 	if lerr == nil && i.baseOK {
-		w.Loss, reset = loss.Sub(i.baseLoss)
+		var rs bool
+		w.Loss, rs = loss.Sub(i.baseLoss)
+		reset = reset || rs // the per-tick monotonicity check may have caught a reset the base/end comparison cannot see
 	} else {
 		holes = appendHole(holes, "loss_unavailable")
+	}
+	if i.sawSkipped || loss.Skipped > 0 {
+		holes = appendHole(holes, "sensor_programs_skipped")
 	}
 	w.State, w.Reasons = ClassifyWindow(w, holes, reset, i.sawUnhealthy)
 	if !w.Hour.After(i.lastHour) && !i.lastHour.IsZero() {
 		i.lastErr = "clock regression: a window for this hour already exists; this one is discarded"
+		i.markLost(now, fmt.Sprintf("window %s discarded (clock regression): its counters, including any would-block, are lost", w.Hour.Format("2006-01-02T15Z")))
 		return
 	}
+	w.shrinkToFit()
 	w.PrevHash = i.prevHash
 	w.Hash = w.ComputeHash()
 	if err := i.dir.writeWindow(w); err != nil {
 		i.lastErr = "window write failed: " + err.Error()
 		i.svc.cfg.Log.Error("shadow window not persisted", "unit", review.CleanText(i.rec.Unit, 80), "err", err)
+		i.markLost(now, fmt.Sprintf("window %s not persisted (%s): its counters, including any would-block, are lost", w.Hour.Format("2006-01-02T15Z"), review.CleanText(err.Error(), 80)))
 		return
 	}
 	i.prevHash, i.lastHour = w.Hash, w.Hour
 	if _, err := i.dir.appendAudit(i.rec, "window", windowDetail(w), now); err != nil {
 		i.lastErr = "audit append failed: " + err.Error()
 	}
+}
+
+const maxLostMarks = 16
+
+// markLost records that evidence of the open window could not be kept: a
+// durable tombstone (record header + audit log) when possible, an in-memory
+// sticky mark (retried every tick, consulted by every report) otherwise. It
+// is a HARD blocker for the whole record.
+func (i *instance) markLost(now time.Time, msg string) {
+	if len(i.lostPending) < maxLostMarks {
+		i.lostPending = append(i.lostPending, msg)
+	} else {
+		i.lostPending[maxLostMarks-1] = "more evidence lost than the tombstone list can hold"
+	}
+	i.flushLost(now)
+}
+
+// flushLost makes the pending evidence_lost marks durable; a mark leaves the
+// pending list only after BOTH the record header and the audit log have it.
+func (i *instance) flushLost(now time.Time) {
+	if len(i.lostPending) == 0 {
+		return
+	}
+	i.recMu.Lock()
+	for _, m := range i.lostPending {
+		have := false
+		for _, x := range i.rec.EvidenceLost {
+			if x == m {
+				have = true
+			}
+		}
+		if !have && len(i.rec.EvidenceLost) < maxLostMarks {
+			i.rec.EvidenceLost = append(i.rec.EvidenceLost, m)
+		}
+	}
+	r := i.rec
+	i.recMu.Unlock()
+	if err := i.dir.saveRecord(r); err != nil {
+		i.lastErr = "evidence_lost tombstone not durable: " + err.Error()
+		return
+	}
+	for n, m := range i.lostPending {
+		if _, err := i.dir.appendAudit(r, "evidence_lost", m, now); err != nil {
+			i.lostPending = i.lostPending[n:]
+			i.lastErr = "evidence_lost audit entry not durable: " + err.Error()
+			return
+		}
+	}
+	i.lostPending = nil
 }
 
 func (i *instance) stop(now time.Time, reason string) {
@@ -665,7 +769,9 @@ func (i *instance) stop(now time.Time, reason string) {
 	if err := i.dir.saveRecord(r); err != nil {
 		i.lastErr = err.Error()
 	}
-	_, _ = i.dir.appendAudit(r, "stop", reason, now)
+	if _, err := i.dir.appendAudit(r, "stop", reason, now); err != nil {
+		i.lastErr = "stop audit entry not durable: " + err.Error()
+	}
 }
 
 // ---- views ----
@@ -680,6 +786,8 @@ type WindowBrief struct {
 	Expected     uint64    `json:"expected_blocks"`
 	Unexpected   uint64    `json:"unexpected_blocks"`
 	Unattributed uint64    `json:"unattributed"`
+	// UnattributedJudgeable: unjudgeable events of judgeable kinds (F5).
+	UnattributedJudgeable uint64 `json:"unattributed_judgeable,omitempty"`
 }
 
 // Status is the view behind `shadow.status` / `shadow.report`.
@@ -749,7 +857,7 @@ func (s *Service) Status(unit, sha string, version int, attest bool) (Status, er
 				ev += a.evaluated[k].Load()
 			}
 			tot = a.allowed.Load() + a.ambiguousProto.Load()
-			st.Open = &WindowBrief{Hour: a.hour, State: "open", Events: ev, Allowed: tot, Expected: a.expected.Load(), Unexpected: a.unexpected.Load(), Unattributed: a.unattributed.Load()}
+			st.Open = &WindowBrief{Hour: a.hour, State: "open", Events: ev, Allowed: tot, Expected: a.expected.Load(), Unexpected: a.unexpected.Load(), Unattributed: a.unattributed.Load(), UnattributedJudgeable: a.unattrJudge.Load()}
 			i.mu.RUnlock()
 		}
 	}
@@ -760,7 +868,7 @@ func (s *Service) Status(unit, sha string, version int, attest bool) (Status, er
 	}
 	for _, w := range ws[from:] {
 		st.Windows = append(st.Windows, WindowBrief{Hour: w.Hour, State: w.State, Reasons: w.Reasons, Events: w.Events(), Allowed: w.Allowed + w.AmbiguousProto,
-			Expected: w.Expected, Unexpected: w.Unexpected, Unattributed: w.Unattributed})
+			Expected: w.Expected, Unexpected: w.Unexpected, Unattributed: w.Unattributed, UnattributedJudgeable: w.UnattributedJudgeable})
 	}
 	if g.Shadow != nil {
 		if need := MinRunWindows - g.Shadow.RunWindows; need > 0 {
@@ -780,7 +888,9 @@ func (s *Service) Status(unit, sha string, version int, attest bool) (Status, er
 }
 
 // compute loads and verifies a record and builds its report. A record that
-// fails verification yields a FAILING report carrying the problem.
+// fails verification yields a FAILING report carrying the problem. The
+// OTHER records of the same policy hash (F1) and the open window of the
+// active instance (F7) are included as evidence.
 func (s *Service) compute(d recDir, r Record, p cagepolicy.Policy, active *cagepolicy.Policy) (cagepolicy.GateReport, []Window, string, error) {
 	ws, _, problem := d.loadWindows(r)
 	es, auditHead, aprob := d.loadAudit(r)
@@ -796,9 +906,77 @@ func (s *Service) compute(d recDir, r Record, p cagepolicy.Policy, active *cagep
 	if err != nil {
 		return cagepolicy.GateReport{}, nil, "", err
 	}
+	var others []PriorRecord
+	if recs, lerr := listRecords(s.cfg.Dir, r.Unit, r.SHA); lerr != nil {
+		problem = "cannot list the shadow records of this binary: " + lerr.Error()
+	} else {
+		for _, od := range recs {
+			if filepath.Base(od.dir) == r.ID {
+				continue
+			}
+			or, oerr := od.loadRecord()
+			if oerr != nil {
+				// an unreadable record could hold anything: fail closed
+				others = append(others, PriorRecord{Record: Record{ID: filepath.Base(od.dir)}, Integrity: oerr.Error()})
+				continue
+			}
+			if or.PolicyVersion != r.PolicyVersion || or.PolicyHash != r.PolicyHash {
+				continue
+			}
+			ows, _, op := od.loadWindows(or)
+			oes, _, oap := od.loadAudit(or)
+			if op == "" && oap != "" {
+				op = "audit log: " + oap
+			}
+			if op == "" {
+				if _, mp := verifyWindowsAgainstAudit(ows, oes); mp != "" {
+					op = mp
+				}
+			}
+			others = append(others, PriorRecord{Record: or, Windows: ows, Integrity: op, LostPending: s.pendingLost(or.ID)})
+		}
+	}
+	open, pending := s.openState(r.ID)
 	g := ComputeReport(ReportInput{Unit: r.Unit, SHA: r.SHA, Policy: p, Active: active, Record: r, Windows: ws, AuditHead: auditHead,
-		Integrity: problem, CannotShadow: ev.CannotShadow, Critical: ev.Critical, Machine: s.cfg.MachineID, Now: s.cfg.Clock.Wall()})
+		Integrity: problem, CannotShadow: ev.CannotShadow, Critical: ev.Critical, Machine: s.cfg.MachineID, Now: s.cfg.Clock.Wall(),
+		Others: others, Open: open, LostPending: pending})
 	return g, ws, problem, nil
+}
+
+// openState snapshots the unclosed window and the non-durable evidence_lost
+// marks of the instance of record id (nil/empty when it is not active).
+func (s *Service) openState(id string) (*Window, []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, i := range s.insts {
+		if i.rec.ID == id {
+			i.mu.RLock()
+			w := i.cur.snapshot()
+			i.mu.RUnlock()
+			return &w, append([]string(nil), i.lostPending...)
+		}
+	}
+	return nil, s.pendingLostLocked(id)
+}
+
+func (s *Service) pendingLost(id string) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, i := range s.insts {
+		if i.rec.ID == id {
+			return append([]string(nil), i.lostPending...)
+		}
+	}
+	return s.pendingLostLocked(id)
+}
+
+func (s *Service) pendingLostLocked(id string) []string {
+	for _, i := range s.retired {
+		if i.rec.ID == id {
+			return append([]string(nil), i.lostPending...)
+		}
+	}
+	return nil
 }
 
 // Gate implements cagepolicy.GateVerifier: the REAL gate. It builds the

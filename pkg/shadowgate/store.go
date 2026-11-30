@@ -40,8 +40,11 @@ const (
 	maxAuditBytes    = 2 << 20
 	maxAuditEntry    = 1 << 10
 	maxWindowsLoaded = (MaxRecordDays + 2) * 24
-	// MaxRecordsPerTarget bounds the stopped records kept per (unit, sha).
-	MaxRecordsPerTarget = 8
+	// MaxRecordsPerTarget caps the start/stop cycles (records) of ONE policy
+	// version of a (unit, sha); MaxRecordsPerUnitSHA caps all versions. Records
+	// are never evicted: `shadow start` beyond the cap is refused (F1).
+	MaxRecordsPerTarget  = 8
+	MaxRecordsPerUnitSHA = 32
 )
 
 // Record is the durable header of one shadow (one policy version of one
@@ -64,6 +67,8 @@ type Record struct {
 	// different sha running at that path is a binary replacement.
 	ExePath        string `json:"exe_path,omitempty"`
 	BinaryReplaced bool   `json:"binary_replaced,omitempty"`
+	// EvidenceLost is the durable tombstone list (F2).
+	EvidenceLost []string `json:"evidence_lost,omitempty"`
 }
 
 var idPattern = regexp.MustCompile(`^v[0-9]{4,}-[0-9a-f]{12}-[0-9]{1,12}$`)
@@ -276,7 +281,7 @@ func (d recDir) loadWindows(r Record) (ws []Window, head string, problem string)
 type AuditEntry struct {
 	Seq    uint64    `json:"seq"`
 	Time   time.Time `json:"time"`
-	Event  string    `json:"event"` // start | stop | window | restart | binary_replaced | clock | healed
+	Event  string    `json:"event"` // start | stop | window | restart | binary_replaced | clock | healed | evidence_lost
 	Detail string    `json:"detail,omitempty"`
 	Prev   string    `json:"prev"`
 	Hash   string    `json:"hash"`

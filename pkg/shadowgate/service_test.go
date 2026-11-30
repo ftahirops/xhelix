@@ -349,7 +349,7 @@ func TestBinaryReplacementInvalidatesShadow(t *testing.T) {
 	}
 }
 
-func TestChildExecAndOtherBinariesAreCountedNotJudged(t *testing.T) {
+func TestChildExecAndOtherBinariesAreCountedAndJudged(t *testing.T) {
 	h := newHarness(t, nil)
 	h.start()
 	h.run(30*time.Minute, nil)
@@ -357,10 +357,11 @@ func TestChildExecAndOtherBinariesAreCountedNotJudged(t *testing.T) {
 	child.ExePath = "/bin/sh"
 	child.ParentSHA256 = tSHA
 	h.svc.ObserveUnitEvent(execEv(h.clk.Wall(), "/bin/sh"), child)
-	h.svc.ObserveUnitEvent(connectEv(h.clk.Wall(), "203.0.113.5", 80, true), child) // the child's own egress is the child's profile
+	h.svc.ObserveUnitEvent(connectEv(h.clk.Wall(), "203.0.113.5", 80, true), child) // F3: the child's egress is judged against the unit's policy
 	h.run(40*time.Minute, nil)
 	st, _ := h.svc.Status(tUnit, tSHA, 1, false)
-	if st.Report.Shadow.ChildExecs != 1 || st.Report.Shadow.UnexpectedBlocks != 0 {
+	// /bin/sh of the other sha is an owner-REJECTED exec (expected); the connect is an unexpected would-block
+	if st.Report.Shadow.ChildExecs != 1 || st.Report.Shadow.UnexpectedBlocks != 1 || st.Report.Shadow.ExpectedBlocks != 1 {
 		t.Fatalf("%+v", st.Report.Shadow)
 	}
 }
@@ -375,7 +376,7 @@ func TestUnattributedNeverAllowedOrBlockedAndDegradesWindow(t *testing.T) {
 		h.goodTraffic(now)
 		if n < 40 {
 			n++
-			h.svc.ObserveUnitEvent(connectEv(now, "10.0.0.5", 5432, true), noSHA) // unit known, binary unknown
+			h.svc.ObserveUnitEvent(execEv(now, "/tmp/x"), noSHA) // unit known, binary unknown: an exec cannot be judged
 		}
 	})
 	st, _ := h.svc.Status(tUnit, tSHA, 1, false)
@@ -384,7 +385,7 @@ func TestUnattributedNeverAllowedOrBlockedAndDegradesWindow(t *testing.T) {
 	}
 	degraded := false
 	for _, w := range st.Windows {
-		if w.State == StateDegraded && hasReason(w, "high_unattributed_ratio") {
+		if w.State == StateDegraded && hasReason(w, "unattributed_judgeable") {
 			degraded = true
 		}
 	}

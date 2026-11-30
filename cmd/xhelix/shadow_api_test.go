@@ -17,6 +17,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/localapi"
 	"github.com/xhelix/xhelix/pkg/model"
 	"github.com/xhelix/xhelix/pkg/shadowgate"
+	"github.com/xhelix/xhelix/sensors"
 )
 
 // Tests that call registerUnitLearningAPI (unit_learning_test, unit_tier_test)
@@ -395,6 +396,21 @@ func TestShadowLossSampler(t *testing.T) {
 	// "unhealthy": the window can never be complete
 	l := shadowLoss(sensorStub{h: sensorHealth(10, 20, 0, 0, 3, true, false)}.sensors(), func() uint64 { return 7 })
 	if l.KernelHigh != 10 || l.KernelLow != 20 || l.ForkRateLimited != 3 || l.Unhealthy != 1 || l.AttrLoss != 7 {
+		t.Fatalf("%+v", l)
+	}
+}
+
+// F4: skipped kernel programs and unitemised aggregate drops reach the gate.
+func TestShadowLossSamplerSkippedAndAggregate(t *testing.T) {
+	h := sensorHealth(0, 0, 0, 0, 0, true, true)
+	h.SkippedPrograms, h.DropCount = 2, 9
+	l := shadowLoss(sensorStub{h: h}.sensors(), nil)
+	if l.Skipped != 2 || l.DropAggregate != 9 {
+		t.Fatalf("%+v", l)
+	}
+	// a sensor without kernel programs (fim, decoy) does not feed the aggregate
+	h2 := sensors.Health{Healthy: true, DropCount: 5}
+	if l := shadowLoss(sensorStub{h: h2}.sensors(), nil); l.DropAggregate != 0 || l.Skipped != 0 {
 		t.Fatalf("%+v", l)
 	}
 }

@@ -185,7 +185,7 @@ func TestPolicyCLIPinAndExpectHead(t *testing.T) {
 	}
 	pubFile := filepath.Join(t.TempDir(), "pub")
 	os.WriteFile(pubFile, []byte(base64.StdEncoding.EncodeToString(d.pub)), 0o644)
-	args := []string{"verify", "--log-dir", d.store.LogDir(), "--pub", pubFile}
+	args := []string{"verify", "--log-dir", d.store.LogDir(), "--pub", pubFile, "--skip-attestation"}
 	if out, err := d.run(append(args, "--expect-head", pin.Hash, "--expect-count", "1")...); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}

@@ -2,7 +2,7 @@ Shadow of worker.service policy v2 (sha256 aaaaaaaaaaaaaaa~)  [active]
   policy hash bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
   record v0002-bbbbbbbbbbbb-1893456000  started 2030-03-01 00:00 UTC
   windows: 28 complete, 1 degraded, 1 incomplete (30 total)
-  soak: 12 of 168 consecutive complete windows (0.5 of 7 days); 2 distinct day(s) with traffic (need 5)
+  soak: 12 of 168 consecutive complete windows (0.5 of 7 days); 2 active day(s) with >= 50 events (min_events_per_active_day; need 5 days)
   earliest pass: 2030-03-08 00:00 UTC if nothing is lost (156 more hour(s))
   events evaluated: egress 100, exec 3 | allowed 90 (ambiguous-proto 0) | expected blocks 4 | UNEXPECTED would-blocks 5 | unattributed 0
 

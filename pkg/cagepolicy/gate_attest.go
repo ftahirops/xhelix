@@ -83,6 +83,10 @@ type ShadowEvidence struct {
 	UnexpectedTruncated bool          `json:"unexpected_truncated,omitempty"`
 	CannotShadow        []string      `json:"cannot_shadow,omitempty"`
 	Notes               []string      `json:"notes,omitempty"`
+	// MinEventsPerActiveDay is the liveness threshold the report was
+	// computed with (F4): a day counts as active only with at least this
+	// many evaluated events.
+	MinEventsPerActiveDay int `json:"min_events_per_active_day,omitempty"`
 }
 
 func attestMessage(hash string) []byte {

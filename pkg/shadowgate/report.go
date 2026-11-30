@@ -17,6 +17,10 @@ const MinRunWindows = cagepolicy.MinShadowDays * 24
 // which the unit produced evaluated traffic.
 const MinActiveDays = 5
 
+// MinEventsPerActiveDay is the liveness floor: a UTC day of the run counts as
+// active only with at least this many evaluated events.
+const MinEventsPerActiveDay = 50
+
 const maxBlockers = 40
 
 // ReportInput is everything the gate computation reads. ComputeReport is a
@@ -33,6 +37,23 @@ type ReportInput struct {
 	Critical     int
 	Machine      string
 	Now          time.Time
+	// Others are the OTHER shadow records of the same (unit, sha, policy
+	// version, policy hash) (F1): their evidence counts against the gate
+	// (an unexpected would-block, a lost window or a replaced binary in ANY
+	// record fails it), but their windows never count toward this soak.
+	Others []PriorRecord
+	// Open is a snapshot of the unclosed window of the active instance (F7).
+	Open *Window
+	// LostPending are in-memory evidence_lost marks not yet durable (F2).
+	LostPending []string
+}
+
+// PriorRecord is another record of the same policy hash.
+type PriorRecord struct {
+	Record      Record
+	Windows     []Window
+	Integrity   string
+	LostPending []string
 }
 
 // ComputeReport builds the (unsealed, unattested) gate report.
@@ -89,11 +110,9 @@ func ComputeReport(in ReportInput) cagepolicy.GateReport {
 		run = append([]Window{w}, run...)
 	}
 	ev.RunWindows = len(run)
-	days := map[string]bool{}
+	dayEvents := map[string]uint64{}
 	for _, w := range run {
-		if w.Events() > 0 {
-			days[w.Hour.UTC().Format("2006-01-02")] = true
-		}
+		dayEvents[w.Hour.UTC().Format("2006-01-02")] += w.Events()
 		ev.Loss.HighPriority += w.Loss.KernelHigh + w.Loss.ConsumerHigh + w.Loss.HighTotal
 		ev.Loss.Decode += w.Loss.Decode
 		ev.Loss.ForkRateLimited += w.Loss.ForkRateLimited
@@ -101,7 +120,12 @@ func ComputeReport(in ReportInput) cagepolicy.GateReport {
 		ev.Loss.FloodAlarms += w.Loss.FloodAlarms
 		ev.Loss.ArgvUnavailable += w.Loss.ArgvUnavailable
 	}
-	ev.ActiveDays = len(days)
+	ev.MinEventsPerActiveDay = MinEventsPerActiveDay
+	for _, n := range dayEvents {
+		if n >= MinEventsPerActiveDay {
+			ev.ActiveDays++
+		}
+	}
 
 	// evidence over the WHOLE record
 	exp, unex := map[blockKey]*cagepolicy.ShadowBlock{}, map[blockKey]*cagepolicy.ShadowBlock{}
@@ -123,7 +147,16 @@ func ComputeReport(in ReportInput) cagepolicy.GateReport {
 		}
 	}
 	var overflow uint64
-	for _, w := range in.Windows {
+	all := append([]Window(nil), in.Windows...)
+	for _, o := range in.Others {
+		all = append(all, o.Windows...)
+	}
+	if in.Open != nil {
+		all = append(all, *in.Open) // F7: the unclosed window counts as evidence
+	}
+	var unjudgeable uint64
+	for _, w := range all {
+		unjudgeable += w.UnattributedJudgeable
 		for k, v := range w.Evaluated {
 			ev.Evaluated[k] += v
 		}
@@ -141,6 +174,17 @@ func ComputeReport(in ReportInput) cagepolicy.GateReport {
 	var trunc bool
 	ev.Unexpected, trunc = capBlocksTrunc(unex, MaxReportRows)
 	ev.UnexpectedTruncated = trunc || overflow > 0
+
+	if n := len(in.Others); n > 0 {
+		ev.Notes = append(ev.Notes, fmt.Sprintf("evidence of %d earlier shadow record(s) of this policy hash is included: a would-block in any of them fails the gate", n))
+	}
+	if ev.ChildExecs > 0 {
+		ev.Notes = append(ev.Notes, fmt.Sprintf("%d exec(s) of a binary other than the unit's own were observed in the unit's cgroup and judged against exec_allow", ev.ChildExecs))
+	}
+	ev.Notes = append(ev.Notes, "scope: every process in the unit's cgroup (children and grandchildren, any binary) is judged against the policy")
+	if unjudgeable > 0 {
+		ev.Notes = append(ev.Notes, fmt.Sprintf("%d unjudgeable event(s) in the unit's cgroup (missing digest/address/port/path)", unjudgeable))
+	}
 
 	g := cagepolicy.GateReport{Format: cagepolicy.GateReportFormat, Unit: in.Unit, SHA256: in.SHA, PolicyVersion: p.PolicyVersion, PolicyHash: p.Hash,
 		CriticalCount: in.Critical, DiffVsActive: cagepolicy.DiffPolicies(in.Active, p).Summary(), MachineID: in.Machine, Shadow: ev}
@@ -182,13 +226,30 @@ func ComputeReport(in ReportInput) cagepolicy.GateReport {
 			len(run), MinRunWindows, need, in.Now.UTC().Add(time.Duration(need)*time.Hour).Format("2006-01-02 15:04Z"))
 	}
 	if len(run) > 0 && ev.ActiveDays < MinActiveDays {
-		add("only %d distinct day(s) with traffic for the unit in the soak; %d required", ev.ActiveDays, MinActiveDays)
+		add("only %d distinct day(s) with at least min_events_per_active_day=%d evaluated events in the soak; %d required (the unit is not provably alive: trivial traffic cannot pass)", ev.ActiveDays, MinEventsPerActiveDay, MinActiveDays)
+	}
+	lost := append(append([]string(nil), r.EvidenceLost...), in.LostPending...)
+	for _, o := range in.Others {
+		lost = append(lost, o.Record.EvidenceLost...)
+		lost = append(lost, o.LostPending...)
+		if o.Integrity != "" {
+			add("an earlier shadow record %s of this policy hash failed verification: %s", o.Record.ID, o.Integrity)
+		}
+		if o.Record.BinaryReplaced {
+			add("the unit's binary was replaced during the earlier shadow record %s: restart for the new binary", o.Record.ID)
+		}
+	}
+	if len(lost) > 0 {
+		add("evidence lost: %d shadow window(s) could not be persisted or were discarded (%s); the soak cannot be trusted for this policy version and only a NEW policy version clears it", len(lost), review.CleanText(strings.Join(lost[:minInt(len(lost), 2)], "; "), 160))
+	}
+	if in.Open != nil && in.Open.UnattributedJudgeable > MaxUnattributedJudgeable {
+		add("the open window already holds %d unjudgeable event(s) of the unit (tolerance %d per window)", in.Open.UnattributedJudgeable, MaxUnattributedJudgeable)
 	}
 	if len(run) > 0 && in.Now.Sub(g.ShadowEnd) > cagepolicy.MaxGateAge {
 		add("the last complete window ended more than %s ago: the shadow is not running or stopped losing data", cagepolicy.MaxGateAge)
 	}
 	if ev.UnexpectedBlocks > 0 {
-		add("%d unexpected would-block event(s) over %d distinct behaviour(s): the policy would have blocked behaviour the owner did not reject (default deny); add it through a new review revision", ev.UnexpectedBlocks, len(ev.Unexpected))
+		add("%d unexpected would-block event(s) over %d distinct behaviour(s): the policy would have blocked behaviour the owner did not reject (default deny); add it through a new review revision; evidence spans all shadow records of this policy hash and the open window, so only a NEW policy version clears it", ev.UnexpectedBlocks, len(ev.Unexpected))
 	}
 	if len(in.CannotShadow) > 0 {
 		add("%d policy entr(ies) cannot be shadow-evaluated (named, record-only or peer-scoped): the zero-would-block claim would be vacuous for them", len(in.CannotShadow))
@@ -225,4 +286,11 @@ func capBlocksTrunc(m map[blockKey]*cagepolicy.ShadowBlock, n int) ([]cagepolicy
 		return out[:n], true
 	}
 	return out, false
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
 }

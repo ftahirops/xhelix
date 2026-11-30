@@ -4,11 +4,15 @@ import (
 	"context"
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/activity"
@@ -891,4 +895,100 @@ func registerLocalAPIHandlers(srv *localapi.Server, hist *storehistory.Store,
 			}
 		}
 	})
+}
+
+// loadOrCreateAttestKey loads the shadow-gate attestation key STRICTLY, or
+// creates it when (and only when) the path does not exist. Unlike
+// loadOrGenerateEd25519Key it NEVER regenerates over an existing path: a
+// key that is unreadable, the wrong length, a symlink, not a regular file,
+// owned by someone else, readable or writable by group/other, or whose two
+// halves disagree is a hard ERROR (the gate then stays on RefuseGate).
+//
+// KEY ROTATION is an explicit operator action: stop the daemon, move the
+// old file away, start it again (a new key is created). Reports attested by
+// the old key no longer verify against the new trusted key, so every
+// in-flight activation must be re-gated. There is deliberately no automatic
+// rotation.
+func loadOrCreateAttestKey(path string) (ed25519.PrivateKey, error) {
+	priv, err := readAttestKeyStrict(path)
+	if err == nil {
+		return priv, nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	_, priv, err = ed25519.GenerateKey(nil)
+	if err != nil {
+		return nil, err
+	}
+	// temp file (O_EXCL, 0600) -> fsync -> hard link into place (atomic and
+	// NEVER replaces an existing path, unlike rename) -> fsync dir
+	tmp, err := os.OpenFile(filepath.Join(dir, fmt.Sprintf(".%s.tmp-%d-%d", filepath.Base(path), os.Getpid(), time.Now().UnixNano())), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	tn := tmp.Name()
+	defer os.Remove(tn)
+	if _, err := tmp.Write(priv); err != nil {
+		tmp.Close()
+		return nil, err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return nil, err
+	}
+	if err := tmp.Close(); err != nil {
+		return nil, err
+	}
+	if err := os.Link(tn, path); err != nil {
+		if errors.Is(err, fs.ErrExist) { // lost a race or a squatter: judge what is there, never replace it
+			return readAttestKeyStrict(path)
+		}
+		return nil, fmt.Errorf("install attestation key: %w", err)
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		d.Close()
+	}
+	return readAttestKeyStrict(path)
+}
+
+func readAttestKeyStrict(path string) (ed25519.PrivateKey, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("attestation key %s is a symlink: refusing", path)
+		}
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("attestation key %s is not a regular file: refusing", path)
+	}
+	if fi.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("attestation key %s has unsafe mode %04o (must be 0600 or stricter): refusing", path, fi.Mode().Perm())
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st.Uid != uint32(os.Geteuid()) {
+		return nil, fmt.Errorf("attestation key %s is owned by uid %d, not the daemon (uid %d): refusing", path, st.Uid, os.Geteuid())
+	}
+	if fi.Size() != ed25519.PrivateKeySize {
+		return nil, fmt.Errorf("attestation key %s has length %d, want %d: refusing (it is never regenerated over an existing file)", path, fi.Size(), ed25519.PrivateKeySize)
+	}
+	buf := make([]byte, ed25519.PrivateKeySize)
+	if _, err := io.ReadFull(f, buf); err != nil {
+		return nil, err
+	}
+	priv := ed25519.PrivateKey(buf)
+	if !ed25519.NewKeyFromSeed(priv.Seed()).Equal(priv) {
+		return nil, fmt.Errorf("attestation key %s: public half does not match the seed: refusing", path)
+	}
+	return priv, nil
 }

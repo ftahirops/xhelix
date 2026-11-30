@@ -214,7 +214,7 @@ var (
 	hintSHA   = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	hintPath  = regexp.MustCompile(`^/[A-Za-z0-9._/+@-]{1,200}$`)
 	hintClass = regexp.MustCompile(`^[a-z0-9_]{1,64}$`)
-	hintUnit  = regexp.MustCompile(`^[A-Za-z0-9:_.@-]{1,200}$`)
+	hintUnit  = regexp.MustCompile(`^[A-Za-z0-9:_.@][A-Za-z0-9:_.@-]{0,199}$`) // never starts with '-': it would become a flag
 )
 
 // shadowHint turns a would-block key into the `review add-own` command that
@@ -282,8 +282,14 @@ func renderShadowStatus(w io.Writer, st *shadowgate.Status, full bool) {
 		ev = &cagepolicy.ShadowEvidence{}
 	}
 	fmt.Fprintf(w, "  windows: %d complete, %d degraded, %d incomplete (%d total)\n", ev.WindowsComplete, ev.WindowsDegraded, ev.WindowsIncomplete, ev.WindowsTotal)
-	fmt.Fprintf(w, "  soak: %d of %d consecutive complete windows (%.1f of %d days); %d distinct day(s) with traffic (need %d)\n",
-		ev.RunWindows, shadowgate.MinRunWindows, float64(ev.RunWindows)/24, cagepolicy.MinShadowDays, ev.ActiveDays, shadowgate.MinActiveDays)
+	fmt.Fprintf(w, "  soak: %d of %d consecutive complete windows (%.1f of %d days); %d active day(s) with >= %d events (min_events_per_active_day; need %d days)\n",
+		ev.RunWindows, shadowgate.MinRunWindows, float64(ev.RunWindows)/24, cagepolicy.MinShadowDays, ev.ActiveDays, shadowgate.MinEventsPerActiveDay, shadowgate.MinActiveDays)
+	for _, n := range ev.Notes {
+		fmt.Fprintf(w, "  note: %s\n", rsan(n))
+	}
+	if len(r.EvidenceLost) > 0 {
+		fmt.Fprintf(w, "  !! EVIDENCE LOST (%d mark(s)): %s\n", len(r.EvidenceLost), rsan(strings.Join(r.EvidenceLost, "; ")))
+	}
 	if !st.ETA.IsZero() {
 		fmt.Fprintf(w, "  earliest pass: %s UTC if nothing is lost (%d more hour(s))\n", st.ETA.UTC().Format("2006-01-02 15:04"), st.Needed)
 	}
@@ -403,6 +409,13 @@ func verifyGateReportFile(w io.Writer, file string, pub ed25519.PublicKey) error
 		rsan(g.Hash), rsan(g.Unit), g.PolicyVersion, rsan(g.PolicyHash), rsan(g.Attest.KeyID), rsan(string(g.Result)),
 		g.ShadowStart.UTC().Format(time.RFC3339), g.ShadowEnd.UTC().Format(time.RFC3339), g.Days, rsan(g.MachineID))
 	fmt.Fprintln(w, "  (the attestation proves only that this daemon computed it; it is not proof the shadow saw everything)")
+	fmt.Fprintf(w, "RESULT: %s\n", rsan(string(g.Result)))
+	if g.Result != cagepolicy.GatePass {
+		for _, b := range g.Blockers {
+			fmt.Fprintf(w, "  blocker: %s\n", rsan(b))
+		}
+		return fmt.Errorf("gate report result is %q, not pass", rsan(string(g.Result)))
+	}
 	return nil
 }
 

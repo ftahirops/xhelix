@@ -421,7 +421,7 @@ func TestPolicyCLIOfflineVerify(t *testing.T) {
 	}
 	// activation log verification offline, with signatures
 	d.run("activate", "web", "v1", "--key", d.keyFile(), "--signer", "alice", "--reason", "go live", "--yes")
-	out, err = d.run("verify", "--log-dir", d.store.LogDir(), "--pub", pubFile, "--policy-dir", filepath.Join(filepath.Dir(d.store.LogDir()), "versions"))
+	out, err = d.run("verify", "--log-dir", d.store.LogDir(), "--pub", pubFile, "--skip-attestation", "--policy-dir", filepath.Join(filepath.Dir(d.store.LogDir()), "versions"))
 	if err != nil || !strings.Contains(out, "ok=true records=1") {
 		t.Fatalf("log verify: %v\n%s", err, out)
 	}

@@ -47,6 +47,11 @@ const (
 	// MaxRecordDays: a shadow record stops observing after this long (a
 	// bounded store; restart it for a fresh soak).
 	MaxRecordDays = 45
+	// MaxUnattributedJudgeable is the absolute per-window tolerance for
+	// events of a judgeable kind (connect/exec/listen/file write) inside the
+	// unit's cgroup that could not be judged (e.g. an exec of a short-lived
+	// process with no image digest). Above it the window is degraded.
+	MaxUnattributedJudgeable = 3
 )
 
 // Loss is a snapshot of the cumulative sensor loss counters (summed over
@@ -67,6 +72,14 @@ type Loss struct {
 	AttrLoss uint64 `json:"attribution_loss"`
 	// Unhealthy is NOT cumulative: the number of sensors unhealthy right now.
 	Unhealthy uint64 `json:"unhealthy"`
+	// Skipped is NOT cumulative: the number of kernel programs that were
+	// skipped at attach time right now (partial coverage). Any skipped
+	// program makes the window incomplete (F4).
+	Skipped uint64 `json:"skipped_programs"`
+	// DropAggregate is the cumulative combined drop total (sensors.Health
+	// DropCount of the kernel-telemetry sensors); growth with no itemised
+	// per-priority counter growing is unexplained loss (F4).
+	DropAggregate uint64 `json:"drop_aggregate"`
 }
 
 // Sub returns cur-base per counter; reset reports a counter that went down.
@@ -84,7 +97,7 @@ func (cur Loss) Sub(base Loss) (d Loss, reset bool) {
 		ForkRateLimited: sub(cur.ForkRateLimited, base.ForkRateLimited), Decode: sub(cur.Decode, base.Decode),
 		Ringbuf: sub(cur.Ringbuf, base.Ringbuf), HighTotal: sub(cur.HighTotal, base.HighTotal),
 		ArgvUnavailable: sub(cur.ArgvUnavailable, base.ArgvUnavailable), FloodAlarms: sub(cur.FloodAlarms, base.FloodAlarms),
-		AttrLoss: sub(cur.AttrLoss, base.AttrLoss),
+		AttrLoss: sub(cur.AttrLoss, base.AttrLoss), DropAggregate: sub(cur.DropAggregate, base.DropAggregate),
 	}
 	return d, reset
 }
@@ -110,7 +123,16 @@ type Window struct {
 	Expected       uint64            `json:"expected_blocks"`
 	Unexpected     uint64            `json:"unexpected_blocks"`
 	Unattributed   uint64            `json:"unattributed"`
-	ChildExecs     uint64            `json:"child_exec_not_evaluated"`
+	// ChildExecs counts execs of a binary other than the unit's own inside
+	// the unit's cgroup. They are JUDGED against exec_allow like every other
+	// event of the cgroup (F3); this is the count, not an exemption.
+	ChildExecs uint64 `json:"child_exec_judged"`
+	// UnattributedJudgeable counts events of a judgeable kind (connect, exec,
+	// listen, file write) inside the unit's cgroup that could not be judged
+	// (missing digest, address, port or path). UnattributedKeys lists up to
+	// maxUnattributedKeys distinct descriptors of them (F5).
+	UnattributedJudgeable uint64   `json:"unattributed_judgeable,omitempty"`
+	UnattributedKeys      []string `json:"unattributed_keys,omitempty"`
 
 	ExpectedRows       []cagepolicy.ShadowBlock `json:"expected_rows,omitempty"`
 	UnexpectedRows     []cagepolicy.ShadowBlock `json:"unexpected_rows,omitempty"`
@@ -164,16 +186,18 @@ type acc struct {
 	unexpected     atomic.Uint64
 	unattributed   atomic.Uint64
 	childExecs     atomic.Uint64
+	unattrJudge    atomic.Uint64
 
 	mu       sync.Mutex
 	expRows  map[blockKey]*cagepolicy.ShadowBlock
 	unexRows map[blockKey]*cagepolicy.ShadowBlock
 	overflow uint64
+	unKeys   map[string]uint64
 	reasons  []string // incomplete reasons raised while open
 }
 
 func newAcc(hour, start time.Time) *acc {
-	return &acc{hour: hour, start: start, expRows: map[blockKey]*cagepolicy.ShadowBlock{}, unexRows: map[blockKey]*cagepolicy.ShadowBlock{}}
+	return &acc{hour: hour, start: start, expRows: map[blockKey]*cagepolicy.ShadowBlock{}, unexRows: map[blockKey]*cagepolicy.ShadowBlock{}, unKeys: map[string]uint64{}}
 }
 
 func kindIndex(k Kind) int {
@@ -201,7 +225,21 @@ func (a *acc) addReason(r string) {
 	}
 }
 
+const maxUnattributedKeys = 16
+
+// unattributedJudgeable counts one unjudgeable event of a judgeable kind and
+// remembers a bounded set of descriptors.
+func (a *acc) unattributedJudgeable(desc string) {
+	a.unattrJudge.Add(1)
+	a.mu.Lock()
+	if _, ok := a.unKeys[desc]; ok || len(a.unKeys) < maxUnattributedKeys {
+		a.unKeys[desc]++
+	}
+	a.mu.Unlock()
+}
+
 func (a *acc) block(v Verdict, k Kind, at time.Time) {
+	v.Key = clipKey(v.Key)
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	rows, max := a.unexRows, MaxUnexpectedRows
@@ -262,8 +300,13 @@ func (a *acc) snapshot() Window {
 	w.Allowed, w.AmbiguousProto = a.allowed.Load(), a.ambiguousProto.Load()
 	w.Expected, w.Unexpected = a.expected.Load(), a.unexpected.Load()
 	w.Unattributed, w.ChildExecs = a.unattributed.Load(), a.childExecs.Load()
+	w.UnattributedJudgeable = a.unattrJudge.Load()
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	for k := range a.unKeys {
+		w.UnattributedKeys = append(w.UnattributedKeys, k)
+	}
+	sort.Strings(w.UnattributedKeys)
 	w.ExpectedRows, w.UnexpectedRows = sortedRows(a.expRows), sortedRows(a.unexRows)
 	w.UnexpectedOverflow = a.overflow
 	w.Reasons = append([]string(nil), a.reasons...)
@@ -301,6 +344,11 @@ func ClassifyWindow(w Window, holes []string, reset bool, sawUnhealthy bool) (St
 	if d.AttrLoss > 0 {
 		inc = append(inc, "attribution_loss")
 	}
+	// the aggregate drop counter grew while no itemised counter did: loss of
+	// unknown priority, so completeness cannot be claimed
+	if d.DropAggregate > 0 && d.KernelHigh+d.KernelLow+d.ConsumerHigh+d.ConsumerLow+d.Decode+d.Ringbuf+d.ForkRateLimited == 0 {
+		inc = append(inc, "drops_not_itemised")
+	}
 	if reset {
 		inc = append(inc, "loss_counter_reset")
 	}
@@ -312,6 +360,9 @@ func ClassifyWindow(w Window, holes []string, reset bool, sawUnhealthy bool) (St
 	}
 	if d.FloodAlarms > 0 {
 		deg = append(deg, "flood_alarm")
+	}
+	if w.UnattributedJudgeable > MaxUnattributedJudgeable {
+		deg = append(deg, "unattributed_judgeable")
 	}
 	total := w.Events() + w.Unattributed
 	if w.Unattributed >= MinUnattributed && float64(w.Unattributed) > MaxUnattributedRatio*float64(total) {
@@ -349,4 +400,45 @@ func capReasons(r []string) []string {
 
 func (w Window) String() string {
 	return fmt.Sprintf("%s %s", w.Hour.Format("2006-01-02T15"), w.State)
+}
+
+func marshalWindow(w Window) ([]byte, error) { return json.Marshal(w) }
+
+// maxKeyLen bounds one row key (a path or address taken from the event) so a
+// hostile name cannot blow a window past maxWindowBytes.
+const maxKeyLen = 512
+
+func clipKey(k string) string {
+	if len(k) <= maxKeyLen {
+		return k
+	}
+	return k[:maxKeyLen] + "...(truncated)"
+}
+
+// shrinkToFit makes the window fit maxWindowBytes DETERMINISTICALLY by
+// dropping the lowest-ranked rows (rows are sorted by count, key). Every
+// counter is kept and the dropped unexpected rows' events are accounted in
+// UnexpectedOverflow, so a shrunk window still fails the gate for the
+// behaviour it counted: evidence is reduced in detail, never dropped.
+func (w *Window) shrinkToFit() {
+	for {
+		raw, err := json.Marshal(w)
+		if err == nil && len(raw) < maxWindowBytes-1024 {
+			return
+		}
+		switch {
+		case len(w.UnexpectedRows) > 0:
+			keep := len(w.UnexpectedRows) / 2
+			for _, r := range w.UnexpectedRows[keep:] {
+				w.UnexpectedOverflow += r.Count
+			}
+			w.UnexpectedRows = w.UnexpectedRows[:keep]
+		case len(w.ExpectedRows) > 0:
+			w.ExpectedRows = w.ExpectedRows[:len(w.ExpectedRows)/2]
+		case len(w.UnattributedKeys) > 0:
+			w.UnattributedKeys = w.UnattributedKeys[:len(w.UnattributedKeys)/2]
+		default:
+			return
+		}
+	}
 }

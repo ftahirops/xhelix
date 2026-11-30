@@ -443,7 +443,7 @@ func newPolicyPinCmd(sock *string) *cobra.Command {
 func newPolicyVerifyCmd(sock *string) *cobra.Command {
 	var pubArg, candFile, logDir, polDir, unit, sha, expectHead, gatePubArg, gateReport string
 	var expectCount uint64
-	var chain, asJSON bool
+	var chain, asJSON, skipAttest bool
 	cmd := &cobra.Command{Use: "verify [policy.json]", Short: "Verify offline (no daemon): a policy file's hash and strict form; --candidate recompiles it from its signed candidate; --chain verifies the version chain; --log-dir verifies an activation log; --unit asks the daemon", Args: cobra.MaximumNArgs(1), SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			w := cmd.OutOrStdout()
@@ -520,6 +520,15 @@ func newPolicyVerifyCmd(sock *string) *cobra.Command {
 				}
 				if !rep.OK {
 					return fmt.Errorf("activation log verification FAILED")
+				}
+				if gatePub == nil && rep.Records > 0 {
+					// the log holds activations that relied on gate reports; without
+					// the daemon attestation key they were NOT checked for a daemon
+					// attestation (a fixture-format report passes the shape checks)
+					fmt.Fprintln(w, "!! ATTESTATION NOT VERIFIED: --gate-pub was not given, so the stored gate reports were not checked for a daemon attestation")
+					if !skipAttest {
+						return fmt.Errorf("attestation not verified: pass --gate-pub <daemon attestation key> (or --skip-attestation to accept that risk explicitly)")
+					}
 				}
 				return nil
 			}
@@ -599,6 +608,7 @@ func newPolicyVerifyCmd(sock *string) *cobra.Command {
 	cmd.Flags().StringVar(&expectHead, "expect-head", "", "with --log-dir: a previously recorded record hash that must be part of the log (with --expect-count: the record at that count)")
 	cmd.Flags().Uint64Var(&expectCount, "expect-count", 0, "with --log-dir: the log must have at least this many records")
 	cmd.Flags().StringVar(&gatePubArg, "gate-pub", "", "the daemon's shadow-gate attestation public key (file or base64): with --log-dir every stored gate report must carry a valid attestation by it; with --gate-report verify one report")
+	cmd.Flags().BoolVar(&skipAttest, "skip-attestation", false, "with --log-dir and no --gate-pub: accept an unattested verification (still prints ATTESTATION NOT VERIFIED)")
 	cmd.Flags().StringVar(&gateReport, "gate-report", "", "verify one attested gate report file offline (needs --gate-pub)")
 	cmd.Flags().StringVar(&unit, "unit", "", "ask the daemon to verify this unit's policy chain and the activation log")
 	cmd.Flags().StringVar(&sha, "sha", "", "executable sha256 (with --unit)")
