@@ -214,6 +214,15 @@ vm-cageslice-build: ebpf
 vm-cageslice: vm-cageslice-build
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/vm/run_preflight.py --cageslice
 
+# Workload-cage design proof under a real systemd PID 1 (design P6 V3). The
+# guest is built from the host's installed systemd; nothing on the host changes.
+.PHONY: vm-cagesystemd-build vm-cagesystemd
+vm-cagesystemd-build: ebpf
+	bash tests/vm/build_cagesystemd.sh
+
+vm-cagesystemd: vm-cagesystemd-build
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/vm/run_preflight.py --cagesystemd
+
 docs-pdf:
 	@which pandoc >/dev/null 2>&1 || (echo "pandoc required for PDF generation"; exit 1)
 	@which wkhtmltopdf >/dev/null 2>&1 || (echo "wkhtmltopdf required for PDF generation"; exit 1)
