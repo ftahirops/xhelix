@@ -36,6 +36,7 @@ func main() {
 	root.AddCommand(newReportCmd())
 	root.AddCommand(newCredbrokerCmd())
 	root.AddCommand(newEgressCmd())
+	root.AddCommand(newCageCmd())
 	root.AddCommand(newIntegrityCmd())
 	root.AddCommand(newSourceCmd())
 	root.AddCommand(newBRPCmd())

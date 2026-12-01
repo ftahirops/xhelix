@@ -25,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/cageworkload"
 	"github.com/xhelix/xhelix/pkg/egressguard"
 	"golang.org/x/sys/unix"
 )
@@ -385,6 +386,61 @@ func main() {
 	active, _ := run("systemctl", "is-active", "app4.service")
 	check("v3l_app_refuses_to_start_in_a_recreated_unarmed_slice", r.raw == "no_result_file" && cgID(slice4Path) != id4,
 		fmt.Sprintf("probe=%s start_out=%q start_err=%v unit=%s armed_id=%d current_id=%d", r.raw, outStart, errStart, active, id4, cgID(slice4Path)))
+
+	// ---- V3m: the unit files the REGISTRY renders, installed as printed ----
+	wl := cageworkload.Workload{Name: "rendered1", Kind: cageworkload.KindSystemd, Unit: "app5@one.service"}
+	if err := wl.Validate(); err != nil {
+		fatal("registry workload", err)
+	}
+	dropIn, err := cageworkload.RenderDropIn(wl)
+	if err != nil {
+		fatal("render drop-in", err)
+	}
+	// The pre-existing, unmodified app: an ordinary template unit.
+	appUnit := "[Unit]\nDescription=V3 app from a template unit\n[Service]\nType=oneshot\nUser=nobody\nEnvironmentFile=/run/v3/env\nExecStart=" + os.Args[0] + " probe\n"
+	for path, text := range map[string]string{
+		"/etc/systemd/system/app5@.service": appUnit,
+		cageworkload.SliceUnitPath(wl.Name): cageworkload.RenderSliceUnit(wl),
+		cageworkload.DropInPath(wl):         dropIn,
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			fatal("mkdir for "+path, err)
+		}
+		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+			fatal("install "+path, err)
+		}
+	}
+	if out, err := run("systemctl", "daemon-reload"); err != nil {
+		fatal("daemon-reload: "+out, err)
+	}
+	reg, err := cageworkload.New([]cageworkload.Workload{wl})
+	if err != nil {
+		fatal("registry", err)
+	}
+	// Enrolled, not armed: runs in its slice, uncaged, and the registry
+	// resolves the kernel cgroup path the app reports to this workload.
+	if out, err := run("systemctl", "start", wl.SliceUnit()); err != nil {
+		fatal("start rendered slice: "+out, err)
+	}
+	_, err = run("systemctl", "start", wl.Unit)
+	r = readResult(5 * time.Second)
+	got, resolved := reg.ResolveCgroup(r.cgroup)
+	check("v3m_rendered_dropin_enrolls_instance_unit_uncaged", err == nil && r.a == "ok" && r.b == "ok" && strings.HasPrefix(r.cgroup, wl.SlicePath()+"/") && strings.HasSuffix(r.cgroup, "/app5@one.service"), r.raw)
+	check("v3m_registry_resolves_reported_cgroup", resolved && got.Name == wl.Name && got.LearningKey() == "workload:rendered1", fmt.Sprintf("cgroup=%s resolved=%v name=%s", r.cgroup, resolved, got.Name))
+	// A second instance of the same template that is NOT registered stays
+	// where systemd puts it and does not resolve to any workload.
+	_, _ = run("systemctl", "start", "app5@two.service")
+	r2 := readResult(5 * time.Second)
+	_, resolved2 := reg.ResolveCgroup(r2.cgroup)
+	check("v3m_unregistered_sibling_instance_unaffected", !resolved2 && strings.HasPrefix(r2.cgroup, "/system.slice/"), r2.raw)
+	// Arm the rendered slice (empty again), start: caged. Manual stop refused.
+	idR := arm(wl.SliceUnit(), wl.SlicePath())
+	_, err = run("systemctl", "start", wl.Unit)
+	r = readResult(5 * time.Second)
+	check("v3m_rendered_workload_caged_after_arming", err == nil && caged(r), r.raw)
+	_, errStop = run("systemctl", "stop", wl.SliceUnit())
+	time.Sleep(time.Second)
+	check("v3m_rendered_slice_refuses_manual_stop", errStop != nil && cgID(wl.SlicePath()) == idR, fmt.Sprintf("err=%v id=%d want=%d", errStop, cgID(wl.SlicePath()), idR))
 
 	if c, ok := backend.(interface{ Close() error }); ok {
 		_ = c.Close()
