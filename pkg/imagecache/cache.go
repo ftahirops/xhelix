@@ -241,6 +241,10 @@ func (c *Cache) Lookup(path string, mtime time.Time) (*Image, bool) {
 	return c.lookupIdentity(path, mtime, st.Size(), device, inode, changeNS)
 }
 
+// diskRefreshInterval bounds how stale a recorded image's last_seen may get
+// before Compute rewrites its row. A variable so tests can force a rewrite.
+var diskRefreshInterval = time.Hour
+
 // Compute hashes the complete file when it is within MaxHashSize, verifies
 // the object stayed stable during hashing, and inserts a fresh entry. It does
 // not reuse a cached digest: filesystem timestamp/change tokens can be
@@ -307,6 +311,27 @@ func (c *Cache) Compute(ctx context.Context, path string) (*Image, error) {
 		Verified:  true,
 	}
 
+	// The digest above was computed from the file's bytes on THIS call; that is
+	// the security property and it is never skipped. What can be skipped is the
+	// durable cache-row write: if this exact object identity is already
+	// recorded with this exact digest, rewriting the row changes nothing but
+	// costs a synchronous commit (an fsync) on the caller, which is the
+	// dispatch goroutine. On a busy host that was ~84 blocking writes a second
+	// and the main cause of dropped process events (live profile 2026-12-01).
+	// The row's last_seen is still refreshed, at most once per
+	// diskRefreshInterval, so pruning by last_seen keeps active images.
+	key := imageKey(path, img.Mtime, img.Size, img.Device, img.Inode, img.ChangeNS)
+	c.mu.RLock()
+	prev := c.mem[key]
+	c.mu.RUnlock()
+	if prev != nil && prev.Verified && prev.SHA256 == img.SHA256 {
+		img.FirstSeen, img.Package = prev.FirstSeen, prev.Package
+		if img.LastSeen.Sub(prev.LastSeen) < diskRefreshInterval {
+			img.LastSeen = prev.LastSeen
+			return img, nil
+		}
+	}
+
 	c.diskMu.Lock()
 	var existingRecord int
 	existsErr := c.db.QueryRowContext(ctx, `SELECT 1 FROM images_v2 WHERE path=? AND mtime_ns=? AND size=? AND device=? AND inode=? AND change_ns=?`, img.Path, img.Mtime.UnixNano(), img.Size, img.Device, img.Inode, img.ChangeNS).Scan(&existingRecord)
@@ -334,7 +359,6 @@ func (c *Cache) Compute(ctx context.Context, path string) (*Image, error) {
 	c.diskMu.Unlock()
 
 	c.mu.Lock()
-	key := imageKey(path, img.Mtime, img.Size, img.Device, img.Inode, img.ChangeNS)
 	c.putMemLocked(key, img)
 	c.mu.Unlock()
 	return img, nil
