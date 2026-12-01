@@ -86,6 +86,32 @@ struct {
 	__type(value, __u32);
 } xh_egress_inbound SEC(".maps");
 
+/* 0x0000ffff in network byte order: the third word of ::ffff:a.b.c.d. */
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+#define EGRESS_V4MAPPED_WORD 0xffff0000U
+#else
+#define EGRESS_V4MAPPED_WORD 0x0000ffffU
+#endif
+
+/* An AF_INET6 socket addressing ::ffff:a.b.c.d talks IPv4 to a.b.c.d (the
+ * packet hook then sees an IPv4 packet). Judge it as that IPv4 destination,
+ * so one IPv4 allow or deny row covers both spellings. Without this an IPv4
+ * allow never matched a dual-stack socket (fail closed: the destination was
+ * unusable for runtimes that use dual-stack sockets), and an IPv4 deny row
+ * was not matched at connect time. Userspace already unmaps endpoint keys. */
+static __always_inline void egress_normalize_mapped(struct egress_deny_key *key)
+{
+	if (key->family != AF_INET6 || key->user_ip6[0] || key->user_ip6[1] ||
+	    key->user_ip6[2] != EGRESS_V4MAPPED_WORD)
+		return;
+	key->family = AF_INET;
+	key->user_ip4 = key->user_ip6[3];
+	key->user_ip6[0] = 0;
+	key->user_ip6[1] = 0;
+	key->user_ip6[2] = 0;
+	key->user_ip6[3] = 0;
+}
+
 static __always_inline int egress_allowed(struct egress_deny_key *key)
 {
 	struct egress_deny_key candidate = *key;
@@ -334,6 +360,7 @@ int xh_egress_connect6(struct bpf_sock_addr *ctx)
 	key.user_ip6[1] = ctx->user_ip6[1];
 	key.user_ip6[2] = ctx->user_ip6[2];
 	key.user_ip6[3] = ctx->user_ip6[3];
+	egress_normalize_mapped(&key);
 	return egress_allowed(&key);
 }
 
@@ -364,6 +391,7 @@ int xh_egress_sendmsg6(struct bpf_sock_addr *ctx)
 	key.user_ip6[1] = ctx->user_ip6[1];
 	key.user_ip6[2] = ctx->user_ip6[2];
 	key.user_ip6[3] = ctx->user_ip6[3];
+	egress_normalize_mapped(&key);
 	return egress_allowed(&key);
 }
 

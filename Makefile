@@ -206,6 +206,14 @@ vm-loadprof-build: ebpf
 vm-loadprof: vm-loadprof-build
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/vm/run_preflight.py --loadprof
 
+# Workload-cage design proof (docs/WORKLOAD_CAGE_DESIGN_P6_2026-12-01.md V1/V2/V5).
+.PHONY: vm-cageslice-build vm-cageslice
+vm-cageslice-build: ebpf
+	bash tests/vm/build_cageslice.sh
+
+vm-cageslice: vm-cageslice-build
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/vm/run_preflight.py --cageslice
+
 docs-pdf:
 	@which pandoc >/dev/null 2>&1 || (echo "pandoc required for PDF generation"; exit 1)
 	@which wkhtmltopdf >/dev/null 2>&1 || (echo "wkhtmltopdf required for PDF generation"; exit 1)
