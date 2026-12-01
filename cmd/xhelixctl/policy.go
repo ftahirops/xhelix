@@ -342,6 +342,9 @@ func newPolicyActivationCmd(sock *string, action string) *cobra.Command {
 // operatorUnit normalises a unit argument exactly as the daemon does.
 func operatorUnit(u string) string {
 	u = strings.TrimSpace(u)
+	if baseline.IsWorkloadKey(u) { // registered workload: not a unit name
+		return u
+	}
 	if !strings.HasSuffix(u, ".service") && u != "" && !strings.Contains(u, ".") {
 		u += ".service"
 	}

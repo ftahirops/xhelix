@@ -99,6 +99,11 @@ func probe(thenSleep bool) {
 	if err := os.WriteFile(tmp, []byte(line), 0o644); err == nil {
 		_ = os.Rename(tmp, out)
 	}
+	// V3_LINGER_MS keeps the process alive briefly (V4: a real app is not a
+	// few-millisecond process; the daemon needs it alive to hash its image).
+	if ms, err := strconv.Atoi(os.Getenv("V3_LINGER_MS")); err == nil && ms > 0 {
+		time.Sleep(time.Duration(ms) * time.Millisecond)
+	}
 	if thenSleep {
 		time.Sleep(10 * time.Minute)
 	}
@@ -445,5 +450,8 @@ func main() {
 	if c, ok := backend.(interface{ Close() error }); ok {
 		_ = c.Close()
 	}
+
+	// ---- V4: the REAL daemon files the workload under workload:<name> ----
+	runV4(wl)
 	finish(0)
 }

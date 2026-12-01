@@ -87,6 +87,7 @@ func newUnitLearning(cfg config.BaselineUnitLearningConfig, baselineDir string, 
 		IgnoreBinaries:   ignore,
 		SubjectGate:      unitSubjectGate(incidents),
 		SubjectRangeGate: unitSubjectRangeGate(incidents),
+		WorkloadResolver: cageWorkloadResolver(log),
 	}
 	if gate != nil {
 		acfg.RequiredEvidencePolicy = gate.PolicyHash()
@@ -294,13 +295,15 @@ func registerUnitLearningAPI(server *localapi.Server, u *unitLearning, incidents
 			return nil, err
 		}
 		req.Unit = strings.TrimSpace(req.Unit)
-		if !strings.HasSuffix(req.Unit, ".service") && req.Unit != "" && !strings.Contains(req.Unit, ".") {
-			req.Unit += ".service"
+		if !baseline.IsWorkloadKey(req.Unit) { // a registered workload key is used as is
+			if !strings.HasSuffix(req.Unit, ".service") && req.Unit != "" && !strings.Contains(req.Unit, ".") {
+				req.Unit += ".service"
+			}
+			if !unitNamePattern.MatchString(req.Unit) {
+				return nil, fmt.Errorf("invalid unit name (want <name>.service or workload:<name>)")
+			}
+			req.Unit = baseline.UnitTemplate(req.Unit) // instances are learned as their template
 		}
-		if !unitNamePattern.MatchString(req.Unit) {
-			return nil, fmt.Errorf("invalid unit name (want <name>.service)")
-		}
-		req.Unit = baseline.UnitTemplate(req.Unit) // instances are learned as their template
 		if req.SHA != "" && !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(req.SHA) {
 			return nil, fmt.Errorf("sha must be 64 lowercase hex characters")
 		}

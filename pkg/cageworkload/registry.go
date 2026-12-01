@@ -233,6 +233,28 @@ func (r *Registry) ResolveCgroup(path string) (Workload, bool) {
 	return w, ok
 }
 
+// StrayUnit reports whether a kernel cgroup path is a registered systemd
+// workload's unit running OUTSIDE its cage slice, under /system.slice (its
+// drop-in was removed, or it was never enrolled). Such a process is neither
+// learned nor judged as the workload, so a shadow soak for that workload must
+// not count the time as observed.
+func (r *Registry) StrayUnit(path string) (Workload, bool) {
+	const system = "/system.slice/"
+	if r == nil || len(r.byUnit) == 0 || len(path) > 4096 || !strings.HasPrefix(path, system) {
+		return Workload{}, false
+	}
+	for _, seg := range strings.Split(path[len(system):], "/") {
+		if seg == "" {
+			return Workload{}, false
+		}
+		if strings.HasSuffix(seg, ".slice") {
+			continue
+		}
+		return r.ByUnit(seg) // the first non-slice segment is the unit
+	}
+	return Workload{}, false
+}
+
 // Load reads every *.yaml file in dir. A missing directory is an empty
 // registry, not an error. The directory and every file must be owned by root
 // (or by the calling user) and not writable by group or others; symlinks are

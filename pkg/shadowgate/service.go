@@ -57,7 +57,19 @@ type Config struct {
 	// Active returns the active policy of (unit, sha) for the diff summary
 	// of status/report views (Gate gets it from the store). nil = none.
 	Active func(unit, sha string) *cagepolicy.Policy
-	Log    *slog.Logger
+	// WorkloadResolver must be the same resolver unit learning uses, so the
+	// gate judges a registered workload's events under its workload key.
+	WorkloadResolver baseline.WorkloadResolver
+	// StrayWorkload reports that a cgroup path is a registered workload's
+	// unit running OUTSIDE its cage slice (pkg/cageworkload StrayUnit). An
+	// event from such a process marks the workload's open shadow window
+	// incomplete: the app is running but is not being judged. nil = off.
+	StrayWorkload baseline.WorkloadResolver
+	// WorkloadRegistered reports whether a workload name is in the loaded
+	// registry. A shadow for an unregistered workload key can receive no
+	// events, so its windows are incomplete. nil = not checked.
+	WorkloadRegistered func(name string) bool
+	Log                *slog.Logger
 }
 
 // Service owns the active shadow instances.
@@ -73,12 +85,18 @@ type Service struct {
 	retired []*instance
 
 	cgMu    sync.RWMutex
-	cgUnits map[string]string // cgroup path -> unit ("" = not a learnable unit)
+	cgUnits map[string]cgIdentity // cgroup path -> identity
 
 	lastTick atomic.Int64
 }
 
 const maxCgroupCache = 8192
+
+// cgIdentity is what one cgroup path means to the gate.
+type cgIdentity struct {
+	unit  string // learning key ("" = not a learnable identity)
+	stray string // workload key whose unit runs here, outside its slice ("" = none)
+}
 
 // New builds the service. Call Resume to re-arm the active records found on
 // disk (their open window was lost: the first window after a restart is
@@ -96,7 +114,7 @@ func New(cfg Config) (*Service, error) {
 	if err := os.MkdirAll(cfg.Dir, 0o700); err != nil {
 		return nil, err
 	}
-	s := &Service{cfg: cfg, cgUnits: map[string]string{}}
+	s := &Service{cfg: cfg, cgUnits: map[string]cgIdentity{}}
 	s.publish()
 	return s, nil
 }
@@ -373,21 +391,37 @@ func (s *Service) Run(ctx context.Context, every time.Duration) {
 
 // ---- event path ----
 
-func (s *Service) unitOf(class, path string) string {
+// judgedClass: unit identity exists only for "system" cgroups, except under
+// the workload-cage root, where the path alone decides. The classifier can
+// label a workload's own cgroup "user" (a unit named user-*.service) or
+// "container" (a container below the slice); the cage covers those processes,
+// so the gate must judge them too.
+func judgedClass(obs baseline.UnitObservation) bool {
+	return obs.CGroupClass == "system" || baseline.InCageRoot(obs.CGroupPath)
+}
+
+func (s *Service) unitOf(class, path string) string { return s.identityOf(class, path).unit }
+
+func (s *Service) identityOf(class, path string) cgIdentity {
 	s.cgMu.RLock()
-	u, ok := s.cgUnits[path]
+	id, ok := s.cgUnits[path]
 	s.cgMu.RUnlock()
 	if ok {
-		return u
+		return id
 	}
-	u, _ = baseline.UnitFromCgroup(class, path)
+	id.unit, _ = baseline.UnitFromCgroupWith(s.cfg.WorkloadResolver, class, path)
+	if s.cfg.StrayWorkload != nil && !baseline.InCageRoot(path) {
+		if name, ok := s.cfg.StrayWorkload(path); ok && baseline.IsWorkloadKey(baseline.WorkloadKey(name)) {
+			id.stray = baseline.WorkloadKey(name)
+		}
+	}
 	s.cgMu.Lock()
 	if len(s.cgUnits) >= maxCgroupCache {
-		s.cgUnits = map[string]string{}
+		s.cgUnits = map[string]cgIdentity{}
 	}
-	s.cgUnits[path] = u
+	s.cgUnits[path] = id
 	s.cgMu.Unlock()
-	return u
+	return id
 }
 
 // ObserveUnitEvent is the pipeline's hook (pkg/pipeline.UnitShadowSink): the
@@ -396,10 +430,24 @@ func (s *Service) unitOf(class, path string) string {
 // returns an error: shadow evaluation is observation only.
 func (s *Service) ObserveUnitEvent(ev model.Event, obs baseline.UnitObservation) {
 	m := s.byUnit.Load()
-	if m == nil || len(*m) == 0 || obs.CGroupClass != "system" {
+	if m == nil || len(*m) == 0 || !judgedClass(obs) {
 		return
 	}
-	unit := s.unitOf(obs.CGroupClass, obs.CGroupPath)
+	id := s.identityOf(obs.CGroupClass, obs.CGroupPath)
+	if id.stray != "" {
+		// The workload's unit is alive outside its slice: whatever it does
+		// now is not judged. Its shadow must not count this hour.
+		hour := ev.Time.UTC().Truncate(time.Hour).Unix()
+		for _, i := range (*m)[id.stray] {
+			for {
+				old := i.outsideHour.Load()
+				if hour <= old || i.outsideHour.CompareAndSwap(old, hour) {
+					break
+				}
+			}
+		}
+	}
+	unit := id.unit
 	if unit == "" {
 		return
 	}
@@ -439,6 +487,12 @@ type instance struct {
 
 	mu  sync.RWMutex // event path: RLock; window rotation: Lock
 	cur *acc
+
+	// outsideHour is the (unix) hour of the latest event that showed the
+	// workload's unit running outside its cage slice. The tick turns it into
+	// a hole of the window for THAT hour (an event seen just after an hour
+	// boundary must not mark the hour that is about to be closed).
+	outsideHour atomic.Int64
 
 	// tick-owned (under Service.mu)
 	baseLoss     Loss
@@ -608,6 +662,29 @@ func (i *instance) tick(now time.Time, mono time.Duration, loss Loss, lerr error
 			_, _ = i.dir.appendAudit(r, "binary_replaced", "the unit's binary path now runs another sha256: shadow invalid, restart it for the new binary", now)
 		}
 	}
+	// workload-cage observation holes
+	if seen := i.outsideHour.Load(); seen != 0 {
+		i.mu.RLock()
+		open := int64(0)
+		if i.cur != nil {
+			open = i.cur.hour.Unix()
+		}
+		i.mu.RUnlock()
+		if seen <= open { // for the open window (or older): consume it
+			i.outsideHour.CompareAndSwap(seen, 0)
+		}
+		if seen == open && open != 0 {
+			if !hasHole(i.holes, "workload_outside_slice") {
+				_, _ = i.dir.appendAudit(i.rec, "workload_outside_slice", "the workload's unit was seen running outside its cage slice: it is not being judged", now)
+			}
+			i.holes = appendHole(i.holes, "workload_outside_slice")
+		}
+		// seen > open: it belongs to the next window; keep it for the tick
+		// after the rotation.
+	}
+	if name, ok := strings.CutPrefix(i.rec.Unit, baseline.WorkloadKeyPrefix); ok && i.svc.cfg.WorkloadRegistered != nil && !i.svc.cfg.WorkloadRegistered(name) {
+		i.holes = appendHole(i.holes, "workload_not_registered")
+	}
 	// clock anomalies
 	if !i.lastWall.IsZero() {
 		wallD, monoD := now.Sub(i.lastWall), mono-i.lastMono
@@ -649,6 +726,15 @@ func (i *instance) tick(now time.Time, mono time.Duration, loss Loss, lerr error
 	if hour.After(i.cur.hour) {
 		i.closeWindow(now, loss, lerr, "", newAcc(hour, now))
 		i.beginWindow(now, mono, "partial_hour")
+	}
+	return false
+}
+
+func hasHole(h []string, r string) bool {
+	for _, x := range h {
+		if x == r {
+			return true
+		}
 	}
 	return false
 }

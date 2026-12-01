@@ -148,7 +148,8 @@ func newShadowService(u *unitLearning, machine string, signer cagepolicy.GateSig
 		return shadowgate.Loss{}, fmt.Errorf("sensor loss counters are not available yet")
 	}
 	return shadowgate.New(shadowgate.Config{Dir: filepath.Join(u.dir, shadowSubdir), MachineID: machine, Loss: loss, Signer: signer,
-		Policy: policy, Active: active, Log: slog.Default()})
+		Policy: policy, Active: active, WorkloadResolver: cageWorkloadResolver(slog.Default()), StrayWorkload: cageStrayResolver(slog.Default()),
+		WorkloadRegistered: cageWorkloadRegistered(slog.Default()), Log: slog.Default()})
 }
 
 type shadowService struct {

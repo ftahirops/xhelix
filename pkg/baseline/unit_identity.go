@@ -1,6 +1,7 @@
 package baseline
 
 import (
+	"regexp"
 	"strings"
 	"time"
 
@@ -31,21 +32,25 @@ const (
 
 // Unit-learning skip reasons. Counted in Stats().UnitSkipped.
 const (
-	UnitSkipNoPID            = "no_pid"
-	UnitSkipNoCgroup         = "cgroup_unavailable"
-	UnitSkipUserSession      = "user_session"
-	UnitSkipContainer        = "container"
-	UnitSkipKernel           = "kernel_or_exited"
-	UnitSkipNotSystemSlice   = "not_system_slice"
-	UnitSkipNotService       = "not_service_unit"
-	UnitSkipSelf             = "xhelix_self"
-	UnitSkipInvalidUnit      = "invalid_unit_name"
-	UnitSkipNoDigest         = "exe_digest_unavailable"
-	UnitSkipIgnored          = "ignored_binary"
-	UnitSkipDisabled         = "unit_learning_disabled"
-	maxUnitNameBytes         = 256
-	unitShaSourceExec        = "exec_bound"
-	unitShaSourceForkInherit = "fork_inherited"
+	UnitSkipNoPID          = "no_pid"
+	UnitSkipNoCgroup       = "cgroup_unavailable"
+	UnitSkipUserSession    = "user_session"
+	UnitSkipContainer      = "container"
+	UnitSkipKernel         = "kernel_or_exited"
+	UnitSkipNotSystemSlice = "not_system_slice"
+	UnitSkipNotService     = "not_service_unit"
+	UnitSkipSelf           = "xhelix_self"
+	UnitSkipInvalidUnit    = "invalid_unit_name"
+	UnitSkipNoDigest       = "exe_digest_unavailable"
+	UnitSkipIgnored        = "ignored_binary"
+	UnitSkipDisabled       = "unit_learning_disabled"
+	// UnitSkipCageRootUnregistered: the process runs under the workload-cage
+	// root (/xhelix.slice) in a slice no registered workload owns. It is not
+	// learned under any other identity.
+	UnitSkipCageRootUnregistered = "cage_root_unregistered"
+	maxUnitNameBytes             = 256
+	unitShaSourceExec            = "exec_bound"
+	unitShaSourceForkInherit     = "fork_inherited"
 	// UnitShaSourceProcBootstrap: digest of a process already running when
 	// the daemon started, hashed through /proc/<pid>/exe and bound only
 	// after its start time and cgroup matched the kernel event identity.
@@ -95,6 +100,54 @@ type UnitObservation struct {
 	// "saw nothing"). See unit_signals.go.
 	Signals       UnitSignal
 	SignalSources UnitSignal
+}
+
+// Workload-cage identity (docs/WORKLOAD_CAGE_DESIGN_P6_2026-12-01.md, piece
+// 2). A process whose kernel cgroup path lies in a REGISTERED workload's cage
+// slice is learned under "workload:<name>" instead of a systemd unit name:
+// instance units are not collapsed to their template there, and any unit or
+// scope type below the slice counts (the cage covers the whole slice).
+//
+// A workload key can never equal a unit key: unit keys end in ".service" and
+// a workload name cannot contain '.'.
+const (
+	WorkloadKeyPrefix = "workload:"
+	// cageRootPrefix mirrors pkg/cageworkload.RootSlicePath + "/".
+	cageRootPrefix = "/xhelix.slice/"
+)
+
+var workloadKeyPattern = regexp.MustCompile(`^workload:[a-z0-9][a-z0-9_]{0,47}$`)
+
+// WorkloadResolver maps a kernel cgroup path to the name of the registered
+// workload whose cage slice contains it (pkg/cageworkload.Registry). It must
+// decide from the path alone.
+type WorkloadResolver func(cgroupPath string) (name string, ok bool)
+
+// InCageRoot reports whether a kernel cgroup path lies under the workload-cage
+// root. Identity there is decided by the path alone, so consumers that
+// pre-filter on the classifier's class must let these paths through.
+func InCageRoot(cgroupPath string) bool { return strings.HasPrefix(cgroupPath, cageRootPrefix) }
+
+// WorkloadKey is the learning key of a registered workload.
+func WorkloadKey(name string) string { return WorkloadKeyPrefix + name }
+
+// IsWorkloadKey reports whether s is a well-formed workload learning key.
+func IsWorkloadKey(s string) bool { return workloadKeyPattern.MatchString(s) }
+
+// UnitFromCgroupWith is UnitFromCgroup with workload-cage resolution first.
+// The path decides, whatever the classifier's class: a registered workload's
+// slice yields its workload key; any other cgroup under the cage root is
+// skipped (never learned as a unit); everything else follows UnitFromCgroup.
+func UnitFromCgroupWith(resolve WorkloadResolver, class, path string) (string, string) {
+	if InCageRoot(path) {
+		if resolve != nil {
+			if name, ok := resolve(path); ok && IsWorkloadKey(WorkloadKey(name)) {
+				return WorkloadKey(name), ""
+			}
+		}
+		return "", UnitSkipCageRootUnregistered
+	}
+	return UnitFromCgroup(class, path)
 }
 
 // UnitFromCgroup maps a kernel cgroup classification to a learnable systemd

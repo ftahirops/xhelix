@@ -158,7 +158,7 @@ func (a *Aggregator) ObserveUnit(e model.Event, obs UnitObservation) {
 	case e.PID == 0:
 		skip = UnitSkipNoPID
 	default:
-		unit, skip = UnitFromCgroup(obs.CGroupClass, obs.CGroupPath)
+		unit, skip = UnitFromCgroupWith(a.cfg.WorkloadResolver, obs.CGroupClass, obs.CGroupPath)
 	}
 	if skip == "" && !evidenceDigest(obs.ExeSHA256) {
 		skip = UnitSkipNoDigest

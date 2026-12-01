@@ -290,8 +290,13 @@ def build_systemd_guest(root):
         (root / name).mkdir(parents=True, exist_ok=True)
     (root / 'usr/local/bin').mkdir(parents=True, exist_ok=True)
     (root / 'usr/lib/xhelix').mkdir(parents=True, exist_ok=True)
+    (root / 'etc/xhelix').mkdir(parents=True, exist_ok=True)
     for name, target, mode in (
             ('vm-cagesystemd', 'usr/local/bin/vm-cagesystemd', 0o755),
+            ('xhelix', 'usr/local/bin/xhelix', 0o755),
+            ('xhelixctl', 'usr/local/bin/xhelixctl', 0o755),
+            ('xhelix-progs.o', 'usr/lib/xhelix/xhelix-progs.o', 0o444),
+            ('xhelix-default.yaml', 'etc/xhelix/xhelix.yaml', 0o444),
             ('xhelix-egressguard.o', 'usr/lib/xhelix/xhelix-egressguard.o', 0o444)):
         shutil.copyfile(build / name, root / target)
         (root / target).chmod(mode)

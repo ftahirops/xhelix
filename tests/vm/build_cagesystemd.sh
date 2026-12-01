@@ -8,3 +8,11 @@ cd "$(dirname "$0")/../.."
 output=/tmp/xhelix-native-vm/build
 bash tests/vm/build_egressguard.sh
 CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -tags xhelix_vm -o "$output/vm-cagesystemd" ./tests/vm/cagesystemd
+# The real daemon, for the live learning-key demo (V4): the workload's own
+# processes must be filed under workload:<name> by the production pipeline.
+test -f dist/bpf/xhelix-progs.o || { echo 'run make ebpf first'; exit 2; }
+CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o "$output/xhelix" ./cmd/xhelix
+CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o "$output/xhelixctl" ./cmd/xhelixctl
+install -m 0444 dist/bpf/xhelix-progs.o "$output/xhelix-progs.o"
+# Same config the vps1 daemon runs (packaged default + sensors.ebpf.enabled).
+install -m 0444 "${CAGESYSTEMD_CONFIG:-/etc/xhelix/xhelix.yaml}" "$output/xhelix-default.yaml"

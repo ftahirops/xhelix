@@ -198,6 +198,10 @@ type Config struct {
 	// signed workload intent and never produces AuthenticatedSubject
 	// profiles. Defaults when set: MaxKeysPerWindow 256.
 	UnitLearning bool
+	// WorkloadResolver, when set, lets ObserveUnit file a process running in
+	// a registered workload's cage slice under its workload key
+	// (UnitFromCgroupWith). Nil: unit identity only.
+	WorkloadResolver WorkloadResolver
 	// SubjectGate is consulted per unit event (e.g. persistent learning
 	// incidents scoped to the unit). A non-nil error excludes the window.
 	// Results are cached per (subject, UTC second).

@@ -1,0 +1,162 @@
+package main
+
+import (
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/xhelix/xhelix/pkg/baseline"
+	"github.com/xhelix/xhelix/pkg/cageworkload"
+	"github.com/xhelix/xhelix/pkg/config"
+	"github.com/xhelix/xhelix/pkg/model"
+)
+
+// Tests must never read the host's /etc/xhelix/workloads.d.
+func init() {
+	cageWorkloadDir = filepath.Join(os.TempDir(), "xhelix-test-no-workload-registry")
+}
+
+// reloadCageWorkloads points the daemon's one-shot registry load at dir.
+func reloadCageWorkloads(t *testing.T, dir string) {
+	t.Helper()
+	oldDir := cageWorkloadDir
+	cageWorkloadDir, cageWorkloadOnce, cageWorkloadReg = dir, sync.Once{}, nil
+	t.Cleanup(func() { cageWorkloadDir, cageWorkloadOnce, cageWorkloadReg = oldDir, sync.Once{}, nil })
+}
+
+// The daemon wiring: unit learning and the shadow gate are built with a
+// resolver backed by the SAME loaded registry, and a registry that cannot be
+// loaded resolves nothing (cage-root events are then skipped, never filed
+// under another identity).
+func TestCageWorkloadWiring(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "workloads.d")
+	if err := cageworkload.Add(dir, cageworkload.Workload{Name: "project1", Kind: cageworkload.KindSystemd, Unit: "php-fpm@project1.service"}); err != nil {
+		t.Fatal(err)
+	}
+	reloadCageWorkloads(t, dir)
+	const path = "/xhelix.slice/xhelix-project1.slice/php-fpm@project1.service"
+	first, second := cageWorkloadResolver(slog.Default()), cageWorkloadResolver(nil)
+	for i, r := range []baseline.WorkloadResolver{first, second} {
+		if name, ok := r(path); !ok || name != "project1" {
+			t.Fatalf("resolver %d: %q %v", i, name, ok)
+		}
+		if got, skip := baseline.UnitFromCgroupWith(r, "system", path); got != "workload:project1" || skip != "" {
+			t.Fatalf("resolver %d through baseline: (%q,%q)", i, got, skip)
+		}
+	}
+	// The shadow gate's observation-hole hooks use the same snapshot.
+	stray, isReg := cageStrayResolver(nil), cageWorkloadRegistered(nil)
+	if name, ok := stray("/system.slice/system-php.slice/php-fpm@project1.service"); !ok || name != "project1" {
+		t.Fatalf("stray unit outside its slice not reported: %q %v", name, ok)
+	}
+	if _, ok := stray(path); ok {
+		t.Fatal("a unit inside its slice reported as a stray")
+	}
+	if !isReg("project1") || isReg("ghost") {
+		t.Fatal("registry membership wrong")
+	}
+	if cageWorkloadRegistry(nil) != cageWorkloadRegistry(nil) || cageWorkloadRegistry(nil).Len() != 1 {
+		t.Fatal("consumers do not share one registry snapshot")
+	}
+	// A registry added AFTER the load is not picked up (documented: restart).
+	if err := cageworkload.Add(dir, cageworkload.Workload{Name: "late", Kind: cageworkload.KindSystemd, Unit: "late.service"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := first("/xhelix.slice/xhelix-late.slice/late.service"); ok {
+		t.Fatal("registry changed under a running daemon")
+	}
+
+	// Unloadable registry: nothing resolves, cage-root paths are skipped.
+	broken := filepath.Join(t.TempDir(), "workloads.d")
+	if err := os.Mkdir(broken, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(broken, "x.yaml"), []byte("workloads: [\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	reloadCageWorkloads(t, broken)
+	r := cageWorkloadResolver(nil)
+	if _, ok := r(path); ok {
+		t.Fatal("broken registry resolved a workload")
+	}
+	if got, skip := baseline.UnitFromCgroupWith(r, "system", path); got != "" || skip != baseline.UnitSkipCageRootUnregistered {
+		t.Fatalf("broken registry: (%q,%q)", got, skip)
+	}
+}
+
+// newUnitLearning must hand the aggregator the registry resolver: an event in
+// a registered workload's slice becomes a learning window under the workload
+// key, while the same template's unregistered instance stays the template.
+// (Review finding: removing the resolver from the constructor failed no test.)
+func TestUnitLearningUsesCageWorkloadResolver(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "workloads.d")
+	if err := cageworkload.Add(dir, cageworkload.Workload{Name: "project1", Kind: cageworkload.KindSystemd, Unit: "php-fpm@project1.service"}); err != nil {
+		t.Fatal(err)
+	}
+	reloadCageWorkloads(t, dir)
+	ul, err := newUnitLearning(config.BaselineUnitLearningConfig{Enabled: true}, t.TempDir(), nil, nil, nil, slog.Default())
+	if err != nil || ul == nil {
+		t.Fatalf("newUnitLearning: %v", err)
+	}
+	at := time.Date(2026, 12, 1, 10, 5, 0, 0, time.UTC)
+	ev := model.NewEvent("ebpf.spawn", model.SeverityInfo)
+	ev.Time, ev.PID, ev.Comm = at, 4242, "php-fpm"
+	ev.Tags["kind"] = "proc_spawn"
+	obs := func(class, path string) baseline.UnitObservation {
+		return baseline.UnitObservation{CGroupClass: class, CGroupPath: path, ExeSHA256: cwSHA, ShaSource: "exec_bound", ExePath: "/usr/sbin/php-fpm"}
+	}
+	agg := ul.aggregator()
+	agg.ObserveUnit(ev, obs("system", "/xhelix.slice/xhelix-project1.slice/php-fpm@project1.service"))
+	agg.ObserveUnit(ev, obs("user", "/xhelix.slice/xhelix-project1.slice/user-data.service"))
+	agg.ObserveUnit(ev, obs("system", "/system.slice/system-php.slice/php-fpm@other.service"))
+	seen := map[string]bool{}
+	for _, w := range agg.FlushAll() {
+		if w.Subject != nil {
+			seen[w.Subject.Application] = true
+		}
+	}
+	if !seen["workload:project1"] || !seen["php-fpm@.service"] || len(seen) != 2 {
+		t.Fatalf("learning subjects = %v, want workload:project1 and php-fpm@.service", seen)
+	}
+}
+
+const cwSHA = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+// The daemon APIs accept a workload key as is, and keep normalising unit names.
+func TestNormalizeUnitArgAcceptsWorkloadKeys(t *testing.T) {
+	ok := map[string]string{
+		"workload:project1":         "workload:project1",
+		"  workload:node_2  ":       "workload:node_2",
+		"nginx":                     "nginx.service",
+		"nginx.service":             "nginx.service",
+		"getty@tty1.service":        "getty@.service",
+		"workload:project1.service": "workload:project1.service", // a real unit of that name, not a workload
+	}
+	for in, want := range ok {
+		got, err := normalizeUnitArg(in, cwSHA)
+		if err != nil || got != want {
+			t.Errorf("normalizeUnitArg(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	// (Surrounding whitespace is trimmed first, as for unit names.)
+	for _, bad := range []string{"workload:app/one", "workload:a b", "", "a/b.service", "workload:a\nb", "workload:a\x00"} {
+		got, err := normalizeUnitArg(bad, cwSHA)
+		if err == nil {
+			t.Errorf("normalizeUnitArg(%q) accepted as %q", bad, got)
+		} else if !strings.Contains(err.Error(), "workload:<name>") {
+			t.Errorf("error for %q does not mention the workload form: %v", bad, err)
+		}
+	}
+	// "workload:app-one" is not a workload key ('-' is not allowed in names),
+	// so it is treated as the unit workload:app-one.service.
+	if got, err := normalizeUnitArg("workload:app-one", cwSHA); err != nil || got != "workload:app-one.service" {
+		t.Errorf("dash name: %q %v", got, err)
+	}
+	if _, err := normalizeUnitArg("workload:project1", strings.Repeat("z", 64)); err == nil {
+		t.Error("bad sha accepted with a workload key")
+	}
+}

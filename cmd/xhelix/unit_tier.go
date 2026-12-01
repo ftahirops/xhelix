@@ -296,11 +296,17 @@ var shaPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 // normalizeUnitArg applies the behavior.dossier unit/sha validation.
 func normalizeUnitArg(unit, sha string) (string, error) {
 	unit = strings.TrimSpace(unit)
+	if baseline.IsWorkloadKey(unit) { // registered workload: not a unit name
+		if sha != "" && !shaPattern.MatchString(sha) {
+			return "", fmt.Errorf("sha must be 64 lowercase hex characters")
+		}
+		return unit, nil
+	}
 	if !strings.HasSuffix(unit, ".service") && unit != "" && !strings.Contains(unit, ".") {
 		unit += ".service"
 	}
 	if !unitNamePattern.MatchString(unit) {
-		return "", fmt.Errorf("invalid unit name (want <name>.service)")
+		return "", fmt.Errorf("invalid unit name (want <name>.service or workload:<name>)")
 	}
 	if sha != "" && !shaPattern.MatchString(sha) {
 		return "", fmt.Errorf("sha must be 64 lowercase hex characters")

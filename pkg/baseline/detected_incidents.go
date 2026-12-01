@@ -82,7 +82,7 @@ func validateDetectedIncident(r LearningIncident) error {
 	}
 	qualifiedScope := r.Scope.Organization != "" && r.Scope.Tenant != ""
 	if r.DetectedRule == CriticalItemRule {
-		qualifiedScope = r.Scope.Organization == "" && r.Scope.Tenant == "" && strings.HasSuffix(r.Scope.Application, ".service")
+		qualifiedScope = r.Scope.Organization == "" && r.Scope.Tenant == "" && learningIdentityKey(r.Scope.Application)
 	}
 	if !detectedRule(r.DetectedRule) || r.Scope.Kind != "application" || !qualifiedScope || r.Actor != "detector:"+r.DetectedRule || len(r.EvidenceIDs) == 0 || len(r.EvidenceIDs) > maxDetectedEvidence || r.EvidenceIDs[0] != r.EvidenceID {
 		return fmt.Errorf("invalid detected incident")
@@ -133,8 +133,15 @@ func (s *Scorer) RestrictDetectedBehavior(subject *Subject, rule, evidenceID str
 // stays open. After a reviewed release a still-CRITICAL item opens a NEW
 // incident. It only tightens learning; it never performs host/process/
 // network actions.
+// learningIdentityKey: the two shapes a unit-learning subject can have, a
+// systemd service unit or a registered workload key. A CRITICAL item on
+// either must be able to open (and reload) its learning incident.
+func learningIdentityKey(s string) bool {
+	return strings.HasSuffix(s, ".service") || IsWorkloadKey(s)
+}
+
 func (s *Scorer) RestrictCriticalItem(unit, evidenceID string, observedFrom time.Time) (LearningIncident, error) {
-	if !strings.HasSuffix(unit, ".service") || len(unit) > maxUnitNameBytes || !cleanKey(unit) || !validDetectedEvidence(CriticalItemRule, evidenceID) || observedFrom.IsZero() {
+	if !learningIdentityKey(unit) || len(unit) > maxUnitNameBytes || !cleanKey(unit) || !validDetectedEvidence(CriticalItemRule, evidenceID) || observedFrom.IsZero() {
 		return LearningIncident{}, fmt.Errorf("unit and bounded critical-item evidence required")
 	}
 	return s.restrictDetected(IncidentScope{Kind: "application", Application: unit}, CriticalItemRule, evidenceID, observedFrom)

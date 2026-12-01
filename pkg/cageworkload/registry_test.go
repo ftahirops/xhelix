@@ -469,3 +469,46 @@ func TestRender(t *testing.T) {
 		t.Fatal("launcher workload rendered a drop-in")
 	}
 }
+
+func TestStrayUnit(t *testing.T) {
+	r, err := New([]Workload{sys("project1", "php-fpm@project1.service"), sys("api", "api.service"), launch("node2", "node2")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hit := map[string]string{
+		"/system.slice/api.service":                                       "api",
+		"/system.slice/api.service/sub/worker":                            "api",
+		"/system.slice/system-php\\x2dfpm.slice/php-fpm@project1.service": "project1",
+		"/system.slice/a.slice/b.slice/api.service":                       "api",
+	}
+	for path, want := range hit {
+		if w, ok := r.StrayUnit(path); !ok || w.Name != want {
+			t.Errorf("StrayUnit(%q) = %q,%v want %q", path, w.Name, ok, want)
+		}
+	}
+	miss := []string{
+		"",
+		"/system.slice/other.service",
+		"/system.slice/system-php.slice/php-fpm@project2.service", // another instance
+		"/system.slice/php-fpm@.service",                          // the template itself
+		"/system.slice/docker.service/api.service",                // only the FIRST unit segment counts
+		"/xhelix.slice/xhelix-api.slice/api.service",              // in its slice: not a stray
+		"/user.slice/user-1000.slice/api.service",
+		"/system.slice//api.service",
+		"/system.slice/a.slice",
+		"api.service",
+	}
+	for _, path := range miss {
+		if w, ok := r.StrayUnit(path); ok {
+			t.Errorf("StrayUnit(%q) resolved to %q", path, w.Name)
+		}
+	}
+	var nilReg *Registry
+	if _, ok := nilReg.StrayUnit("/system.slice/api.service"); ok {
+		t.Error("nil registry found a stray")
+	}
+	empty, _ := New(nil)
+	if _, ok := empty.StrayUnit("/system.slice/api.service"); ok {
+		t.Error("empty registry found a stray")
+	}
+}
