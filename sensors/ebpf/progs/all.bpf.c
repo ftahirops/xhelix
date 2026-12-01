@@ -457,7 +457,72 @@ static __always_inline void xh_rb_inc(__u32 idx) {
    consume the headroom a later HIGH event needs. Honest limit: a flood of
    HIGH events (e.g. exec storm) can still fill the ring; that is counted in
    index 7. */
+/* ---- Scoped collection (docs/SCOPED_LOSSLESS_TELEMETRY_PLAN_2026-12-01.md,
+   mechanism M1). In scope mode the sensor emits events ONLY for processes in
+   a registered workload's cage slice; every other process on the host costs
+   one helper call and one hash lookup and never reaches the ring buffer.
+
+   xh_scope_mode[0]: 0 = host-wide (legacy, everything is in scope),
+                     1 = workloads only.
+   xh_scope: cage-slice cgroup id -> workload id. The slice sits at a fixed
+   depth, /xhelix.slice/xhelix-<name>.slice = ancestor level 2 (root is 0),
+   so membership is one ancestor lookup whatever the process's own depth.
+   xh_scope_stats[0] = events of out-of-scope processes (not emitted; this is
+   filtering, NOT loss), [1] = in-scope reserve attempts.
+
+   Scope follows the CURRENT task. A socket closed by an out-of-scope process
+   on behalf of an in-scope one is not reported (documented limit). */
+#define XH_SCOPE_LEVEL 2
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 1);
+    __type(key, __u32);
+    __type(value, __u32);
+} xh_scope_mode SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 1024);
+    __type(key, __u64);
+    __type(value, __u32);
+} xh_scope SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(max_entries, 2);
+    __type(key, __u32);
+    __type(value, __u64);
+} xh_scope_stats SEC(".maps");
+
+static __always_inline void xh_scope_inc(__u32 idx) {
+    __u64 *v = bpf_map_lookup_elem(&xh_scope_stats, &idx);
+    if (v) (*v)++;
+}
+
+/* 1 = emit. In scope mode an unreadable cgroup is out of scope (fail closed
+   for collection: nothing of an unidentified process is recorded). */
+static __always_inline int xh_scope_member(void) {
+    __u32 zero = 0;
+    __u32 *mode = bpf_map_lookup_elem(&xh_scope_mode, &zero);
+    if (!mode || !*mode)
+        return 1;
+    __u64 slice = bpf_get_current_ancestor_cgroup_id(XH_SCOPE_LEVEL);
+    return slice && bpf_map_lookup_elem(&xh_scope, &slice);
+}
+
+/* Counted form, used once per event at the reserve choke point. */
+static __always_inline int xh_in_scope(void) {
+    if (xh_scope_member()) {
+        xh_scope_inc(1);
+        return 1;
+    }
+    xh_scope_inc(0);
+    return 0;
+}
+
 static __always_inline void *xh_reserve_prio(__u64 size, int low) {
+    if (!xh_in_scope())
+        return 0;
     xh_rb_inc(0);
     if (low) {
         __u64 avail = bpf_ringbuf_query(&xh_events, BPF_RB_AVAIL_DATA);
@@ -1077,6 +1142,8 @@ refuse:
 }
 
 static __always_inline void xh_fc_emit_flood(__u64 now) {
+    if (!xh_scope_member())
+        return; /* filtered, not lost */
     struct xh_fc_write_evt *e = xh_reserve(sizeof(*e));
     if (!e) { xh_fc_stat(XH_FC_S_WRITE_RESERVE_FAIL); return; }
     xh_fill_hdr(&e->hdr, XH_EV_FILE_WRITE);
@@ -1134,6 +1201,8 @@ static __always_inline struct xh_fc_hit_evt *xh_fc_hit_begin(struct xh_fc_key *k
         xh_fc_stat(XH_FC_S_HIT_DEDUP);
         return NULL;
     }
+    if (!xh_scope_member())
+        return NULL; /* filtered, not lost */
     struct xh_fc_hit_evt *e = xh_reserve(sizeof(*e));
     if (!e) { xh_fc_stat(XH_FC_S_HIT_RESERVE_FAIL); return NULL; }
     xh_fill_hdr(&e->hdr, XH_EV_FILE_TAINT_HIT);

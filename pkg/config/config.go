@@ -847,6 +847,13 @@ type ProcScrapeSensorConfig struct {
 type EBPFSensorConfig struct {
 	Enabled       bool `yaml:"enabled"`
 	RingbufSizeMB uint `yaml:"ringbuf_size_mb"`
+	// Scope selects what the kernel sensor collects.
+	//   "host" (default): every process on the host.
+	//   "workloads": ONLY processes inside a registered workload's cage slice
+	//     (/etc/xhelix/workloads.d). Everything else is filtered in the
+	//     kernel and never reaches the daemon. With no workload registered,
+	//     or none running in its slice, nothing is collected.
+	Scope string `yaml:"scope"`
 	// DeepCapture gates EO.5c deep L7 capture (QUIC long-header peek on
 	// udp/443, raw first-payload). DEFAULT false — new hot-path eBPF that
 	// must be soak-validated for verifier acceptance + overhead before use.

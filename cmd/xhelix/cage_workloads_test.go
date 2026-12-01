@@ -160,3 +160,42 @@ func TestNormalizeUnitArgAcceptsWorkloadKeys(t *testing.T) {
 		t.Error("bad sha accepted with a workload key")
 	}
 }
+
+func TestEBPFScopeSlices(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "workloads.d")
+	for _, w := range []cageworkload.Workload{
+		{Name: "project1", Kind: cageworkload.KindSystemd, Unit: "php-fpm@project1.service"},
+		{Name: "node2", Kind: cageworkload.KindLauncher, User: "node2"},
+	} {
+		if err := cageworkload.Add(dir, w); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reloadCageWorkloads(t, dir)
+	for _, host := range []string{"", "host"} {
+		if f, err := ebpfScopeSlices(host, nil); err != nil || f != nil {
+			t.Fatalf("scope %q: func set=%v err=%v; want host-wide (nil)", host, f != nil, err)
+		}
+	}
+	f, err := ebpfScopeSlices("workloads", nil)
+	if err != nil || f == nil {
+		t.Fatalf("workloads scope: %v", err)
+	}
+	got := strings.Join(f(), ",")
+	if got != "/sys/fs/cgroup/xhelix.slice/xhelix-node2.slice,/sys/fs/cgroup/xhelix.slice/xhelix-project1.slice" {
+		t.Fatalf("scope slices = %s", got)
+	}
+	// A typo must not fall back to host-wide collection.
+	for _, bad := range []string{"workload", "Workloads", "all", "none"} {
+		if f, err := ebpfScopeSlices(bad, nil); err == nil {
+			t.Errorf("scope %q accepted (func set=%v)", bad, f != nil)
+		}
+	}
+	// Scoped with nothing registered: a non-nil function returning nothing,
+	// so the sensor collects nothing (never the whole host).
+	reloadCageWorkloads(t, filepath.Join(t.TempDir(), "empty"))
+	f, err = ebpfScopeSlices("workloads", nil)
+	if err != nil || f == nil || len(f()) != 0 {
+		t.Fatalf("empty registry: func set=%v err=%v", f != nil, err)
+	}
+}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"log/slog"
 	"sync"
 
@@ -63,5 +64,32 @@ func cageWorkloadResolver(log *slog.Logger) baseline.WorkloadResolver {
 	return func(cgroupPath string) (string, bool) {
 		w, ok := reg.ResolveCgroup(cgroupPath)
 		return w.Name, ok
+	}
+}
+
+// cgroupFSRoot is where cgroup v2 is mounted.
+const cgroupFSRoot = "/sys/fs/cgroup"
+
+// ebpfScopeSlices turns sensors.ebpf.scope into the sensor's scope function.
+// "host" (or empty) returns nil: host-wide collection. "workloads" returns
+// the cage-slice directories of the registered workloads; the sensor then
+// emits events only for processes inside them. An unknown value is an error:
+// a typo must not silently fall back to collecting the whole host.
+func ebpfScopeSlices(scope string, log *slog.Logger) (func() []string, error) {
+	switch scope {
+	case "", "host":
+		return nil, nil
+	case "workloads":
+		reg := cageWorkloadRegistry(log)
+		paths := make([]string, 0, reg.Len())
+		for _, w := range reg.All() {
+			paths = append(paths, cgroupFSRoot+w.SlicePath())
+		}
+		if log != nil {
+			log.Info("eBPF sensor scoped to registered workloads; nothing else on the host is collected", "workloads", len(paths))
+		}
+		return func() []string { return paths }, nil
+	default:
+		return nil, fmt.Errorf("sensors.ebpf.scope %q: want \"host\" or \"workloads\"", scope)
 	}
 }

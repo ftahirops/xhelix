@@ -31,6 +31,16 @@ type Health struct {
 	DropCount uint64
 	LastEvent time.Time
 
+	// Scoped collection (eBPF sensor). ScopeMode is "host" (everything) or
+	// "workloads" (only processes in a registered cage slice). ScopeSlices is
+	// the number of slices currently in scope; ScopedOut counts events of
+	// out-of-scope processes that the kernel did not emit (filtering, never
+	// loss); ScopeInScope counts in-scope reserve attempts.
+	ScopeMode    string
+	ScopeSlices  int
+	ScopedOut    uint64
+	ScopeInScope uint64
+
 	// Telemetry attachment details. Empty for sensors without kernel programs.
 	ObjectPath       string
 	AttachedPrograms int

@@ -3541,7 +3541,13 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				badIPs = append(badIPs, ip.String())
 			}
 		}
+		scopeSlices, err := ebpfScopeSlices(cfg.Sensors.EBPF.Scope, log)
+		if err != nil {
+			return err
+		}
+		cfgAudit.Witness("sensors.ebpf.scope", "ebpfsensor.New")
 		ebpfCfg := ebpfsensor.Config{
+			ScopeSlices:    scopeSlices,
 			RingbufSizeMB:  cfg.Sensors.EBPF.RingbufSizeMB,
 			WatchPaths:     cfg.Sensors.FIM.WatchPaths,
 			BadIPs:         badIPs,

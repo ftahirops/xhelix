@@ -155,6 +155,15 @@ type Config struct {
 	// ObjectPath overrides discovery. An explicit path never falls back.
 	ObjectPath    string
 	RingbufSizeMB uint
+	// ScopeSlices, when non-nil, switches the sensor to scoped collection:
+	// the kernel emits events ONLY for processes inside one of the returned
+	// cage-slice cgroup directories (absolute cgroup-v2 paths, each at depth
+	// 2 below the cgroup root: <root>/xhelix.slice/xhelix-<name>.slice).
+	// It is called at start and every ScopeRefresh (default 2s), so a slice
+	// that appears or is recreated is picked up. nil = host-wide collection.
+	// With scoping on and no slice present, nothing is collected.
+	ScopeSlices  func() []string
+	ScopeRefresh time.Duration
 	// FloodWindow/FloodThreshold/FloodCooldown tune the flood-shed alarm:
 	// raise it when >= FloodThreshold LOW-priority events were shed within
 	// FloodWindow, at most once per FloodCooldown. Zero = 5s / 1000 / 30s.

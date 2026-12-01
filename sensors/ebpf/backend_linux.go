@@ -34,6 +34,8 @@ type linuxBackend struct {
 	bootID string
 	cfg    Config
 
+	scope scopeState
+
 	mu             sync.Mutex
 	started        atomic.Bool
 	healthy        atomic.Bool
@@ -176,6 +178,7 @@ func (b *linuxBackend) Health() sensors.Health {
 	h := b.status
 	h.Programs = append([]sensors.ProgramHealth(nil), b.status.Programs...)
 	h.Kinds = b.kinds.snapshot()
+	h.ScopeMode, h.ScopeSlices, h.ScopedOut, h.ScopeInScope = b.scopeHealth()
 	h.KernelLossKnown = b.readKernelCounters()
 	h.ProcessAncestryAvailable = b.lineageABI.Load()
 	if h.ProcessAncestryAvailable {
@@ -478,6 +481,14 @@ func (b *linuxBackend) loadELF(parent context.Context, path string) error {
 		b.recordProgramHealth(name, prog.SectionName, "loaded", "")
 	}
 
+	// Scoped collection must be armed BEFORE any program is attached, so no
+	// out-of-scope event is ever emitted.
+	if err := b.initScope(coll); err != nil {
+		coll.Close()
+		b.coll = nil
+		return err
+	}
+
 	// Populate self-pid map so probes suppress their own activity
 	if m := coll.Maps["xh_self_pid"]; m != nil {
 		pid := uint32(os.Getpid())
@@ -761,6 +772,10 @@ func (b *linuxBackend) loadELF(parent context.Context, path string) error {
 	}
 	b.readers.Add(1)
 	go b.readLoop(ctx, reader)
+	if b.cfg.ScopeSlices != nil {
+		b.readers.Add(1)
+		go b.scopeRefreshLoop(ctx)
+	}
 	if b.unixIDs != nil {
 		if deferUnix {
 			b.unixIDs.onArm = b.attachDeferredUnix

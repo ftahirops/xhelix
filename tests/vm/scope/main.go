@@ -1,0 +1,332 @@
+//go:build linux && xhelix_vm
+
+// Guest-only proof of scoped collection
+// (docs/SCOPED_LOSSLESS_TELEMETRY_PLAN_2026-12-01.md, mechanism M1, proof P1).
+// Must run only as PID 1's child inside run_preflight.py's VM (--scope).
+//
+// It loads the PRODUCTION xhelix-progs.o through the real sensor backend with
+// scoped collection on, and proves: processes outside a registered cage slice
+// produce ZERO events however busy they are, processes inside produce all of
+// theirs, and filtering is never counted as loss.
+package main
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/xhelix/xhelix/pkg/model"
+	"github.com/xhelix/xhelix/sensors/ebpf"
+	"golang.org/x/sys/unix"
+)
+
+var failed int
+
+func check(name string, ok bool, detail string) {
+	state := "PASS"
+	if !ok {
+		state = "FAIL"
+		failed++
+	}
+	fmt.Printf("SCOPE_CHECK %s=%s %s\n", name, state, detail)
+}
+
+func fatal(msg string, err error) {
+	fmt.Printf("SCOPE_FATAL %s: %v\n", msg, err)
+	fmt.Println("XHELIX_VM_SCOPE_RESULT=FAIL")
+	os.Exit(1)
+}
+
+func mkdir(p string) {
+	if err := os.MkdirAll(p, 0o755); err != nil {
+		fatal("mkdir "+p, err)
+	}
+}
+
+func cgID(p string) uint64 {
+	var st unix.Stat_t
+	if err := unix.Stat(p, &st); err != nil {
+		return 0
+	}
+	return st.Ino
+}
+
+// worker: runs INSIDE whatever cgroup it was started in. It execs /bin/true
+// n times and makes c TCP connects to port.
+func worker() {
+	n, _ := strconv.Atoi(os.Getenv("SCOPE_EXECS"))
+	c, _ := strconv.Atoi(os.Getenv("SCOPE_CONNECTS"))
+	port := os.Getenv("SCOPE_PORT")
+	for i := 0; i < n; i++ {
+		_ = exec.Command("/bin/true").Run()
+	}
+	for i := 0; i < c; i++ {
+		if conn, err := net.DialTimeout("tcp4", "127.0.0.1:"+port, time.Second); err == nil {
+			conn.Close()
+		}
+	}
+}
+
+// runWorker starts the worker directly inside cgroup dir ("" = this cgroup).
+func runWorker(dir string, execs, connects int, port string) error {
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "SCOPE_WORKER=1", "SCOPE_EXECS="+strconv.Itoa(execs), "SCOPE_CONNECTS="+strconv.Itoa(connects), "SCOPE_PORT="+port)
+	if dir != "" {
+		fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return err
+		}
+		defer unix.Close(fd)
+		cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: fd}
+	}
+	return cmd.Run()
+}
+
+type tally struct {
+	mu      sync.Mutex
+	total   int
+	byKind  map[string]int
+	byCG    map[uint64]int
+	spawnCG map[uint64]int
+}
+
+func (t *tally) reset() {
+	t.mu.Lock()
+	t.total, t.byKind, t.byCG, t.spawnCG = 0, map[string]int{}, map[uint64]int{}, map[uint64]int{}
+	t.mu.Unlock()
+}
+
+func (t *tally) snap() (total int, kinds map[string]int, cgs map[uint64]int, spawns map[uint64]int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	kinds, cgs, spawns = map[string]int{}, map[uint64]int{}, map[uint64]int{}
+	for k, v := range t.byKind {
+		kinds[k] = v
+	}
+	for k, v := range t.byCG {
+		cgs[k] = v
+	}
+	for k, v := range t.spawnCG {
+		spawns[k] = v
+	}
+	return t.total, kinds, cgs, spawns
+}
+
+func cpuTicks() int64 {
+	var ru syscall.Rusage
+	_ = syscall.Getrusage(syscall.RUSAGE_SELF, &ru)
+	return (ru.Utime.Nano() + ru.Stime.Nano()) / int64(time.Millisecond)
+}
+
+func main() {
+	if os.Getenv("SCOPE_WORKER") == "1" {
+		worker()
+		return
+	}
+	if os.Getppid() != 1 || os.Getenv("XHELIX_DISPOSABLE_SCOPE") != "1" {
+		fmt.Println("REFUSED: scope fixture requires disposable guest init parent")
+		os.Exit(125)
+	}
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		fatal("listen", err)
+	}
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
+
+	const root = "/sys/fs/cgroup/xhelix.slice"
+	slice1, slice2 := root+"/xhelix-app1.slice", root+"/xhelix-ghost.slice" // ghost is NOT registered
+	unit1, unit2 := slice1+"/app1.service", slice2+"/ghost.service"
+	deep := unit1 + "/a/b"
+	for _, d := range []string{unit1, unit2, deep} {
+		mkdir(d)
+	}
+
+	var scopeMu sync.Mutex
+	scoped := []string{slice1}
+	sensor := ebpf.New(ebpf.Config{ObjectPath: "/usr/lib/xhelix/xhelix-progs.o", ScopeRefresh: 300 * time.Millisecond,
+		ScopeSlices: func() []string {
+			scopeMu.Lock()
+			defer scopeMu.Unlock()
+			return append([]string(nil), scoped...)
+		}})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	out := make(chan model.Event, 1<<16)
+	if err := sensor.Start(ctx, out); err != nil {
+		fatal("sensor start", err)
+	}
+	t := &tally{}
+	t.reset()
+	var received atomic.Int64
+	go func() {
+		for ev := range out {
+			received.Add(1)
+			t.mu.Lock()
+			t.total++
+			t.byKind[ev.Tags["kind"]]++
+			t.byCG[ev.CGroupID]++
+			if ev.Tags["kind"] == "proc_spawn" {
+				t.spawnCG[ev.CGroupID]++
+			}
+			t.mu.Unlock()
+		}
+	}()
+	settle := func() { time.Sleep(1500 * time.Millisecond) }
+	settle()
+
+	h := sensor.Health()
+	check("s1_scoped_mode_armed", h.ScopeMode == "workloads" && h.ScopeSlices == 1, fmt.Sprintf("mode=%s slices=%d", h.ScopeMode, h.ScopeSlices))
+	for _, p := range h.Programs {
+		if p.Name == "tp_proc_spawn" || p.Name == "tp_proc_exit" || p.Name == "raw_tp_proc_fork" || p.Name == "kprobe_tcp_connect" {
+			fmt.Printf("SCOPE_PROGRAM %s state=%s %s\n", p.Name, p.State, p.Reason)
+		}
+	}
+
+	// ---- s2: activity OUTSIDE every registered slice ----
+	t.reset()
+	before := sensor.Health()
+	cpu0 := cpuTicks()
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ { // the host: root cgroup
+		wg.Add(1)
+		go func() { defer wg.Done(); _ = runWorker("", 750, 75, port) }()
+	}
+	wg.Add(1)
+	go func() { defer wg.Done(); _ = runWorker(unit2, 500, 50, port) }() // an unregistered slice under the same root
+	wg.Wait()
+	settle()
+	cpuOut := cpuTicks() - cpu0
+	total, kinds, _, _ := t.snap()
+	after := sensor.Health()
+	check("s2_out_of_scope_activity_produces_zero_events", total == 0, fmt.Sprintf("events=%d kinds=%v (3500 execs + 350 connects outside scope)", total, kinds))
+	check("s2_filtered_events_are_counted", after.ScopedOut-before.ScopedOut >= 3500, fmt.Sprintf("scoped_out+%d", after.ScopedOut-before.ScopedOut))
+	check("s2_filtering_is_not_loss", after.DropCount == before.DropCount && after.DropKernel == before.DropKernel, fmt.Sprintf("drop_count %d->%d drop_kernel %d->%d", before.DropCount, after.DropCount, before.DropKernel, after.DropKernel))
+	fmt.Printf("SCOPE_OBSERVED sensor_process_cpu_ms_during_out_of_scope_flood=%d (includes this fixture's own workers' setup)\n", cpuOut)
+
+	// ---- s3: activity INSIDE the registered slice ----
+	const execs, connects = 200, 50
+	t.reset()
+	if err := runWorker(unit1, execs, connects, port); err != nil {
+		fatal("in-scope worker", err)
+	}
+	settle()
+	total, kinds, cgs, spawns := t.snap()
+	id1 := cgID(unit1)
+	foreign := 0
+	for cg, n := range cgs {
+		if cg != id1 {
+			foreign += n
+		}
+	}
+	// execs of /bin/true plus the worker's own exec
+	check("s3_in_scope_execs_all_received", spawns[id1] == execs+1, fmt.Sprintf("proc_spawn=%d want=%d", spawns[id1], execs+1))
+	check("s3_in_scope_connects_received", kinds["net_connect"] >= connects, fmt.Sprintf("net_connect=%d want>=%d", kinds["net_connect"], connects))
+	check("s3_every_event_belongs_to_the_workload", foreign == 0 && total > 0, fmt.Sprintf("events=%d foreign=%d kinds=%v", total, foreign, kinds))
+
+	// ---- s4: in-scope work DURING an out-of-scope flood ----
+	t.reset()
+	before = sensor.Health()
+	stop := make(chan struct{})
+	var flood sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		flood.Add(1)
+		go func() {
+			defer flood.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = exec.Command("/bin/true").Run()
+				}
+			}
+		}()
+	}
+	time.Sleep(300 * time.Millisecond)
+	if err := runWorker(unit1, execs, connects, port); err != nil {
+		fatal("in-scope worker under flood", err)
+	}
+	close(stop)
+	flood.Wait()
+	settle()
+	total, kinds, cgs, spawns = t.snap()
+	after = sensor.Health()
+	foreign = 0
+	for cg, n := range cgs {
+		if cg != id1 {
+			foreign += n
+		}
+	}
+	check("s4_under_flood_in_scope_execs_exact", spawns[id1] == execs+1, fmt.Sprintf("proc_spawn=%d want=%d", spawns[id1], execs+1))
+	check("s4_under_flood_no_foreign_event", foreign == 0, fmt.Sprintf("events=%d foreign=%d", total, foreign))
+	check("s4_under_flood_no_loss", after.DropCount == before.DropCount, fmt.Sprintf("drop_count %d->%d flood_filtered=%d", before.DropCount, after.DropCount, after.ScopedOut-before.ScopedOut))
+
+	// ---- s5: a nested cgroup below the slice is in scope ----
+	t.reset()
+	if err := runWorker(deep, 20, 0, port); err != nil {
+		fatal("deep worker", err)
+	}
+	settle()
+	_, _, _, spawns = t.snap()
+	check("s5_nested_cgroup_in_scope", spawns[cgID(deep)] == 21, fmt.Sprintf("proc_spawn=%d want=21", spawns[cgID(deep)]))
+
+	// ---- s6: the slice is recreated (new cgroup id) ----
+	oldSlice := cgID(slice1)
+	for _, d := range []string{deep, filepath.Dir(deep), unit1, slice1} {
+		for i := 0; i < 200; i++ {
+			if err := unix.Rmdir(d); err == nil {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	mkdir(unit1)
+	newSlice := cgID(slice1)
+	settle()
+	t.reset()
+	if err := runWorker(unit1, 20, 0, port); err != nil {
+		fatal("worker after recreate", err)
+	}
+	settle()
+	_, _, _, spawns = t.snap()
+	h = sensor.Health()
+	check("s6_recreated_slice_back_in_scope", oldSlice != newSlice && spawns[cgID(unit1)] == 21 && h.ScopeSlices == 1,
+		fmt.Sprintf("slice_id %d->%d proc_spawn=%d slices=%d", oldSlice, newSlice, spawns[cgID(unit1)], h.ScopeSlices))
+
+	// ---- s7: the workload is removed from scope ----
+	scopeMu.Lock()
+	scoped = nil
+	scopeMu.Unlock()
+	settle()
+	t.reset()
+	_ = runWorker(unit1, 50, 10, port)
+	settle()
+	total, kinds, _, _ = t.snap()
+	h = sensor.Health()
+	check("s7_removed_workload_produces_nothing", total == 0 && h.ScopeSlices == 0, fmt.Sprintf("events=%d kinds=%v slices=%d", total, kinds, h.ScopeSlices))
+
+	if failed != 0 {
+		fmt.Printf("SCOPE_SUMMARY failed=%d\n", failed)
+		fmt.Println("XHELIX_VM_SCOPE_RESULT=FAIL")
+		os.Exit(1)
+	}
+	fmt.Println("SCOPE_SUMMARY failed=0")
+	fmt.Println("XHELIX_VM_SCOPE_RESULT=PASS")
+}

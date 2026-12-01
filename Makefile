@@ -223,6 +223,14 @@ vm-cagesystemd-build: ebpf
 vm-cagesystemd: vm-cagesystemd-build
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/vm/run_preflight.py --cagesystemd
 
+# Scoped collection proof (docs/SCOPED_LOSSLESS_TELEMETRY_PLAN_2026-12-01.md M1/P1).
+.PHONY: vm-scope-build vm-scope
+vm-scope-build: ebpf
+	bash tests/vm/build_scope.sh
+
+vm-scope: vm-scope-build
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/vm/run_preflight.py --scope
+
 docs-pdf:
 	@which pandoc >/dev/null 2>&1 || (echo "pandoc required for PDF generation"; exit 1)
 	@which wkhtmltopdf >/dev/null 2>&1 || (echo "wkhtmltopdf required for PDF generation"; exit 1)
