@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -18,9 +19,9 @@ import (
 //
 // Two tables:
 //
-//   incidents       — one row per incident, latest state
-//   incident_events — append-only audit of state transitions (open,
-//                     update, close, sweep)
+//	incidents       — one row per incident, latest state
+//	incident_events — append-only audit of state transitions (open,
+//	                  update, close, sweep)
 //
 // On daemon restart, OpenStore + LoadOpen can rehydrate the engine's
 // open set so incidents survive crash.
@@ -39,6 +40,12 @@ func OpenStore(path string) (*Store, error) {
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("incidentgraph.OpenStore: %w", err)
+	}
+	if path == ":memory:" {
+		// Every pooled connection to ":memory:" is its own empty database.
+		// The background flusher makes concurrent use possible, so pin the
+		// pool to the one connection that holds the schema.
+		db.SetMaxOpenConns(1)
 	}
 	if err := initIncidentSchema(db); err != nil {
 		_ = db.Close()
@@ -197,15 +204,41 @@ func (s *Store) Get(id string) (Incident, bool, error) {
 	return inc, true, nil
 }
 
-// PersistingEngine wraps an in-memory Engine and writes every
-// mutation through to a Store. Cheap (one INSERT-or-UPDATE per
-// observe) — measured at ~50µs/event on dev hardware. If write
-// throughput becomes a concern, add a coalescing flusher in a
-// follow-on.
+// PersistingEngine wraps an in-memory Engine and persists its incidents.
+//
+// Alerts, verifier results and closes are written through synchronously:
+// they are rare and they change what an incident IS. Plain events only
+// enrich an incident that is already open, and on a busy host they arrive
+// ~50 times a second for the same few incidents; writing the whole incident
+// (JSON + SQLite) on the caller for each one blocked the dispatch goroutine
+// for 6.5s of every 30s on vps1 and caused dropped process events (live
+// off-CPU profile 2026-12-01). Event enrichment is therefore COALESCED: the
+// incident is marked dirty and a background flusher writes each dirty
+// incident once per persistFlushInterval. A crash can lose at most that
+// interval of event enrichment for open incidents (never an alert, a
+// verifier result or a close). Stop flushes what is pending.
 type PersistingEngine struct {
 	Engine
 	store *Store
+
+	mu     sync.Mutex
+	dirty  map[routeKey]struct{}
+	stop   chan struct{}
+	done   chan struct{}
+	closed bool
 }
+
+type routeKey struct {
+	chain           string
+	source, lineage uint64
+}
+
+// persistFlushInterval and maxDirtyRoutes bound the coalescing: at most this
+// much delay, at most this many pending routes (beyond it Observe writes
+// through synchronously, so memory stays bounded).
+var persistFlushInterval = time.Second
+
+const maxDirtyRoutes = 4096
 
 // NewPersistingEngine wraps base with persistence. On startup,
 // hydrates the in-memory engine from the store.
@@ -223,11 +256,82 @@ func NewPersistingEngine(base Engine, store *Store) (*PersistingEngine, error) {
 			sd.Seed(inc)
 		}
 	}
-	return &PersistingEngine{Engine: base, store: store}, nil
+	e := &PersistingEngine{Engine: base, store: store, dirty: map[routeKey]struct{}{}, stop: make(chan struct{}), done: make(chan struct{})}
+	go e.run(persistFlushInterval) // read here, on the constructor's goroutine
+	return e, nil
+}
+
+func (e *PersistingEngine) run(interval time.Duration) {
+	defer close(e.done)
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-t.C:
+			e.flushDirty()
+		case <-e.stop:
+			e.flushDirty()
+			return
+		}
+	}
+}
+
+// flushDirty writes every incident that was enriched since the last flush,
+// once each, off the caller's goroutine.
+func (e *PersistingEngine) flushDirty() {
+	e.mu.Lock()
+	if len(e.dirty) == 0 {
+		e.mu.Unlock()
+		return
+	}
+	pending := e.dirty
+	e.dirty = make(map[routeKey]struct{}, len(pending))
+	e.mu.Unlock()
+	r, ok := e.Engine.(router)
+	if !ok {
+		return
+	}
+	written := make(map[string]struct{}, len(pending))
+	for k := range pending {
+		inc, found := r.RouteSnapshot(k.chain, k.source, k.lineage)
+		if !found {
+			continue
+		}
+		if _, dup := written[inc.ID]; dup {
+			continue
+		}
+		written[inc.ID] = struct{}{}
+		if err := e.store.Upsert(inc); err != nil {
+			slog.Warn("incidentgraph.Upsert failed", "id", inc.ID, "err", err)
+		}
+	}
+}
+
+// Stop flushes pending enrichment and ends the flusher. Call it before the
+// Store is closed. Safe to call more than once.
+func (e *PersistingEngine) Stop() {
+	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		return
+	}
+	e.closed = true
+	e.mu.Unlock()
+	close(e.stop)
+	<-e.done
 }
 
 func (e *PersistingEngine) Observe(ev Event) {
 	e.Engine.Observe(ev)
+	k := routeKey{ev.ChainKey, ev.SourceID, ev.LineageID}
+	e.mu.Lock()
+	if !e.closed && len(e.dirty) < maxDirtyRoutes {
+		e.dirty[k] = struct{}{}
+		e.mu.Unlock()
+		return
+	}
+	e.mu.Unlock()
+	// Flusher stopped, or too many pending routes: write through.
 	e.flushFor(ev.ChainKey, ev.SourceID, ev.LineageID)
 }
 
@@ -242,6 +346,9 @@ func (e *PersistingEngine) ObserveVerifierResult(ev Event, vr VerifierResult) {
 }
 
 func (e *PersistingEngine) Close(id, reason string) bool {
+	// Pending enrichment must reach the store BEFORE the close: Upsert does
+	// not update a closed row, and after Close the route no longer resolves.
+	e.flushDirty()
 	ok := e.Engine.Close(id, reason)
 	if ok {
 		_, _ = e.store.MarkClosed(id, reason, time.Now())

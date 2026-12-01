@@ -1032,6 +1032,9 @@ func (fc *foundationContext) stop() {
 	if fc.SourceStore != nil {
 		_ = fc.SourceStore.Close()
 	}
+	if pe, ok := fc.IncidentGraph.(*incidentgraph.PersistingEngine); ok {
+		pe.Stop() // flush coalesced incident enrichment before the store closes
+	}
 	if fc.IncidentStore != nil {
 		_ = fc.IncidentStore.Close()
 	}
