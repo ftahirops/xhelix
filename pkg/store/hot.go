@@ -327,12 +327,65 @@ func (h *HotStore) PruneBySize(ctx context.Context, maxBytes int64) (int64, erro
 	if h.path == "" || h.path == ":memory:" || maxBytes <= 0 {
 		return 0, nil
 	}
+	// One pass deletes the oldest quarter of the rows. A single pass per
+	// tick only bounded the file at about four ticks of inflow, not at
+	// maxBytes: on vps1 hot.db sat at 4.8 GB against a 2 GB limit
+	// (2026-12-01). Repeat until the file is within the limit.
+	var total int64
+	last := int64(-1)
+	for pass := 0; pass < maxSizePrunePasses; pass++ {
+		n, done, err := h.pruneOldestQuarter(ctx, maxBytes)
+		total += n
+		if err != nil || done {
+			return total, err
+		}
+		// Never keep deleting rows if deleting does not shrink the file
+		// (e.g. the checkpoint is blocked by a long reader): that would
+		// empty the store without freeing any space.
+		size, err := h.FileSize()
+		if err != nil {
+			return total, err
+		}
+		if last >= 0 && size >= last {
+			return total, nil
+		}
+		last = size
+	}
+	return total, nil
+}
+
+// incrementalVacuum returns every free page to the filesystem. The pragma
+// frees ONE page per step, so it must be stepped to completion: running it
+// with Exec stepped once and freed a single page, which is why hot.db (and
+// the old cold.db) never shrank after a prune (measured 2026-12-01: Exec
+// freed 1 of 577 free pages; stepping to completion freed all of them).
+func incrementalVacuum(ctx context.Context, db *sql.DB) error {
+	rows, err := db.QueryContext(ctx, `PRAGMA incremental_vacuum`)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	return rows.Close()
+}
+
+// maxSizePrunePasses bounds one PruneBySize call: 0.75^16 leaves 1% of rows.
+const maxSizePrunePasses = 16
+
+// pruneOldestQuarter deletes the oldest 25% of events if the file is over
+// maxBytes and returns the space to the filesystem. done reports that the
+// file is within the limit (or that nothing more can be deleted).
+func (h *HotStore) pruneOldestQuarter(ctx context.Context, maxBytes int64) (deleted int64, done bool, err error) {
 	size, err := h.FileSize()
 	if err != nil {
-		return 0, err
+		return 0, true, err
 	}
 	if size <= maxBytes {
-		return 0, nil
+		return 0, true, nil
 	}
 	// Pick the 25th-percentile timestamp; delete everything below it.
 	var cutoff int64
@@ -343,13 +396,14 @@ func (h *HotStore) PruneBySize(ctx context.Context, maxBytes int64) (int64, erro
 	if err := row.Scan(&cutoff); err != nil {
 		// Probably an empty table; nothing to do.
 		if err == sql.ErrNoRows {
-			return 0, nil
+			return 0, true, nil
 		}
-		return 0, fmt.Errorf("size prune scan: %w", err)
+		return 0, true, fmt.Errorf("size prune scan: %w", err)
 	}
-	res, err := h.db.ExecContext(ctx, `DELETE FROM events WHERE ts < ?`, cutoff)
+	// "<=" so a table whose rows share one timestamp still shrinks.
+	res, err := h.db.ExecContext(ctx, `DELETE FROM events WHERE ts <= ?`, cutoff)
 	if err != nil {
-		return 0, fmt.Errorf("size prune delete: %w", err)
+		return 0, true, fmt.Errorf("size prune delete: %w", err)
 	}
 	n, _ := res.RowsAffected()
 	// Reclaim the pages the DELETE just freed. With auto_vacuum=
@@ -359,10 +413,15 @@ func (h *HotStore) PruneBySize(ctx context.Context, maxBytes int64) (int64, erro
 	// exclusive lock a full VACUUM took (which timed out and dropped
 	// concurrent inserts, 2026-06-18). On a DB still in auto_vacuum=NONE
 	// (pre-conversion) this is a cheap no-op rather than an error.
-	if _, err := h.db.ExecContext(ctx, `PRAGMA incremental_vacuum`); err != nil {
-		return n, fmt.Errorf("size prune incremental_vacuum: %w", err)
+	if err := incrementalVacuum(ctx, h.db); err != nil {
+		return n, true, fmt.Errorf("size prune incremental_vacuum: %w", err)
 	}
-	return n, nil
+	// In WAL mode the main file only shrinks once the freed pages are
+	// checkpointed. Without this the file size never moved after a prune
+	// (hot.db stayed at 4.8 GB on vps1). TRUNCATE also resets the WAL.
+	// Best effort: a busy reader can make it a partial checkpoint.
+	_, _ = h.db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	return n, n == 0, nil
 }
 
 // PruneStats is the result of a combined Prune + PruneBySize cycle.

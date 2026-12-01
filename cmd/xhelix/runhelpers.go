@@ -598,7 +598,9 @@ func runActivityPersister(ctx context.Context, log *slog.Logger,
 // in xhelix.yaml but never enforced (see ERRORS.md for the 14GB
 // hot.db incident).
 func runHotStorePruner(ctx context.Context, log *slog.Logger, h *store.HotStore, retention time.Duration, maxBytes int64) {
-	t := time.NewTicker(5 * time.Minute)
+	// Every minute: at a busy host's write rate five minutes of inflow alone
+	// was more than the whole size limit.
+	t := time.NewTicker(time.Minute)
 	defer t.Stop()
 	for {
 		select {
