@@ -543,6 +543,22 @@ type StorageConfig struct {
 	Hot  HotStorageConfig  `yaml:"hot"`
 	Warm WarmStorageConfig `yaml:"warm"`
 	Cold ColdStorageConfig `yaml:"cold"`
+	// Archive is the LOCAL compressed event archive under the state
+	// directory (pkg/coldstore). It is unrelated to Cold, which is the
+	// off-host S3 tier.
+	Archive ArchiveStorageConfig `yaml:"archive"`
+}
+
+// ArchiveStorageConfig bounds the local event archive. The byte budget is a
+// hard limit enforced on every write; it cannot be turned off.
+type ArchiveStorageConfig struct {
+	// MaxSizeMB is the hard size budget. 0 = default (1024).
+	MaxSizeMB uint `yaml:"max_size_mb"`
+	// RetentionDays deletes older data even when under budget. 0 = default (3).
+	RetentionDays uint `yaml:"retention_days"`
+	// MinFreeMB: when the filesystem has less free space than this the
+	// archive prunes itself and then stops writing. 0 = default (2048).
+	MinFreeMB uint `yaml:"min_free_mb"`
 }
 
 type HotStorageConfig struct {
@@ -1417,6 +1433,7 @@ func Default() Config {
 				RetentionHours: 24,
 				MaxSizeMB:      2048,
 			},
+			Archive: ArchiveStorageConfig{MaxSizeMB: 1024, RetentionDays: 3, MinFreeMB: 2048},
 		},
 		Ruleset: RulesetConfig{
 			Bundled:        "core",

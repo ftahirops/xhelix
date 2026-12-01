@@ -212,6 +212,15 @@ type foundationContext struct {
 // The EAC begins admitting events immediately but its Out() channel
 // is consumed by the dispatch wiring elsewhere — this constructor
 // is responsible only for liveness, not routing.
+// coldArchiveLimits are the local event-archive limits. runDaemon sets them
+// from storage.archive before the foundation is built; the zero value means
+// the store's own defaults (1 GiB budget, 14 days, 2 GiB free-space floor).
+var coldArchiveLimits struct {
+	MaxBytes      int64
+	MinFreeBytes  int64
+	RetentionDays int
+}
+
 func newFoundationContext(parent context.Context, stateDir string, sharedResources ...*budget.Inventory) (*foundationContext, error) {
 	ctx, cancel := context.WithCancel(parent)
 	// stateDir roots every persistent store. Defaulting keeps existing
@@ -363,16 +372,26 @@ func newFoundationContext(parent context.Context, stateDir string, sharedResourc
 	// Cold store (P2.3). Durable per-day-partitioned event store.
 	// Best-effort: failure to open isn't fatal — the daemon still
 	// runs without cold persistence. Path lives under StateDir.
+	// The archive is a directory of compressed segments with a HARD byte
+	// budget enforced on every write (pkg/coldstore). The old SQLite cold.db
+	// could not be bounded (21 GB in 2 days, 18 GB in a day, 52 GB on vps1
+	// which filled the disk); it is no longer opened or written.
 	coldPath := filepath.Join(stateDir, "cold.db")
+	limits := coldArchiveLimits
 	if cs, err := coldstore.New(coldstore.Options{
 		Path:          coldPath,
-		RetentionDays: 3, // 3-day local retention; off-host mirror
-		// (was 14d; reduced 2026-05-24 after cold.db reached 21GB in 2
-		// days at observed event rate. 14d × 12M events/day was
-		// untenable on a 100GB rootfs. Operators with larger disks
-		// can override via cfg.Store.Cold.RetentionDays.)
-		// (P-CJ.10) is expected to hold longer history.
-	}); err == nil {
+		RetentionDays: limits.RetentionDays,
+		MaxBytes:      limits.MaxBytes,
+		MinFreeBytes:  limits.MinFreeBytes,
+	}); err != nil {
+		slog.Warn("event archive unavailable; events are not archived", "err", err)
+	} else {
+		if legacy := cs.LegacyDBBytes(); legacy > 0 {
+			slog.Warn("an old SQLite event archive is still on disk; xhelix no longer reads or writes it and does not delete it. Remove it to reclaim the space",
+				"path", coldPath, "bytes", legacy)
+		}
+		st := cs.Stats()
+		slog.Info("event archive ready", "dir", st.Path, "bytes", st.Bytes, "max_bytes", st.MaxBytes, "segments", st.Segments)
 		fc.ColdStore = cs
 		// The store owns its internal flusher. It receives our cancellation,
 		// but joining it requires a completion API in pkg/coldstore.
@@ -1144,12 +1163,8 @@ func (fc *foundationContext) pruneColdStore(ctx context.Context) {
 			_ = dropped
 		}
 	}
-	// Size-based backstop. Even with 3-day retention, high event volume
-	// can fill disk inside the retention window. 2026-05-25 incident:
-	// 18GB in 24h at 12-18M events/day pushed disk to 98% before
-	// retention kicked in. 8GB cap fits comfortably on a 100GB rootfs
-	// alongside the chain (~10GB), hot store (~1GB), and other state.
-	const coldMaxBytes int64 = 8 * 1024 * 1024 * 1024
+	// The byte budget is enforced by the store itself on every flush; this
+	// loop only applies the age limit.
 	for {
 		select {
 		case <-ctx.Done():
@@ -1157,7 +1172,6 @@ func (fc *foundationContext) pruneColdStore(ctx context.Context) {
 		case <-t.C:
 			if fc.ColdStore != nil {
 				_, _ = fc.ColdStore.DropOldDays(time.Now())
-				_, _ = fc.ColdStore.DropDaysOverSize(coldMaxBytes)
 			}
 		}
 	}

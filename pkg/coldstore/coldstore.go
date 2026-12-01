@@ -1,78 +1,125 @@
-// Package coldstore is the durable event store. Events flow through a
-// bounded write-behind queue into SQLite tables partitioned by UTC day.
+// Package coldstore is the durable event archive.
 //
-// Why per-day tables: pruning a day = DROP TABLE (instant). Indices
-// stay small. Queries that span days UNION the per-day tables; queries
-// scoped to a single day touch one small table.
+// Storage format (2026-12-01 rewrite). Events are appended as gzip-compressed
+// JSON lines to segment files in a directory, and the directory has a HARD
+// byte budget:
 //
-// Why write-behind: the rule engine, alert bus, and dispatch loop
-// cannot tolerate disk latency on the hot path. The Submit call
-// drops the event into an in-memory ring; a flusher goroutine batches
-// rows and writes them in transactions. On overflow we drop OLDEST
-// (not newest) — a noisy bursty sensor must not bury an ongoing
-// investigation's recent context.
+//	<dir>/ev-<unixnano>.jsonl.gz     one segment, a sequence of gzip members
 //
-// Constraints:
-//   - CGO_ENABLED=0 → modernc.org/sqlite driver
-//   - WAL mode + synchronous=NORMAL for durability/throughput balance
-//   - Targets: 30k events/s sustained, no growth in queue under load
+// Why not SQLite any more. The previous store wrote one row per event (full
+// tag set as JSON, a random text primary key, three indexes) into one table
+// per UTC day. Its size check ran hourly and could only drop WHOLE PAST days,
+// never the current one, and a dropped table did not shrink the file. On a
+// busy host one day alone was tens of GB: 21 GB in two days (2026-05-24),
+// 18 GB in a day (2026-05-25), and 52 GB on vps1 (2026-12-01), which filled
+// the disk and took PostgreSQL down. No retention setting could bound it.
+//
+// What bounds it now:
+//   - MaxBytes is enforced after EVERY flush: the oldest segments are deleted
+//     until the directory is within budget. Segments are small (at most
+//     MaxBytes/8), so the newest data is never the thing that cannot be
+//     removed. The directory never exceeds MaxBytes plus one flush.
+//   - MinFreeBytes: if the filesystem has less free space than this, the
+//     store first deletes its own oldest segments and, if that is not enough,
+//     stops writing (events are counted as dropped). It never fills a disk.
+//   - Deleting a file returns its space at once; there is nothing to vacuum.
+//
+// Size. Repetitive JSON compresses about tenfold, and the random event id
+// (incompressible, and never returned by Query) is no longer stored.
+//
+// The write-behind queue is unchanged: Submit never blocks the caller, and
+// on overflow the OLDEST queued event is dropped.
 package coldstore
 
 import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	_ "modernc.org/sqlite"
-
 	"github.com/xhelix/xhelix/pkg/model"
+)
+
+const (
+	// DefaultMaxBytes is the archive budget when Options.MaxBytes is 0.
+	DefaultMaxBytes int64 = 1 << 30
+	// DefaultMinFreeBytes is the free-space floor when Options.MinFreeBytes is 0.
+	DefaultMinFreeBytes int64 = 2 << 30
+	maxSegmentBytes     int64 = 16 << 20
+	minSegmentBytes     int64 = 64 << 10
+	segPrefix                 = "ev-"
+	segSuffix                 = ".jsonl.gz"
 )
 
 // Options configures the Store.
 type Options struct {
-	// Path is the on-disk DB file. The directory is created with
-	// 0o750 if missing. Required.
+	// Path names the archive. For compatibility it may be the old database
+	// file path (".../cold.db"): the archive directory is then ".../cold".
+	// The old file is never opened, changed or deleted. Required.
 	Path string
 
 	// QueueSize is the in-memory write-behind queue capacity.
 	// Submit drops the oldest entry when full. Default: 262144 (256k).
 	QueueSize int
 
-	// BatchSize is the maximum rows per write transaction. Default: 1000.
+	// BatchSize is the maximum events per flush. Default: 1000.
 	BatchSize int
 
 	// FlushInterval forces a flush even if the batch is not full.
 	// Default: 1 s.
 	FlushInterval time.Duration
 
-	// RetentionDays caps how many day-partition tables are kept.
-	// DropOldDays() removes every events_YYYYMMDD whose UTC day is
-	// older than RetentionDays days ago. 0 = use default (14 days).
-	// Negative = no pruning (keep forever — disk-fill risk).
-	//
-	// Per ERRORS.md: cold.db grew unbounded because per-day tables
-	// were created but never dropped. The Witness contract from
-	// pkg/configaudit requires this knob to have a consumer.
+	// RetentionDays: segments older than this are deleted by DropOldDays.
+	// 0 = default (14 days). Negative = no age pruning (the byte budget
+	// still applies).
 	RetentionDays int
+
+	// MaxBytes is the hard budget for the archive directory.
+	// 0 = DefaultMaxBytes. It cannot be disabled.
+	MaxBytes int64
+
+	// MinFreeBytes is the filesystem free-space floor below which the store
+	// prunes itself and then stops writing. 0 = DefaultMinFreeBytes;
+	// negative = no floor (tests).
+	MinFreeBytes int64
+}
+
+type segment struct {
+	name  string
+	start int64 // unix nanoseconds at creation (from the name)
+	size  int64
+	// minT/maxT bound the event times in the segment once known. They are
+	// tracked while the segment is written, and learned by the first full
+	// scan for segments loaded from disk (sealed: never appended to again).
+	minT, maxT int64
+	known      bool
 }
 
 // Store is the cold-store handle. Construct with New, call Start to
 // begin flushing, Submit per event, Close on shutdown.
 type Store struct {
-	db   *sql.DB
+	dir  string
 	path string
 
 	queueSize     int
 	batchSize     int
 	flushInterval time.Duration
 	retentionDays int
+	maxBytes      int64
+	segBytes      int64
+	minFree       int64
 
 	queueMu  sync.Mutex
 	queue    []*model.Event // ring buffer-ish — append, drop-oldest on overflow
@@ -80,17 +127,23 @@ type Store struct {
 	flushMu  sync.Mutex // serialize batches, including final drain
 	flushErr error      // first persistence error, guarded by flushMu
 
-	// Daily partition state.
-	currentTableMu sync.Mutex
-	currentTable   string // events_YYYYMMDD; lazily created
+	// Segment state. segs is sorted oldest first; the last one is active.
+	segMu sync.Mutex
+	segs  []segment
+	total int64
+	// activeOpen: the last segment was created by this process and may be
+	// appended to. Segments found at startup are sealed.
+	activeOpen bool
 
 	// Counters.
-	submitted atomic.Uint64
-	dropped   atomic.Uint64
-	written   atomic.Uint64
-	batches   atomic.Uint64
-	flushErrs atomic.Uint64
-	rotations atomic.Uint64
+	submitted  atomic.Uint64
+	dropped    atomic.Uint64
+	written    atomic.Uint64
+	batches    atomic.Uint64
+	flushErrs  atomic.Uint64
+	rotations  atomic.Uint64
+	pruned     atomic.Uint64 // segments deleted for the byte budget / free floor / age
+	diskRefuse atomic.Uint64 // events refused because the disk is below MinFreeBytes
 
 	started     atomic.Bool
 	closed      atomic.Bool
@@ -101,8 +154,16 @@ type Store struct {
 	closeErr    error
 }
 
-// New opens the SQLite database, applies pragmas, and prepares the
-// store. Does not start the flusher — call Start.
+// archiveDir maps Options.Path to the segment directory.
+func archiveDir(path string) string {
+	if strings.HasSuffix(path, ".db") {
+		return strings.TrimSuffix(path, ".db")
+	}
+	return path
+}
+
+// New prepares the archive directory and loads the existing segments. It
+// does not start the flusher — call Start.
 func New(opts Options) (*Store, error) {
 	if opts.Path == "" {
 		return nil, fmt.Errorf("coldstore: Path is required")
@@ -119,64 +180,78 @@ func New(opts Options) (*Store, error) {
 	if opts.RetentionDays == 0 {
 		opts.RetentionDays = 14
 	}
-
-	// Use _pragma URL params so the pragmas are applied on every
-	// connection in the pool. modernc.org/sqlite supports this.
-	// auto_vacuum(incremental): DROP TABLE during retention frees pages
-	// to a freelist that PRAGMA incremental_vacuum reclaims in place,
-	// instead of leaving them in the file forever (a 14-day prune left
-	// cold.db at 8 GiB with 5.7 GiB free, 2026-06-18). Only applies to a
-	// fresh DB; existing auto_vacuum=NONE files convert once via
-	// `PRAGMA auto_vacuum=INCREMENTAL; VACUUM;`.
-	dsn := opts.Path + "?_pragma=journal_mode(WAL)" +
-		"&_pragma=synchronous(NORMAL)" +
-		"&_pragma=journal_size_limit(67108864)" + // 64 MB
-		"&_pragma=temp_store(MEMORY)" +
-		"&_pragma=busy_timeout(5000)" +
-		"&_pragma=auto_vacuum(incremental)"
-
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, fmt.Errorf("coldstore open: %w", err)
+	if opts.MaxBytes <= 0 {
+		opts.MaxBytes = DefaultMaxBytes
 	}
-	// SQLite is single-writer; pooling more than 1 doesn't help and
-	// invites lock contention.
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-
-	if err := db.Ping(); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("coldstore ping: %w", err)
+	if opts.MinFreeBytes == 0 {
+		opts.MinFreeBytes = DefaultMinFreeBytes
 	}
-
-	// One-time conversion of a legacy auto_vacuum=NONE file to INCREMENTAL so
-	// DropOldDays/DropDaysOverSize's incremental_vacuum reclaims disk in place.
-	// The DSN pragma above only affects freshly-created DBs; a daemon upgraded
-	// in place would otherwise leave dropped-day pages in the file forever
-	// (the 8 GiB file / 5.7 GiB free case in ERRORS.md). Best-effort.
-	convertToIncrementalVacuum(db)
-
+	seg := opts.MaxBytes / 8
+	if seg > maxSegmentBytes {
+		seg = maxSegmentBytes
+	}
+	if seg < minSegmentBytes {
+		seg = minSegmentBytes
+	}
+	if seg > opts.MaxBytes {
+		seg = opts.MaxBytes
+	}
+	dir := archiveDir(opts.Path)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return nil, fmt.Errorf("coldstore: create %s: %w", dir, err)
+	}
 	s := &Store{
-		db:            db,
+		dir:           dir,
 		path:          opts.Path,
 		queueSize:     opts.QueueSize,
 		batchSize:     opts.BatchSize,
 		flushInterval: opts.FlushInterval,
 		retentionDays: opts.RetentionDays,
+		maxBytes:      opts.MaxBytes,
+		segBytes:      seg,
+		minFree:       opts.MinFreeBytes,
 		queue:         make([]*model.Event, 0, opts.QueueSize),
 		done:          make(chan struct{}),
 		flusherDone:   make(chan struct{}),
 		closeDone:     make(chan struct{}),
 		wake:          make(chan struct{}, 1),
 	}
-
-	// Pre-create today's table so the first event lands without
-	// extra schema work.
-	if _, err := s.ensureTableForUTC(time.Now().UTC()); err != nil {
-		_ = db.Close()
+	if err := s.loadSegments(); err != nil {
 		return nil, err
 	}
+	s.segMu.Lock()
+	s.enforceBudgetLocked()
+	s.segMu.Unlock()
 	return s, nil
+}
+
+func parseSegment(name string) (int64, bool) {
+	if !strings.HasPrefix(name, segPrefix) || !strings.HasSuffix(name, segSuffix) {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(name[len(segPrefix):len(name)-len(segSuffix)], 10, 64)
+	return n, err == nil && n > 0
+}
+
+func (s *Store) loadSegments() error {
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return fmt.Errorf("coldstore: list %s: %w", s.dir, err)
+	}
+	for _, e := range entries {
+		start, ok := parseSegment(e.Name())
+		if !ok || e.IsDir() {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		s.segs = append(s.segs, segment{name: e.Name(), start: start, size: info.Size()})
+		s.total += info.Size()
+	}
+	sort.Slice(s.segs, func(i, j int) bool { return s.segs[i].start < s.segs[j].start })
+	return nil
 }
 
 // Start launches the flusher goroutine. Safe to call once.
@@ -221,7 +296,7 @@ func (s *Store) Shutdown(ctx context.Context) error {
 		go func() {
 			<-s.flusherDone
 			s.flushMu.Lock()
-			s.closeErr = errors.Join(s.flushErr, s.db.Close())
+			s.closeErr = s.flushErr
 			s.flushMu.Unlock()
 			close(s.closeDone)
 		}()
@@ -334,6 +409,40 @@ func (s *Store) runFlusher(ctx context.Context) {
 
 // flushOnce pulls up to batchSize events off the queue and writes
 // them in one transaction. Returns nil if there was nothing to write.
+
+// record is one archived event. Short keys and omitted zero values keep the
+// uncompressed line small; gzip does the rest. The event id is not stored.
+type record struct {
+	T         int64             `json:"t"`
+	Sensor    string            `json:"s"`
+	Severity  int               `json:"v,omitempty"`
+	Verdict   int               `json:"d,omitempty"`
+	Host      string            `json:"h,omitempty"`
+	PID       uint32            `json:"p,omitempty"`
+	TID       uint32            `json:"i,omitempty"`
+	Comm      string            `json:"c,omitempty"`
+	UID       uint32            `json:"u,omitempty"`
+	GID       uint32            `json:"g,omitempty"`
+	CGroupID  uint64            `json:"cg,omitempty"`
+	Container string            `json:"ct,omitempty"`
+	Image     string            `json:"im,omitempty"`
+	ParentPID uint32            `json:"pp,omitempty"`
+	Rule      string            `json:"r,omitempty"`
+	Tags      map[string]string `json:"tg,omitempty"`
+}
+
+func toRecord(e *model.Event) record {
+	return record{T: e.Time.UnixNano(), Sensor: e.Sensor, Severity: int(e.Severity), Verdict: int(e.Verdict),
+		Host: e.Host, PID: e.PID, TID: e.TID, Comm: e.Comm, UID: e.UID, GID: e.GID, CGroupID: e.CGroupID,
+		Container: e.Container, Image: e.Image, ParentPID: e.ParentPID, Rule: e.Rule, Tags: e.Tags}
+}
+
+func (r record) event() model.Event {
+	return model.Event{Time: time.Unix(0, r.T).UTC(), Sensor: r.Sensor, Severity: model.Severity(r.Severity),
+		Verdict: model.Verdict(r.Verdict), Host: r.Host, PID: r.PID, TID: r.TID, Comm: r.Comm, UID: r.UID, GID: r.GID,
+		CGroupID: r.CGroupID, Container: r.Container, Image: r.Image, ParentPID: r.ParentPID, Rule: r.Rule, Tags: r.Tags}
+}
+
 func (s *Store) flushOnce() (err error) {
 	s.flushMu.Lock()
 	defer s.flushMu.Unlock()
@@ -351,166 +460,134 @@ func (s *Store) flushOnce() (err error) {
 	clear(s.queue[:n])
 	s.queue = s.queue[n:]
 	s.queueMu.Unlock()
-	// Count every removed but uncommitted row, including remaining day groups
-	// after an error. Successfully committed groups are never counted as lost.
-	committed := 0
-	defer func() {
-		if err != nil {
-			s.flushErrs.Add(1)
-			s.dropped.Add(uint64(len(batch) - committed))
-			if s.flushErr == nil {
-				s.flushErr = err
-			}
+	if err := s.writeBatch(batch); err != nil {
+		s.flushErrs.Add(1)
+		s.dropped.Add(uint64(len(batch)))
+		if s.flushErr == nil {
+			s.flushErr = err
 		}
-	}()
+		return err
+	}
+	return nil
+}
 
-	// Group by UTC day so a batch never spans tables.
-	// Common case: one day, single transaction.
-	var (
-		curDay  string
-		curRows []*model.Event
-	)
-	flushRows := func() error {
-		if len(curRows) == 0 {
-			return nil
+// errDiskLow is returned when the filesystem is below the free-space floor
+// even after the store deleted its own oldest segments.
+var errDiskLow = errors.New("coldstore: filesystem below the free-space floor; not writing")
+
+// writeBatch compresses the batch into one gzip member and appends it to the
+// active segment, then enforces the byte budget.
+func (s *Store) writeBatch(batch []*model.Event) error {
+	var buf bytes.Buffer
+	zw, _ := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	enc := json.NewEncoder(zw)
+	for _, e := range batch {
+		if err := enc.Encode(toRecord(e)); err != nil {
+			return fmt.Errorf("coldstore encode: %w", err)
 		}
-		table, err := s.ensureTableForName(curDay)
-		if err != nil {
-			return err
+	}
+	if err := zw.Close(); err != nil {
+		return fmt.Errorf("coldstore compress: %w", err)
+	}
+
+	s.segMu.Lock()
+	defer s.segMu.Unlock()
+	if !s.freeSpaceOKLocked(int64(buf.Len())) {
+		s.diskRefuse.Add(uint64(len(batch)))
+		return errDiskLow
+	}
+	if !s.activeOpen || len(s.segs) == 0 || s.segs[len(s.segs)-1].size+int64(buf.Len()) > s.segBytes && s.segs[len(s.segs)-1].size > 0 {
+		start := time.Now().UnixNano()
+		if n := len(s.segs); n > 0 && start <= s.segs[n-1].start {
+			start = s.segs[n-1].start + 1
 		}
-		if err := s.writeBatch(table, curRows); err != nil {
-			return err
-		}
-		committed += len(curRows)
-		s.written.Add(uint64(len(curRows)))
-		s.batches.Add(1)
-		return nil
+		s.segs = append(s.segs, segment{name: fmt.Sprintf("%s%020d%s", segPrefix, start, segSuffix), start: start, known: true})
+		s.activeOpen = true
+		s.rotations.Add(1)
+	}
+	active := &s.segs[len(s.segs)-1]
+	f, err := os.OpenFile(filepath.Join(s.dir, active.name), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o640)
+	if err != nil {
+		return fmt.Errorf("coldstore open segment: %w", err)
+	}
+	wrote, werr := f.Write(buf.Bytes())
+	cerr := f.Close()
+	active.size += int64(wrote)
+	s.total += int64(wrote)
+	if werr != nil {
+		return fmt.Errorf("coldstore write segment: %w", werr)
+	}
+	if cerr != nil {
+		return fmt.Errorf("coldstore close segment: %w", cerr)
 	}
 	for _, e := range batch {
-		day := dayKey(e.Time.UTC())
-		if day != curDay {
-			if err := flushRows(); err != nil {
-				return err
-			}
-			curDay = day
-			curRows = curRows[:0]
+		t := e.Time.UnixNano()
+		if active.minT == 0 || t < active.minT {
+			active.minT = t
 		}
-		curRows = append(curRows, e)
-	}
-	return flushRows()
-}
-
-// writeBatch executes the prepared INSERT for each row in a single
-// transaction.
-func (s *Store) writeBatch(table string, rows []*model.Event) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	stmt, err := tx.Prepare(fmt.Sprintf(
-		`INSERT INTO %s (id, time_ns, sensor, severity, verdict, host, pid, tid, comm, uid, gid, cgroup_id, container, image, parent_pid, rule, tags_json) `+
-			`VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, table))
-	if err != nil {
-		_ = tx.Rollback()
-		return err
-	}
-	for _, e := range rows {
-		tagsJSON, _ := json.Marshal(e.Tags)
-		if _, err := stmt.Exec(
-			e.ID.String(), e.Time.UnixNano(), e.Sensor, int(e.Severity), int(e.Verdict),
-			e.Host, e.PID, e.TID, e.Comm, e.UID, e.GID, e.CGroupID,
-			e.Container, e.Image, e.ParentPID, e.Rule, string(tagsJSON),
-		); err != nil {
-			_ = stmt.Close()
-			_ = tx.Rollback()
-			return err
+		if t > active.maxT {
+			active.maxT = t
 		}
 	}
-	_ = stmt.Close()
-	return tx.Commit()
+	s.written.Add(uint64(len(batch)))
+	s.batches.Add(1)
+	s.enforceBudgetLocked()
+	return nil
 }
 
-// ensureTableForUTC creates the table for the given UTC day if it
-// doesn't already exist, and returns its name. Cheap on repeat calls
-// because the cached currentTable short-circuits the DDL.
-func (s *Store) ensureTableForUTC(t time.Time) (string, error) {
-	return s.ensureTableForName(dayKey(t))
+// removeOldestLocked deletes the oldest segment. It never removes the only
+// (active) segment unless force is set.
+func (s *Store) removeOldestLocked(force bool) bool {
+	if len(s.segs) == 0 || len(s.segs) == 1 && !force {
+		return false
+	}
+	old := s.segs[0]
+	if err := os.Remove(filepath.Join(s.dir, old.name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	s.segs = s.segs[1:]
+	s.total -= old.size
+	s.pruned.Add(1)
+	if len(s.segs) == 0 {
+		s.activeOpen = false
+	}
+	return true
 }
 
-func (s *Store) ensureTableForName(day string) (string, error) {
-	table := "events_" + day
-	s.currentTableMu.Lock()
-	cached := s.currentTable
-	s.currentTableMu.Unlock()
-	if cached == table {
-		return table, nil
-	}
-	stmt := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
-		id TEXT PRIMARY KEY,
-		time_ns INTEGER NOT NULL,
-		sensor TEXT NOT NULL,
-		severity INTEGER NOT NULL,
-		verdict INTEGER,
-		host TEXT,
-		pid INTEGER,
-		tid INTEGER,
-		comm TEXT,
-		uid INTEGER,
-		gid INTEGER,
-		cgroup_id INTEGER,
-		container TEXT,
-		image TEXT,
-		parent_pid INTEGER,
-		rule TEXT,
-		tags_json TEXT
-	) WITHOUT ROWID;
-	CREATE INDEX IF NOT EXISTS %s_time ON %s (time_ns);
-	CREATE INDEX IF NOT EXISTS %s_sensor ON %s (sensor, severity);
-	CREATE INDEX IF NOT EXISTS %s_pid ON %s (pid);
-	`, table, table, table, table, table, table, table)
-	if _, err := s.db.Exec(stmt); err != nil {
-		return "", fmt.Errorf("coldstore create %s: %w", table, err)
-	}
-	s.currentTableMu.Lock()
-	if s.currentTable != table {
-		if s.currentTable != "" {
-			s.rotations.Add(1)
+// enforceBudgetLocked deletes the oldest segments until the archive is within
+// MaxBytes. Because a segment is at most MaxBytes/8, the active segment alone
+// can never exceed the budget.
+func (s *Store) enforceBudgetLocked() {
+	for s.total > s.maxBytes {
+		if !s.removeOldestLocked(false) {
+			return
 		}
-		s.currentTable = table
 	}
-	s.currentTableMu.Unlock()
-	return table, nil
 }
 
-// convertToIncrementalVacuum upgrades a legacy auto_vacuum=NONE database to
-// INCREMENTAL (mode 2) via a one-time VACUUM. On a fresh DB the DSN pragma
-// already set this, so the VACUUM is only paid on an in-place upgrade. Best-
-// effort: on error (e.g. insufficient free disk for the rewrite) we return
-// silently — DROP TABLE retention still works, only in-place reclaim waits.
-func convertToIncrementalVacuum(db *sql.DB) {
-	var mode int
-	if err := db.QueryRow(`PRAGMA auto_vacuum`).Scan(&mode); err != nil {
-		return
+// freeSpaceOKLocked keeps the filesystem above the free-space floor: it
+// deletes this store's own oldest segments first, and reports false if the
+// floor still cannot be met (the caller then drops the batch).
+func (s *Store) freeSpaceOKLocked(need int64) bool {
+	if s.minFree < 0 {
+		return true
 	}
-	if mode == 2 {
-		return
+	for {
+		free, err := freeBytes(s.dir)
+		if err != nil || free-need >= s.minFree {
+			return true // unknown free space is not treated as low
+		}
+		if !s.removeOldestLocked(true) {
+			return false
+		}
 	}
-	if _, err := db.Exec(`PRAGMA auto_vacuum=INCREMENTAL`); err != nil {
-		return
-	}
-	_, _ = db.Exec(`VACUUM`)
-}
-
-// dayKey formats a UTC time as YYYYMMDD.
-func dayKey(t time.Time) string {
-	return t.UTC().Format("20060102")
 }
 
 // Stats is the snapshot for health.snapshot and operator dashboards. Submitted
 // counts non-nil Submit attempts; Dropped includes overflow, rejected attempts,
-// and every removed row that failed persistence. FlushErrs counts failed flush
-// operations, including table creation failures. Counters are monotonic and read
-// independently; after shutdown and producers finish, Submitted=Written+Dropped.
+// and every removed event that failed persistence. Counters are monotonic and
+// read independently; after shutdown and producers finish,
+// Submitted=Written+Dropped.
 type Stats struct {
 	Path         string `json:"path"`
 	QueueSize    int    `json:"queue_size"`
@@ -521,8 +598,17 @@ type Stats struct {
 	Dropped      uint64 `json:"dropped"`
 	Batches      uint64 `json:"batches"`
 	FlushErrs    uint64 `json:"flush_errs"`
-	DayRotations uint64 `json:"day_rotations"`
-	CurrentTable string `json:"current_table"`
+	DayRotations uint64 `json:"day_rotations"` // segment rotations (name kept for compatibility)
+	CurrentTable string `json:"current_table"` // active segment (name kept for compatibility)
+
+	Bytes          int64  `json:"bytes"`
+	MaxBytes       int64  `json:"max_bytes"`
+	Segments       int    `json:"segments"`
+	PrunedSegments uint64 `json:"pruned_segments"`
+	DiskLowRefused uint64 `json:"disk_low_refused"`
+	// LegacyDBBytes is the size of an old SQLite cold.db left next to the
+	// archive. It is not read or deleted by this store; the operator removes it.
+	LegacyDBBytes int64 `json:"legacy_db_bytes,omitempty"`
 }
 
 // Stats returns a counter snapshot.
@@ -530,22 +616,56 @@ func (s *Store) Stats() Stats {
 	s.queueMu.Lock()
 	qlen := len(s.queue)
 	s.queueMu.Unlock()
-	s.currentTableMu.Lock()
-	cur := s.currentTable
-	s.currentTableMu.Unlock()
-	return Stats{
-		Path:         s.path,
-		QueueSize:    qlen,
-		QueueCap:     s.queueSize,
-		BatchSize:    s.batchSize,
-		Submitted:    s.submitted.Load(),
-		Written:      s.written.Load(),
-		Dropped:      s.dropped.Load(),
-		Batches:      s.batches.Load(),
-		FlushErrs:    s.flushErrs.Load(),
-		DayRotations: s.rotations.Load(),
-		CurrentTable: cur,
+	s.segMu.Lock()
+	cur, total, nseg := "", s.total, len(s.segs)
+	if nseg > 0 {
+		cur = s.segs[nseg-1].name
 	}
+	s.segMu.Unlock()
+	st := Stats{
+		Path:           s.dir,
+		QueueSize:      qlen,
+		QueueCap:       s.queueSize,
+		BatchSize:      s.batchSize,
+		Submitted:      s.submitted.Load(),
+		Written:        s.written.Load(),
+		Dropped:        s.dropped.Load(),
+		Batches:        s.batches.Load(),
+		FlushErrs:      s.flushErrs.Load(),
+		DayRotations:   s.rotations.Load(),
+		CurrentTable:   cur,
+		Bytes:          total,
+		MaxBytes:       s.maxBytes,
+		Segments:       nseg,
+		PrunedSegments: s.pruned.Load(),
+		DiskLowRefused: s.diskRefuse.Load(),
+	}
+	st.LegacyDBBytes = s.LegacyDBBytes()
+	return st
+}
+
+// statsNoSeg is Stats without the segment fields, for callers (tests) that
+// hold segMu.
+func (s *Store) statsNoSeg() Stats {
+	s.queueMu.Lock()
+	qlen := len(s.queue)
+	s.queueMu.Unlock()
+	return Stats{QueueSize: qlen, Submitted: s.submitted.Load(), Written: s.written.Load(), Dropped: s.dropped.Load(), FlushErrs: s.flushErrs.Load()}
+}
+
+// LegacyDBBytes reports the size of an old SQLite database (and its journal
+// files) at Options.Path, 0 if there is none.
+func (s *Store) LegacyDBBytes() int64 {
+	if s.path == s.dir {
+		return 0
+	}
+	var n int64
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if info, err := os.Stat(s.path + suffix); err == nil && info.Mode().IsRegular() {
+			n += info.Size()
+		}
+	}
+	return n
 }
 
 // EventFilter is the simple query API; v1 supports time-range + sensor.
@@ -557,240 +677,171 @@ type EventFilter struct {
 	Limit       int // 0 → 100
 }
 
-// Query returns events matching filter from the day-tables that
-// overlap the time range. Result is ordered by time_ns descending
-// (most recent first) and capped at filter.Limit.
-//
-// This is deliberately simple — operator UI / RCA work in P5 will
-// graduate to a richer query layer (likely a small DSL or SQL
-// directly against the same tables).
+// Query returns events matching filter, most recent first, capped at
+// filter.Limit. Segments whose event-time bounds cannot overlap the range are
+// skipped; the rest are streamed newest first. Memory is bounded by Limit.
 func (s *Store) Query(filter EventFilter) ([]model.Event, error) {
 	if filter.Limit <= 0 {
 		filter.Limit = 100
 	}
 	if filter.SinceUnixNS == 0 {
-		// Default: last hour
 		filter.SinceUnixNS = time.Now().Add(-time.Hour).UnixNano()
 	}
 	if filter.UntilUnixNS == 0 {
 		filter.UntilUnixNS = time.Now().UnixNano()
 	}
+	s.segMu.Lock()
+	segs := append([]segment(nil), s.segs...)
+	s.segMu.Unlock()
 
-	// Walk every day-table in range. SQLite has no UNION ALL across
-	// dynamically named tables in a single prepared statement, so
-	// we iterate. Round to start-of-day so we visit each calendar
-	// day exactly once even when the range straddles midnight.
-	sinceT := time.Unix(0, filter.SinceUnixNS).UTC()
-	untilT := time.Unix(0, filter.UntilUnixNS).UTC()
-	since := time.Date(sinceT.Year(), sinceT.Month(), sinceT.Day(), 0, 0, 0, 0, time.UTC)
-	until := time.Date(untilT.Year(), untilT.Month(), untilT.Day(), 0, 0, 0, 0, time.UTC)
 	var out []model.Event
-	for day := since; !day.After(until); day = day.Add(24 * time.Hour) {
-		table := "events_" + dayKey(day)
-		if !s.tableExists(table) {
+	for i := len(segs) - 1; i >= 0; i-- {
+		if segs[i].known && (segs[i].minT > filter.UntilUnixNS || segs[i].maxT < filter.SinceUnixNS) {
 			continue
 		}
-		q := fmt.Sprintf(`SELECT id, time_ns, sensor, severity, verdict, host, pid, tid, comm, uid, gid, cgroup_id, container, image, parent_pid, rule, tags_json `+
-			`FROM %s WHERE time_ns BETWEEN ? AND ?`, table)
-		args := []any{filter.SinceUnixNS, filter.UntilUnixNS}
-		if filter.Sensor != "" {
-			q += ` AND sensor = ?`
-			args = append(args, filter.Sensor)
-		}
-		if filter.Severity >= 0 {
-			q += ` AND severity = ?`
-			args = append(args, filter.Severity)
-		}
-		q += ` ORDER BY time_ns DESC LIMIT ?`
-		args = append(args, filter.Limit-len(out))
-
-		rows, err := s.db.Query(q, args...)
+		got, minT, maxT, err := s.scanSegment(segs[i].name, filter)
 		if err != nil {
-			return nil, fmt.Errorf("coldstore query %s: %w", table, err)
-		}
-		for rows.Next() {
-			var e model.Event
-			var idStr, tagsJSON string
-			var timeNS int64
-			var sev, verd int
-			if err := rows.Scan(&idStr, &timeNS, &e.Sensor, &sev, &verd,
-				&e.Host, &e.PID, &e.TID, &e.Comm, &e.UID, &e.GID, &e.CGroupID,
-				&e.Container, &e.Image, &e.ParentPID, &e.Rule, &tagsJSON); err != nil {
-				rows.Close()
-				return nil, err
+			if errors.Is(err, os.ErrNotExist) {
+				continue // pruned while we were scanning
 			}
-			e.Time = time.Unix(0, timeNS).UTC()
-			e.Severity = model.Severity(sev)
-			e.Verdict = model.Verdict(verd)
-			_ = json.Unmarshal([]byte(tagsJSON), &e.Tags)
-			out = append(out, e)
-			if len(out) >= filter.Limit {
-				break
-			}
+			return nil, fmt.Errorf("coldstore query %s: %w", segs[i].name, err)
 		}
-		rows.Close()
-		if len(out) >= filter.Limit {
-			break
+		if !segs[i].known {
+			s.learnBounds(segs[i].name, minT, maxT)
 		}
+		out = append(out, got...)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Time.After(out[j].Time) })
+	if len(out) > filter.Limit {
+		out = out[:filter.Limit]
 	}
 	return out, nil
 }
 
-// tableExists is cheap and called from the query path.
-func (s *Store) tableExists(table string) bool {
-	var name string
-	err := s.db.QueryRow(
-		`SELECT name FROM sqlite_master WHERE type='table' AND name=?`,
-		table,
-	).Scan(&name)
-	return err == nil
+// learnBounds records the event-time bounds of a sealed segment found at
+// startup, so later queries can skip it.
+func (s *Store) learnBounds(name string, minT, maxT int64) {
+	s.segMu.Lock()
+	defer s.segMu.Unlock()
+	for i := range s.segs {
+		if s.segs[i].name == name && !s.segs[i].known && !(s.activeOpen && i == len(s.segs)-1) {
+			s.segs[i].minT, s.segs[i].maxT, s.segs[i].known = minT, maxT, true
+		}
+	}
 }
 
-// RetentionDays returns the configured retention horizon in days.
+// scanSegment returns the newest filter.Limit matching events of one segment
+// and the event-time bounds of everything in it. It keeps the matches with
+// the largest timestamps in a bounded buffer.
+func (s *Store) scanSegment(name string, filter EventFilter) (out []model.Event, minT, maxT int64, err error) {
+	f, err := os.Open(filepath.Join(s.dir, name))
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer f.Close()
+	zr, err := gzip.NewReader(bufio.NewReaderSize(f, 1<<16))
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, 0, 0, nil // empty segment
+		}
+		return nil, 0, 0, err
+	}
+	defer zr.Close()
+	sc := bufio.NewScanner(zr)
+	sc.Buffer(make([]byte, 0, 64<<10), 4<<20)
+	for sc.Scan() {
+		var r record
+		if json.Unmarshal(sc.Bytes(), &r) != nil {
+			continue
+		}
+		if minT == 0 || r.T < minT {
+			minT = r.T
+		}
+		if r.T > maxT {
+			maxT = r.T
+		}
+		if r.T < filter.SinceUnixNS || r.T > filter.UntilUnixNS {
+			continue
+		}
+		if filter.Sensor != "" && r.Sensor != filter.Sensor {
+			continue
+		}
+		if filter.Severity >= 0 && r.Severity != filter.Severity {
+			continue
+		}
+		out = append(out, r.event())
+		if len(out) >= 2*filter.Limit { // keep the newest Limit, amortised
+			sort.SliceStable(out, func(i, j int) bool { return out[i].Time.After(out[j].Time) })
+			out = out[:filter.Limit]
+		}
+	}
+	// A truncated final member (crash mid-append) ends the scan; what was
+	// read before it is still valid.
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Time.After(out[j].Time) })
+	if len(out) > filter.Limit {
+		out = out[:filter.Limit]
+	}
+	return out, minT, maxT, nil
+}
+
+// RetentionDays returns the configured retention horizon.
 func (s *Store) RetentionDays() int { return s.retentionDays }
 
-// DropOldDays removes every events_YYYYMMDD partition whose UTC day
-// is older than RetentionDays days before now. Returns the names of
-// tables dropped (useful for logging) and the count.
-//
-// Safe to call repeatedly: DROP TABLE IF EXISTS is idempotent, and
-// the day-table enumeration is cheap (sqlite_master query).
-//
-// Negative retention = no-op (operator opted to keep everything;
-// audit chain off-host mirror is expected to be the long-term store).
+// DropOldDays deletes segments older than RetentionDays. It returns the
+// names of the deleted segments. The active segment is never deleted here.
 func (s *Store) DropOldDays(now time.Time) ([]string, error) {
 	if s.retentionDays < 0 {
 		return nil, nil
 	}
-	cutoff := now.UTC().AddDate(0, 0, -s.retentionDays)
-	cutoffKey := dayKey(cutoff) // YYYYMMDD; lexicographic compare works
-
-	rows, err := s.db.Query(
-		`SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'events_________'`,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("coldstore enum tables: %w", err)
-	}
-	var candidates []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("coldstore scan table name: %w", err)
-		}
-		candidates = append(candidates, name)
-	}
-	rows.Close()
-
+	cutoff := now.Add(-time.Duration(s.retentionDays) * 24 * time.Hour).UnixNano()
+	s.segMu.Lock()
+	defer s.segMu.Unlock()
 	var dropped []string
-	for _, name := range candidates {
-		// events_YYYYMMDD — extract the 8-char suffix
-		if len(name) != len("events_")+8 {
-			continue
-		}
-		dayPart := name[len("events_"):]
-		// Don't drop the currently-active table even if it's at the
-		// boundary; the flush path may be mid-batch.
-		s.currentTableMu.Lock()
-		isCurrent := s.currentTable == name
-		s.currentTableMu.Unlock()
-		if isCurrent {
-			continue
-		}
-		if dayPart >= cutoffKey {
-			continue // within retention window
-		}
-		if _, err := s.db.Exec(`DROP TABLE IF EXISTS ` + name); err != nil {
-			return dropped, fmt.Errorf("coldstore drop %s: %w", name, err)
+	for len(s.segs) > 1 && segmentEndsBefore(s.segs[0], s.segs[1], cutoff) {
+		name := s.segs[0].name
+		if !s.removeOldestLocked(false) {
+			break
 		}
 		dropped = append(dropped, name)
-	}
-	// Reclaim the pages the DROP TABLEs just freed. With auto_vacuum=
-	// INCREMENTAL they sit on a freelist; incremental_vacuum truncates
-	// the file IN PLACE — no full-rewrite VACUUM. No-op on a DB still in
-	// auto_vacuum=NONE (pre-conversion). Without this, dropped days left
-	// their pages in the file forever (8 GiB file / 5.7 GiB free).
-	if len(dropped) > 0 {
-		if _, err := s.db.Exec(`PRAGMA incremental_vacuum`); err != nil {
-			return dropped, fmt.Errorf("coldstore incremental_vacuum: %w", err)
-		}
 	}
 	return dropped, nil
 }
 
-// AbsPath returns the resolved absolute DB path. Useful for the
-// LocalAPI handler so operators can see exactly which file is in use.
-// DropDaysOverSize drops the OLDEST day partitions until the on-disk
-// file size is at or below maxBytes. Never drops the currently-active
-// table. Returns the names dropped.
-//
-// This is the BACKSTOP that runs alongside DropOldDays. Retention-based
-// pruning can still leave disk full if event volume is high (the
-// 2026-05-25 incident: 18GB in 24h at 12-18M events/day pushed disk to
-// 98% inside the retention window). Size-based pruning is the safety
-// net: if the file exceeds maxBytes despite retention, drop oldest
-// days until it doesn't, even if retention would have kept them.
-//
-// maxBytes <= 0 disables size pruning. Recommended: 5-10 GB on a
-// 100GB rootfs after accounting for the chain (~10GB), hot store
-// (~500MB), and other state.
+// segmentEndsBefore: everything in seg is older than cutoff. With known
+// bounds that is its newest event; otherwise the creation time of the next
+// segment (nothing was appended to seg after that).
+func segmentEndsBefore(seg, next segment, cutoff int64) bool {
+	if seg.known && seg.maxT != 0 {
+		return seg.maxT <= cutoff
+	}
+	return next.start <= cutoff
+}
+
+// DropDaysOverSize deletes the oldest segments until the archive is within
+// maxBytes. The store's own budget is enforced on every flush; this remains
+// for callers that want a tighter one-off limit.
 func (s *Store) DropDaysOverSize(maxBytes int64) ([]string, error) {
 	if maxBytes <= 0 {
 		return nil, nil
 	}
-	dbPath := s.AbsPath()
-	fi, err := os.Stat(dbPath)
-	if err != nil {
-		return nil, fmt.Errorf("coldstore stat: %w", err)
-	}
-	if fi.Size() <= maxBytes {
-		return nil, nil
-	}
-
-	rows, err := s.db.Query(
-		`SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'events_________' ORDER BY name ASC`,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("coldstore enum tables: %w", err)
-	}
-	var candidates []string
-	for rows.Next() {
-		var name string
-		if err := rows.Scan(&name); err != nil {
-			rows.Close()
-			return nil, fmt.Errorf("coldstore scan: %w", err)
-		}
-		candidates = append(candidates, name)
-	}
-	rows.Close()
-
+	s.segMu.Lock()
+	defer s.segMu.Unlock()
 	var dropped []string
-	for _, name := range candidates {
-		s.currentTableMu.Lock()
-		isCurrent := s.currentTable == name
-		s.currentTableMu.Unlock()
-		if isCurrent {
-			continue
-		}
-		if _, err := s.db.Exec(`DROP TABLE IF EXISTS ` + name); err != nil {
-			return dropped, fmt.Errorf("coldstore drop %s: %w", name, err)
-		}
-		dropped = append(dropped, name)
-		// Re-stat after each drop. SQLite needs VACUUM to fully reclaim,
-		// but DROP TABLE frees pages to the free-list which limits
-		// further growth. Stop as soon as we're under budget OR we've
-		// dropped everything except the current table.
-		if fi2, err := os.Stat(dbPath); err == nil && fi2.Size() <= maxBytes {
+	for s.total > maxBytes && len(s.segs) > 1 {
+		name := s.segs[0].name
+		if !s.removeOldestLocked(false) {
 			break
 		}
+		dropped = append(dropped, name)
 	}
 	return dropped, nil
 }
 
+// AbsPath is the archive directory.
 func (s *Store) AbsPath() string {
-	abs, err := filepath.Abs(s.path)
+	abs, err := filepath.Abs(s.dir)
 	if err != nil {
-		return s.path
+		return s.dir
 	}
 	return abs
 }

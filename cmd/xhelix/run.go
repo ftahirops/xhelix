@@ -223,6 +223,9 @@ func strictAuditFails(strict bool, findings []configaudit.Finding) bool {
 	return strict && len(findings) > 0
 }
 
+// eventChannelCap is the consumer channel shared by every sensor.
+const eventChannelCap = 16384
+
 func runDaemon(parent context.Context, cfgPath string) error {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
@@ -587,6 +590,12 @@ func runDaemon(parent context.Context, cfgPath string) error {
 
 	// Phase-1 evidence-truth primitives: EAC + lineage + canonical self.
 	// Constructed early so they're available to every subsystem.
+	coldArchiveLimits.MaxBytes = int64(cfg.Storage.Archive.MaxSizeMB) << 20
+	coldArchiveLimits.MinFreeBytes = int64(cfg.Storage.Archive.MinFreeMB) << 20
+	coldArchiveLimits.RetentionDays = int(cfg.Storage.Archive.RetentionDays)
+	cfgAudit.Witness("storage.archive.max_size_mb", "coldstore.New")
+	cfgAudit.Witness("storage.archive.retention_days", "coldstore.New")
+	cfgAudit.Witness("storage.archive.min_free_mb", "coldstore.New")
 	foundation, err := newFoundationContext(ctx, cfg.Agent.StateDir, engineResources)
 	if err != nil {
 		return fmt.Errorf("foundation: %w", err)
@@ -3458,8 +3467,15 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		mirrorAlert("off-host mirror URL is configured but the local forensics chain did not start", 0)
 	}
 
-	// Event channel
-	events := make(chan model.Event, 4096)
+	// Event channel. Sized for bursts, not for sustained overload: vps1 shows
+	// regular bursts of 500+ process creations a second (1500+ HIGH-priority
+	// events a second) lasting several seconds, while the dispatch goroutine
+	// keeps up on average (~70% of one core). At 4096 the LOW-priority
+	// admission limit (75% of the channel) was reached within a couple of
+	// seconds of such a burst and per-flow byte events were shed, which makes
+	// the hour unusable for a shadow soak. The bound stays hard: at most this
+	// many decoded events are held (worst case roughly 16 MB).
+	events := make(chan model.Event, eventChannelCap)
 
 	hostname, _ := os.Hostname()
 

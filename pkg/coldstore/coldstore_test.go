@@ -2,6 +2,7 @@ package coldstore
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -278,113 +279,68 @@ func TestStore_Submit_AfterClose_IsNoOp(t *testing.T) {
 	}
 }
 
-func TestDropOldDays_RemovesPartitionsPastRetention(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	s := tmpStore(t, Options{BatchSize: 5, RetentionDays: 7})
-	s.Start(ctx)
+// seedSegments writes one sealed segment per given event time, oldest first.
+func seedSegments(t *testing.T, s *Store, times ...time.Time) {
+	t.Helper()
+	for _, at := range times {
+		s.segMu.Lock()
+		s.activeOpen = false // force a new segment for each batch
+		s.segMu.Unlock()
+		if err := s.writeBatch([]*model.Event{makeEvent(at, "x", model.SeverityNotice)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
-	// Submit events on 3 days: 30 days ago, 10 days ago, today.
-	// All should land in separate per-day tables.
+func segmentCount(s *Store) int {
+	s.segMu.Lock()
+	defer s.segMu.Unlock()
+	return len(s.segs)
+}
+
+func TestDropOldDays_RemovesSegmentsPastRetention(t *testing.T) {
+	s := tmpStore(t, Options{RetentionDays: 3, MinFreeBytes: -1})
 	now := time.Now().UTC()
-	old := now.AddDate(0, 0, -30)
-	mid := now.AddDate(0, 0, -10)
-
-	s.Submit(makeEvent(old, "x", model.SeverityNotice))
-	s.Submit(makeEvent(mid, "x", model.SeverityNotice))
-	s.Submit(makeEvent(now, "x", model.SeverityNotice))
-
-	// Wait for flush.
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if s.Stats().Written >= 3 {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
+	old, mid, recent := now.AddDate(0, 0, -10), now.AddDate(0, 0, -5), now.Add(-time.Hour)
+	seedSegments(t, s, old, mid, recent, now)
+	if n := segmentCount(s); n != 4 {
+		t.Fatalf("seeded %d segments, want 4", n)
 	}
-	if s.Stats().Written < 3 {
-		t.Fatalf("written = %d, want 3", s.Stats().Written)
-	}
-
-	// All three tables should exist.
-	for _, day := range []time.Time{old, mid, now} {
-		if !s.tableExists("events_" + dayKey(day)) {
-			t.Fatalf("expected events_%s to exist", dayKey(day))
-		}
-	}
-
-	// Now drop old days. 30d (old) is past the 7d retention; 10d (mid)
-	// is also past; today survives.
 	dropped, err := s.DropOldDays(now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(dropped) != 2 {
-		t.Errorf("dropped = %d, want 2 (got %v)", len(dropped), dropped)
+	if len(dropped) != 2 || segmentCount(s) != 2 {
+		t.Fatalf("dropped %v, %d segments left; want the two old ones gone", dropped, segmentCount(s))
 	}
-
-	if s.tableExists("events_" + dayKey(old)) {
-		t.Errorf("events_%s should have been dropped", dayKey(old))
+	for _, name := range dropped {
+		if _, err := os.Stat(filepath.Join(s.dir, name)); !os.IsNotExist(err) {
+			t.Errorf("dropped segment %s is still on disk", name)
+		}
 	}
-	if s.tableExists("events_" + dayKey(mid)) {
-		t.Errorf("events_%s should have been dropped", dayKey(mid))
-	}
-	if !s.tableExists("events_" + dayKey(now)) {
-		t.Errorf("events_%s should have survived (current day)", dayKey(now))
+	got, err := s.Query(EventFilter{SinceUnixNS: old.Add(-time.Hour).UnixNano(), UntilUnixNS: now.Add(time.Hour).UnixNano(), Severity: -1})
+	if err != nil || len(got) != 2 {
+		t.Fatalf("after retention: %d events, err=%v; want the 2 recent ones", len(got), err)
 	}
 }
 
 func TestDropOldDays_NegativeRetentionIsNoOp(t *testing.T) {
-	s := tmpStore(t, Options{RetentionDays: -1})
-
-	// Force-create an old day table by submitting + flushing.
-	old := time.Now().UTC().AddDate(0, 0, -365)
-	s.Submit(makeEvent(old, "x", model.SeverityNotice))
-	_ = s.flushOnce()
-
-	dropped, err := s.DropOldDays(time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(dropped) != 0 {
-		t.Errorf("RetentionDays<0 should drop nothing; got %v", dropped)
-	}
-	if !s.tableExists("events_" + dayKey(old)) {
-		t.Errorf("ancient table should survive when retention is disabled")
+	s := tmpStore(t, Options{RetentionDays: -1, MinFreeBytes: -1})
+	now := time.Now().UTC()
+	seedSegments(t, s, now.AddDate(-1, 0, 0), now)
+	dropped, err := s.DropOldDays(now)
+	if err != nil || len(dropped) != 0 || segmentCount(s) != 2 {
+		t.Fatalf("negative retention dropped %v (err=%v)", dropped, err)
 	}
 }
 
-func TestDropOldDays_NeverDropsCurrentTable(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	// Retention=0 days means "drop everything older than today"
-	// but the current-day table must always survive.
-	s := tmpStore(t, Options{RetentionDays: 1})
-	s.Start(ctx)
-
+func TestDropOldDays_NeverDropsActiveSegment(t *testing.T) {
+	s := tmpStore(t, Options{RetentionDays: 1, MinFreeBytes: -1})
 	now := time.Now().UTC()
-	s.Submit(makeEvent(now, "x", model.SeverityNotice))
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if s.Stats().Written >= 1 {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-
-	// Today's table should NOT be dropped even if we advance the
-	// "now" parameter — the current_table check protects it.
-	dropped, err := s.DropOldDays(now.AddDate(0, 0, 100))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, d := range dropped {
-		if d == "events_"+dayKey(now) {
-			t.Errorf("DropOldDays dropped the currently-active table %s", d)
-		}
-	}
-	if !s.tableExists("events_" + dayKey(now)) {
-		t.Error("today's table disappeared")
+	seedSegments(t, s, now.AddDate(0, 0, -30)) // the only (active) segment is ancient
+	dropped, err := s.DropOldDays(now)
+	if err != nil || len(dropped) != 0 || segmentCount(s) != 1 {
+		t.Fatalf("dropped the only segment: %v err=%v", dropped, err)
 	}
 }
 

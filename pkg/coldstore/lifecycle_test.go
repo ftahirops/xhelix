@@ -3,6 +3,7 @@ package coldstore
 import (
 	"context"
 	"errors"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -107,22 +108,19 @@ func TestCloseWithoutStartDrainsAllBatchesAndSnapshots(t *testing.T) {
 }
 
 func TestShutdownTimeoutContinuesDrain(t *testing.T) {
-	s := tmpStore(t, Options{BatchSize: 2})
-	conn, err := s.db.Conn(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
+	s := tmpStore(t, Options{BatchSize: 2, MinFreeBytes: -1})
+	s.segMu.Lock() // block the writer, as a stalled disk would
 	for i := 0; i < 7; i++ {
 		s.Submit(uniqueEvent())
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel()
 	if err := s.Shutdown(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		s.segMu.Unlock()
 		t.Fatalf("Shutdown: %v", err)
 	}
 	s.Submit(uniqueEvent())
-	_ = conn.Close()
+	s.segMu.Unlock()
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -133,12 +131,8 @@ func TestShutdownTimeoutContinuesDrain(t *testing.T) {
 }
 
 func TestCancellationSealsWhileFlusherBlocked(t *testing.T) {
-	s := tmpStore(t, Options{BatchSize: 1, FlushInterval: time.Hour})
-	conn, err := s.db.Conn(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
+	s := tmpStore(t, Options{BatchSize: 1, FlushInterval: time.Hour, MinFreeBytes: -1})
+	s.segMu.Lock()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	s.Start(ctx)
@@ -149,13 +143,15 @@ func TestCancellationSealsWhileFlusherBlocked(t *testing.T) {
 	select {
 	case <-s.done:
 	case <-time.After(time.Second):
+		s.segMu.Unlock()
 		t.Fatal("cancel did not seal blocked flusher")
 	}
 	s.Submit(uniqueEvent())
-	if st := s.Stats(); st.Dropped != 1 {
+	if st := s.statsNoSeg(); st.Dropped != 1 {
+		s.segMu.Unlock()
 		t.Fatalf("post-cancel counters: %+v", st)
 	}
-	_ = conn.Close()
+	s.segMu.Unlock()
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -164,53 +160,44 @@ func TestCancellationSealsWhileFlusherBlocked(t *testing.T) {
 	}
 }
 
-func TestFailedDayGroupCountsUncommittedRemainder(t *testing.T) {
-	s := tmpStore(t, Options{BatchSize: 10})
-	now := time.Now().UTC()
-	good := uniqueEvent()
-	good.Time = now.AddDate(0, 0, -2)
-	bad := uniqueEvent()
-	bad.Time = now.AddDate(0, 0, -1)
-	s.Submit(good)
-	s.Submit(bad)
-	s.Submit(bad) // this group rolls back; later groups in the batch are lost
-	s.Submit(uniqueEvent())
-	if err := s.flushOnce(); err == nil {
-		t.Fatal("expected duplicate ID failure")
-	}
-	st := s.Stats()
-	if st.Submitted != 4 || st.Written != 1 || st.Dropped != 3 || st.FlushErrs != 1 || st.QueueSize != 0 {
-		t.Fatalf("stats: %+v", st)
-	}
-	// Later batches must still drain despite an earlier persistence error.
-	s.Submit(uniqueEvent())
-	if err := s.Close(); err == nil {
-		t.Fatal("Close lost persistence error")
-	}
-	if err := s.Close(); err == nil {
-		t.Fatal("repeat Close lost persistence error")
-	}
-	st = s.Stats()
-	if st.Written != 2 || st.Dropped != 3 || st.FlushErrs != 1 {
-		t.Fatalf("stats: %+v", st)
-	}
-}
-
-func TestTableCreationFailureCountsBatch(t *testing.T) {
-	s := tmpStore(t, Options{BatchSize: 10})
+// A write failure counts the whole batch as dropped, is reported by Close,
+// and does not stop later batches from being written.
+func TestWriteFailureCountsBatchAndLaterBatchesStillDrain(t *testing.T) {
+	s := tmpStore(t, Options{BatchSize: 10, MinFreeBytes: -1})
 	for i := 0; i < 3; i++ {
-		e := uniqueEvent()
-		e.Time = e.Time.AddDate(0, 0, -1)
-		s.Submit(e)
+		s.Submit(uniqueEvent())
 	}
-	if _, err := s.db.Exec("PRAGMA query_only=ON"); err != nil {
+	// Make the archive directory unusable: replace it with a regular file.
+	dir := s.dir
+	if err := os.RemoveAll(dir); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Close(); err == nil {
-		t.Fatal("expected table creation failure")
+	if err := os.WriteFile(dir, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.flushOnce(); err == nil {
+		t.Fatal("expected a write failure")
 	}
 	st := s.Stats()
-	if st.Dropped != 3 || st.FlushErrs != 1 || st.Written != 0 {
-		t.Fatalf("stats: %+v", st)
+	if st.Submitted != 3 || st.Written != 0 || st.Dropped != 3 || st.FlushErrs != 1 || st.QueueSize != 0 {
+		t.Fatalf("stats after failure: %+v", st)
+	}
+	// Repair the directory: the next batch must be written.
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	s.Submit(uniqueEvent())
+	if err := s.Close(); err == nil {
+		t.Fatal("Close lost the persistence error")
+	}
+	if err := s.Close(); err == nil {
+		t.Fatal("repeat Close lost the persistence error")
+	}
+	st = s.Stats()
+	if st.Written != 1 || st.Dropped != 3 || st.FlushErrs != 1 {
+		t.Fatalf("stats after recovery: %+v", st)
 	}
 }

@@ -93,7 +93,13 @@ func rawKind(raw []byte) (EventKind, bool) {
 	return EventKind(k), true
 }
 
-const defaultHighLaneCap = 8192
+// defaultHighLaneCap bounds the HIGH-priority overflow lane. HIGH events are
+// never shed, only lost when this lane is exhausted, so it has to absorb the
+// longest burst the consumer cannot drain in real time. 8192 covered ~5-8 s of
+// a 500-forks-a-second burst on vps1 and was exhausted in eight episodes in
+// 72 minutes (0.15% of process events lost). 65536 covers about a minute of
+// such a burst; worst case it holds roughly 65 MB of decoded events.
+const defaultHighLaneCap = 65536
 
 // lanes is the consumer-side two-level queue.
 type lanes struct {
