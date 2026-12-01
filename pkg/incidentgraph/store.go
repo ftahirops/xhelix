@@ -221,6 +221,12 @@ type PersistingEngine struct {
 	Engine
 	store *Store
 
+	// writeMu makes "snapshot the incident, then write it" one ordered step
+	// for the flusher AND the synchronous write-throughs. Without it the
+	// flusher could snapshot, lose the CPU, and then overwrite a newer row
+	// written by an alert in between (stale write wins).
+	writeMu sync.Mutex
+
 	mu     sync.Mutex
 	dirty  map[routeKey]struct{}
 	stop   chan struct{}
@@ -293,17 +299,15 @@ func (e *PersistingEngine) flushDirty() {
 	}
 	written := make(map[string]struct{}, len(pending))
 	for k := range pending {
+		e.writeMu.Lock()
 		inc, found := r.RouteSnapshot(k.chain, k.source, k.lineage)
-		if !found {
-			continue
+		if _, dup := written[inc.ID]; found && !dup {
+			written[inc.ID] = struct{}{}
+			if err := e.store.Upsert(inc); err != nil {
+				slog.Warn("incidentgraph.Upsert failed", "id", inc.ID, "err", err)
+			}
 		}
-		if _, dup := written[inc.ID]; dup {
-			continue
-		}
-		written[inc.ID] = struct{}{}
-		if err := e.store.Upsert(inc); err != nil {
-			slog.Warn("incidentgraph.Upsert failed", "id", inc.ID, "err", err)
-		}
+		e.writeMu.Unlock()
 	}
 }
 
@@ -349,6 +353,8 @@ func (e *PersistingEngine) Close(id, reason string) bool {
 	// Pending enrichment must reach the store BEFORE the close: Upsert does
 	// not update a closed row, and after Close the route no longer resolves.
 	e.flushDirty()
+	e.writeMu.Lock()
+	defer e.writeMu.Unlock()
 	ok := e.Engine.Close(id, reason)
 	if ok {
 		_, _ = e.store.MarkClosed(id, reason, time.Now())
@@ -365,6 +371,8 @@ func (e *PersistingEngine) flushFor(chainKey string, sourceID, lineageID uint64)
 	if !ok {
 		return
 	}
+	e.writeMu.Lock()
+	defer e.writeMu.Unlock()
 	inc, found := r.RouteSnapshot(chainKey, sourceID, lineageID)
 	if !found {
 		return

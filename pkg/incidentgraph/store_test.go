@@ -1,6 +1,10 @@
 package incidentgraph
 
 import (
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -209,5 +213,54 @@ func TestPersistingEngine_CloseFlushesPendingFirst(t *testing.T) {
 	}
 	if open, _ := s.LoadOpen(); len(open) != 0 {
 		t.Fatalf("incident still open in the store: %d", len(open))
+	}
+}
+
+// Alerts (written through) and events (coalesced) race on the same incident.
+// Whatever the interleaving, the store must end up with the engine's final
+// state: a flusher holding an older snapshot must never overwrite a newer
+// write-through. (Commit security review finding.)
+func TestPersistingEngine_ConcurrentWritesNeverPersistStaleState(t *testing.T) {
+	old := persistFlushInterval
+	persistFlushInterval = time.Millisecond
+	defer func() { persistFlushInterval = old }()
+	for round := 0; round < 20; round++ {
+		s, err := OpenStore(filepath.Join(t.TempDir(), "incidents.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		pe, err := NewPersistingEngine(NewEngine(2*time.Hour), s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		base := time.Now()
+		pe.ObserveAlert(Alert{ID: "seed", At: base, SourceID: 42, RuleID: "r0", Severity: SeverityLow})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := 1; i <= 200; i++ {
+				pe.Observe(Event{ID: "e", At: base.Add(time.Duration(i) * time.Microsecond), SourceID: 42, Summary: "enrich"})
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 1; i <= 50; i++ {
+				pe.ObserveAlert(Alert{ID: fmt.Sprintf("a%d", i), At: base.Add(time.Duration(i) * time.Microsecond), SourceID: 42, RuleID: fmt.Sprintf("rule%d", i), Severity: SeverityHigh})
+			}
+		}()
+		wg.Wait()
+		pe.Stop()
+		want := pe.Snapshot()
+		got, err := s.LoadOpen()
+		if err != nil || len(want) != 1 || len(got) != 1 {
+			t.Fatalf("round %d: engine has %d incidents, store has %d, err=%v", round, len(want), len(got), err)
+		}
+		wj, _ := json.Marshal(want[0])
+		gj, _ := json.Marshal(got[0])
+		if string(wj) != string(gj) {
+			t.Fatalf("round %d: persisted incident is not the engine's final state\n engine: %s\n store:  %s", round, wj, gj)
+		}
+		_ = s.Close()
 	}
 }
