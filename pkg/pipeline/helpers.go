@@ -39,15 +39,7 @@ func lookupALPNFromConnstate(tab *connstate.Table, pid uint32, dstIP string, dst
 	if tab == nil || pid == 0 {
 		return ""
 	}
-	for _, c := range tab.SnapshotByPID(pid) {
-		if c.ALPN == "" {
-			continue
-		}
-		if c.Tuple.DstAddr.String() == dstIP && c.Tuple.DstPort == dstPort {
-			return c.ALPN
-		}
-	}
-	return ""
+	return tab.ALPNForDst(pid, dstIP, dstPort)
 }
 
 // splitCSV is a forgiving comma-and-space splitter used for the

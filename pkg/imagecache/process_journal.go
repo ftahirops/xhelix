@@ -287,6 +287,18 @@ func journalChecksum(r processJournalRow) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// journalIdentityTotals returns the row count and estimated bytes of one
+// process identity's journal rows (primary-key prefix scan, at most
+// maxProcessExecutions rows). The journal totals are then maintained as
+// before/after deltas of this scoped aggregate: a full-table COUNT/SUM per exec
+// and per exit made every dispatch-goroutine event O(journal rows) and was the
+// dominant cost under load (VM profile 2026-12-01). The SQL expression is the
+// same one initProcessJournal uses for the full total, so the two cannot drift.
+func journalIdentityTotals(tx *sql.Tx, id ProcessIdentity) (rows, bytes int, err error) {
+	err = tx.QueryRow(`SELECT COUNT(*), COALESCE(SUM(length(boot_id)+length(start_ns)+length(cgroup_id)+length(exec_ns)+length(path)+length(sha256)+length(checksum)+160),0) FROM process_journal WHERE boot_id=? AND pid=? AND start_ns=? AND cgroup_id=?`, id.BootID, id.PID, strconv.FormatUint(id.StartBootNS, 10), strconv.FormatUint(id.CGroupID, 10)).Scan(&rows, &bytes)
+	return rows, bytes, err
+}
+
 func (c *Cache) persistProcessExecutable(id ProcessIdentity, execBootNS uint64, image *Image) error {
 	if !c.processJournal {
 		return nil
@@ -304,6 +316,10 @@ func (c *Cache) persistProcessExecutable(id ProcessIdentity, execBootNS uint64, 
 		return err
 	}
 	defer tx.Rollback()
+	beforeRows, beforeBytes, err := journalIdentityTotals(tx, id)
+	if err != nil {
+		return err
+	}
 	_, err = tx.Exec(`INSERT OR REPLACE INTO process_journal(boot_id,pid,start_ns,cgroup_id,exec_ns,path,sha256,device,inode,size,change_ns,checksum) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, id.BootID, id.PID, strconv.FormatUint(id.StartBootNS, 10), strconv.FormatUint(id.CGroupID, 10), strconv.FormatUint(execBootNS, 10), r.image.Path, r.image.SHA256, r.image.Device, r.image.Inode, r.image.Size, r.image.ChangeNS, r.checksum)
 	if err != nil {
 		return err
@@ -341,10 +357,11 @@ func (c *Cache) persistProcessExecutable(id ProcessIdentity, execBootNS uint64, 
 			return err
 		}
 	}
-	var count, byteCount int
-	if err := tx.QueryRow(`SELECT COUNT(*), COALESCE(SUM(length(boot_id)+length(start_ns)+length(cgroup_id)+length(exec_ns)+length(path)+length(sha256)+length(checksum)+160),0) FROM process_journal`).Scan(&count, &byteCount); err != nil {
+	afterRows, afterBytes, err := journalIdentityTotals(tx, id)
+	if err != nil {
 		return err
 	}
+	count, byteCount := c.processBudgetRows+afterRows-beforeRows, c.processBudgetBytes+afterBytes-beforeBytes
 	if count > c.processJournalMaxRows || byteCount > c.processJournalMaxBytes {
 		return errProcessJournalCapacity
 	}
@@ -374,13 +391,14 @@ func (c *Cache) deleteProcessJournalIdentity(id ProcessIdentity) error {
 		return err
 	}
 	defer tx.Rollback()
+	beforeRows, beforeBytes, err := journalIdentityTotals(tx, id)
+	if err != nil {
+		return err
+	}
 	if _, err := tx.Exec(`DELETE FROM process_journal WHERE boot_id=? AND pid=? AND start_ns=? AND cgroup_id=?`, id.BootID, id.PID, strconv.FormatUint(id.StartBootNS, 10), strconv.FormatUint(id.CGroupID, 10)); err != nil {
 		return err
 	}
-	var count, byteCount int
-	if err := tx.QueryRow(`SELECT COUNT(*), COALESCE(SUM(length(boot_id)+length(start_ns)+length(cgroup_id)+length(exec_ns)+length(path)+length(sha256)+length(checksum)+160),0) FROM process_journal`).Scan(&count, &byteCount); err != nil {
-		return err
-	}
+	count, byteCount := c.processBudgetRows-beforeRows, c.processBudgetBytes-beforeBytes
 	undoBudget, err := c.adjustProcessJournalBudget(count, byteCount)
 	if err != nil {
 		return err

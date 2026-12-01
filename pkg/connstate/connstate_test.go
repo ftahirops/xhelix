@@ -377,3 +377,32 @@ func TestHintQuotaPerGenerationIsolated(t *testing.T) {
 		t.Fatalf("victim hint lost: %q", got)
 	}
 }
+
+func TestALPNForDstMatchesSnapshotSemantics(t *testing.T) {
+	tab := New(0)
+	older := mkTuple("10.0.0.5", 33333, "1.2.3.4", 443)
+	newer := mkTuple("10.0.0.5", 33334, "1.2.3.4", 443)
+	noALPN := mkTuple("10.0.0.5", 33335, "1.2.3.4", 443)
+	other := mkTuple("10.0.0.5", 33336, "9.9.9.9", 443)
+	base := time.Now()
+	tab.OnConnect(ConnectEvent{PID: 1, Tuple: older, Time: base})
+	tab.OnConnect(ConnectEvent{PID: 1, Tuple: newer, Time: base.Add(time.Second)})
+	tab.OnConnect(ConnectEvent{PID: 1, Tuple: noALPN, Time: base.Add(2 * time.Second)})
+	tab.OnConnect(ConnectEvent{PID: 1, Tuple: other, Time: base.Add(3 * time.Second)})
+	tab.OnConnect(ConnectEvent{PID: 2, Tuple: mkTuple("10.0.0.6", 1, "1.2.3.4", 443), Time: base})
+	tab.AttachALPN(older, "http/1.1")
+	tab.AttachALPN(newer, "h2")
+	tab.AttachALPN(other, "grpc")
+	if got := tab.ALPNForDst(1, "1.2.3.4", 443); got != "h2" {
+		t.Fatalf("want newest ALPN conn h2, got %q", got)
+	}
+	if got := tab.ALPNForDst(1, "9.9.9.9", 443); got != "grpc" {
+		t.Fatalf("got %q", got)
+	}
+	if got := tab.ALPNForDst(2, "1.2.3.4", 443); got != "" {
+		t.Fatalf("other pid leaked ALPN %q", got)
+	}
+	if got := tab.ALPNForDst(1, "1.2.3.4", 80); got != "" {
+		t.Fatalf("wrong port matched %q", got)
+	}
+}

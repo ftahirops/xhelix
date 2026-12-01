@@ -50,6 +50,7 @@ type Cache struct {
 	processBootID          string
 	processJournal         bool
 	processJournalFailed   bool
+	lastPruneBootNS        uint64
 	processJournalMaxRows  int
 	processJournalMaxBytes int
 	resourceInventory      *budget.Inventory

@@ -580,6 +580,26 @@ func (t *Table) SnapshotByPID(pid uint32) []Conn {
 	return out
 }
 
+// ALPNForDst returns the ALPN of pid's most recently opened connection to
+// dstIP:dstPort that has one, or "". It scans pid's connections in place
+// (no copy, no sort) — the per-event hot path used SnapshotByPID for this.
+func (t *Table) ALPNForDst(pid uint32, dstIP string, dstPort uint16) string {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	var best string
+	var bestAt time.Time
+	found := false
+	for _, c := range t.byPID[pid] {
+		if c.ALPN == "" || c.Tuple.DstPort != dstPort || c.Tuple.DstAddr.String() != dstIP {
+			continue
+		}
+		if !found || c.OpenedAt.After(bestAt) {
+			best, bestAt, found = c.ALPN, c.OpenedAt, true
+		}
+	}
+	return best
+}
+
 // SnapshotByClass returns Conns whose owning process is in the given
 // cgroup class. Used to power the "user apps" / "system services" /
 // "containers" pre-grouped UI views.

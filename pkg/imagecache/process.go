@@ -103,6 +103,10 @@ func (c *Cache) bindProcessExecutable(id ProcessIdentity, execBootNS uint64, ima
 	}
 	c.pruneProcessBindingsLocked(execBootNS)
 	history := c.processImages[id]
+	if history != nil && processBindingExpired(history, execBootNS) {
+		delete(c.processImages, id)
+		history = nil
+	}
 	if history == nil && len(c.processImages) >= maxProcessIdentityBindings {
 		return fmt.Errorf("imagecache: process identity capacity %d reached", maxProcessIdentityBindings)
 	}
@@ -150,6 +154,10 @@ func (c *Cache) ProcessExecutableAt(id ProcessIdentity, eventBootNS uint64) (Pro
 	}
 	c.pruneProcessBindingsLocked(eventBootNS)
 	history := c.processImages[id]
+	if history != nil && processBindingExpired(history, eventBootNS) {
+		delete(c.processImages, id)
+		history = nil
+	}
 	if history == nil {
 		return ProcessExecutable{}, false
 	}
@@ -179,10 +187,25 @@ func (c *Cache) ForgetProcessExecutable(id ProcessIdentity) error {
 	return nil
 }
 
+// pruneIntervalNS bounds how often the idle-binding sweep runs. The sweep
+// walks every tracked process, so running it on every exec and every lookup
+// made each dispatch-goroutine event O(live processes) (VM profile
+// 2026-12-01: 8.5% of all CPU). Expiry itself stays exact: bindProcess and
+// ProcessExecutableAt also check the one identity they touch.
+const pruneIntervalNS = uint64(1_000_000_000)
+
 func (c *Cache) pruneProcessBindingsLocked(nowBootNS uint64) {
+	if nowBootNS >= c.lastPruneBootNS && nowBootNS-c.lastPruneBootNS < pruneIntervalNS && c.lastPruneBootNS != 0 {
+		return
+	}
+	c.lastPruneBootNS = nowBootNS
 	for id, history := range c.processImages {
-		if nowBootNS > history.lastSeenBootNS && nowBootNS-history.lastSeenBootNS > processIdentityMaxAgeNS {
+		if processBindingExpired(history, nowBootNS) {
 			delete(c.processImages, id)
 		}
 	}
+}
+
+func processBindingExpired(history *processImageHistory, nowBootNS uint64) bool {
+	return nowBootNS > history.lastSeenBootNS && nowBootNS-history.lastSeenBootNS > processIdentityMaxAgeNS
 }

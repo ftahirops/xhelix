@@ -197,6 +197,15 @@ vm-dnscapture-build: ebpf
 vm-dnscapture: vm-dnscapture-build
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/vm/run_preflight.py --dnscapture
 
+# Overload profiler: real daemon + eBPF + vps1-shaped load, CPU profile on serial.
+# Measurement tool (always PASS if the capture worked), not a regression test.
+.PHONY: vm-loadprof-build vm-loadprof
+vm-loadprof-build: ebpf
+	bash tests/vm/build_loadprof.sh
+
+vm-loadprof: vm-loadprof-build
+	PYTHONDONTWRITEBYTECODE=1 python3 tests/vm/run_preflight.py --loadprof
+
 docs-pdf:
 	@which pandoc >/dev/null 2>&1 || (echo "pandoc required for PDF generation"; exit 1)
 	@which wkhtmltopdf >/dev/null 2>&1 || (echo "wkhtmltopdf required for PDF generation"; exit 1)
