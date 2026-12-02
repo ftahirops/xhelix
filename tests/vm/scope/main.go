@@ -73,6 +73,21 @@ func worker() {
 			conn.Close()
 		}
 	}
+	// SCOPE_STREAM_WRITES small writes of SCOPE_STREAM_SIZE bytes on ONE flow.
+	if w, _ := strconv.Atoi(os.Getenv("SCOPE_STREAM_WRITES")); w > 0 {
+		size, _ := strconv.Atoi(os.Getenv("SCOPE_STREAM_SIZE"))
+		conn, err := net.DialTimeout("tcp4", "127.0.0.1:"+os.Getenv("SCOPE_STREAM_PORT"), time.Second)
+		if err != nil {
+			os.Exit(7)
+		}
+		buf := make([]byte, size)
+		for i := 0; i < w; i++ {
+			if _, err := conn.Write(buf); err != nil {
+				os.Exit(8)
+			}
+		}
+		conn.Close()
+	}
 }
 
 // runWorker starts the worker directly inside cgroup dir ("" = this cgroup).
@@ -88,6 +103,25 @@ func runWorker(dir string, execs, connects int, port string) error {
 		cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: fd}
 	}
 	return cmd.Run()
+}
+
+// streamTally sums the byte deltas the sensor reported for one flow.
+type streamTally struct {
+	mu     sync.Mutex
+	port   string
+	events int
+	bytes  uint64
+}
+
+func (st *streamTally) add(ev model.Event) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if st.port == "" || ev.Tags["kind"] != "net_bytes" || ev.Tags["dir"] != "out" || ev.Tags["dst_port"] != st.port {
+		return
+	}
+	n, _ := strconv.ParseUint(ev.Tags["bytes"], 10, 64)
+	st.events++
+	st.bytes += n
 }
 
 type tally struct {
@@ -177,6 +211,7 @@ func main() {
 	}
 	t := &tally{}
 	t.reset()
+	stream := &streamTally{}
 	var received, received2 atomic.Int64 // app1 / app2
 	id3 := cgID(unit3)
 	var gate sync.Mutex // held by main to stall the consumer
@@ -189,6 +224,7 @@ func main() {
 			} else {
 				received.Add(1)
 			}
+			stream.add(ev)
 			t.mu.Lock()
 			t.total++
 			t.byKind[ev.Tags["kind"]]++
@@ -297,6 +333,59 @@ func main() {
 	settle()
 	_, _, _, spawns = t.snap()
 	check("s5_nested_cgroup_in_scope", spawns[cgID(deep)] == 21, fmt.Sprintf("proc_spawn=%d want=21", spawns[cgID(deep)]))
+
+	// ---- p4: bytes are counted in the kernel, not sent one event per write ----
+	drain, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		fatal("drain listen", err)
+	}
+	var drained atomic.Int64
+	go func() {
+		for {
+			c, err := drain.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 64<<10)
+				for {
+					n, err := c.Read(buf)
+					drained.Add(int64(n))
+					if err != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+	const writes, writeSize = 100000, 37
+	stream.mu.Lock()
+	stream.port = strconv.Itoa(drain.Addr().(*net.TCPAddr).Port)
+	stream.mu.Unlock()
+	{
+		cmd := exec.Command(os.Args[0])
+		cmd.Env = append(os.Environ(), "SCOPE_WORKER=1", "SCOPE_STREAM_WRITES="+strconv.Itoa(writes), "SCOPE_STREAM_SIZE="+strconv.Itoa(writeSize), "SCOPE_STREAM_PORT="+stream.port)
+		fd, err := unix.Open(unit1, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			fatal("open unit1", err)
+		}
+		cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: fd}
+		runErr := cmd.Run()
+		unix.Close(fd)
+		if runErr != nil {
+			fatal("stream worker", runErr)
+		}
+	}
+	settle()
+	stream.mu.Lock()
+	sEvents, sBytes := stream.events, stream.bytes
+	stream.mu.Unlock()
+	const wantBytes = writes * writeSize
+	check("p4_byte_total_is_exact", sBytes == wantBytes && uint64(drained.Load()) == wantBytes,
+		fmt.Sprintf("sensor_reported=%d sent=%d peer_received=%d", sBytes, wantBytes, drained.Load()))
+	check("p4_a_handful_of_events_not_one_per_write", sEvents >= 2 && sEvents <= 8,
+		fmt.Sprintf("net_bytes events for the flow=%d for %d writes (first activity + periodic + remainder at close)", sEvents, writes))
 
 	// ---- p2: the daemon received exactly what the kernel emitted ----
 	acct := func(slice string) (emitted, lost uint64) {

@@ -2150,6 +2150,10 @@ static __always_inline void xh_emit_net_bytes(struct sock *sk,
                                                __u32 size, __u8 dir,
                                                __u8 quic, __u8 protocol,
                                                struct msghdr *msg);
+static __always_inline int xh_emit_net_bytes_now(struct sock *sk,
+                                                  __u32 size, __u8 dir,
+                                                  __u8 quic, __u8 protocol,
+                                                  struct msghdr *msg);
 
 static __always_inline void xh_emit_netbytes_return(struct pt_regs *ctx) {
     __u64 key = bpf_get_current_pid_tgid();
@@ -2169,21 +2173,129 @@ static __always_inline void xh_emit_netbytes_return(struct pt_regs *ctx) {
 /* Return-value event helper. Emit every successful positive return so byte
    accounting does not silently omit small writes/receives. Ring-buffer loss
    remains bounded and is surfaced through the normal telemetry-loss counter. */
+/* ---- In-kernel flow byte aggregation (scoped telemetry plan, mechanism M3).
+   One event per send/recv call was the largest event kind by far (2.1M in
+   72 minutes on vps1) and each one says only "N more bytes on this flow".
+   In scoped mode the bytes are accumulated per (socket, direction) in
+   xh_flow_agg and reported as DELTAS: the first activity in a direction is
+   emitted at once (consumers rely on "first receive"), later activity at most
+   once per XH_FLOW_FLUSH_NS while the flow is busy, and the remainder when the
+   socket closes. Every byte is in exactly one event, so the sum of the
+   `bytes` field over a flow's events is exact; only the event COUNT changes.
+   If an event cannot be written the bytes are put back and go out with the
+   next one. Unconnected UDP (peer differs per datagram) is not aggregated.
+   Host mode is unchanged: one event per call. */
+#define XH_FLOW_FLUSH_NS    (10ULL * 1000000000ULL)
+#define XH_FLOW_FLUSH_BYTES (1ULL << 30) /* keeps a delta inside the u32 bytes field */
+struct xh_flow_key {
+    __u64 sk;
+    __u64 dir;
+};
+struct xh_flow_agg {
+    __u64 pending; /* bytes not yet reported */
+    __u64 last_ns; /* last report */
+    __u8 quic;
+    __u8 protocol;
+    __u8 _pad[6];
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 65536);
+    __type(key, struct xh_flow_key);
+    __type(value, struct xh_flow_agg);
+} xh_flow_agg SEC(".maps");
+
+static __always_inline int xh_scope_mode_on(void) {
+    __u32 zero = 0;
+    __u32 *mode = bpf_map_lookup_elem(&xh_scope_mode, &zero);
+    return mode && *mode;
+}
+
+/* Take everything pending for (sk, dir) and report it. remove: the socket is
+   closing, drop the entry afterwards. */
+static __always_inline void xh_flow_flush(struct sock *sk, __u8 dir, int remove) {
+    struct xh_flow_key k = { .sk = (__u64)sk, .dir = dir };
+    struct xh_flow_agg *a = bpf_map_lookup_elem(&xh_flow_agg, &k);
+    if (!a)
+        return;
+    __u64 take = __sync_lock_test_and_set(&a->pending, 0);
+    if (take) {
+        if (take > 0xffffffffULL)
+            take = 0xffffffffULL; /* cannot happen: flushed at XH_FLOW_FLUSH_BYTES */
+        if (!xh_emit_net_bytes_now(sk, (__u32)take, dir, a->quic, a->protocol, 0) && !remove)
+            __sync_fetch_and_add(&a->pending, take); /* ring full: keep the bytes */
+    }
+    if (remove)
+        bpf_map_delete_elem(&xh_flow_agg, &k);
+}
+
 static __always_inline void xh_emit_net_bytes(struct sock *sk,
                                               __u32 size, __u8 dir,
                                               __u8 quic, __u8 protocol,
                                               struct msghdr *msg) {
-    if (xh_is_self()) return;
-    if (size == 0) return;
-    if (!sk) return;
+    if (xh_is_self() || size == 0 || !sk)
+        return;
+    if (!xh_scope_mode_on()) {
+        xh_emit_net_bytes_now(sk, size, dir, quic, protocol, msg);
+        return;
+    }
+    if (!xh_scope_member())
+        return; /* out of scope: no state, no event */
+    __u16 dport = 0;
+    BPF_CORE_READ_INTO(&dport, sk, __sk_common.skc_dport);
+    if (protocol == 17 && dport == 0) { /* unconnected UDP: peer is per datagram */
+        xh_emit_net_bytes_now(sk, size, dir, quic, protocol, msg);
+        return;
+    }
+    struct xh_flow_key k = { .sk = (__u64)sk, .dir = dir };
+    __u64 now = bpf_ktime_get_ns();
+    struct xh_flow_agg *a = bpf_map_lookup_elem(&xh_flow_agg, &k);
+    if (!a) {
+        /* First activity in this direction: report it now and start a window. */
+        struct xh_flow_agg fresh = { .pending = 0, .last_ns = now, .quic = quic, .protocol = protocol };
+        if (bpf_map_update_elem(&xh_flow_agg, &k, &fresh, BPF_NOEXIST) != 0) {
+            a = bpf_map_lookup_elem(&xh_flow_agg, &k);
+            if (!a) { /* table full: fall back to one event per call (exact) */
+                xh_emit_net_bytes_now(sk, size, dir, quic, protocol, msg);
+                return;
+            }
+            /* lost a race with another thread on the same socket: aggregate */
+        } else {
+            if (!xh_emit_net_bytes_now(sk, size, dir, quic, protocol, msg)) {
+                a = bpf_map_lookup_elem(&xh_flow_agg, &k);
+                if (a)
+                    __sync_fetch_and_add(&a->pending, size);
+            }
+            return;
+        }
+    }
+    if (quic)
+        a->quic = quic;
+    __u64 pending = __sync_add_and_fetch(&a->pending, size);
+    __u64 last = a->last_ns;
+    if (now - last < XH_FLOW_FLUSH_NS && pending < XH_FLOW_FLUSH_BYTES)
+        return;
+    /* One thread wins the right to report this window. */
+    if (__sync_val_compare_and_swap(&a->last_ns, last, now) != last)
+        return;
+    xh_flow_flush(sk, dir, 0);
+}
+
+static __always_inline int xh_emit_net_bytes_now(struct sock *sk,
+                                                 __u32 size, __u8 dir,
+                                                 __u8 quic, __u8 protocol,
+                                                 struct msghdr *msg) {
+    if (xh_is_self()) return 0;
+    if (size == 0) return 0;
+    if (!sk) return 0;
 
     __u16 family = 0;
     BPF_CORE_READ_INTO(&family, sk, __sk_common.skc_family);
-    if (family != 2 && family != 10) return;
+    if (family != 2 && family != 10) return 0;
 
     struct xh_net_bytes_evt *e =
         xh_reserve_lo(sizeof(*e));
-    if (!e) return;
+    if (!e) return 0;
     xh_fill_hdr(&e->hdr, XH_EV_NET_BYTES);
     e->family = family;
     xh_sock_addrs(sk, family, &e->daddr, &e->saddr);
@@ -2211,6 +2323,7 @@ static __always_inline void xh_emit_net_bytes(struct sock *sk,
     e->protocol = protocol;
     e->_pad = unconnected; /* flags: bit0 = unconnected UDP, bit1 = local port explicitly bound */
     bpf_ringbuf_submit(e, 0);
+    return 1;
 }
 
 /* xh_maybe_capture_db — capture the leading bytes of an outbound write to a
@@ -3144,6 +3257,12 @@ int kprobe_unix_stream_sendmsg(struct pt_regs *ctx) {
 
 static __always_inline int xh_emit_net_close(struct sock *sk, __u32 protocol) {
     if (xh_is_self() || !sk) return 0;
+    if (xh_scope_mode_on()) {
+        /* Report what is still pending for both directions BEFORE the close
+           record, then forget the socket. */
+        xh_flow_flush(sk, 0, 1);
+        xh_flow_flush(sk, 1, 1);
+    }
     /* Decide before reserving: a reserved-then-discarded record would count
        as emitted for its workload but never arrive. */
     __u16 family = 0;
