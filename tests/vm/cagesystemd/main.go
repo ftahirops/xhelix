@@ -453,5 +453,8 @@ func main() {
 
 	// ---- V4: the REAL daemon files the workload under workload:<name> ----
 	runV4(wl)
+
+	// ---- V5: the whole daemon in scoped mode ----
+	runV5(wl)
 	finish(0)
 }
