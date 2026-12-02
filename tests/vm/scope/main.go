@@ -70,6 +70,22 @@ func worker() {
 		fmt.Printf("MOVED pid=%d\n", os.Getpid())
 		return
 	}
+	// SCOPE_SPAWN_INTO: start a child DIRECTLY in another cgroup with
+	// clone3(CLONE_INTO_CGROUP). It never calls cgroup_attach_task.
+	if dst := os.Getenv("SCOPE_SPAWN_INTO"); dst != "" {
+		fd, err := unix.Open(dst, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			os.Exit(10)
+		}
+		child := exec.Command("/bin/true")
+		child.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: fd}
+		if err := child.Start(); err != nil {
+			os.Exit(11)
+		}
+		fmt.Printf("MOVED pid=%d\n", child.Process.Pid)
+		_ = child.Wait()
+		return
+	}
 	n, _ := strconv.Atoi(os.Getenv("SCOPE_EXECS"))
 	c, _ := strconv.Atoi(os.Getenv("SCOPE_CONNECTS"))
 	port := os.Getenv("SCOPE_PORT")
@@ -157,9 +173,15 @@ func (m *moves) take() []map[string]string {
 
 // runMover starts a process inside cgroup dir that moves itself to dst. It
 // returns the mover's pid.
-func runMover(dir, dst string) (string, error) {
+func runMover(dir, dst string) (string, error) { return runMoverMode(dir, "SCOPE_MOVE_TO", dst) }
+
+// runSpawner starts a process inside dir that starts a CHILD directly in dst.
+// It returns the child's pid.
+func runSpawner(dir, dst string) (string, error) { return runMoverMode(dir, "SCOPE_SPAWN_INTO", dst) }
+
+func runMoverMode(dir, mode, dst string) (string, error) {
 	cmd := exec.Command(os.Args[0])
-	cmd.Env = append(os.Environ(), "SCOPE_WORKER=1", "SCOPE_MOVE_TO="+dst)
+	cmd.Env = append(os.Environ(), "SCOPE_WORKER=1", mode+"="+dst)
 	if dir != "" {
 		fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 		if err != nil {
@@ -388,7 +410,9 @@ func main() {
 
 	// ---- p7: a workload process that moves a task to another cgroup is reported ----
 	sliceID := strconv.FormatUint(cgID(slice1), 10)
-	moved.take()
+	// Everything the workload did so far (hundreds of ordinary forks and
+	// execs) must not have produced a single cgroup_move record.
+	check("p7_ordinary_forks_produce_no_move_record", len(moved.take()) == 0, "")
 	pidOut, err := runMover(unit1, "/sys/fs/cgroup") // a root workload process leaves its slice
 	settle()
 	got := moved.take()
@@ -399,6 +423,16 @@ func main() {
 	got = moved.take()
 	check("p7_move_inside_slice_reported_with_destination", err == nil && len(got) == 1 && got[0]["target_pid"] == pidIn && got[0]["dst_cgroup_id"] == strconv.FormatUint(cgID(deep), 10),
 		fmt.Sprintf("events=%v dst_id=%d err=%v", got, cgID(deep), err))
+	// The bypass of the hook above: a child started DIRECTLY in another cgroup.
+	childPid, err := runSpawner(unit1, "/sys/fs/cgroup")
+	settle()
+	got = moved.take()
+	check("p7_child_started_in_another_cgroup_is_reported", err == nil && len(got) == 1 && got[0]["target_pid"] == childPid && got[0]["src_slice_id"] == sliceID && got[0]["dst_cgroup_id"] == strconv.FormatUint(cgID("/sys/fs/cgroup"), 10),
+		fmt.Sprintf("events=%v child_pid=%s err=%v", got, childPid, err))
+	_, err = runSpawner(unit2, "/sys/fs/cgroup") // an out-of-scope process doing the same: not reported
+	settle()
+	got = moved.take()
+	check("p7_out_of_scope_spawner_not_reported", err == nil && len(got) == 0, fmt.Sprintf("events=%v err=%v", got, err))
 	_, err = runMover(unit2, "/sys/fs/cgroup") // a process outside every workload moves: not our business
 	settle()
 	got = moved.take()

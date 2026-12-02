@@ -672,12 +672,17 @@ func (b *linuxBackend) loadELF(parent context.Context, path string) error {
 			continue
 		case sec == "uretprobe/SSL_read":
 			continue
-		case sec == "kprobe/cgroup_attach_task":
-			// Scoped-mode report of a workload process moving a task to
-			// another cgroup. It emits nothing in host mode, so a kernel
-			// without this symbol loses no host-mode coverage: record it as
-			// unavailable there instead of as a skipped program.
-			lnk, err = link.Kprobe("cgroup_attach_task", prog, nil)
+		case sec == "kprobe/cgroup_attach_task", sec == "kprobe/cgroup_post_fork":
+			// Scoped-mode reports of a workload process moving a task to
+			// another cgroup (by writing cgroup.procs, or by starting a child
+			// there with CLONE_INTO_CGROUP). They emit nothing in host mode,
+			// so there a kernel without the symbol loses no coverage and the
+			// program is recorded as not loaded. In SCOPED mode a failure
+			// falls through to the normal path below: it is counted as a
+			// skipped program, which marks the sensor's coverage incomplete
+			// (and every shadow-gate window with it). Scope is fixed at
+			// start, so it cannot be switched on later behind this check.
+			lnk, err = link.Kprobe(strings.TrimPrefix(sec, "kprobe/"), prog, nil)
 			if err != nil && b.cfg.ScopeSlices == nil {
 				b.recordProgramHealth(name, sec, "not_loaded", "scoped-mode hook; kernel symbol unavailable: "+err.Error())
 				continue

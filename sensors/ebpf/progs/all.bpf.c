@@ -3294,6 +3294,35 @@ int kp_cgroup_attach_task(struct pt_regs *ctx) {
     return 0;
 }
 
+/* clone3(CLONE_INTO_CGROUP) starts a child DIRECTLY in another cgroup and
+   never goes through cgroup_attach_task, so a root workload process could
+   put its child outside the slice unreported. cgroup_post_fork runs in the
+   parent once the child's cgroup is final; kargs->cgrp is the target. */
+#define XH_CLONE_INTO_CGROUP 0x200000000ULL
+SEC("kprobe/cgroup_post_fork")
+int kp_cgroup_post_fork(struct pt_regs *ctx) {
+    if (!xh_scope_mode_on())
+        return 0;
+    struct kernel_clone_args *kargs = (struct kernel_clone_args *)PT_REGS_PARM2(ctx);
+    if (!kargs || !(BPF_CORE_READ(kargs, flags) & XH_CLONE_INTO_CGROUP))
+        return 0;
+    __u64 slice = 0;
+    if (!xh_scope_lookup(&slice) || !slice)
+        return 0;
+    struct task_struct *child = (struct task_struct *)PT_REGS_PARM1(ctx);
+    struct cgroup *dst = BPF_CORE_READ(kargs, cgrp);
+    struct xh_cgroup_move_evt *e = xh_reserve(sizeof(*e));
+    if (!e)
+        return 0;
+    xh_fill_hdr(&e->hdr, XH_EV_CGROUP_MOVE);
+    e->src_slice_id = slice;
+    e->dst_cgroup_id = dst ? BPF_CORE_READ(dst, kn, id) : 0;
+    e->target_pid = child ? BPF_CORE_READ(child, tgid) : 0;
+    e->threadgroup = 2; /* 2 = placed at fork (CLONE_INTO_CGROUP) */
+    bpf_ringbuf_submit(e, 0);
+    return 0;
+}
+
 static __always_inline int xh_emit_net_close(struct sock *sk, __u32 protocol) {
     if (xh_is_self() || !sk) return 0;
     if (xh_scope_mode_on()) {
