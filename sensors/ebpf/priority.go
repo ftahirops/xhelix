@@ -110,6 +110,15 @@ type lanes struct {
 
 	dropLow  atomic.Uint64 // LOW shed (consumer side)
 	dropHigh atomic.Uint64 // HIGH lost (lane exhausted)
+
+	// block switches the lanes to back-pressure (scoped collection): every
+	// event is delivered in arrival order with a blocking send and nothing is
+	// ever shed or dropped here. When the consumer falls behind, the reader
+	// stops draining the kernel ring, the ring fills, and the kernel counts
+	// the loss per workload (xh_scope_acct): one exact place where events can
+	// be lost, instead of several approximate ones. stop ends a blocked send.
+	block bool
+	stop  <-chan struct{}
 }
 
 func newLanes(out chan<- model.Event, highCap int) *lanes {
@@ -144,12 +153,30 @@ func (l *lanes) run(ctx context.Context) {
 // lowAdmissible is the cheap pre-decode check: false means a LOW record would
 // be shed, so the caller can skip decoding it.
 func (l *lanes) lowAdmissible() bool {
+	if l.block {
+		return true
+	}
 	return l.pending.Load() == 0 && (l.lowLimit == 0 || len(l.out) < l.lowLimit)
+}
+
+// deliver is the back-pressure path: a blocking, order-preserving send. It
+// reports false only when the sensor is stopping.
+func (l *lanes) deliver(ev model.Event) bool {
+	select {
+	case l.out <- ev:
+		return true
+	case <-l.stop:
+		return false
+	}
 }
 
 // offerLow sends a LOW event or sheds it. Never blocks. It reports whether the
 // event was shed.
 func (l *lanes) offerLow(ev model.Event) (shed bool) {
+	if l.block {
+		l.deliver(ev)
+		return false
+	}
 	if !l.lowAdmissible() {
 		l.dropLow.Add(1)
 		return true
@@ -167,6 +194,10 @@ func (l *lanes) offerLow(ev model.Event) (shed bool) {
 // (preserves order), otherwise through the overflow lane. Never blocks. It
 // reports whether the event was lost.
 func (l *lanes) offerHigh(ev model.Event) (dropped bool) {
+	if l.block {
+		l.deliver(ev)
+		return false
+	}
 	if l.pending.Load() == 0 {
 		select {
 		case l.out <- ev:

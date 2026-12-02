@@ -178,7 +178,7 @@ func (b *linuxBackend) Health() sensors.Health {
 	h := b.status
 	h.Programs = append([]sensors.ProgramHealth(nil), b.status.Programs...)
 	h.Kinds = b.kinds.snapshot()
-	h.ScopeMode, h.ScopeSlices, h.ScopedOut, h.ScopeInScope = b.scopeHealth()
+	h.ScopeMode, h.ScopeSlices, h.ScopedOut, h.ScopeInScope, h.ScopeWorkloads = b.scopeHealth()
 	h.KernelLossKnown = b.readKernelCounters()
 	h.ProcessAncestryAvailable = b.lineageABI.Load()
 	if h.ProcessAncestryAvailable {
@@ -759,6 +759,10 @@ func (b *linuxBackend) loadELF(parent context.Context, path string) error {
 	b.armFileChain(ctx, coll)
 	b.healthy.Store(true)
 	b.lanes = newLanes(b.out, 0)
+	if b.cfg.ScopeSlices != nil {
+		// Scoped collection: back-pressure, never drop (see lanes.block).
+		b.lanes.block, b.lanes.stop = true, ctx.Done()
+	}
 	b.floodMu.Lock()
 	b.flood = newFloodTracker(b.floodWindow(), b.floodThreshold(), b.floodCooldown())
 	b.floodMu.Unlock()

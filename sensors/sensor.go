@@ -25,6 +25,13 @@ type Sensor interface {
 }
 
 // Health describes a sensor's current operational state.
+// ScopeWorkload is one workload's kernel-side event accounting.
+type ScopeWorkload struct {
+	Slice   string // cage-slice cgroup directory
+	Emitted uint64 // events written to the ring for this workload
+	Lost    uint64 // events of this workload the kernel could not write
+}
+
 type Health struct {
 	Healthy   bool
 	Reason    string
@@ -40,6 +47,11 @@ type Health struct {
 	ScopeSlices  int
 	ScopedOut    uint64
 	ScopeInScope uint64
+	// ScopeWorkloads is the exact per-workload event accounting in scoped
+	// mode, cumulative since the sensor started. In that mode the consumer
+	// applies back-pressure and never drops, so Lost is the workload's total
+	// event loss and Emitted is what the daemon must have received.
+	ScopeWorkloads []ScopeWorkload
 
 	// Telemetry attachment details. Empty for sensors without kernel programs.
 	ObjectPath       string

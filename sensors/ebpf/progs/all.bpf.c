@@ -494,6 +494,24 @@ struct {
     __type(value, __u64);
 } xh_scope_stats SEC(".maps");
 
+/* Exact per-workload accounting (plan mechanism M2). Keyed by the cage-slice
+   cgroup id; userspace creates the entry when the slice enters scope.
+   emitted = events written to the ring for this workload; lost = events of
+   this workload the kernel could NOT write (ring full, or LOW shed). In
+   scoped mode the userspace consumer applies back-pressure and never
+   drops, so `lost` is the single, exact place where a workload's events can
+   disappear, and it names the workload. */
+struct xh_scope_acct {
+    __u64 emitted;
+    __u64 lost;
+};
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 1024);
+    __type(key, __u64);
+    __type(value, struct xh_scope_acct);
+} xh_scope_acct SEC(".maps");
+
 static __always_inline void xh_scope_inc(__u32 idx) {
     __u64 *v = bpf_map_lookup_elem(&xh_scope_stats, &idx);
     if (v) (*v)++;
@@ -501,18 +519,41 @@ static __always_inline void xh_scope_inc(__u32 idx) {
 
 /* 1 = emit. In scope mode an unreadable cgroup is out of scope (fail closed
    for collection: nothing of an unidentified process is recorded). */
-static __always_inline int xh_scope_member(void) {
+/* Returns 1 when the current task is in scope. *slice is set to the cage
+   slice id in scoped mode and to 0 in host mode. */
+static __always_inline int xh_scope_lookup(__u64 *slice) {
     __u32 zero = 0;
+    *slice = 0;
     __u32 *mode = bpf_map_lookup_elem(&xh_scope_mode, &zero);
     if (!mode || !*mode)
         return 1;
-    __u64 slice = bpf_get_current_ancestor_cgroup_id(XH_SCOPE_LEVEL);
-    return slice && bpf_map_lookup_elem(&xh_scope, &slice);
+    __u64 id = bpf_get_current_ancestor_cgroup_id(XH_SCOPE_LEVEL);
+    if (!id || !bpf_map_lookup_elem(&xh_scope, &id))
+        return 0;
+    *slice = id;
+    return 1;
+}
+
+static __always_inline int xh_scope_member(void) {
+    __u64 slice;
+    return xh_scope_lookup(&slice);
+}
+
+static __always_inline void xh_scope_account(__u64 slice, int lost) {
+    if (!slice)
+        return;
+    struct xh_scope_acct *a = bpf_map_lookup_elem(&xh_scope_acct, &slice);
+    if (!a)
+        return;
+    if (lost)
+        __sync_fetch_and_add(&a->lost, 1);
+    else
+        __sync_fetch_and_add(&a->emitted, 1);
 }
 
 /* Counted form, used once per event at the reserve choke point. */
-static __always_inline int xh_in_scope(void) {
-    if (xh_scope_member()) {
+static __always_inline int xh_in_scope(__u64 *slice) {
+    if (xh_scope_lookup(slice)) {
         xh_scope_inc(1);
         return 1;
     }
@@ -521,7 +562,8 @@ static __always_inline int xh_in_scope(void) {
 }
 
 static __always_inline void *xh_reserve_prio(__u64 size, int low) {
-    if (!xh_in_scope())
+    __u64 slice;
+    if (!xh_in_scope(&slice))
         return 0;
     xh_rb_inc(0);
     if (low) {
@@ -530,6 +572,7 @@ static __always_inline void *xh_reserve_prio(__u64 size, int low) {
         if (avail * 2 > total) {
             xh_rb_inc(1);
             xh_rb_inc(XH_STAT_LOW_SHED);
+            xh_scope_account(slice, 1);
             return 0;
         }
     }
@@ -538,6 +581,7 @@ static __always_inline void *xh_reserve_prio(__u64 size, int low) {
         xh_rb_inc(1);
         xh_rb_inc(low ? XH_STAT_LOW_RESERVE_FAIL : XH_STAT_HIGH_RESERVE_FAIL);
     }
+    xh_scope_account(slice, event ? 0 : 1);
     return event;
 }
 static __always_inline void *xh_reserve(__u64 size) { return xh_reserve_prio(size, 0); }
@@ -3100,14 +3144,14 @@ int kprobe_unix_stream_sendmsg(struct pt_regs *ctx) {
 
 static __always_inline int xh_emit_net_close(struct sock *sk, __u32 protocol) {
     if (xh_is_self() || !sk) return 0;
-    struct xh_net_close_evt *e = xh_reserve_lo(sizeof(*e));
-    if (!e) return 0;
+    /* Decide before reserving: a reserved-then-discarded record would count
+       as emitted for its workload but never arrive. */
     __u16 family = 0;
     BPF_CORE_READ_INTO(&family, sk, __sk_common.skc_family);
-    if (family != 2 && family != 10) {
-        bpf_ringbuf_discard(e, 0);
+    if (family != 2 && family != 10)
         return 0;
-    }
+    struct xh_net_close_evt *e = xh_reserve_lo(sizeof(*e));
+    if (!e) return 0;
     xh_fill_hdr(&e->hdr, XH_EV_NET_CLOSE);
     e->family = family;
     e->protocol = protocol;

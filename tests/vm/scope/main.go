@@ -154,13 +154,16 @@ func main() {
 	slice1, slice2 := root+"/xhelix-app1.slice", root+"/xhelix-ghost.slice" // ghost is NOT registered
 	unit1, unit2 := slice1+"/app1.service", slice2+"/ghost.service"
 	deep := unit1 + "/a/b"
-	for _, d := range []string{unit1, unit2, deep} {
+	slice3 := root + "/xhelix-app2.slice" // a second registered workload
+	unit3 := slice3 + "/app2.service"
+	for _, d := range []string{unit1, unit2, deep, unit3} {
 		mkdir(d)
 	}
 
 	var scopeMu sync.Mutex
-	scoped := []string{slice1}
-	sensor := ebpf.New(ebpf.Config{ObjectPath: "/usr/lib/xhelix/xhelix-progs.o", ScopeRefresh: 300 * time.Millisecond,
+	scoped := []string{slice1, slice3}
+	// A 1 MiB ring and a small consumer channel, so an overload can be forced.
+	sensor := ebpf.New(ebpf.Config{ObjectPath: "/usr/lib/xhelix/xhelix-progs.o", ScopeRefresh: 300 * time.Millisecond, RingbufSizeMB: 1,
 		ScopeSlices: func() []string {
 			scopeMu.Lock()
 			defer scopeMu.Unlock()
@@ -168,16 +171,24 @@ func main() {
 		}})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	out := make(chan model.Event, 1<<16)
+	out := make(chan model.Event, 1024)
 	if err := sensor.Start(ctx, out); err != nil {
 		fatal("sensor start", err)
 	}
 	t := &tally{}
 	t.reset()
-	var received atomic.Int64
+	var received, received2 atomic.Int64 // app1 / app2
+	id3 := cgID(unit3)
+	var gate sync.Mutex // held by main to stall the consumer
 	go func() {
 		for ev := range out {
-			received.Add(1)
+			gate.Lock()
+			gate.Unlock()
+			if ev.CGroupID == id3 {
+				received2.Add(1)
+			} else {
+				received.Add(1)
+			}
 			t.mu.Lock()
 			t.total++
 			t.byKind[ev.Tags["kind"]]++
@@ -192,7 +203,7 @@ func main() {
 	settle()
 
 	h := sensor.Health()
-	check("s1_scoped_mode_armed", h.ScopeMode == "workloads" && h.ScopeSlices == 1, fmt.Sprintf("mode=%s slices=%d", h.ScopeMode, h.ScopeSlices))
+	check("s1_scoped_mode_armed", h.ScopeMode == "workloads" && h.ScopeSlices == 2, fmt.Sprintf("mode=%s slices=%d", h.ScopeMode, h.ScopeSlices))
 	for _, p := range h.Programs {
 		if p.Name == "tp_proc_spawn" || p.Name == "tp_proc_exit" || p.Name == "raw_tp_proc_fork" || p.Name == "kprobe_tcp_connect" {
 			fmt.Printf("SCOPE_PROGRAM %s state=%s %s\n", p.Name, p.State, p.Reason)
@@ -287,6 +298,51 @@ func main() {
 	_, _, _, spawns = t.snap()
 	check("s5_nested_cgroup_in_scope", spawns[cgID(deep)] == 21, fmt.Sprintf("proc_spawn=%d want=21", spawns[cgID(deep)]))
 
+	// ---- p2: the daemon received exactly what the kernel emitted ----
+	acct := func(slice string) (emitted, lost uint64) {
+		for _, w := range sensor.Health().ScopeWorkloads {
+			if w.Slice == slice {
+				return w.Emitted, w.Lost
+			}
+		}
+		return 0, 0
+	}
+	settle()
+	em1, lost1 := acct(slice1)
+	check("p2_received_equals_kernel_emitted", em1 > 0 && uint64(received.Load()) == em1 && lost1 == 0,
+		fmt.Sprintf("workload app1: kernel_emitted=%d daemon_received=%d kernel_lost=%d", em1, received.Load(), lost1))
+
+	// ---- p3: force an overload on app1 only ----
+	// Stall the consumer. Back-pressure stops the reader, the 1 MiB ring
+	// fills, and the kernel must count every event it cannot write, against
+	// app1 and nothing else.
+	gate.Lock()
+	if err := runWorker(unit1, 3000, 0, port); err != nil {
+		gate.Unlock()
+		fatal("overload worker", err)
+	}
+	gate.Unlock()
+	settle()
+	settle()
+	em1b, lost1b := acct(slice1)
+	check("p3_forced_overload_loss_is_counted", lost1b > 0, fmt.Sprintf("kernel_lost=%d", lost1b))
+	check("p3_everything_emitted_was_received", uint64(received.Load()) == em1b, fmt.Sprintf("kernel_emitted=%d daemon_received=%d", em1b, received.Load()))
+	// The worker produced a known minimum of events: 3000 execs, each with a
+	// fork, an exec and an exit. Emitted plus lost must cover all of them.
+	produced := (em1b - em1) + lost1b
+	check("p3_emitted_plus_lost_accounts_for_all", produced >= 9000, fmt.Sprintf("emitted+lost during overload=%d (>= 9000 expected) lost_share=%.0f%%", produced, 100*float64(lost1b)/float64(produced)))
+	// The other workload, active after the stall, loses nothing.
+	if err := runWorker(unit3, 100, 10, port); err != nil {
+		fatal("second workload", err)
+	}
+	settle()
+	em2, lost2 := acct(slice3)
+	check("p3_other_workload_loses_nothing", lost2 == 0 && em2 > 0 && uint64(received2.Load()) == em2, fmt.Sprintf("workload app2: kernel_emitted=%d daemon_received=%d kernel_lost=%d", em2, received2.Load(), lost2))
+	_, lost1c := acct(slice1)
+	check("p3_loss_stops_when_overload_ends", lost1c == lost1b, fmt.Sprintf("app1 kernel_lost %d -> %d", lost1b, lost1c))
+	hl := sensor.Health()
+	check("p3_loss_is_visible_in_sensor_health", hl.DropCount > 0 && hl.DropConsumerFull == 0, fmt.Sprintf("drop_count=%d consumer_drops=%d (back-pressure: the consumer never drops)", hl.DropCount, hl.DropConsumerFull))
+
 	// ---- s6: the slice is recreated (new cgroup id) ----
 	oldSlice := cgID(slice1)
 	for _, d := range []string{deep, filepath.Dir(deep), unit1, slice1} {
@@ -307,7 +363,9 @@ func main() {
 	settle()
 	_, _, _, spawns = t.snap()
 	h = sensor.Health()
-	check("s6_recreated_slice_back_in_scope", oldSlice != newSlice && spawns[cgID(unit1)] == 21 && h.ScopeSlices == 1,
+	_, lostAfterRecreate := acct(slice1)
+	check("s6_counters_survive_slice_recreation", lostAfterRecreate == lost1b, fmt.Sprintf("app1 kernel_lost before=%d after=%d", lost1b, lostAfterRecreate))
+	check("s6_recreated_slice_back_in_scope", oldSlice != newSlice && spawns[cgID(unit1)] == 21 && h.ScopeSlices == 2,
 		fmt.Sprintf("slice_id %d->%d proc_spawn=%d slices=%d", oldSlice, newSlice, spawns[cgID(unit1)], h.ScopeSlices))
 
 	// ---- s7: the workload is removed from scope ----
