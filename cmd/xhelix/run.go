@@ -3854,6 +3854,8 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				"name": sensor.Name(), "healthy": h.Healthy, "reason": h.Reason,
 				"object_path": h.ObjectPath, "attached_programs": h.AttachedPrograms,
 				"skipped_programs": h.SkippedPrograms, "programs": h.Programs, "kinds": h.Kinds,
+				"scope_mode": h.ScopeMode, "scope_slices": h.ScopeSlices, "scoped_out": h.ScopedOut,
+				"scope_in_scope": h.ScopeInScope, "scope_workloads": h.ScopeWorkloads,
 			})
 		}
 		bpflsmStatus := currentBPFLSMStatus(bpflsmLoader, bpflsm.ParseMode(cfg.Hardening.BPFLSM.Mode), bpflsmLoadError, bpflsm.Probe)

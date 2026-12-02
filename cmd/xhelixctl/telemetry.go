@@ -32,11 +32,17 @@ func newTelemetryCmd() *cobra.Command {
 				Alerts          json.RawMessage            `json:"alerts"`
 				RateDetector    baseline.RateDetectorStats `json:"rate_detector"`
 				SensorCoverage  []struct {
-					Name     string              `json:"name"`
-					Healthy  bool                `json:"healthy"`
-					Reason   string              `json:"reason"`
-					Kinds    []sensors.KindCount `json:"kinds"`
-					Programs []struct {
+					Name    string              `json:"name"`
+					Healthy bool                `json:"healthy"`
+					Reason  string              `json:"reason"`
+					Kinds   []sensors.KindCount `json:"kinds"`
+					// Scoped collection (kernel sensor only).
+					ScopeMode      string                  `json:"scope_mode"`
+					ScopeSlices    int                     `json:"scope_slices"`
+					ScopedOut      uint64                  `json:"scoped_out"`
+					ScopeInScope   uint64                  `json:"scope_in_scope"`
+					ScopeWorkloads []sensors.ScopeWorkload `json:"scope_workloads"`
+					Programs       []struct {
 						Name     string `json:"name"`
 						Hook     string `json:"hook,omitempty"`
 						State    string `json:"state"`
@@ -127,6 +133,23 @@ func newTelemetryCmd() *cobra.Command {
 				fmt.Fprintf(w, "\n%s KIND\tRECEIVED\tSHED(LOW)\tDROPPED(HIGH)\n", strings.ToUpper(sensor.Name))
 				for _, k := range sensor.Kinds {
 					fmt.Fprintf(w, "%s\t%d\t%d\t%d\n", k.Kind, k.Received, k.Shed, k.Dropped)
+				}
+			}
+			for _, sensor := range report.SensorCoverage {
+				if sensor.ScopeMode == "" {
+					continue
+				}
+				fmt.Fprintf(w, "\n%s SCOPE\tSLICES IN SCOPE\tIN-SCOPE EVENTS\tFILTERED (not loss)\n%s\t%d\t%d\t%d\n",
+					strings.ToUpper(sensor.Name), san(sensor.ScopeMode), sensor.ScopeSlices, sensor.ScopeInScope, sensor.ScopedOut)
+				if len(sensor.ScopeWorkloads) > 0 {
+					fmt.Fprintf(w, "\nWORKLOAD SLICE\tEMITTED\tLOST\tLOSS %%\n")
+					for _, wl := range sensor.ScopeWorkloads {
+						pct := 0.0
+						if total := wl.Emitted + wl.Lost; total > 0 {
+							pct = 100 * float64(wl.Lost) / float64(total)
+						}
+						fmt.Fprintf(w, "%s\t%d\t%d\t%.4f\n", san(wl.Slice), wl.Emitted, wl.Lost, pct)
+					}
 				}
 			}
 			if report.BPFLSM.Mode != "" {

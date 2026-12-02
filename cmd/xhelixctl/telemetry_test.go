@@ -90,3 +90,55 @@ func TestTelemetryHealthProgramStates(t *testing.T) {
 		}
 	}
 }
+
+// Scoped collection is visible to the operator: the mode, how many events
+// were filtered (never called loss), and each workload's exact emitted and
+// lost counts. Host mode prints no workload table.
+func TestTelemetryHealthShowsScopeAndWorkloadLoss(t *testing.T) {
+	render := func(coverage map[string]any) string {
+		path := filepath.Join(t.TempDir(), "api.sock")
+		s := localapi.NewServer(path)
+		s.RegisterHandler("telemetry.health", func(context.Context, json.RawMessage) (any, error) {
+			return map[string]any{"enabled": true, "sensor_coverage": []map[string]any{coverage}}, nil
+		})
+		if err := s.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		defer s.Shutdown(context.Background())
+		cmd := newTelemetryCmd()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetArgs([]string{"health", "--sock", path})
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		return out.String()
+	}
+	scoped := render(map[string]any{"name": "ebpf", "healthy": true, "scope_mode": "workloads", "scope_slices": 2,
+		"scoped_out": 60512, "scope_in_scope": 9008,
+		"scope_workloads": []sensors.ScopeWorkload{
+			{Slice: "/sys/fs/cgroup/xhelix.slice/xhelix-app1.slice", Emitted: 2909, Lost: 6099},
+			{Slice: "/sys/fs/cgroup/xhelix.slice/xhelix-app2.slice", Emitted: 338, Lost: 0},
+		}})
+	fields := map[string][]string{}
+	for _, line := range strings.Split(scoped, "\n") {
+		if f := strings.Fields(line); len(f) >= 4 {
+			fields[f[0]] = f[1:]
+		}
+	}
+	if got := strings.Join(fields["workloads"], " "); got != "2 9008 60512" {
+		t.Fatalf("scope row = %q, want slices, in-scope and filtered counts\n%s", got, scoped)
+	}
+	if !strings.Contains(scoped, "FILTERED (not loss)") {
+		t.Fatalf("filtered events are not labelled as not-loss:\n%s", scoped)
+	}
+	app1 := fields["/sys/fs/cgroup/xhelix.slice/xhelix-app1.slice"]
+	app2 := fields["/sys/fs/cgroup/xhelix.slice/xhelix-app2.slice"]
+	if strings.Join(app1, " ") != "2909 6099 67.7065" || strings.Join(app2, " ") != "338 0 0.0000" {
+		t.Fatalf("workload rows: app1=%v app2=%v\n%s", app1, app2, scoped)
+	}
+	host := render(map[string]any{"name": "ebpf", "healthy": true, "scope_mode": "host"})
+	if !strings.Contains(host, "host") || strings.Contains(host, "WORKLOAD SLICE") {
+		t.Fatalf("host mode output:\n%s", host)
+	}
+}
