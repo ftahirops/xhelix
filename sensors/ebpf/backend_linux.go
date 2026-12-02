@@ -672,6 +672,16 @@ func (b *linuxBackend) loadELF(parent context.Context, path string) error {
 			continue
 		case sec == "uretprobe/SSL_read":
 			continue
+		case sec == "kprobe/cgroup_attach_task":
+			// Scoped-mode report of a workload process moving a task to
+			// another cgroup. It emits nothing in host mode, so a kernel
+			// without this symbol loses no host-mode coverage: record it as
+			// unavailable there instead of as a skipped program.
+			lnk, err = link.Kprobe("cgroup_attach_task", prog, nil)
+			if err != nil && b.cfg.ScopeSlices == nil {
+				b.recordProgramHealth(name, sec, "not_loaded", "scoped-mode hook; kernel symbol unavailable: "+err.Error())
+				continue
+			}
 		case isEnforcementOnlySection(sec):
 			// The XDP drop program ships in the same object but is an
 			// enforcement hook the loader deliberately never attaches; it is not

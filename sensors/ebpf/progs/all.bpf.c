@@ -53,6 +53,7 @@ enum xh_event_kind {
     XH_EV_FCGI_UNIX      = 33,
     XH_EV_FILE_WRITE     = 34,
     XH_EV_FILE_TAINT_HIT = 35,
+    XH_EV_CGROUP_MOVE    = 36,
 };
 
 /* Kind flag bits. Bit 31 marks the v2 process-generation extension; bit 30
@@ -3252,6 +3253,44 @@ SEC("kprobe/unix_stream_sendmsg")
 int kprobe_unix_stream_sendmsg(struct pt_regs *ctx) {
     xh_fcgi_unix_send((struct socket *)PT_REGS_PARM1(ctx), (struct msghdr *)PT_REGS_PARM2(ctx),
                       (__u32)PT_REGS_PARM3(ctx));
+    return 0;
+}
+
+/* ---- A process of a registered workload moves a task to another cgroup.
+   In scoped mode a process that leaves its cage slice becomes invisible to
+   this sensor (and, if the slice is caged, unrestricted), so the move itself
+   must be reported. An unprivileged workload cannot do this (the kernel
+   refuses the write); a root one can. Emitted only when the MOVER is in
+   scope: that covers a workload process moving itself or a child out.
+   A move done by a process outside every workload (the service manager, an
+   administrator) is not reported here. Userspace decides, from the target's
+   resulting cgroup path, whether it left its slice. */
+struct xh_cgroup_move_evt {
+    struct xh_event_hdr hdr;
+    __u64 src_slice_id;  /* cage slice of the mover */
+    __u64 dst_cgroup_id; /* cgroup the task is being moved into */
+    __u32 target_pid;    /* thread-group id of the task being moved */
+    __u32 threadgroup;
+};
+
+SEC("kprobe/cgroup_attach_task")
+int kp_cgroup_attach_task(struct pt_regs *ctx) {
+    if (!xh_scope_mode_on())
+        return 0;
+    __u64 slice = 0;
+    if (!xh_scope_lookup(&slice) || !slice)
+        return 0;
+    struct cgroup *dst = (struct cgroup *)PT_REGS_PARM1(ctx);
+    struct task_struct *leader = (struct task_struct *)PT_REGS_PARM2(ctx);
+    struct xh_cgroup_move_evt *e = xh_reserve(sizeof(*e));
+    if (!e)
+        return 0;
+    xh_fill_hdr(&e->hdr, XH_EV_CGROUP_MOVE);
+    e->src_slice_id = slice;
+    e->dst_cgroup_id = dst ? BPF_CORE_READ(dst, kn, id) : 0;
+    e->target_pid = leader ? BPF_CORE_READ(leader, tgid) : 0;
+    e->threadgroup = (__u32)PT_REGS_PARM3(ctx);
+    bpf_ringbuf_submit(e, 0);
     return 0;
 }
 

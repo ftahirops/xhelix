@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -197,5 +198,47 @@ func TestEBPFScopeSlices(t *testing.T) {
 	f, err = ebpfScopeSlices("workloads", nil)
 	if err != nil || f == nil || len(f()) != 0 {
 		t.Fatalf("empty registry: func set=%v err=%v", f != nil, err)
+	}
+}
+
+func TestSliceWorkloadByID(t *testing.T) {
+	root := t.TempDir()
+	reg, err := cageworkload.New([]cageworkload.Workload{
+		{Name: "app1", Kind: cageworkload.KindSystemd, Unit: "app1.service"},
+		{Name: "app2", Kind: cageworkload.KindSystemd, Unit: "app2.service"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := map[string]uint64{}
+	for _, w := range reg.All() {
+		dir := root + w.SlicePath()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		var st syscall.Stat_t
+		if err := syscall.Stat(dir, &st); err != nil {
+			t.Fatal(err)
+		}
+		ids[w.Name] = st.Ino
+	}
+	for name, id := range ids {
+		if got, ok := sliceWorkloadByID(reg, root, id); !ok || got != name {
+			t.Errorf("id %d resolved to %q,%v want %q", id, got, ok, name)
+		}
+	}
+	var rootSt syscall.Stat_t
+	_ = syscall.Stat(root, &rootSt)
+	for _, id := range []uint64{0, rootSt.Ino, 1 << 62} {
+		if got, ok := sliceWorkloadByID(reg, root, id); ok {
+			t.Errorf("id %d resolved to %q", id, got)
+		}
+	}
+	// A slice that no longer exists resolves to nothing.
+	if err := os.Remove(root + "/xhelix.slice/xhelix-app2.slice"); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := sliceWorkloadByID(reg, root, ids["app2"]); ok {
+		t.Errorf("removed slice still resolves to %q", got)
 	}
 }

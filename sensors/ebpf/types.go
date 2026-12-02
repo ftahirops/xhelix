@@ -59,6 +59,9 @@ const (
 	KindFCGIUnix     EventKind = 33
 	KindFileWrite    EventKind = 34
 	KindFileTaintHit EventKind = 35
+	// KindCgroupMove: a process of a registered workload moved a task to
+	// another cgroup (scoped mode only).
+	KindCgroupMove EventKind = 36
 )
 
 // String returns a stable, lowercase token for the kind.
@@ -98,6 +101,8 @@ func (k EventKind) String() string {
 		return "net_raw_sock"
 	case KindCapSet:
 		return "cap_set"
+	case KindCgroupMove:
+		return "cgroup_move"
 	case KindPivotRoot:
 		return "pivot_root"
 	case KindUnshare:

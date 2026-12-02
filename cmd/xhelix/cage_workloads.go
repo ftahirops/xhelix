@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"syscall"
 
 	"github.com/xhelix/xhelix/pkg/baseline"
 	"github.com/xhelix/xhelix/pkg/cageworkload"
+	"github.com/xhelix/xhelix/pkg/pipeline"
 )
 
 // Workload cage, piece 2: the daemon reads the workload registry ONCE at
@@ -92,4 +94,34 @@ func ebpfScopeSlices(scope string, log *slog.Logger) (func() []string, error) {
 	default:
 		return nil, fmt.Errorf("sensors.ebpf.scope %q: want \"host\" or \"workloads\"", scope)
 	}
+}
+
+// cagePipelineResolver gives the pipeline what it needs to judge a
+// cgroup_move record: workload by cgroup path, and workload by cage-slice
+// cgroup id. The id is looked up on demand (the event is rare) by stat-ing
+// each registered slice, so a recreated slice is always current.
+func cagePipelineResolver(log *slog.Logger) *pipeline.CageWorkloadResolver {
+	reg := cageWorkloadRegistry(log)
+	return &pipeline.CageWorkloadResolver{
+		ByCgroupPath: func(path string) (string, bool) {
+			w, ok := reg.ResolveCgroup(path)
+			return w.Name, ok
+		},
+		BySliceID: func(id uint64) (string, bool) {
+			return sliceWorkloadByID(reg, cgroupFSRoot, id)
+		},
+	}
+}
+
+func sliceWorkloadByID(reg *cageworkload.Registry, root string, id uint64) (string, bool) {
+	if id == 0 {
+		return "", false
+	}
+	for _, w := range reg.All() {
+		var st syscall.Stat_t
+		if err := syscall.Stat(root+w.SlicePath(), &st); err == nil && st.Ino == id {
+			return w.Name, true
+		}
+	}
+	return "", false
 }

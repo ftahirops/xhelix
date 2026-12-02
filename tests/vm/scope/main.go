@@ -62,6 +62,14 @@ func cgID(p string) uint64 {
 // worker: runs INSIDE whatever cgroup it was started in. It execs /bin/true
 // n times and makes c TCP connects to port.
 func worker() {
+	// SCOPE_MOVE_TO: move this process to another cgroup (needs root).
+	if dst := os.Getenv("SCOPE_MOVE_TO"); dst != "" {
+		if err := os.WriteFile(filepath.Join(dst, "cgroup.procs"), []byte(strconv.Itoa(os.Getpid())), 0o200); err != nil {
+			os.Exit(9)
+		}
+		fmt.Printf("MOVED pid=%d\n", os.Getpid())
+		return
+	}
 	n, _ := strconv.Atoi(os.Getenv("SCOPE_EXECS"))
 	c, _ := strconv.Atoi(os.Getenv("SCOPE_CONNECTS"))
 	port := os.Getenv("SCOPE_PORT")
@@ -122,6 +130,48 @@ func (st *streamTally) add(ev model.Event) {
 	n, _ := strconv.ParseUint(ev.Tags["bytes"], 10, 64)
 	st.events++
 	st.bytes += n
+}
+
+// moves records the cgroup_move events the sensor reported.
+type moves struct {
+	mu   sync.Mutex
+	list []map[string]string
+}
+
+func (m *moves) add(ev model.Event) {
+	if ev.Tags["kind"] != "cgroup_move" {
+		return
+	}
+	m.mu.Lock()
+	m.list = append(m.list, map[string]string{"target_pid": ev.Tags["target_pid"], "src_slice_id": ev.Tags["src_slice_id"], "dst_cgroup_id": ev.Tags["dst_cgroup_id"], "sensor": ev.Sensor})
+	m.mu.Unlock()
+}
+
+func (m *moves) take() []map[string]string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := m.list
+	m.list = nil
+	return out
+}
+
+// runMover starts a process inside cgroup dir that moves itself to dst. It
+// returns the mover's pid.
+func runMover(dir, dst string) (string, error) {
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "SCOPE_WORKER=1", "SCOPE_MOVE_TO="+dst)
+	if dir != "" {
+		fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return "", err
+		}
+		defer unix.Close(fd)
+		cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: fd}
+	}
+	out, err := cmd.Output()
+	pid := ""
+	fmt.Sscanf(string(out), "MOVED pid=%s", &pid)
+	return pid, err
 }
 
 type tally struct {
@@ -212,6 +262,7 @@ func main() {
 	t := &tally{}
 	t.reset()
 	stream := &streamTally{}
+	moved := &moves{}
 	var received, received2 atomic.Int64 // app1 / app2
 	id3 := cgID(unit3)
 	var gate sync.Mutex // held by main to stall the consumer
@@ -225,6 +276,7 @@ func main() {
 				received.Add(1)
 			}
 			stream.add(ev)
+			moved.add(ev)
 			t.mu.Lock()
 			t.total++
 			t.byKind[ev.Tags["kind"]]++
@@ -333,6 +385,24 @@ func main() {
 	settle()
 	_, _, _, spawns = t.snap()
 	check("s5_nested_cgroup_in_scope", spawns[cgID(deep)] == 21, fmt.Sprintf("proc_spawn=%d want=21", spawns[cgID(deep)]))
+
+	// ---- p7: a workload process that moves a task to another cgroup is reported ----
+	sliceID := strconv.FormatUint(cgID(slice1), 10)
+	moved.take()
+	pidOut, err := runMover(unit1, "/sys/fs/cgroup") // a root workload process leaves its slice
+	settle()
+	got := moved.take()
+	check("p7_leaving_the_slice_is_reported", err == nil && len(got) == 1 && got[0]["target_pid"] == pidOut && got[0]["src_slice_id"] == sliceID && got[0]["sensor"] == "ebpf.cgroup",
+		fmt.Sprintf("events=%v mover_pid=%s slice_id=%s err=%v", got, pidOut, sliceID, err))
+	pidIn, err := runMover(unit1, deep) // a move inside the slice is reported too; userspace judges it
+	settle()
+	got = moved.take()
+	check("p7_move_inside_slice_reported_with_destination", err == nil && len(got) == 1 && got[0]["target_pid"] == pidIn && got[0]["dst_cgroup_id"] == strconv.FormatUint(cgID(deep), 10),
+		fmt.Sprintf("events=%v dst_id=%d err=%v", got, cgID(deep), err))
+	_, err = runMover(unit2, "/sys/fs/cgroup") // a process outside every workload moves: not our business
+	settle()
+	got = moved.take()
+	check("p7_out_of_scope_mover_not_reported", err == nil && len(got) == 0, fmt.Sprintf("events=%v err=%v", got, err))
 
 	// ---- p4: bytes are counted in the kernel, not sent one event per write ----
 	drain, err := net.Listen("tcp4", "127.0.0.1:0")

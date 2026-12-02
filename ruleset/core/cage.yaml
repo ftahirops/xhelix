@@ -1,0 +1,41 @@
+# Workload-cage rules.
+#
+# In scoped collection (sensors.ebpf.scope: workloads) xhelix sees only
+# processes inside a registered workload's cage slice, and a caged workload
+# is restricted only while it stays there. The kernel sensor reports when a
+# workload process moves a task to another cgroup (XH_EV_CGROUP_MOVE) and the
+# pipeline tags whether the task left its slice (pkg/pipeline/cgroup_move.go).
+#
+# An unprivileged workload cannot do this: the kernel refuses the write. So
+# this firing means a workload process is running with root privileges and
+# has used them to leave.
+---
+id: workload_left_cage_slice
+category: incident
+desc: A process of a registered workload moved a task out of the workload's cage slice
+severity: critical
+mitre: [T1562, T1611]
+match: |
+  event.sensor == "ebpf.cgroup" &&
+  event.tags["kind"] == "cgroup_move" &&
+  event.tags["left_cage"] == "true"
+tags: [defense_evasion, cage_escape]
+remediation: |
+  The moved task is no longer observed by the scoped sensor and, if the
+  workload is caged, no longer restricted. Treat the workload as compromised:
+  stop the unit, then find out why it runs as root (workloads must not).
+  src_workload names the workload; dst_cgroup_path is where the task went.
+---
+id: workload_cgroup_move_unverified
+category: weak_signal
+desc: A workload process moved a task between cgroups and the result could not be verified
+severity: warn
+mitre: [T1562]
+match: |
+  event.sensor == "ebpf.cgroup" &&
+  event.tags["kind"] == "cgroup_move" &&
+  event.tags["left_cage"] == "unknown"
+tags: [defense_evasion, cage_escape]
+remediation: |
+  The moved task exited, or its slice is no longer registered, before its new
+  cgroup could be read. Check the workload's recent activity.

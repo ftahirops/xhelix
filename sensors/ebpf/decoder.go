@@ -196,6 +196,14 @@ func Decode(raw []byte) (model.Event, error) {
 		decodeRawSockEvent(payload, &ev)
 	case KindCapSet:
 		decodeCapSetEvent(payload, &ev)
+	case KindCgroupMove:
+		// src_slice_id u64, dst_cgroup_id u64, target_pid u32, threadgroup u32
+		if len(payload) >= 24 {
+			ev.Tags["src_slice_id"] = strconv.FormatUint(binary.LittleEndian.Uint64(payload[0:8]), 10)
+			ev.Tags["dst_cgroup_id"] = strconv.FormatUint(binary.LittleEndian.Uint64(payload[8:16]), 10)
+			ev.Tags["target_pid"] = strconv.FormatUint(uint64(binary.LittleEndian.Uint32(payload[16:20])), 10)
+		}
+		ev.Severity = model.SeverityWarn
 	case KindPivotRoot:
 		ev.Tags["pivot_root"] = "true"
 		ev.Severity = model.SeverityWarn
@@ -1180,6 +1188,8 @@ func sensorForKind(k EventKind) string {
 		return "ebpf.cap"
 	case KindPivotRoot, KindUnshare:
 		return "ebpf.ns"
+	case KindCgroupMove:
+		return "ebpf.cgroup"
 	case KindSSLRead:
 		return "ebpf.ssl"
 	case KindModLoad:

@@ -151,6 +151,9 @@ type Pipeline struct {
 	// UnitShadow receives every attributed unit event for the Phase P5
 	// userspace shadow evaluation (observation only; nil disables).
 	UnitShadow UnitShadowSink
+	// CageWorkloads resolves cage slices to registered workloads for the
+	// cgroup-move report (cgroup_move.go). nil leaves those events untagged.
+	CageWorkloads *CageWorkloadResolver
 	unitForks               unitForkImages
 	procBootstrap           procBootstrapState // digest bootstrap for pre-existing processes
 	CGroupClassifier        *cgroupclass.Classifier
@@ -841,6 +844,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	// IsKnown are called. A binary swap at the same path is
 	// invisible without this ordering.
 	p.enrichExecutableIdentity(ctx, &ev)
+	p.enrichCgroupMove(&ev)
 
 	// Resolve declared application identity before legacy baseline admission.
 	p.identifyApplication(&ev)

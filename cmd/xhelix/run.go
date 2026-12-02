@@ -5436,6 +5436,7 @@ func dispatch(
 		DNSExfilDet:                     dnsexfilDet,
 		BaselineAgg:                     baselineAgg,
 		UnitBaselineAgg:                 unitLearningAgg.Load(),
+		CageWorkloads:                   cagePipelineResolver(log),
 		UnitShadow:                      unitShadowSink(), // Phase P5 shadow gate (nil until the policy API registers it)
 		CGroupClassifier:                cgroupClassifier,
 		ConnTable:                       connTable,
