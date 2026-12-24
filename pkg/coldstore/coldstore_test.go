@@ -285,7 +285,9 @@ func seedSegments(t *testing.T, s *Store, times ...time.Time) {
 	t.Helper()
 	for _, at := range times {
 		s.segMu.Lock()
-		s.activeOpen = false // force a new segment for each batch
+		for i := range s.segs {
+			s.segs[i].open = false // force a new segment for each batch
+		}
 		s.segMu.Unlock()
 		if err := s.writeBatch([]*model.Event{makeEvent(at, "x", model.SeverityNotice)}); err != nil {
 			t.Fatal(err)
