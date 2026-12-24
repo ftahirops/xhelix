@@ -22,7 +22,7 @@ import (
 // PRINT the unit files for the owner to install.
 func newCageCmd() *cobra.Command {
 	root := &cobra.Command{Use: "cage", Short: "Workload cage: per-application default-deny egress (registry only so far; nothing is caged by these commands)"}
-	root.AddCommand(newCageWorkloadCmd(), newCageAddCmd(), newCageStatusCmd(), newCageRemoveCmd(), newCageVerifyCmd(), newCageRunCmd())
+	root.AddCommand(newCageWorkloadCmd(), newCageAddCmd(), newCageStatusCmd(), newCageRemoveCmd(), newCageVerifyCmd(), newCageRunCmd(), newCageRunContainerCmd())
 	return root
 }
 
@@ -58,7 +58,7 @@ func newCageWorkloadListCmd(dir *string) *cobra.Command {
 			fmt.Fprintln(tw, "NAME\tKIND\tUNIT / USER\tCAGE SLICE")
 			for _, w := range reg.All() {
 				target := w.Unit
-				if w.Kind == cageworkload.KindLauncher {
+				if w.Kind == cageworkload.KindLauncher || w.Kind == cageworkload.KindContainer {
 					target = "user " + w.User
 				}
 				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", san(w.Name), san(w.Kind), san(target), san(w.SlicePath()))
@@ -71,6 +71,9 @@ func newCageWorkloadListCmd(dir *string) *cobra.Command {
 
 func printCageWorkload(out io.Writer, w cageworkload.Workload) error {
 	fmt.Fprintf(out, "Workload      %s\nKind          %s\n", san(w.Name), san(w.Kind))
+	if w.Kind == cageworkload.KindContainer {
+		return printCageContainer(out, w)
+	}
 	if w.Kind == cageworkload.KindSystemd {
 		fmt.Fprintf(out, "Unit          %s\n", san(w.Unit))
 	} else {
@@ -123,9 +126,9 @@ func newCageWorkloadAddCmd(dir *string) *cobra.Command {
 			return printCageWorkload(out, w)
 		}}
 	cmd.Flags().StringVar(&w.Name, "name", "", "workload name: [a-z0-9_], no '-'")
-	cmd.Flags().StringVar(&w.Kind, "kind", "", "systemd | launcher")
+	cmd.Flags().StringVar(&w.Kind, "kind", "", "systemd | launcher | container")
 	cmd.Flags().StringVar(&w.Unit, "unit", "", "systemd service unit (kind systemd), e.g. php-fpm@project1.service")
-	cmd.Flags().StringVar(&w.User, "user", "", "non-root account to run as (kind launcher)")
+	cmd.Flags().StringVar(&w.User, "user", "", "non-root account to run as (kind launcher), or numeric uid:gid (kind container)")
 	_ = cmd.MarkFlagRequired("name")
 	_ = cmd.MarkFlagRequired("kind")
 	return cmd
@@ -167,6 +170,10 @@ func newCageAddCmd() *cobra.Command {
 			}
 			w, ok := reg.ByName(rec.Workload)
 			if !ok || w.Kind != cageworkload.KindSystemd {
+				if ok && w.Kind == cageworkload.KindContainer {
+					fmt.Fprintf(out, "\nStart the container with: xhelixctl cage run-container %s -- [options] <image> (or the systemd unit printed by `cage workload show %s`); it now starts caged.\n", san(w.Name), san(w.Name))
+					return nil
+				}
 				fmt.Fprintf(out, "\nStart the workload through its launcher; it now starts caged.\n")
 				return nil
 			}
