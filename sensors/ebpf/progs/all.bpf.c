@@ -1840,6 +1840,21 @@ int tp_sys_enter_bind(struct trace_event_raw_sys_enter *ctx) {
     e->family = 0;
     e->dport  = 0;
     e->sport  = 0;
+    /* bind(fd, uservaddr, addrlen): the port is the second u16 of both
+       sockaddr_in and sockaddr_in6 (network byte order). Without it every
+       bind was reported as port 0, so a server's learned listen item was
+       "listen:tcp:0" and compiled to NO enforceable listen entry (an armed
+       server then could not bind at all). A failed read keeps port 0, which
+       userspace ignores, exactly as before. The family stays 0: this event
+       carries the port only, no address. */
+    {
+        const void *uaddr = (const void *)ctx->args[1];
+        __u64 alen = (__u64)ctx->args[2];
+        __u16 sa[2] = {0, 0}; /* sa_family, sin_port */
+        if (uaddr && alen >= 4 && bpf_probe_read_user(sa, sizeof(sa), uaddr) == 0 &&
+            (sa[0] == 2 /* AF_INET */ || sa[0] == 10 /* AF_INET6 */))
+            e->dport = bpf_ntohs(sa[1]);
+    }
     __builtin_memset(e->daddr, 0, sizeof(e->daddr));
     __builtin_memset(e->saddr, 0, sizeof(e->saddr));
     bpf_ringbuf_submit(e, 0);
