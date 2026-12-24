@@ -76,18 +76,20 @@ func Benchmark25kKeys(b *testing.B) {
 func TestPerSignalCostBoundedAt25kKeys(t *testing.T) {
 	e := New(Opts{Threshold: 1 << 30})
 	t0 := time.Unix(1_000_000, 0)
-	var worst time.Duration
+	start := time.Now()
 	for i := 0; i < 25000; i++ {
-		st := time.Now()
 		e.Observe(sig("c:"+strconv.Itoa(i), "request", "r", 1, t0.Add(time.Duration(i)*time.Millisecond)))
-		if d := time.Since(st); d > worst {
-			worst = d
-		}
 	}
-	// generous bound: a batch eviction of ~4k states is well under this; the old
-	// code took a full scan + sort.Slice of ~20k states on EVERY signal over the cap
-	if worst > 50*time.Millisecond {
-		t.Fatalf("worst per-signal cost %v", worst)
+	elapsed := time.Since(start)
+	// The old code did a full scan plus sort.Slice of ~20k states on EVERY
+	// signal over the cap: roughly 5000 signals x several ms = tens of
+	// seconds. Batch eviction takes tens of milliseconds in total. The bound
+	// is on the TOTAL, not the single slowest call: a per-call maximum failed
+	// under a loaded host on one GC pause or scheduler stall (2026-12-24: it
+	// failed in the full suite and passed 3/3 alone), while a regression
+	// cannot hide in a total.
+	if elapsed > 5*time.Second {
+		t.Fatalf("25000 signals took %v: per-signal eviction cost is no longer bounded", elapsed)
 	}
 	if got := e.Stats().StatesLive; got > defaultMaxStates+defaultMaxStates/evictSlackDiv {
 		t.Fatalf("states %d", got)

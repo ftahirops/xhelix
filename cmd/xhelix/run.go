@@ -3556,6 +3556,9 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		if err != nil {
 			return err
 		}
+		// Set before dispatch() builds the pipeline (same pattern as the FCGI
+		// settings above): host events carry no actor when scoped.
+		attributionBlind.Store(cfg.Sensors.EBPF.Scope == "workloads")
 		cfgAudit.Witness("sensors.ebpf.scope", "ebpfsensor.New")
 		ebpfCfg := ebpfsensor.Config{
 			ScopeSlices:    scopeSlices,
@@ -5452,6 +5455,7 @@ func dispatch(
 		BaselineAgg:                     baselineAgg,
 		UnitBaselineAgg:                 unitLearningAgg.Load(),
 		CageWorkloads:                   cagePipelineResolver(log),
+		AttributionBlind:                attributionBlind.Load(),
 		UnitShadow:                      unitShadowSink(), // Phase P5 shadow gate (nil until the policy API registers it)
 		CGroupClassifier:                cgroupClassifier,
 		ConnTable:                       connTable,

@@ -148,21 +148,27 @@ type Pipeline struct {
 	DatabaseVolumeOperation func(context.Context, model.Event) (bool, error)
 	BaselineAgg             *baseline.Aggregator
 	UnitBaselineAgg         *baseline.Aggregator // Phase L1 per-(systemd unit, exe sha256) learning; nil disables
+	// AttributionBlind is set when the kernel sensor is scoped to registered
+	// workloads (sensors.ebpf.scope: workloads). Host-wide events then carry no
+	// actor by construction, so "unattributed" is not evidence: see
+	// attribution_blind.go. Default false (host-wide collection).
+	AttributionBlind bool
+	blindLimit       blindLimiter
 	// UnitShadow receives every attributed unit event for the Phase P5
 	// userspace shadow evaluation (observation only; nil disables).
 	UnitShadow UnitShadowSink
 	// CageWorkloads resolves cage slices to registered workloads for the
 	// cgroup-move report (cgroup_move.go). nil leaves those events untagged.
-	CageWorkloads *CageWorkloadResolver
-	unitForks               unitForkImages
-	procBootstrap           procBootstrapState // digest bootstrap for pre-existing processes
-	CGroupClassifier        *cgroupclass.Classifier
-	ConnTable               *connstate.Table
-	DNSCollector            *dnsresolver.Collector
-	ShmDet                  *shmguard.Detector
-	BrandDet                *brandcheck.Detector
-	Catalog                 *catalog.Catalog
-	ColdStore               *coldstore.Store
+	CageWorkloads    *CageWorkloadResolver
+	unitForks        unitForkImages
+	procBootstrap    procBootstrapState // digest bootstrap for pre-existing processes
+	CGroupClassifier *cgroupclass.Classifier
+	ConnTable        *connstate.Table
+	DNSCollector     *dnsresolver.Collector
+	ShmDet           *shmguard.Detector
+	BrandDet         *brandcheck.Detector
+	Catalog          *catalog.Catalog
+	ColdStore        *coldstore.Store
 
 	// RuntimeAllow recognises well-known userland runtimes that
 	// exercise primitives xhelix flags as suspicious. When the
@@ -3160,7 +3166,17 @@ func (p *Pipeline) evaluateBRP(ev model.Event) {
 				vr := p.VerifyEngine.Evaluate(vin)
 				ev.Tags["verify_outcome"] = vr.Outcome.String()
 				ev.Tags["verify_score"] = fmt.Sprintf("%.2f", vr.Score)
-				switch vr.Outcome {
+				outcome := vr.Outcome
+				if p.AttributionBlind && facts.Comm == "" && facts.PID == 0 {
+					ev.Tags["attribution_blind"] = "true"
+					if outcome == verify.OutcomePromote {
+						outcome = verify.OutcomeSuspicious // no actor is a scope artefact, not evidence
+					}
+					if outcome != verify.OutcomeBenign && !p.blindLimit.allow(facts.Path, time.Now(), blindRepeatEvery) {
+						outcome = verify.OutcomeBenign // already reported this path this hour
+					}
+				}
+				switch outcome {
 				case verify.OutcomePromote:
 					p.Emit(model.Alert{
 						Event:  ev,

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/xhelix/xhelix/pkg/baseline"
@@ -68,6 +69,10 @@ func cageWorkloadResolver(log *slog.Logger) baseline.WorkloadResolver {
 		return w.Name, ok
 	}
 }
+
+// attributionBlind mirrors sensors.ebpf.scope == "workloads" for dispatch(),
+// which builds the pipeline without the config in scope.
+var attributionBlind atomic.Bool
 
 // cgroupFSRoot is where cgroup v2 is mounted.
 const cgroupFSRoot = "/sys/fs/cgroup"
