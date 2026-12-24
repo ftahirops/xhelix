@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -392,5 +393,36 @@ func BenchmarkFlush_1000Batch(b *testing.B) {
 			s.Submit(e)
 		}
 		_ = s.flushOnce()
+	}
+}
+
+// A failing archive must say why. On vps1 52 loss alarms had no recorded cause.
+func TestWriteFailureIsVisibleInStats(t *testing.T) {
+	s := tmpStore(t, Options{BatchSize: 10, MinFreeBytes: -1})
+	if st := s.Stats(); st.LastError != "" || !st.LastErrorAt.IsZero() {
+		t.Fatalf("a fresh store reports an error: %+v", st)
+	}
+	s.Submit(makeEvent(time.Now(), "x", model.SeverityNotice))
+	// Make the archive directory unusable, then flush: the write must fail.
+	if err := os.RemoveAll(s.dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.dir, []byte("not a directory"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before := time.Now()
+	if err := s.flushOnce(); err == nil {
+		t.Fatal("expected a write failure")
+	}
+	st := s.Stats()
+	if st.LastError == "" || st.LastErrorAt.Before(before) || st.Dropped != 1 || st.FlushErrs != 1 {
+		t.Fatalf("the failure is not visible: %+v", st)
+	}
+	// The disk-low refusal names itself, and is counted separately.
+	d := tmpStore(t, Options{MaxBytes: 1 << 20, MinFreeBytes: 1 << 60})
+	d.Submit(makeEvent(time.Now(), "x", model.SeverityNotice))
+	_ = d.flushOnce()
+	if ds := d.Stats(); ds.DiskLowRefused != 1 || !strings.Contains(ds.LastError, "free-space floor") {
+		t.Fatalf("a refusal because the disk is low must say so: %+v", ds)
 	}
 }

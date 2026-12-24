@@ -45,6 +45,11 @@ type healthOpts struct {
 	// is the registry directory now. Either nil skips the check.
 	LoadedWorkloads func() ([]string, error)
 	DiskWorkloads   func() ([]string, error)
+	// ArchiveError is the event archive's most recent write failure (empty
+	// message = none). nil skips the check.
+	ArchiveError func() (msg string, at time.Time, err error)
+	// ArchiveErrorWindow: a failure older than this no longer fails health.
+	ArchiveErrorWindow time.Duration
 }
 
 func dirBytes(root string) int64 {
@@ -124,6 +129,20 @@ func runHealthChecks(o healthOpts) []healthFinding {
 			add("cages", true, "%d workload(s) checked, none unverified", len(cages))
 		}
 	}
+	// 6a. The event archive is not dropping events. On vps1 it dropped 100% of
+	// bursts for 3 days (52 loss alarms) and nothing recorded why.
+	if err == nil && o.ArchiveError != nil {
+		msg, at, aerr := o.ArchiveError()
+		switch {
+		case aerr != nil:
+			add("archive_write", false, "cannot read the archive's state: %v", aerr)
+		case msg != "" && o.Now().Sub(at) <= o.ArchiveErrorWindow:
+			add("archive_write", false, "events were dropped %s ago: %s", o.Now().Sub(at).Round(time.Second), msg)
+		default:
+			add("archive_write", true, "no recent write failure")
+		}
+	}
+
 	// 6. The daemon reads the workload registry once, at start. A workload
 	// enrolled (or removed) afterwards is not collected, learned or caged by the
 	// running daemon; found on the test VM, where a new app showed "0 slices in
@@ -179,6 +198,15 @@ func newHealthCmd() *cobra.Command {
 			o.CageList = func() ([]cagearm.Status, error) {
 				var list []cagearm.Status
 				return list, cageCall(sock, "cage.status", nil, &list)
+			}
+			o.ArchiveErrorWindow = 10 * time.Minute
+			o.ArchiveError = func() (string, time.Time, error) {
+				var st struct {
+					LastError   string    `json:"last_error"`
+					LastErrorAt time.Time `json:"last_error_at"`
+				}
+				err := cageCall(sock, "coldstore.stats", nil, &st)
+				return st.LastError, st.LastErrorAt, err
 			}
 			o.LoadedWorkloads = func() ([]string, error) {
 				var names []string

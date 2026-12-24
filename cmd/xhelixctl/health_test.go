@@ -194,6 +194,33 @@ func TestHealthCatchesRegistryDrift(t *testing.T) {
 	}
 }
 
+func TestHealthCatchesArchiveWriteFailures(t *testing.T) {
+	check := func(msg string, ago time.Duration, err error) (bool, string) {
+		e := newHealthEnv(t)
+		o := e.opts()
+		o.ArchiveErrorWindow = 10 * time.Minute
+		o.ArchiveError = func() (string, time.Time, error) { return msg, e.now.Add(-ago), err }
+		for _, f := range runHealthChecks(o) {
+			if f.Name == "archive_write" {
+				return f.OK, f.Detail
+			}
+		}
+		return false, "no archive_write finding"
+	}
+	if ok, d := check("", 0, nil); !ok {
+		t.Fatalf("an archive that never failed: %s", d)
+	}
+	if ok, d := check("disk full", time.Minute, nil); ok || !strings.Contains(d, "disk full") {
+		t.Fatalf("a failure one minute ago must fail health and say why: ok=%v %q", ok, d)
+	}
+	if ok, d := check("disk full", time.Hour, nil); !ok {
+		t.Fatalf("a failure an hour ago must not fail health forever: %q", d)
+	}
+	if ok, _ := check("", 0, errors.New("api")); ok {
+		t.Fatal("an unreadable archive state passed")
+	}
+}
+
 func TestHealthCommandExitStatus(t *testing.T) {
 	cmd := newHealthCmd()
 	cmd.SetArgs([]string{"--sock", filepath.Join(t.TempDir(), "none.sock"), "--run-dir", t.TempDir(), "--state-dir", t.TempDir()})

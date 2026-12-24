@@ -40,6 +40,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -121,11 +122,15 @@ type Store struct {
 	segBytes      int64
 	minFree       int64
 
-	queueMu  sync.Mutex
-	queue    []*model.Event // ring buffer-ish — append, drop-oldest on overflow
-	wake     chan struct{}
-	flushMu  sync.Mutex // serialize batches, including final drain
-	flushErr error      // first persistence error, guarded by flushMu
+	queueMu   sync.Mutex
+	queue     []*model.Event // ring buffer-ish — append, drop-oldest on overflow
+	wake      chan struct{}
+	errMu     sync.Mutex // guards lastErr/lastErrAt/lastLogAt
+	lastErr   string
+	lastErrAt time.Time
+	lastLogAt time.Time
+	flushMu   sync.Mutex // serialize batches, including final drain
+	flushErr  error      // first persistence error, guarded by flushMu
 
 	// Segment state. segs is sorted oldest first; the last one is active.
 	segMu sync.Mutex
@@ -466,9 +471,30 @@ func (s *Store) flushOnce() (err error) {
 		if s.flushErr == nil {
 			s.flushErr = err
 		}
+		s.noteWriteError(err)
 		return err
 	}
 	return nil
+}
+
+// noteWriteError records why a write failed. The first error used to be kept
+// only in memory and returned at Close, so on vps1 52 "store:cold lost 100%
+// of events" alarms (2026-12-16..19) left no trace of their cause. It is now
+// in Stats (LastError, LastErrorAt, for xhelixctl health and the API) and in
+// the log, at most once a minute so a failing disk cannot flood it.
+func (s *Store) noteWriteError(err error) {
+	now := time.Now()
+	s.errMu.Lock()
+	s.lastErr, s.lastErrAt = err.Error(), now
+	log := now.Sub(s.lastLogAt) >= time.Minute
+	if log {
+		s.lastLogAt = now
+	}
+	s.errMu.Unlock()
+	if log {
+		slog.Warn("event archive write failed: events are being dropped", "err", err,
+			"dropped_total", s.dropped.Load(), "disk_low_refused", s.diskRefuse.Load(), "dir", s.dir)
+	}
 }
 
 // errDiskLow is returned when the filesystem is below the free-space floor
@@ -601,6 +627,11 @@ type Stats struct {
 	DayRotations uint64 `json:"day_rotations"` // segment rotations (name kept for compatibility)
 	CurrentTable string `json:"current_table"` // active segment (name kept for compatibility)
 
+	// LastError is the most recent write failure and when it happened; empty
+	// when no write has failed since the store opened.
+	LastError   string    `json:"last_error,omitempty"`
+	LastErrorAt time.Time `json:"last_error_at,omitempty"`
+
 	Bytes          int64  `json:"bytes"`
 	MaxBytes       int64  `json:"max_bytes"`
 	Segments       int    `json:"segments"`
@@ -641,6 +672,9 @@ func (s *Store) Stats() Stats {
 		DiskLowRefused: s.diskRefuse.Load(),
 	}
 	st.LegacyDBBytes = s.LegacyDBBytes()
+	s.errMu.Lock()
+	st.LastError, st.LastErrorAt = s.lastErr, s.lastErrAt
+	s.errMu.Unlock()
 	return st
 }
 
