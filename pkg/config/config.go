@@ -78,6 +78,9 @@ type Config struct {
 	// Includes egressguard mode + protected-role allowlist.
 	Hardening HardeningConfig `yaml:"hardening"`
 
+	// Cage — workload cage options (pkg/cagedns).
+	Cage CageConfig `yaml:"cage"`
+
 	// Containment — T11/T12 9-step ladder. Default observe-only.
 	Containment ContainmentConfig `yaml:"containment"`
 
@@ -842,6 +845,15 @@ type ProcScrapeSensorConfig struct {
 	// AllowlistFile overlays additional comm/image/glob entries
 	// onto the baked-in default. Missing file is not an error.
 	AllowlistFile string `yaml:"allowlist_file"`
+}
+
+// CageConfig holds workload-cage options.
+type CageConfig struct {
+	// DNSRefresh turns on hostname-aware egress: names declared in
+	// /etc/xhelix/workloads.d/NAME.dns.json are resolved periodically and the
+	// resolved addresses are added to the workload's kernel allow set (the
+	// kernel still matches IP:port only). DEFAULT false.
+	DNSRefresh bool `yaml:"dns_refresh"`
 }
 
 type EBPFSensorConfig struct {
