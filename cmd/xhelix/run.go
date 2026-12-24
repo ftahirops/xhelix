@@ -4007,6 +4007,8 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// opened, and must finish (re-arming after a reboot) before the daemon
 	// reports ready, because caged workloads are ordered After=xhelix.service.
 	registerCageHandlers(apiSrv, func() egressguard.Guard { return foundation.EgressGuard }, log)
+	// Hostname-aware cage egress (pkg/cagedns); cage.dns_refresh, default off.
+	registerCageDNS(ctx, apiSrv, cfg.Cage.DNSRefresh, log)
 	registerBehaviorBaselineAPI(apiSrv, baselineScorer, func() error {
 		if err := intelligenceGate.Check(); err != nil {
 			return err
