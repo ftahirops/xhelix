@@ -3,6 +3,9 @@ Description=xhelix runtime security agent
 Documentation=https://github.com/xhelix/xhelix
 After=network-online.target
 Wants=network-online.target
+# The cage root slice must exist before the egress guard picks its backend.
+After=xhelix.slice
+Wants=xhelix.slice
 
 [Service]
 Type=notify

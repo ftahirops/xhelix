@@ -38,5 +38,6 @@ cp -a %{release_payload}/. %{buildroot}/
 %dir %attr(0750,root,root) /run/xhelix
 %config(noreplace) /etc/xhelix/xhelix.yaml
 /etc/systemd/system/xhelix.service
+/etc/systemd/system/xhelix.slice
 /etc/tmpfiles.d/xhelix.conf
 /etc/apt/apt.conf.d/99xhelix-integrity

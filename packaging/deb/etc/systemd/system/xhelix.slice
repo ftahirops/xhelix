@@ -1,0 +1,13 @@
+[Unit]
+Description=xhelix workload cage root (parent of every xhelix-NAME.slice)
+Documentation=https://github.com/xhelix/xhelix
+# The egress guard's dedicated cgroup root is /sys/fs/cgroup/xhelix.slice. That
+# directory exists only while this slice is active. Without a unit that starts
+# it before the daemon, a fresh boot has no such directory: the guard falls back
+# to observe mode, Reconcile cannot re-arm any cage, and every caged workload
+# stays down (found by the 2026-12-24 reboot proof). xhelix.service Wants= and
+# is ordered After= this unit.
+DefaultDependencies=no
+Before=slices.target
+
+[Slice]

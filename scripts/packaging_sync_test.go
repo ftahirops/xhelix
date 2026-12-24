@@ -150,3 +150,31 @@ func TestPrermDoesNotDisableOnUpgrade(t *testing.T) {
 		t.Error("postinst must restart an enabled daemon after an upgrade (configure with a previous version)")
 	}
 }
+
+// The egress guard's dedicated cgroup root is /sys/fs/cgroup/xhelix.slice and
+// exists only while a slice unit of that name is active. Without one ordered
+// before the daemon, a fresh boot has no such directory, the guard falls back
+// to observe mode and no cage can be re-armed (found by the reboot proof on
+// 2026-12-24). The daemon unit must want and follow it.
+func TestDaemonUnitOrdersAfterTheCageRootSlice(t *testing.T) {
+	raw, err := os.ReadFile("../packaging/deb/etc/systemd/system/xhelix.service")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var after, wants bool
+	for _, line := range strings.Split(string(raw), "\n") {
+		l := strings.TrimSpace(line)
+		if v, ok := strings.CutPrefix(l, "After="); ok && strings.Contains(" "+v+" ", " xhelix.slice ") {
+			after = true
+		}
+		if v, ok := strings.CutPrefix(l, "Wants="); ok && strings.Contains(" "+v+" ", " xhelix.slice ") {
+			wants = true
+		}
+	}
+	if !after || !wants {
+		t.Errorf("xhelix.service must have After=xhelix.slice and Wants=xhelix.slice (after=%v wants=%v)", after, wants)
+	}
+	if _, err := os.Stat("../packaging/deb/etc/systemd/system/xhelix.slice"); err != nil {
+		t.Errorf("the xhelix.slice unit is not shipped: %v", err)
+	}
+}

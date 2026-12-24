@@ -38,6 +38,11 @@ func TestProductionExampleLoadsAndIsStrict(t *testing.T) {
 	if cfg.Storage.Archive.MaxSizeMB == 0 || cfg.Storage.Archive.RetentionDays == 0 || cfg.Storage.Archive.MinFreeMB == 0 {
 		t.Errorf("archive caps not applied: %+v", cfg.Storage.Archive)
 	}
+	// A cage can only be armed with the egress guard enforcing on the dedicated
+	// root that xhelix.slice provides; the preset used to omit both.
+	if cfg.Hardening.Egressguard.Mode != "enforce" || cfg.Hardening.Egressguard.DedicatedCgroupRoot != "/sys/fs/cgroup/xhelix.slice" {
+		t.Errorf("preset cannot arm a cage: egressguard=%+v", cfg.Hardening.Egressguard)
+	}
 	// Staged rollout: the example ships at the audit stage, never enforce.
 	if cfg.Hardening.Seccomp.Mode != "audit" || cfg.Hardening.Landlock.Mode != "dry-run" {
 		t.Errorf("hardening must start at audit stage: seccomp=%q landlock=%q",
