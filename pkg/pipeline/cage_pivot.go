@@ -106,7 +106,12 @@ func pivotCloneTags(t map[string]string) map[string]string {
 	return out
 }
 
-var derivedPivotTags = []string{"pivot_listener", "pivot_listener_pid", "pivot_listener_comm", "pivot_listener_uid"}
+var derivedPivotTags = []string{"pivot_listener", "pivot_listener_pid", "pivot_listener_comm", "pivot_listener_uid", "persist_via"}
+
+// persistenceBins are the programs a process runs to have something else run
+// later. The job they install executes in cron's, atd's or systemd's cgroup,
+// not in the workload's cage slice: it is uncaged by construction.
+var persistenceBins = map[string]string{"crontab": "crontab", "at": "at", "batch": "at", "systemd-run": "systemd-run"}
 
 // enrichCagePivot tags a caged workload's connect to a loopback port whose
 // listener is outside every cage and starts the relay watch. Cheap when the
@@ -119,7 +124,14 @@ func (p *Pipeline) enrichCagePivot(ev *model.Event) {
 		delete(ev.Tags, k)
 	}
 	cp := p.CagePivot
-	if cp == nil || ev.Sensor != "ebpf.net" || ev.Tags["kind"] != "net_connect" || ev.PID == 0 {
+	if cp == nil {
+		return
+	}
+	if ev.Sensor == "ebpf.proc" && ev.Tags["kind"] == "proc_spawn" {
+		p.enrichCagePersistence(ev)
+		return
+	}
+	if ev.Sensor != "ebpf.net" || ev.Tags["kind"] != "net_connect" || ev.PID == 0 {
 		return
 	}
 	dst, err := netip.ParseAddr(ev.Tags["dst_ip"])
@@ -253,4 +265,41 @@ func parseDNSQuestion(b []byte, tcp bool) (name, qtype string, ok bool) {
 		return "", "", false
 	}
 	return strings.TrimSuffix(strings.ToLower(q.Name.String()), "."), strings.TrimPrefix(q.Type.String(), "Type"), true
+}
+
+// enrichCagePersistence tags an exec of crontab/at/batch/systemd-run by a
+// caged workload process (persist_via, cage_workload). The installer lives for
+// milliseconds, so when its own cgroup is gone the parent's is used; in scoped
+// collection, where the sensor emits only workload processes, one that still
+// cannot be resolved is a workload process of unknown name "(scoped)".
+func (p *Pipeline) enrichCagePersistence(ev *model.Event) {
+	base := ev.Image
+	if i := strings.LastIndexByte(base, '/'); i >= 0 {
+		base = base[i+1:]
+	}
+	via, ok := persistenceBins[base]
+	if !ok || p.CageWorkloads == nil || p.CageWorkloads.ByCgroupPath == nil {
+		return
+	}
+	name := ""
+	for _, pid := range []uint32{ev.PID, ev.ParentPID} {
+		if pid == 0 {
+			continue
+		}
+		if cg, ok := procCgroupPath(uint64(pid)); ok {
+			name, _ = p.CageWorkloads.ByCgroupPath(cg)
+			break
+		}
+	}
+	if name == "" && p.AttributionBlind {
+		name = "(scoped)"
+	}
+	if name == "" {
+		return
+	}
+	if ev.Tags == nil {
+		ev.Tags = map[string]string{}
+	}
+	ev.Tags["cage_workload"] = name
+	ev.Tags["persist_via"] = via
 }

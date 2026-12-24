@@ -31,3 +31,22 @@ remediation: |
   case. A forwarder (socat, ssh -L, nginx stream, a proxy) is the escape;
   cage.loopback_relay fires when the listener then dials out to an address
   the workload's policy does not allow.
+---
+id: workload_installs_scheduled_job
+category: incident
+desc: "A caged workload ran crontab, at, batch or systemd-run; the job it installs runs outside its cage"
+severity: high
+mitre: [T1053.003, T1053.002, T1053.006]
+match: |
+  event.sensor == "ebpf.proc" &&
+  event.tags["persist_via"] != "" &&
+  event.tags["cage_workload"] != ""
+tags: [persistence, cage_escape]
+remediation: |
+  The cage is a property of the workload's cgroup slice. A scheduled job runs
+  in cron's, atd's or systemd's cgroup (confirmed on a test VM: a crontab
+  installed from inside a cage ran in /system.slice/cron.service), so it has
+  none of the cage's egress restrictions. cage_workload names the workload,
+  persist_via the installer. Look at the job (crontab -l -u <user>, atq,
+  systemctl list-timers) and remove it; a service has no reason to schedule
+  work for itself outside its unit.
