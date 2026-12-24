@@ -105,7 +105,7 @@ func newCageArmer(guard func() egressguard.Guard, log *slog.Logger) *cagearm.Arm
 		Dir:        cagearm.DefaultDir,
 		CgroupFS:   cgroupFSRoot,
 		Registry:   func() *cageworkload.Registry { return cageWorkloadRegistry(log) },
-		Policies:   storePolicySource{get: cagePolicyStore.Load},
+		Policies:   cagePolicySource(),
 		BootID:     hostBootID,
 		StartSlice: systemctlStartSlice,
 		Identity:   cagearm.SystemctlIdentity, // Arm refuses root workloads (pkg/cagearm/rootcheck.go)

@@ -4752,7 +4752,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		}
 		noveltyState.Store(nf)
 		pipelineStoreSkp = nf
-		policies := storePolicySource{get: cagePolicyStore.Load}
+		policies := cagePolicySource()
 		background.Go("novelty-refresh", func(nctx context.Context) {
 			noveltyRefresh(nctx, nf, cageArmer, policies, log)
 		})

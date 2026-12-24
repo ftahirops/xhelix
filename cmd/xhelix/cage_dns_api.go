@@ -49,7 +49,7 @@ func cageDNSStatus(enabled bool, ref *cagedns.Refresher, legacy []string) cagedn
 // comes from the same source the cage is armed from and is hash-verified; an
 // error means "no names, no change".
 func cageAllowed(workload string) (cagedns.Allowed, error) {
-	return allowedFromSource(storePolicySource{get: cagePolicyStore.Load}, workload)
+	return allowedFromSource(cagePolicySource(), workload)
 }
 
 func allowedFromSource(src cagearm.PolicySource, workload string) (cagedns.Allowed, error) {
