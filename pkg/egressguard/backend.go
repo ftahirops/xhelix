@@ -106,6 +106,7 @@ type DefaultDenyPolicyReceipt struct {
 	CGroupID           uint64
 	Generation         uint64
 	AllowedEntries     int
+	AllowSetDigest     string
 	PolicyActive       bool
 	ExpectedProgramIDs [HookCount]uint32
 	ObservedProgramIDs [HookCount]uint32
@@ -121,6 +122,12 @@ type WorkloadPolicyReceipt struct {
 	CGroupID           uint64    `json:"cgroup_id"`
 	Generation         uint64    `json:"generation"`
 	AllowedEntries     int       `json:"allowed_entries"`
+	// AllowSetDigest binds the receipt to the exact tuple set, not only its
+	// size. Empty in receipts written before it existed: those verify by count.
+	AllowSetDigest string `json:"allow_set_digest,omitempty"`
+	// Inbound is the kernel-enforced bind() policy of the cage; nil when the
+	// cage enforces none (receipts written before it existed). See inbound.go.
+	Inbound *InboundReceipt `json:"inbound,omitempty"`
 	ExpectedProgramIDs [HookCount]uint32 `json:"expected_program_ids"`
 	ObservedProgramIDs [HookCount]uint32 `json:"observed_program_ids"`
 }
@@ -130,7 +137,8 @@ type WorkloadPolicyReceipt struct {
 func (r WorkloadPolicyReceipt) Verified() bool {
 	return r.Binary != "" && len(r.Binary) <= 4096 && validLowerSHA256(r.PolicySHA256) && validLowerSHA256(r.FloorDigest) &&
 		r.CGroupID != 0 && r.Generation != 0 && r.AllowedEntries >= 0 && nonzeroProgramIDs(r.ExpectedProgramIDs) &&
-		r.ExpectedProgramIDs == r.ObservedProgramIDs
+		r.ExpectedProgramIDs == r.ObservedProgramIDs && (r.AllowSetDigest == "" || validLowerSHA256(r.AllowSetDigest)) &&
+		(r.Inbound == nil || r.Inbound.Valid())
 }
 
 func validLowerSHA256(value string) bool {
@@ -171,6 +179,12 @@ type ReceiptAwareDefaultDenyPolicyBackend interface {
 // workload-policy receipt before an idempotent prepare can return success.
 type WorkloadPolicyVerificationBackend interface {
 	VerifyWorkloadPolicyReceipt(WorkloadPolicyReceipt) error
+}
+
+// AllowReplaceBackend swaps the allow set of an armed cage atomically (see
+// ebpfBackend.ReplaceDefaultDenyAllows).
+type AllowReplaceBackend interface {
+	ReplaceDefaultDenyAllows(WorkloadPolicyReceipt, []Endpoint) (DefaultDenyPolicyReceipt, error)
 }
 
 // InstallDefaultDenyPolicy refuses to translate policy installation into a

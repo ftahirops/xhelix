@@ -173,7 +173,7 @@ func (g *guard) InstallWorkloadPolicy(binary, policySHA256, floorDigest string, 
 	if err != nil {
 		return WorkloadPolicyReceipt{}, err
 	}
-	receipt := WorkloadPolicyReceipt{Binary: binary, PolicySHA256: policySHA256, FloorDigest: floorDigest, CGroupID: cgroupID, Generation: kernel.Generation, AllowedEntries: kernel.AllowedEntries, ExpectedProgramIDs: kernel.ExpectedProgramIDs, ObservedProgramIDs: kernel.ObservedProgramIDs}
+	receipt := WorkloadPolicyReceipt{Binary: binary, PolicySHA256: policySHA256, FloorDigest: floorDigest, CGroupID: cgroupID, Generation: kernel.Generation, AllowedEntries: kernel.AllowedEntries, AllowSetDigest: kernel.AllowSetDigest, ExpectedProgramIDs: kernel.ExpectedProgramIDs, ObservedProgramIDs: kernel.ObservedProgramIDs}
 	if !receipt.Verified() {
 		return WorkloadPolicyReceipt{}, errors.New("egressguard: workload policy receipt failed identity/readback validation")
 	}
@@ -192,6 +192,59 @@ func (g *guard) RemoveWorkloadPolicy(receipt WorkloadPolicyReceipt) error {
 		return ErrEnforcementBackendUnavailable
 	}
 	return remover.RemoveDefaultDenyPolicyWithReceipt(receipt)
+}
+
+// InstallWorkloadInbound arms the kernel bind() policy of an already armed,
+// still EMPTY workload cage: only the listed (protocol, port) pairs may be
+// bound, anything else returns EPERM. The returned receipt supersedes the
+// egress one and records the inbound entries; Verify and Remove cover both.
+func (g *guard) InstallWorkloadInbound(receipt WorkloadPolicyReceipt, ports []InboundPort) (WorkloadPolicyReceipt, error) {
+	if g == nil || g.Mode() != ModeEnforce || !receipt.Verified() {
+		return WorkloadPolicyReceipt{}, ErrEnforcementBackendUnavailable
+	}
+	installer, ok := g.backend.(InboundPolicyBackend)
+	if !ok {
+		return WorkloadPolicyReceipt{}, ErrEnforcementBackendUnavailable
+	}
+	in, err := installer.InstallInboundPolicy(receipt, ports)
+	if err != nil {
+		return WorkloadPolicyReceipt{}, err
+	}
+	next := receipt
+	next.Inbound = &in
+	if !next.Verified() {
+		return WorkloadPolicyReceipt{}, errors.New("egressguard: inbound receipt failed validation")
+	}
+	return next, nil
+}
+
+// ReplaceWorkloadAllows atomically replaces the egress allow set of an ARMED
+// workload cage. The new set is staged completely before it is switched in;
+// there is no instant at which the cage is open or at which a destination in
+// both sets is denied. On any failure the old set stays in force and the old
+// receipt remains valid. The returned receipt supersedes the old one.
+func (g *guard) ReplaceWorkloadAllows(receipt WorkloadPolicyReceipt, allowed []Endpoint) (WorkloadPolicyReceipt, error) {
+	if g == nil || g.Mode() != ModeEnforce || !receipt.Verified() {
+		return WorkloadPolicyReceipt{}, ErrEnforcementBackendUnavailable
+	}
+	replacer, ok := g.backend.(AllowReplaceBackend)
+	if !ok {
+		return WorkloadPolicyReceipt{}, ErrEnforcementBackendUnavailable
+	}
+	kernel, err := replacer.ReplaceDefaultDenyAllows(receipt, allowed)
+	if err != nil {
+		return WorkloadPolicyReceipt{}, err
+	}
+	if !kernel.Verified() || kernel.CGroupID != receipt.CGroupID {
+		return WorkloadPolicyReceipt{}, errors.New("egressguard: allow replacement lacks a matching verified receipt")
+	}
+	next := receipt
+	next.Generation, next.AllowedEntries, next.AllowSetDigest = kernel.Generation, kernel.AllowedEntries, kernel.AllowSetDigest
+	next.ExpectedProgramIDs, next.ObservedProgramIDs = kernel.ExpectedProgramIDs, kernel.ObservedProgramIDs
+	if !next.Verified() {
+		return WorkloadPolicyReceipt{}, errors.New("egressguard: replacement receipt failed identity/readback validation")
+	}
+	return next, nil
 }
 
 // VerifyWorkloadPolicy rechecks active generation, tuple state and effective

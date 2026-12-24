@@ -44,6 +44,13 @@ type Installer interface {
 	RemoveWorkloadPolicy(egressguard.WorkloadPolicyReceipt) error
 }
 
+// InboundInstaller is the optional kernel inbound (bind) side. egressguard's
+// guard implements it; a fake installer without it arms egress only and the
+// record then carries no inbound entries.
+type InboundInstaller interface {
+	InstallWorkloadInbound(egressguard.WorkloadPolicyReceipt, []egressguard.InboundPort) (egressguard.WorkloadPolicyReceipt, error)
+}
+
 // PolicySource returns the verified ACTIVE policy of a learning key
 // ("workload:<name>"). sha "" means "the only active policy of that key".
 type PolicySource interface {
@@ -63,10 +70,27 @@ type Record struct {
 	BootID        string                            `json:"boot_id"`
 	ArmedAt       time.Time                         `json:"armed_at"`
 	Entries       int                               `json:"allowed_entries"`
-	Receipt       egressguard.WorkloadPolicyReceipt `json:"receipt"`
+	// InboundPeerScopedNotEnforced counts listen entries that carry a peer
+	// class: the kernel enforces ports only, so they are NOT loaded (loading
+	// them as a port allow would widen them to every peer).
+	InboundPeerScopedNotEnforced int                               `json:"inbound_peer_scoped_not_enforced,omitempty"`
+	Receipt                      egressguard.WorkloadPolicyReceipt `json:"receipt"`
 }
 
-const recordVersion = 1
+// recordVersion is the receipt format written for an egress-only cage;
+// recordVersionInbound is written when the receipt records an inbound policy.
+// Both are readable. An older binary refuses version 2: fail closed.
+const (
+	recordVersion        = 1
+	recordVersionInbound = 2
+)
+
+func (r Record) wantVersion() int {
+	if r.Receipt.Inbound != nil {
+		return recordVersionInbound
+	}
+	return recordVersion
+}
 
 // State of one workload's cage.
 type State string
@@ -178,9 +202,30 @@ func (a *Armer) Arm(name, sha string) (Record, error) {
 	if err != nil {
 		return Record{}, fmt.Errorf("arm %s: %w (the slice must be empty: stop the service first)", w.SlicePath(), err)
 	}
+	// Inbound: the policy's peer-less listen entries become the kernel bind()
+	// allow set; any other bind is refused with EPERM (default-deny listen).
+	listen, peerScoped := pol.ListenEndpoints()
+	if inbound, ok := a.Guard.(InboundInstaller); ok {
+		ports, perr := inboundPorts(listen)
+		if perr == nil {
+			var withInbound egressguard.WorkloadPolicyReceipt
+			withInbound, perr = inbound.InstallWorkloadInbound(receipt, ports)
+			if perr == nil {
+				receipt = withInbound
+			}
+		}
+		if perr != nil {
+			// The egress cage alone must not be left behind.
+			if rerr := a.Guard.RemoveWorkloadPolicy(receipt); rerr != nil {
+				return Record{}, fmt.Errorf("arm %s: inbound policy failed (%v) and the egress cage could not be rolled back (%v): the slice is caged without a receipt", w.SlicePath(), perr, rerr)
+			}
+			return Record{}, fmt.Errorf("arm %s: inbound policy: %w", w.SlicePath(), perr)
+		}
+	}
 	rec := Record{Version: recordVersion, Workload: w.Name, Key: w.LearningKey(), SHA256: pol.SHA256,
 		PolicyVersion: pol.PolicyVersion, PolicyHash: pol.Hash, SliceID: sliceID, BootID: a.bootID(),
-		ArmedAt: a.now(), Entries: receipt.AllowedEntries, Receipt: receipt}
+		ArmedAt: a.now(), Entries: receipt.AllowedEntries, InboundPeerScopedNotEnforced: peerScoped, Receipt: receipt}
+	rec.Version = rec.wantVersion()
 	if err := a.save(rec); err != nil {
 		// The kernel policy is installed but there is no receipt: undo it so
 		// the state is never "caged with nothing recording it".
@@ -386,7 +431,7 @@ func (a *Armer) load(name string) (Record, error) {
 	if err := dec.Decode(&rec); err != nil {
 		return Record{}, err
 	}
-	if rec.Version != recordVersion || rec.Workload != name {
+	if rec.Version != rec.wantVersion() || rec.Workload != name {
 		return Record{}, errors.New("receipt has the wrong version or names another workload")
 	}
 	return rec, nil
@@ -429,4 +474,31 @@ func (a *Armer) save(rec Record) error {
 		d.Close()
 	}
 	return nil
+}
+
+// inboundPorts converts the policy's peer-less listen entries to kernel ports.
+// An entry that is not exactly TCP or UDP is an error, never silently dropped.
+func inboundPorts(listen []cagepolicy.ListenAllow) ([]egressguard.InboundPort, error) {
+	seen := map[egressguard.InboundPort]bool{}
+	var out []egressguard.InboundPort
+	for _, l := range listen {
+		var proto uint8
+		switch l.Proto {
+		case "tcp":
+			proto = 6
+		case "udp":
+			proto = 17
+		default:
+			return nil, fmt.Errorf("listen %d: protocol %q cannot be enforced", l.Port, l.Proto)
+		}
+		p := egressguard.InboundPort{Protocol: proto, Port: l.Port}
+		if err := p.Validate(); err != nil {
+			return nil, err
+		}
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	return out, nil
 }

@@ -227,16 +227,37 @@ func (e *ebpfBackend) loadPinnedPolicyStateLocked() error {
 	allowIter := e.allows.Iterate()
 	var key [48]byte
 	var allow egressAllowValue
+	var staleAllows [][48]byte
 	for allowIter.Next(&key, &allow) {
 		id := binary.LittleEndian.Uint64(key[:8])
 		state, exists := policyRows[id]
-		if !exists || allow.Generation == 0 || allow.Generation != state.Generation || !validEncodedEndpointKey(key) {
-			return errors.New("egressguard: orphaned or mismatched pinned allow tuple; preserving state and refusing admission")
+		if !exists || allow.Generation == 0 || !validEncodedEndpointKey(baseAllowKey(key)) || !allowKeyGenerationMatches(key, allow.Generation) {
+			return errors.New("egressguard: orphaned or malformed pinned allow tuple (or an allow map from an older egressguard ABI); preserving state and refusing admission")
+		}
+		if allow.Generation != state.Generation {
+			// Under an ACTIVE policy a tuple of another generation is the debris of
+			// a replacement that crashed (staged, never switched) or whose cleanup
+			// failed (superseded). The kernel never reads it. A CLOSED policy has no
+			// such excuse: an interrupted install must stay exactly as it was.
+			if state.State != egressPolicyActive {
+				return errors.New("egressguard: orphaned or mismatched pinned allow tuple; preserving state and refusing admission")
+			}
+			staleAllows = append(staleAllows, key)
+			continue
 		}
 		e.allowKeys[key] = allow.Generation
 	}
 	if err := allowIter.Err(); err != nil {
 		return fmt.Errorf("egressguard: iterate pinned allow map: %w", err)
+	}
+	for _, stale := range staleAllows {
+		if err := e.allows.Delete(stale); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return fmt.Errorf("egressguard: prune unreachable allow generation: %w", err)
+		}
+		slog.Warn("egressguard: pruned an unreachable allow tuple of a superseded or uncommitted generation", "cgroup_id", binary.LittleEndian.Uint64(stale[:8]))
+	}
+	if err := e.loadPinnedInboundLocked(ids); err != nil {
+		return err
 	}
 	for id, state := range policyRows {
 		e.policyState[id] = state
@@ -267,6 +288,9 @@ func (e *ebpfBackend) loadPinnedPolicyStateLocked() error {
 			return err
 		}
 		e.links[id] = linksForGroup
+		if err := e.loadPinnedInboundLinksLocked(id); err != nil {
+			return err
+		}
 	}
 	// Custody of a cgroup that no longer exists. Before this was handled, one
 	// deleted caged slice made Reconcile fail on every start, and the daemon
@@ -312,6 +336,9 @@ func (e *ebpfBackend) pruneVanishedCgroupLocked(id uint64) error {
 		for _, hook := range egressHooks {
 			known[hook.name] = true
 		}
+		for _, hook := range inboundHooks {
+			known[hook.name] = true
+		}
 		for _, entry := range entries {
 			if entry.IsDir() || !known[entry.Name()] {
 				return fmt.Errorf("unexpected entry %q in the link pins of a vanished cgroup", entry.Name())
@@ -319,6 +346,9 @@ func (e *ebpfBackend) pruneVanishedCgroupLocked(id uint64) error {
 			pins = append(pins, filepath.Join(dir, entry.Name()))
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := e.pruneVanishedInboundLocked(id); err != nil {
 		return err
 	}
 	if err := e.policies.Delete(id); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
@@ -405,7 +435,13 @@ func (e *ebpfBackend) loadPinnedCgroupLinksLocked(cgroupID uint64) ([]link.Link,
 	if err != nil {
 		return nil, err
 	}
-	if len(entries) != len(egressHooks) {
+	baseEntries := 0
+	for _, entry := range entries {
+		if !isBindPinName(entry.Name()) {
+			baseEntries++
+		}
+	}
+	if baseEntries != len(egressHooks) {
 		return nil, errors.New("egressguard: incomplete pinned hook set; preserving pins and refusing admission")
 	}
 	loaded := make([]link.Link, 0, len(egressHooks))
