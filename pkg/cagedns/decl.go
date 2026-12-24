@@ -1,53 +1,67 @@
 // Package cagedns gives caged workloads hostname-aware egress WITHOUT
 // weakening the IP-based kernel cage. The kernel still matches only
-// IP/protocol/port tuples; this package periodically resolves the names the
-// owner DECLARED for a workload and hands the kernel layer a replacement allow
-// set = static policy endpoints UNION validated resolved addresses.
+// IP/protocol/port tuples; this package periodically resolves the hostnames
+// that the workload's ACTIVE SIGNED POLICY lists (pkg/cagepolicy
+// Policy.EgressNamed, which is part of the signed review candidate, hashed,
+// diffed and activated like every other egress entry) and hands the kernel
+// layer a replacement allow set = static policy endpoints UNION validated
+// resolved addresses.
+//
+// There is NO unsigned declaration source. Earlier versions read
+// /etc/xhelix/workloads.d/NAME.dns.json; anyone who could write that file
+// could widen a caged workload beyond its signed policy, so the path was
+// removed. Such files are now only DETECTED and reported (LegacyDeclFiles).
 //
 // Trust model: the resolver (network, upstream DNS, /etc/hosts) is NOT
-// trusted. It can only choose WHICH public addresses stand behind a name the
-// owner already declared; it can never add a name, never reach loopback,
-// link-local, multicast, the cloud metadata address, or (unless the
-// declaration says so) private space, and never exceed MaxAddrsPerName per
-// name. On any failure the previous set is kept, with a bounded staleness.
+// trusted. It can only choose WHICH addresses stand behind a hostname the
+// signed policy already names; it can never add a name, never reach loopback,
+// link-local, multicast, the cloud metadata address or private space (unless
+// that exact address is listed in the signed static egress entries), and never
+// exceed MaxAddrsPerName per name or MaxNamesPerWorkload names. On any failure
+// the previous set is kept, with a bounded staleness.
+//
+// Name rules (also tested):
+//   - exact names only: no wildcard, no "*.example.com", no suffix match;
+//   - lowercase LDH, at least two labels, last label not all digits (so no IP
+//     literal spellings); anything else makes the WHOLE workload's name list
+//     invalid and the workload falls back to its static set;
+//   - CNAMEs are followed by the system resolver and are NOT authorised
+//     separately: the signed name stands for whatever addresses its chain
+//     finally answers, each validated like any other answer. Whoever controls
+//     the DNS records of an allowed name therefore controls which public
+//     addresses are allowed on that port.
 package cagedns
 
 import (
-	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
-	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
-	"syscall"
+
+	"github.com/xhelix/xhelix/pkg/cagepolicy"
 )
 
 const (
-	// DefaultDir is where NAME.dns.json files live, next to the registry.
+	// DefaultDir is where the retired NAME.dns.json files used to live; it is
+	// only scanned to REPORT leftovers.
 	DefaultDir = "/etc/xhelix/workloads.d"
 	FileSuffix = ".dns.json"
 
-	MaxFileBytes    = 16 << 10
-	MaxNamesPerFile = 32
-	MaxFiles        = 256
-	maxHostBytes    = 253
-	maxLabelBytes   = 63
+	// MaxNamesPerWorkload bounds the hostnames of one workload's policy.
+	MaxNamesPerWorkload = 32
+	maxHostBytes        = 253
+	maxLabelBytes       = 63
 )
 
-var workloadName = regexp.MustCompile(`^[a-z0-9][a-z0-9_]{0,47}$`)
-
-// Name is one declared destination.
+// Name is one allowed destination: a hostname from the signed policy.
 type Name struct {
 	Host  string `json:"host"`
 	Port  uint16 `json:"port"`
 	Proto string `json:"proto"` // "tcp" or "udp"
 }
 
-// ProtoNumber is the IP protocol number of the declaration.
+// ProtoNumber is the IP protocol number of the name.
 func (n Name) ProtoNumber() uint8 {
 	if n.Proto == "udp" {
 		return 17
@@ -55,24 +69,14 @@ func (n Name) ProtoNumber() uint8 {
 	return 6
 }
 
-// Decl is the content of one NAME.dns.json.
-type Decl struct {
-	// AllowPrivate lets this workload's names resolve into RFC1918 / ULA /
-	// CGNAT space. Loopback, link-local, multicast and metadata stay refused.
-	AllowPrivate bool   `json:"allow_private,omitempty"`
-	Names        []Name `json:"names"`
-}
-
-// Validate checks a declaration in isolation.
-func (d Decl) Validate() error {
-	if len(d.Names) == 0 {
-		return errors.New("no names declared")
-	}
-	if len(d.Names) > MaxNamesPerFile {
-		return fmt.Errorf("%d names declared; at most %d", len(d.Names), MaxNamesPerFile)
+// ValidateNames checks a workload's name list in isolation. ANY problem is an
+// error for the whole list: nothing is half-used.
+func ValidateNames(names []Name) error {
+	if len(names) > MaxNamesPerWorkload {
+		return fmt.Errorf("%d hostnames in the policy; at most %d", len(names), MaxNamesPerWorkload)
 	}
 	seen := map[Name]bool{}
-	for _, n := range d.Names {
+	for _, n := range names {
 		if err := ValidateHost(n.Host); err != nil {
 			return err
 		}
@@ -83,11 +87,37 @@ func (d Decl) Validate() error {
 			return fmt.Errorf("name %q: proto %q must be tcp or udp", n.Host, n.Proto)
 		}
 		if seen[n] {
-			return fmt.Errorf("name %s:%d/%s declared twice", n.Host, n.Port, n.Proto)
+			return fmt.Errorf("name %s:%d/%s listed twice", n.Host, n.Port, n.Proto)
 		}
 		seen[n] = true
 	}
 	return nil
+}
+
+// NamesFromPolicy returns the hostnames of a policy. The policy hash is
+// verified first (a modified policy yields an error and NO names) and the
+// list is validated; sorted for stable output.
+func NamesFromPolicy(p cagepolicy.Policy) ([]Name, error) {
+	if err := p.VerifyHash(); err != nil {
+		return nil, fmt.Errorf("policy does not verify: %w", err)
+	}
+	out := make([]Name, 0, len(p.EgressNamed))
+	for _, n := range p.EgressNamed {
+		out = append(out, Name{Host: n.Name, Port: n.Port, Proto: n.Proto})
+	}
+	if err := ValidateNames(out); err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Host != out[j].Host {
+			return out[i].Host < out[j].Host
+		}
+		if out[i].Port != out[j].Port {
+			return out[i].Port < out[j].Port
+		}
+		return out[i].Proto < out[j].Proto
+	})
+	return out, nil
 }
 
 // ValidateHost accepts a lowercase LDH name with at least two labels, no
@@ -129,116 +159,24 @@ func ValidateHost(h string) error {
 	return nil
 }
 
-// LoadDir reads every NAME.dns.json in dir (a missing dir is empty). Any
-// problem with any file is an error: nothing is half-loaded.
-func LoadDir(dir string) (map[string]Decl, error) {
-	dir = filepath.Clean(dir)
-	d, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+// LegacyDeclFiles lists the retired, UNSIGNED NAME.dns.json files found in
+// dir. They have NO effect; the daemon reports them so an operator who relied
+// on them learns that their names are no longer resolved. A missing dir is
+// empty.
+func LegacyDeclFiles(dir string) ([]string, error) {
+	ents, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
-		return map[string]Decl{}, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("dns declarations %s: %w", dir, err)
-	}
-	defer d.Close()
-	info, err := d.Stat()
-	if err == nil {
-		err = checkTrusted(dir, info, true)
+		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	names, err := d.Readdirnames(4097)
-	if err != nil && !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("list %s: %w", dir, err)
+	var out []string
+	for _, e := range ents {
+		if strings.HasSuffix(strings.ToLower(e.Name()), FileSuffix) {
+			out = append(out, e.Name())
+		}
 	}
-	if len(names) > 4096 {
-		return nil, fmt.Errorf("%s has more than 4096 entries", dir)
-	}
-	sort.Strings(names)
-	out := map[string]Decl{}
-	for _, fn := range names {
-		if strings.HasPrefix(fn, ".") {
-			continue
-		}
-		if !strings.HasSuffix(fn, FileSuffix) {
-			if strings.HasSuffix(strings.ToLower(fn), ".dns.json") {
-				return nil, fmt.Errorf("%s would be ignored; declaration files must end in %s", fn, FileSuffix)
-			}
-			continue
-		}
-		w := strings.TrimSuffix(fn, FileSuffix)
-		if !workloadName.MatchString(w) {
-			return nil, fmt.Errorf("%s: %q is not a valid workload name", fn, w)
-		}
-		if len(out) >= MaxFiles {
-			return nil, fmt.Errorf("more than %d declaration files", MaxFiles)
-		}
-		decl, err := loadFile(filepath.Join(dir, fn))
-		if err != nil {
-			return nil, err
-		}
-		out[w] = decl
-	}
+	sort.Strings(out)
 	return out, nil
-}
-
-func loadFile(path string) (Decl, error) {
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return Decl{}, fmt.Errorf("open %s (symlinks are not followed): %w", path, err)
-	}
-	defer f.Close()
-	info, err := f.Stat()
-	if err != nil {
-		return Decl{}, fmt.Errorf("stat %s: %w", path, err)
-	}
-	if err := checkTrusted(path, info, false); err != nil {
-		return Decl{}, err
-	}
-	data, err := io.ReadAll(io.LimitReader(f, MaxFileBytes+1))
-	if err != nil {
-		return Decl{}, fmt.Errorf("read %s: %w", path, err)
-	}
-	if len(data) > MaxFileBytes {
-		return Decl{}, fmt.Errorf("%s is larger than %d bytes", path, MaxFileBytes)
-	}
-	return ParseDecl(data, path)
-}
-
-// ParseDecl strictly decodes one declaration document.
-func ParseDecl(data []byte, label string) (Decl, error) {
-	var d Decl
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&d); err != nil {
-		return Decl{}, fmt.Errorf("parse %s: %w", label, err)
-	}
-	if _, err := dec.Token(); err != io.EOF {
-		return Decl{}, fmt.Errorf("parse %s: trailing data after the JSON document", label)
-	}
-	if err := d.Validate(); err != nil {
-		return Decl{}, fmt.Errorf("%s: %w", label, err)
-	}
-	return d, nil
-}
-
-func checkTrusted(path string, info os.FileInfo, wantDir bool) error {
-	if wantDir && !info.IsDir() {
-		return fmt.Errorf("%s: not a directory", path)
-	}
-	if !wantDir && !info.Mode().IsRegular() {
-		return fmt.Errorf("%s: not a regular file", path)
-	}
-	if info.Mode().Perm()&0o022 != 0 {
-		return fmt.Errorf("%s: writable by group or others (mode %04o)", path, info.Mode().Perm())
-	}
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return fmt.Errorf("%s: owner unavailable", path)
-	}
-	if st.Uid != 0 && int(st.Uid) != os.Geteuid() {
-		return fmt.Errorf("%s: owned by uid %d, want root", path, st.Uid)
-	}
-	return nil
 }

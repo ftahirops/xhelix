@@ -34,20 +34,27 @@ const (
 type RefresherOptions struct {
 	Resolver *Resolver
 	Updater  AllowUpdater
-	// Decls returns the current declarations (usually LoadDir). An error
-	// keeps the previous declarations.
-	Decls func() (map[string]Decl, error)
-	// Static returns the workload's static policy endpoints. An error skips
-	// the workload this cycle (nothing is changed).
-	Static func(workload string) ([]egressguard.Endpoint, error)
+	// Policy returns the workload's ACTIVE SIGNED policy view: its static
+	// endpoints and its hostnames. It is the ONLY source of names. An error
+	// (no active policy, policy does not verify, store closed) skips the
+	// workload this cycle: nothing is changed, and nothing is ever added.
+	Policy func(workload string) (Allowed, error)
 	// Armed lists every workload that has an armed cage (usually the receipt
-	// directory). Each is reconciled on first sight even without a declaration, so
-	// a declaration removed while the daemon was down still narrows the kernel set
-	// back to the static policy. nil: only declared workloads are managed.
+	// directory). Each is reconciled on first sight even when its policy lists
+	// no hostnames, so names removed from the policy while the daemon was down
+	// still narrow the kernel set back to the static policy. A workload that
+	// is not armed is not managed (there is no cage to refine).
 	Armed             func() []string
 	Now               func() time.Time
 	MinUpdateInterval time.Duration
 	MaxStale          time.Duration
+}
+
+// Allowed is what one workload's active signed policy permits: the exact
+// kernel tuples it lists and the hostnames it names.
+type Allowed struct {
+	Static []egressguard.Endpoint
+	Names  []Name
 }
 
 type nameState struct {
@@ -73,17 +80,15 @@ type Refresher struct {
 
 	runMu sync.Mutex // serialises Refresh
 
-	mu       sync.Mutex // guards the fields below
-	decls    map[string]Decl
-	work     map[string]*workState
-	lastErr  string
-	lastRun  time.Time
-	declsErr string
+	mu      sync.Mutex // guards the fields below
+	work    map[string]*workState
+	lastErr string
+	lastRun time.Time
 }
 
 func NewRefresher(o RefresherOptions) (*Refresher, error) {
-	if o.Resolver == nil || o.Updater == nil || o.Decls == nil || o.Static == nil {
-		return nil, errors.New("cagedns: Resolver, Updater, Decls and Static are required")
+	if o.Resolver == nil || o.Updater == nil || o.Policy == nil || o.Armed == nil {
+		return nil, errors.New("cagedns: Resolver, Updater, Policy and Armed are required")
 	}
 	if o.Now == nil {
 		o.Now = time.Now
@@ -94,7 +99,7 @@ func NewRefresher(o RefresherOptions) (*Refresher, error) {
 	if o.MaxStale <= 0 {
 		o.MaxStale = DefaultMaxStale
 	}
-	return &Refresher{o: o, decls: map[string]Decl{}, work: map[string]*workState{}}, nil
+	return &Refresher{o: o, work: map[string]*workState{}}, nil
 }
 
 // Run refreshes every interval until ctx ends.
@@ -149,29 +154,15 @@ func (r *Refresher) Refresh(ctx context.Context) {
 	defer r.runMu.Unlock()
 	now := r.o.Now()
 
-	decls, derr := r.o.Decls()
 	r.mu.Lock()
 	r.lastRun = now
-	if derr != nil {
-		r.declsErr = derr.Error()
-		r.lastErr = "declarations: " + derr.Error()
-	} else {
-		r.declsErr = ""
-		r.decls = decls
-	}
-	cur := r.decls
 	managed := map[string]bool{}
-	for w := range cur {
-		managed[w] = true
-	}
 	for w := range r.work {
 		managed[w] = true
 	}
 	r.mu.Unlock()
-	if r.o.Armed != nil {
-		for _, w := range r.o.Armed() {
-			managed[w] = true
-		}
+	for _, w := range r.o.Armed() {
+		managed[w] = true
 	}
 
 	names := make([]string, 0, len(managed))
@@ -180,12 +171,12 @@ func (r *Refresher) Refresh(ctx context.Context) {
 	}
 	sort.Strings(names)
 	for _, w := range names {
-		r.refreshOne(ctx, w, cur[w], now)
+		r.refreshOne(ctx, w, now)
 	}
 }
 
-func (r *Refresher) refreshOne(ctx context.Context, workload string, decl Decl, now time.Time) {
-	static, serr := r.o.Static(workload)
+func (r *Refresher) refreshOne(ctx context.Context, workload string, now time.Time) {
+	allowed, perr := r.o.Policy(workload)
 
 	r.mu.Lock()
 	ws := r.work[workload]
@@ -193,14 +184,24 @@ func (r *Refresher) refreshOne(ctx context.Context, workload string, decl Decl, 
 		ws = &workState{names: map[Name]*nameState{}}
 		r.work[workload] = ws
 	}
-	if serr != nil {
-		ws.lastErr = "static policy: " + serr.Error()
+	if perr != nil {
+		ws.lastErr = "active policy: " + perr.Error()
 		r.mu.Unlock()
 		return
 	}
 	staticSet := map[egressguard.Endpoint]struct{}{}
-	for _, e := range static {
+	explicit := Explicit{}
+	for _, e := range allowed.Static {
 		staticSet[e] = struct{}{}
+		explicit[e.IP] = struct{}{}
+	}
+	// A bad name list (too many, wildcard, IP literal, duplicate...) is
+	// refused WHOLE and the workload falls back to its static set: the policy
+	// is the owner's decision, so a half-applied reading of it is never used.
+	decl := allowed
+	nameErr := ValidateNames(allowed.Names)
+	if nameErr != nil {
+		decl.Names = nil
 	}
 	// The kernel's allow set is UNKNOWN until one replace has succeeded: the
 	// kernel pins survive a daemon restart, so it may still hold addresses from a
@@ -232,13 +233,16 @@ func (r *Refresher) refreshOne(ctx context.Context, workload string, decl Decl, 
 	}
 	results := make([]result, 0, len(decl.Names))
 	for _, n := range decl.Names {
-		a, err := r.o.Resolver.Resolve(ctx, n.Host, decl.AllowPrivate)
+		a, err := r.o.Resolver.Resolve(ctx, n.Host, explicit)
 		results = append(results, result{n, a, err})
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	ws.lastErr = ""
+	if nameErr != nil {
+		ws.lastErr = "policy hostnames refused (static set only): " + nameErr.Error()
+	}
 	for _, res := range results {
 		ns := ws.names[res.n]
 		if res.err != nil {
@@ -306,7 +310,7 @@ type Status struct {
 	Note         string           `json:"note,omitempty"`
 	LastRun      string           `json:"last_run,omitempty"`
 	LastError    string           `json:"last_error,omitempty"`
-	DeclsError   string           `json:"declarations_error,omitempty"`
+	LegacyFiles  []string         `json:"unsigned_declaration_files_ignored,omitempty"`
 	MaxStaleSecs int64            `json:"max_stale_seconds"`
 	Workloads    []WorkloadStatus `json:"workloads"`
 }
@@ -315,7 +319,7 @@ func (r *Refresher) Status() Status {
 	now := r.o.Now()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	st := Status{Enabled: true, Running: true, LastError: r.lastErr, DeclsError: r.declsErr,
+	st := Status{Enabled: true, Running: true, LastError: r.lastErr,
 		MaxStaleSecs: int64(r.o.MaxStale / time.Second), Workloads: []WorkloadStatus{}}
 	if !r.lastRun.IsZero() {
 		st.LastRun = r.lastRun.UTC().Format(time.RFC3339)

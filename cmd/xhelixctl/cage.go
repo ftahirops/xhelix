@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/xhelix/xhelix/pkg/cagearm"
+	"github.com/xhelix/xhelix/pkg/cagedns"
 	"github.com/xhelix/xhelix/pkg/cageworkload"
 )
 
@@ -166,12 +167,17 @@ func newCageAddCmd() *cobra.Command {
 	var sock, sha, dir string
 	cmd := &cobra.Command{Use: "add <workload>", Short: "Arm the kernel egress cage of a workload from its ACTIVE signed policy (its slice must be empty: stop the service first)", Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			var rec cagearm.Record
-			if err := cageCall(sock, "cage.arm", map[string]any{"workload": args[0], "sha256": sha}, &rec); err != nil {
+			var armed struct {
+				cagearm.Record
+				cageHostnames
+			}
+			if err := cageCall(sock, "cage.arm", map[string]any{"workload": args[0], "sha256": sha}, &armed); err != nil {
 				return err
 			}
+			rec := armed.Record
 			out := cmd.OutOrStdout()
 			fmt.Fprintf(out, "Armed workload %s: policy version %d, %d allowed egress entries, slice cgroup id %d.\n", san(rec.Workload), rec.PolicyVersion, rec.Entries, rec.SliceID)
+			fmt.Fprintln(out, armed.describe())
 			fmt.Fprintln(out, inboundSummary(rec))
 			reg, err := cageworkload.Load(dir)
 			if err != nil {
@@ -205,7 +211,10 @@ func newCageStatusCmd() *cobra.Command {
 	var asJSON bool
 	cmd := &cobra.Command{Use: "status", Short: "Show each workload's cage state, verified against the kernel", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			var list []cagearm.Status
+			var list []struct {
+				cagearm.Status
+				cageHostnames
+			}
 			if err := cageCall(sock, "cage.status", nil, &list); err != nil {
 				return err
 			}
@@ -218,13 +227,13 @@ func newCageStatusCmd() *cobra.Command {
 				return nil
 			}
 			tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-			fmt.Fprintln(tw, "WORKLOAD\tSTATE\tPOLICY\tENTRIES\tNOTE")
+			fmt.Fprintln(tw, "WORKLOAD\tSTATE\tPOLICY\tENTRIES\tHOSTNAMES (signed policy)\tNOTE")
 			for _, st := range list {
 				pol, entries := "-", "-"
 				if st.Record != nil {
 					pol, entries = fmt.Sprintf("v%d", st.Record.PolicyVersion), fmt.Sprint(st.Record.Entries)
 				}
-				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", san(st.Workload), san(string(st.State)), pol, entries, san(st.Reason))
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", san(st.Workload), san(string(st.State)), pol, entries, st.hostnamesColumn(), san(st.Reason))
 			}
 			return tw.Flush()
 		}}
@@ -295,4 +304,41 @@ func newCageVerifyCmd() *cobra.Command {
 	cmd.Flags().StringVar(&sock, "sock", defaultSock, "root-only daemon socket")
 	cmd.Flags().StringVar(&dir, "receipts", cagearm.DefaultDir, "cage receipt directory")
 	return cmd
+}
+
+// cageHostnames is the hostnames part of cage.arm / cage.status: the names
+// listed in the workload's ACTIVE SIGNED policy (egress_named). They are
+// resolved into the allow set only when the daemon runs with
+// cage.dns_refresh: true.
+type cageHostnames struct {
+	Hostnames      []cagedns.Name `json:"hostnames"`
+	HostnamesError string         `json:"hostnames_error,omitempty"`
+}
+
+func (h cageHostnames) list() string {
+	parts := make([]string, 0, len(h.Hostnames))
+	for _, n := range h.Hostnames {
+		parts = append(parts, fmt.Sprintf("%s:%d/%s", san(n.Host), n.Port, san(n.Proto)))
+	}
+	return strings.Join(parts, ", ")
+}
+
+func (h cageHostnames) hostnamesColumn() string {
+	switch {
+	case h.HostnamesError != "":
+		return "? (" + san(h.HostnamesError) + ")"
+	case len(h.Hostnames) == 0:
+		return "-"
+	}
+	return h.list()
+}
+
+func (h cageHostnames) describe() string {
+	switch {
+	case h.HostnamesError != "":
+		return "Hostnames of the active signed policy could not be read: " + san(h.HostnamesError)
+	case len(h.Hostnames) == 0:
+		return "Hostnames in the signed policy: none (IP entries only)."
+	}
+	return "Hostnames in the signed policy: " + h.list() + "\n(resolved into the allow set only when the daemon runs with cage.dns_refresh: true; each resolves only to public addresses and never beyond what its DNS answers)"
 }

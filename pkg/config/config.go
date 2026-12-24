@@ -856,8 +856,9 @@ type ProcScrapeSensorConfig struct {
 
 // CageConfig holds workload-cage options.
 type CageConfig struct {
-	// DNSRefresh turns on hostname-aware egress: names declared in
-	// /etc/xhelix/workloads.d/NAME.dns.json are resolved periodically and the
+	// DNSRefresh turns on hostname-aware egress: the hostnames listed in a
+	// workload's ACTIVE SIGNED policy (egress_named) are resolved periodically
+	// (the retired unsigned NAME.dns.json files have no effect) and the
 	// resolved addresses are added to the workload's kernel allow set (the
 	// kernel still matches IP:port only). DEFAULT false.
 	DNSRefresh bool `yaml:"dns_refresh"`

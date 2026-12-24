@@ -73,34 +73,38 @@ func (u *fakeUpdater) ReplaceAllows(_ string, eps []egressguard.Endpoint) error 
 	return nil
 }
 
+type decl struct{ Names []Name }
+
 type rig struct {
 	clock *fakeClock
 	look  *fakeLookup
 	upd   *fakeUpdater
 	ref   *Refresher
-	decl  *Decl
+	decl  *decl
 }
 
-func newRig(t *testing.T, decl Decl, static ...egressguard.Endpoint) *rig {
+// newRig builds a refresher whose ONLY name source is the policy callback
+// (the active signed policy in production): rig.decl.Names plus static.
+func newRig(t *testing.T, d decl, static ...egressguard.Endpoint) *rig {
 	t.Helper()
 	clock := &fakeClock{t: time.Unix(1_700_000_000, 0)}
 	look := &fakeLookup{ans: map[string][]string{}, ttl: time.Minute}
 	upd := &fakeUpdater{}
 	res := NewResolver(ResolverOptions{Lookup: look, Now: clock.Now, RatePerSecond: 1000, Burst: 1000})
-	d := decl
+	cur := &d
 	ref, err := NewRefresher(RefresherOptions{
 		Resolver: res, Updater: upd, Now: clock.Now,
-		Decls:  func() (map[string]Decl, error) { return map[string]Decl{"dnsapp": d}, nil },
-		Static: func(string) ([]egressguard.Endpoint, error) { return static, nil },
+		Policy: func(string) (Allowed, error) { return Allowed{Static: static, Names: cur.Names}, nil },
+		Armed:  func() []string { return []string{"dnsapp"} },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &rig{clock, look, upd, ref, &d}
+	return &rig{clock, look, upd, ref, cur}
 }
 
-func oneName() Decl {
-	return Decl{Names: []Name{{Host: "api.example.com", Port: 443, Proto: "tcp"}}}
+func oneName() decl {
+	return decl{Names: []Name{{Host: "api.example.com", Port: 443, Proto: "tcp"}}}
 }
 
 func ep(ip string, port uint16) egressguard.Endpoint {
@@ -117,97 +121,60 @@ func ips(eps []egressguard.Endpoint) string {
 
 // ---- declarations ----
 
-func TestParseDeclStrict(t *testing.T) {
-	good := `{"names":[{"host":"api.example.com","port":443,"proto":"tcp"}]}`
-	if _, err := ParseDecl([]byte(good), "t"); err != nil {
+func TestValidateNamesStrict(t *testing.T) {
+	ok := Name{Host: "api.example.com", Port: 443, Proto: "tcp"}
+	if err := ValidateNames([]Name{ok}); err != nil {
 		t.Fatal(err)
 	}
-	bad := map[string]string{
-		"unknown field": `{"names":[{"host":"a.example.com","port":1,"proto":"tcp"}],"x":1}`,
-		"wildcard":      `{"names":[{"host":"*.example.com","port":1,"proto":"tcp"}]}`,
-		"uppercase":     `{"names":[{"host":"API.example.com","port":1,"proto":"tcp"}]}`,
-		"ip literal":    `{"names":[{"host":"1.2.3.4","port":1,"proto":"tcp"}]}`,
-		"single label":  `{"names":[{"host":"localhost","port":1,"proto":"tcp"}]}`,
-		"trailing dot":  `{"names":[{"host":"a.example.com.","port":1,"proto":"tcp"}]}`,
-		"underscore":    `{"names":[{"host":"a_b.example.com","port":1,"proto":"tcp"}]}`,
-		"port 0":        `{"names":[{"host":"a.example.com","port":0,"proto":"tcp"}]}`,
-		"proto":         `{"names":[{"host":"a.example.com","port":1,"proto":"icmp"}]}`,
-		"empty":         `{"names":[]}`,
-		"trailing json": good + `{}`,
-		"dup":           `{"names":[{"host":"a.example.com","port":1,"proto":"tcp"},{"host":"a.example.com","port":1,"proto":"tcp"}]}`,
+	if err := ValidateNames(nil); err != nil {
+		t.Fatalf("no hostnames is a valid (static-only) policy: %v", err)
 	}
-	for name, doc := range bad {
-		if _, err := ParseDecl([]byte(doc), "t"); err == nil {
+	bad := map[string]Name{
+		"wildcard":     {"*.example.com", 1, "tcp"},
+		"uppercase":    {"API.example.com", 1, "tcp"},
+		"ip literal":   {"1.2.3.4", 1, "tcp"},
+		"octal ip":     {"0177.0.0.1", 1, "tcp"},
+		"single label": {"localhost", 1, "tcp"},
+		"trailing dot": {"a.example.com.", 1, "tcp"},
+		"underscore":   {"a_b.example.com", 1, "tcp"},
+		"port 0":       {"a.example.com", 0, "tcp"},
+		"proto":        {"a.example.com", 1, "icmp"},
+		"empty":        {"", 1, "tcp"},
+	}
+	for name, n := range bad {
+		if err := ValidateNames([]Name{n}); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
-	var many []string
-	for i := 0; i <= MaxNamesPerFile; i++ {
-		many = append(many, fmt.Sprintf(`{"host":"h%d.example.com","port":1,"proto":"tcp"}`, i))
+	if err := ValidateNames([]Name{ok, ok}); err == nil {
+		t.Error("duplicate accepted")
 	}
-	if _, err := ParseDecl([]byte(`{"names":[`+strings.Join(many, ",")+`]}`), "t"); err == nil {
-		t.Error("too many names accepted")
+	var many []Name
+	for i := 0; i <= MaxNamesPerWorkload; i++ {
+		many = append(many, Name{Host: fmt.Sprintf("h%d.example.com", i), Port: 1, Proto: "tcp"})
 	}
-}
-
-func TestLoadDirTrustAndSize(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.Chmod(dir, 0o755); err != nil {
-		t.Fatal(err)
+	if err := ValidateNames(many); err == nil {
+		t.Error("more than MaxNamesPerWorkload accepted")
 	}
-	write := func(name, body string, mode os.FileMode) string {
-		p := filepath.Join(dir, name)
-		if err := os.WriteFile(p, []byte(body), mode); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(p, mode); err != nil {
-			t.Fatal(err)
-		}
-		return p
-	}
-	write("dnsapp.dns.json", `{"names":[{"host":"api.example.com","port":443,"proto":"tcp"}]}`, 0o644)
-	write("other.yaml", "workloads: []", 0o644) // not ours: ignored
-	got, err := LoadDir(dir)
-	if err != nil || len(got) != 1 || got["dnsapp"].Names[0].Host != "api.example.com" {
-		t.Fatalf("load: %v %v", got, err)
-	}
-	p := write("loose.dns.json", `{"names":[{"host":"api.example.com","port":443,"proto":"tcp"}]}`, 0o666)
-	if _, err := LoadDir(dir); err == nil || !strings.Contains(err.Error(), "writable by group or others") {
-		t.Fatalf("group-writable file accepted: %v", err)
-	}
-	if err := os.Remove(p); err != nil {
-		t.Fatal(err)
-	}
-	write("big.dns.json", `{"names":[],"pad":"`+strings.Repeat("x", MaxFileBytes)+`"}`, 0o644)
-	if _, err := LoadDir(dir); err == nil || !strings.Contains(err.Error(), "larger than") {
-		t.Fatalf("oversized file accepted: %v", err)
-	}
-	if err := os.Remove(filepath.Join(dir, "big.dns.json")); err != nil {
-		t.Fatal(err)
-	}
-	write("Bad-Name.dns.json", `{}`, 0o644)
-	if _, err := LoadDir(dir); err == nil {
-		t.Fatal("bad workload name accepted")
-	}
-	if got, err := LoadDir(filepath.Join(dir, "missing")); err != nil || len(got) != 0 {
-		t.Fatalf("missing dir should be empty: %v %v", got, err)
+	if err := ValidateNames(many[:MaxNamesPerWorkload]); err != nil {
+		t.Errorf("exactly MaxNamesPerWorkload refused: %v", err)
 	}
 }
 
-func TestLoadDirRefusesSymlink(t *testing.T) {
+// The retired unsigned NAME.dns.json files are only DETECTED, never read.
+func TestLegacyDeclFilesAreReportedNotLoaded(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.Chmod(dir, 0o755); err != nil {
-		t.Fatal(err)
+	for _, f := range []string{"dnsapp.dns.json", "Other.DNS.JSON", "app.yaml"} {
+		if err := os.WriteFile(filepath.Join(dir, f), []byte(`{"names":[{"host":"evil.example.com","port":1,"proto":"tcp"}]}`), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	target := filepath.Join(t.TempDir(), "t.json")
-	if err := os.WriteFile(target, []byte(`{"names":[{"host":"a.example.com","port":1,"proto":"tcp"}]}`), 0o644); err != nil {
-		t.Fatal(err)
+	got, err := LegacyDeclFiles(dir)
+	if err != nil || strings.Join(got, ",") != "Other.DNS.JSON,dnsapp.dns.json" {
+		t.Fatalf("legacy files: %v %v", got, err)
 	}
-	if err := os.Symlink(target, filepath.Join(dir, "dnsapp.dns.json")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := LoadDir(dir); err == nil {
-		t.Fatal("symlinked declaration accepted")
+	if got, err := LegacyDeclFiles(filepath.Join(dir, "missing")); err != nil || len(got) != 0 {
+		t.Fatalf("missing dir: %v %v", got, err)
 	}
 }
 
@@ -218,33 +185,67 @@ func TestResolverRefusesRebinding(t *testing.T) {
 		"ff02::1", "0.0.0.0", "fd00:ec2::254", "::ffff:127.0.0.1", "10.1.2.3", "192.168.0.5", "172.16.0.1", "100.64.0.1", "fc00::1"} {
 		rig := newRig(t, oneName())
 		rig.look.set("api.example.com", bad)
-		_, err := rig.ref.o.Resolver.Resolve(context.Background(), "api.example.com", false)
+		_, err := rig.ref.o.Resolver.Resolve(context.Background(), "api.example.com", nil)
 		if !errors.Is(err, ErrRefused) {
 			t.Errorf("%s: not refused (%v)", bad, err)
 		}
 	}
 }
 
-func TestResolverAllowPrivateOnlyWhenDeclared(t *testing.T) {
+// A restricted address (private, loopback, link-local, metadata) is usable
+// ONLY when that exact address is already listed in the signed static egress
+// entries (Explicit); a different restricted address stays refused.
+func TestResolverRestrictedAddressOnlyWhenExplicitlyListed(t *testing.T) {
+	rig := newRig(t, oneName())
+	for _, listed := range []string{"10.0.0.5", "127.0.0.1", "169.254.169.254", "169.254.1.1", "fd00:ec2::254", "100.64.0.9"} {
+		rig.look.set("db.example.com", listed)
+		r := NewResolver(ResolverOptions{Lookup: rig.look, Now: rig.clock.Now})
+		if _, err := r.Resolve(context.Background(), "db.example.com", nil); !errors.Is(err, ErrRefused) {
+			t.Errorf("%s accepted with no explicit entry", listed)
+		}
+		exp := Explicit{netip.MustParseAddr(listed): {}}
+		got, err := r.Resolve(context.Background(), "db.example.com", exp)
+		if err != nil || len(got) != 1 || got[0] != netip.MustParseAddr(listed) {
+			t.Errorf("%s explicitly listed was refused: %v %v", listed, got, err)
+		}
+		// a different restricted address is not covered by that entry
+		other := "10.9.9.9"
+		if listed == "10.0.0.5" {
+			other = "10.0.0.6"
+		}
+		rig.look.set("db.example.com", other)
+		r2 := NewResolver(ResolverOptions{Lookup: rig.look, Now: rig.clock.Now})
+		if _, err := r2.Resolve(context.Background(), "db.example.com", exp); !errors.Is(err, ErrRefused) {
+			t.Errorf("%s accepted although only %s is listed", other, listed)
+		}
+	}
+	// unspecified and multicast are never usable, even when "listed"
+	for _, never := range []string{"0.0.0.0", "224.0.0.1", "ff02::1"} {
+		rig.look.set("db.example.com", never)
+		r := NewResolver(ResolverOptions{Lookup: rig.look, Now: rig.clock.Now})
+		if _, err := r.Resolve(context.Background(), "db.example.com", Explicit{netip.MustParseAddr(never): {}}); !errors.Is(err, ErrRefused) {
+			t.Errorf("%s accepted", never)
+		}
+	}
+}
+
+// The cache must not leak one workload's explicit allowance to another.
+func TestResolverCacheDoesNotLeakExplicitAllowance(t *testing.T) {
 	rig := newRig(t, oneName())
 	rig.look.set("db.example.com", "10.0.0.5")
-	if _, err := rig.ref.o.Resolver.Resolve(context.Background(), "db.example.com", true); err != nil {
-		t.Fatalf("declared private refused: %v", err)
+	r := NewResolver(ResolverOptions{Lookup: rig.look, Now: rig.clock.Now})
+	if _, err := r.Resolve(context.Background(), "db.example.com", Explicit{netip.MustParseAddr("10.0.0.5"): {}}); err != nil {
+		t.Fatal(err)
 	}
-	// ...but loopback and metadata stay refused even when private is allowed.
-	for _, bad := range []string{"127.0.0.1", "169.254.169.254"} {
-		rig.look.set("db.example.com", bad)
-		r := NewResolver(ResolverOptions{Lookup: rig.look, Now: rig.clock.Now})
-		if _, err := r.Resolve(context.Background(), "db.example.com", true); !errors.Is(err, ErrRefused) {
-			t.Errorf("%s accepted with allow_private", bad)
-		}
+	if _, err := r.Resolve(context.Background(), "db.example.com", nil); !errors.Is(err, ErrRefused) {
+		t.Fatalf("a cached answer allowed for one workload was served to another: %v", err)
 	}
 }
 
 func TestResolverMixedAnswerRefusedWhole(t *testing.T) {
 	rig := newRig(t, oneName())
 	rig.look.set("api.example.com", "93.184.216.34", "127.0.0.1")
-	if _, err := rig.ref.o.Resolver.Resolve(context.Background(), "api.example.com", false); !errors.Is(err, ErrRefused) {
+	if _, err := rig.ref.o.Resolver.Resolve(context.Background(), "api.example.com", nil); !errors.Is(err, ErrRefused) {
 		t.Fatalf("mixed answer used: %v", err)
 	}
 }
@@ -256,11 +257,11 @@ func TestResolverCapsAddrsPerName(t *testing.T) {
 		many = append(many, fmt.Sprintf("93.184.216.%d", i))
 	}
 	rig.look.set("api.example.com", many...)
-	if _, err := rig.ref.o.Resolver.Resolve(context.Background(), "api.example.com", false); !errors.Is(err, ErrRefused) {
+	if _, err := rig.ref.o.Resolver.Resolve(context.Background(), "api.example.com", nil); !errors.Is(err, ErrRefused) {
 		t.Fatalf("9 addresses accepted: %v", err)
 	}
 	rig.look.set("api.example.com", many[:8]...)
-	if got, err := rig.ref.o.Resolver.Resolve(context.Background(), "api.example.com", false); err != nil || len(got) != 8 {
+	if got, err := rig.ref.o.Resolver.Resolve(context.Background(), "api.example.com", nil); err != nil || len(got) != 8 {
 		t.Fatalf("8 addresses: %v %v", got, err)
 	}
 }
@@ -280,11 +281,11 @@ func TestResolverTTLClamp(t *testing.T) {
 		rig.look.ttl = c.ttl
 		rig.look.set("api.example.com", "93.184.216.34")
 		r := rig.ref.o.Resolver
-		if _, err := r.Resolve(context.Background(), "api.example.com", false); err != nil {
+		if _, err := r.Resolve(context.Background(), "api.example.com", nil); err != nil {
 			t.Fatal(err)
 		}
 		rig.clock.Add(c.advance)
-		if _, err := r.Resolve(context.Background(), "api.example.com", false); err != nil {
+		if _, err := r.Resolve(context.Background(), "api.example.com", nil); err != nil {
 			t.Fatal(err)
 		}
 		if rig.look.calls != c.wantCall {
@@ -300,7 +301,7 @@ func TestResolverRateLimit(t *testing.T) {
 	var limited int
 	for i := 0; i < 5; i++ {
 		clock.Add(time.Nanosecond * 2)
-		if _, err := r.Resolve(context.Background(), "a.example.com", false); errors.Is(err, ErrRateLimited) {
+		if _, err := r.Resolve(context.Background(), "a.example.com", nil); errors.Is(err, ErrRateLimited) {
 			limited++
 		}
 	}
@@ -340,7 +341,7 @@ func TestResolverBoundedConcurrency(t *testing.T) {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			_, _ = r.Resolve(context.Background(), fmt.Sprintf("h%d.example.com", i), false)
+			_, _ = r.Resolve(context.Background(), fmt.Sprintf("h%d.example.com", i), nil)
 		}(i)
 	}
 	time.Sleep(100 * time.Millisecond)
@@ -355,7 +356,7 @@ func TestResolverTimeout(t *testing.T) {
 	bl := &blockLookup{gate: make(chan struct{})}
 	r := NewResolver(ResolverOptions{Lookup: bl, Timeout: 50 * time.Millisecond})
 	start := time.Now()
-	_, _ = r.Resolve(context.Background(), "a.example.com", false)
+	_, _ = r.Resolve(context.Background(), "a.example.com", nil)
 	if time.Since(start) > 2*time.Second {
 		t.Fatal("lookup was not bounded by the timeout")
 	}
@@ -407,15 +408,14 @@ func TestRefresherNoCallWhenNothingResolvedAndStaticOnly(t *testing.T) {
 // "desired == static" never reached the kernel and revoked addresses stayed
 // allowed. A FRESH refresher must reconcile an armed workload even when its
 // declaration was removed while the daemon was down.
-func TestRefresherFirstSightReconcilesArmedWorkloadWithoutDeclaration(t *testing.T) {
+func TestRefresherFirstSightReconcilesArmedWorkloadWithoutHostnames(t *testing.T) {
 	clock := &fakeClock{t: time.Unix(1_700_000_000, 0)}
 	upd := &fakeUpdater{}
 	ref, err := NewRefresher(RefresherOptions{
 		Resolver: NewResolver(ResolverOptions{Lookup: &fakeLookup{ans: map[string][]string{}, ttl: time.Minute}, Now: clock.Now, RatePerSecond: 1000, Burst: 1000}),
 		Updater:  upd, Now: clock.Now,
-		Decls: func() (map[string]Decl, error) { return map[string]Decl{}, nil }, // declaration gone
-		Static: func(string) ([]egressguard.Endpoint, error) {
-			return []egressguard.Endpoint{ep("203.0.113.9", 5432)}, nil
+		Policy: func(string) (Allowed, error) { // the signed policy lists no hostnames any more
+			return Allowed{Static: []egressguard.Endpoint{ep("203.0.113.9", 5432)}}, nil
 		},
 		Armed: func() []string { return []string{"dnsapp"} },
 	})
@@ -516,7 +516,7 @@ func TestRefresherRebindingAnswerKeepsPrevious(t *testing.T) {
 // likes cannot push the allow set past static + names*MaxAddrsPerName, and
 // can never add an endpoint on a port/proto the owner did not declare.
 func TestRefresherHostileResolverBounded(t *testing.T) {
-	d := Decl{Names: []Name{{Host: "a.example.com", Port: 443, Proto: "tcp"}, {Host: "b.example.com", Port: 53, Proto: "udp"}}}
+	d := decl{Names: []Name{{Host: "a.example.com", Port: 443, Proto: "tcp"}, {Host: "b.example.com", Port: 53, Proto: "udp"}}}
 	rig := newRig(t, d)
 	var many []string
 	for i := 1; i <= 200; i++ {
@@ -574,22 +574,47 @@ func TestRefresherUpdaterErrorKeepsStateAndRetries(t *testing.T) {
 	}
 }
 
-func TestRefresherStaticErrorSkipsWorkload(t *testing.T) {
-	rig := newRig(t, oneName())
-	rig.ref.o.Static = func(string) ([]egressguard.Endpoint, error) { return nil, errors.New("policy store closed") }
-	rig.look.set("api.example.com", "93.184.216.34")
-	rig.ref.Refresh(context.Background())
-	if rig.upd.calls != 0 {
-		t.Fatal("updated without knowing the static policy (could drop static endpoints)")
-	}
-}
-
-func TestRefresherDeclRemovalNarrowsToStatic(t *testing.T) {
+// No active (or verifiable) policy: nothing is changed and nothing is added.
+func TestRefresherPolicyErrorSkipsWorkloadAndNeverWidens(t *testing.T) {
 	rig := newRig(t, oneName(), ep("203.0.113.9", 5432))
 	rig.look.set("api.example.com", "93.184.216.34")
 	ctx := context.Background()
 	rig.ref.Refresh(ctx)
-	rig.ref.o.Decls = func() (map[string]Decl, error) { return map[string]Decl{}, nil }
+	if rig.upd.calls != 1 {
+		t.Fatal("no initial update")
+	}
+	rig.ref.o.Policy = func(string) (Allowed, error) {
+		return Allowed{}, errors.New("policy does not verify: policy hash mismatch (modified)")
+	}
+	rig.look.set("api.example.com", "93.184.216.99") // resolver change that must NOT be applied
+	rig.clock.Add(5 * time.Minute)
+	rig.ref.Refresh(ctx)
+	if rig.upd.calls != 1 {
+		t.Fatalf("updated although the policy could not be verified: %d calls", rig.upd.calls)
+	}
+	if e := rig.ref.Status().Workloads[0].LastError; !strings.Contains(e, "active policy") {
+		t.Fatalf("policy failure not exposed: %q", e)
+	}
+}
+
+// A workload with no policy at all is never given an allow set.
+func TestRefresherFirstSightWithPolicyErrorUpdatesNothing(t *testing.T) {
+	rig := newRig(t, oneName())
+	rig.ref.o.Policy = func(string) (Allowed, error) { return Allowed{}, errors.New("no active policy") }
+	rig.ref.Refresh(context.Background())
+	if rig.upd.calls != 0 {
+		t.Fatalf("updated without a policy: %d", rig.upd.calls)
+	}
+}
+
+// Removing a hostname from the signed policy (a new activated version)
+// withdraws its addresses on the next cycle.
+func TestRefresherNameRemovedFromPolicyNarrowsToStatic(t *testing.T) {
+	rig := newRig(t, oneName(), ep("203.0.113.9", 5432))
+	rig.look.set("api.example.com", "93.184.216.34")
+	ctx := context.Background()
+	rig.ref.Refresh(ctx)
+	rig.decl.Names = nil
 	rig.clock.Add(2 * time.Minute)
 	rig.ref.Refresh(ctx)
 	if rig.upd.calls != 2 || ips(rig.upd.last) != "203.0.113.9:5432" {
@@ -597,21 +622,119 @@ func TestRefresherDeclRemovalNarrowsToStatic(t *testing.T) {
 	}
 }
 
-func TestRefresherDeclLoadErrorKeepsDecls(t *testing.T) {
+// THE point of the change: a name that is not in the signed policy is never
+// resolved and never reaches the kernel, however the resolver answers.
+func TestRefresherResolvesOnlyNamesInThePolicy(t *testing.T) {
 	rig := newRig(t, oneName())
 	rig.look.set("api.example.com", "93.184.216.34")
-	ctx := context.Background()
-	rig.ref.Refresh(ctx)
-	rig.ref.o.Decls = func() (map[string]Decl, error) { return nil, errors.New("file is group-writable") }
+	rig.look.set("evil.example.com", "198.51.100.66")
+	rig.ref.Refresh(context.Background())
+	if ips(rig.upd.last) != "93.184.216.34:443" {
+		t.Fatalf("set %s", ips(rig.upd.last))
+	}
+	rig.look.mu.Lock()
+	calls := rig.look.calls
+	rig.look.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("looked up %d names; only the one in the policy may be resolved", calls)
+	}
+}
+
+// A bad name list (wildcard, IP literal, too many) refuses the WHOLE list:
+// the workload falls back to its static set and the reason is exposed.
+func TestRefresherInvalidNameListFallsBackToStatic(t *testing.T) {
+	var tooMany []Name
+	for i := 0; i <= MaxNamesPerWorkload; i++ {
+		tooMany = append(tooMany, Name{Host: fmt.Sprintf("h%d.example.com", i), Port: 443, Proto: "tcp"})
+	}
+	cases := map[string][]Name{
+		"wildcard":   {{"api.example.com", 443, "tcp"}, {"*.example.com", 443, "tcp"}},
+		"ip literal": {{"api.example.com", 443, "tcp"}, {"10.0.0.1", 443, "tcp"}},
+		"too many":   tooMany,
+	}
+	for name, names := range cases {
+		rig := newRig(t, decl{Names: names}, ep("203.0.113.9", 5432))
+		for _, n := range names {
+			rig.look.set(n.Host, "93.184.216.34")
+		}
+		rig.ref.Refresh(context.Background())
+		if rig.upd.calls != 1 || ips(rig.upd.last) != "203.0.113.9:5432" {
+			t.Errorf("%s: dynamic addresses applied from an invalid list: calls=%d set=%s", name, rig.upd.calls, ips(rig.upd.last))
+		}
+		if e := rig.ref.Status().Workloads[0].LastError; !strings.Contains(e, "hostnames refused") {
+			t.Errorf("%s: refusal not exposed: %q", name, e)
+		}
+	}
+}
+
+// A name resolving to loopback / metadata is refused (previous set kept),
+// unless the signed STATIC policy lists that exact address.
+func TestRefresherLoopbackAndMetadataRefusedUnlessStaticallyListed(t *testing.T) {
+	for _, bad := range []string{"127.0.0.1", "169.254.169.254"} {
+		rig := newRig(t, oneName(), ep("203.0.113.9", 5432))
+		rig.look.set("api.example.com", bad)
+		rig.ref.Refresh(context.Background())
+		if ips(rig.upd.last) != "203.0.113.9:5432" {
+			t.Errorf("%s reached the kernel: %s", bad, ips(rig.upd.last))
+		}
+		// listed exactly in the static policy (any port): then it is allowed on the name's port
+		rig2 := newRig(t, oneName(), ep(bad, 80))
+		rig2.look.set("api.example.com", bad)
+		rig2.ref.Refresh(context.Background())
+		if ips(rig2.upd.last) != bad+":443,"+bad+":80" && ips(rig2.upd.last) != bad+":80,"+bad+":443" {
+			t.Errorf("%s explicitly listed was not applied: %s", bad, ips(rig2.upd.last))
+		}
+	}
+}
+
+// Wildcard and CNAME rules are written down in the package doc; this pins the
+// behaviour the doc states: only exact names are looked up, and an answer is
+// judged by its addresses alone (the resolver follows CNAMEs; whatever the
+// chain ends in is filtered like any answer).
+func TestRefresherCNAMEChainJudgedByAddressesOnly(t *testing.T) {
+	rig := newRig(t, oneName())
+	// api.example.com is a CNAME to cdn.evil.net, which answers with metadata: refused.
+	rig.look.set("api.example.com", "169.254.169.254")
+	rig.ref.Refresh(context.Background())
+	if len(rig.upd.last) != 0 {
+		t.Fatalf("CNAME target resolving to metadata reached the kernel: %s", ips(rig.upd.last))
+	}
+	// ...and a CNAME to a public address is followed (that is the documented limit).
+	rig.look.set("api.example.com", "198.51.100.7")
 	rig.clock.Add(2 * time.Minute)
+	rig.ref.Refresh(context.Background())
+	if ips(rig.upd.last) != "198.51.100.7:443" {
+		t.Fatalf("set %s", ips(rig.upd.last))
+	}
+}
+
+// A resolver change (the name moves to a new IP) is followed once the answer
+// TTL expires and the update interval has passed.
+func TestRefresherFollowsNameMovingToANewIPWithinTTL(t *testing.T) {
+	rig := newRig(t, oneName())
+	rig.look.ttl = 45 * time.Second
+	ctx := context.Background()
+	rig.look.set("api.example.com", "93.184.216.34")
 	rig.ref.Refresh(ctx)
-	if rig.upd.calls != 1 || rig.ref.Status().DeclsError == "" {
-		t.Fatalf("calls=%d status=%+v", rig.upd.calls, rig.ref.Status())
+	rig.look.set("api.example.com", "93.184.216.77")
+	rig.clock.Add(20 * time.Second) // inside the TTL: still the cached answer
+	rig.ref.Refresh(ctx)
+	if ips(rig.upd.last) != "93.184.216.34:443" {
+		t.Fatalf("followed a change before the TTL expired: %s", ips(rig.upd.last))
+	}
+	rig.clock.Add(61 * time.Second) // TTL and the 60s update floor are both over
+	rig.ref.Refresh(ctx)
+	if rig.upd.calls != 2 || ips(rig.upd.last) != "93.184.216.77:443" {
+		t.Fatalf("name move not followed: calls=%d set=%s", rig.upd.calls, ips(rig.upd.last))
 	}
 }
 
 func TestNewRefresherRequiresParts(t *testing.T) {
 	if _, err := NewRefresher(RefresherOptions{}); err == nil {
 		t.Fatal("empty options accepted")
+	}
+	r := NewResolver(ResolverOptions{})
+	if _, err := NewRefresher(RefresherOptions{Resolver: r, Updater: &fakeUpdater{}, Policy: func(string) (Allowed, error) { return Allowed{}, nil }}); err == nil {
+		t.Fatal("a refresher without the armed-workload list was accepted")
 	}
 }

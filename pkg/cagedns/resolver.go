@@ -43,10 +43,6 @@ type ResolverOptions struct {
 	Now             func() time.Time
 }
 
-type cacheKey struct {
-	host         string
-	allowPrivate bool
-}
 type cacheEntry struct {
 	addrs   []netip.Addr
 	expires time.Time
@@ -58,7 +54,7 @@ type Resolver struct {
 	sem chan struct{}
 
 	mu     sync.Mutex
-	cache  map[cacheKey]cacheEntry
+	cache  map[string]cacheEntry
 	tokens float64
 	last   time.Time
 }
@@ -94,7 +90,7 @@ func NewResolver(o ResolverOptions) *Resolver {
 	if o.Now == nil {
 		o.Now = time.Now
 	}
-	return &Resolver{o: o, sem: make(chan struct{}, o.MaxConcurrent), cache: map[cacheKey]cacheEntry{},
+	return &Resolver{o: o, sem: make(chan struct{}, o.MaxConcurrent), cache: map[string]cacheEntry{},
 		tokens: float64(o.Burst), last: o.Now()}
 }
 
@@ -124,19 +120,26 @@ func (r *Resolver) takeToken() bool {
 	return true
 }
 
+// Explicit is the set of exact addresses the signed policy's static egress
+// entries already list. An answer address in a restricted range (loopback,
+// link-local, metadata, private, CGNAT) is accepted ONLY if it is in this set;
+// nil means none is.
+type Explicit map[netip.Addr]struct{}
+
 // Resolve returns the validated, sorted addresses of host. ANY refused or
 // invalid address in the answer refuses the WHOLE answer: a mixed answer is
-// a compromised or rebinding resolver, not a partly usable one.
-func (r *Resolver) Resolve(ctx context.Context, host string, allowPrivate bool) ([]netip.Addr, error) {
+// a compromised or rebinding resolver, not a partly usable one. The cache
+// holds the validated answer for its (clamped) TTL; the restricted-range rule
+// is re-applied on every call because explicit is per workload.
+func (r *Resolver) Resolve(ctx context.Context, host string, explicit Explicit) ([]netip.Addr, error) {
 	if err := ValidateHost(host); err != nil {
 		return nil, err
 	}
-	key := cacheKey{host, allowPrivate}
 	r.mu.Lock()
-	if e, ok := r.cache[key]; ok && r.o.Now().Before(e.expires) {
-		out := append([]netip.Addr(nil), e.addrs...)
+	if e, ok := r.cache[host]; ok && r.o.Now().Before(e.expires) {
+		raw := append([]netip.Addr(nil), e.addrs...)
 		r.mu.Unlock()
-		return out, nil
+		return r.Filter(host, raw, explicit)
 	}
 	r.mu.Unlock()
 
@@ -155,18 +158,18 @@ func (r *Resolver) Resolve(ctx context.Context, host string, allowPrivate bool) 
 	if err != nil {
 		return nil, fmt.Errorf("resolve %s: %w", host, err)
 	}
-	addrs, err := r.Filter(host, raw, allowPrivate)
+	addrs, err := r.Filter(host, raw, explicit)
 	if err != nil {
 		return nil, err
 	}
 	r.mu.Lock()
-	r.cache[key] = cacheEntry{addrs: addrs, expires: r.o.Now().Add(r.clampTTL(ttl))}
+	r.cache[host] = cacheEntry{addrs: addrs, expires: r.o.Now().Add(r.clampTTL(ttl))}
 	r.mu.Unlock()
 	return append([]netip.Addr(nil), addrs...), nil
 }
 
 // Filter validates a raw answer.
-func (r *Resolver) Filter(host string, raw []netip.Addr, allowPrivate bool) ([]netip.Addr, error) {
+func (r *Resolver) Filter(host string, raw []netip.Addr, explicit Explicit) ([]netip.Addr, error) {
 	if len(raw) == 0 {
 		return nil, fmt.Errorf("%w: %s has no addresses", ErrRefused, host)
 	}
@@ -177,7 +180,7 @@ func (r *Resolver) Filter(host string, raw []netip.Addr, allowPrivate bool) ([]n
 	var out []netip.Addr
 	for _, a := range raw {
 		a = a.Unmap()
-		if why := refuseReason(a, allowPrivate); why != "" {
+		if why := refuseReason(a, explicit); why != "" {
 			return nil, fmt.Errorf("%w: %s resolved to %s (%s)", ErrRefused, host, a, why)
 		}
 		if !seen[a] {
@@ -195,22 +198,35 @@ var (
 	cgnat      = netip.MustParsePrefix("100.64.0.0/10")
 )
 
-func refuseReason(a netip.Addr, allowPrivate bool) string {
+// refuseReason is why an answer address is unusable ("" = usable). Invalid,
+// unspecified and multicast addresses are never usable. Loopback, link-local,
+// the metadata addresses, private and CGNAT space are usable only when the
+// exact address is in explicit (the signed static policy already allows it).
+func refuseReason(a netip.Addr, explicit Explicit) string {
 	switch {
 	case !a.IsValid() || a.Zone() != "":
 		return "invalid address"
 	case a.IsUnspecified():
 		return "unspecified"
-	case a == metadataV4 || a == metadataV6:
-		return "cloud metadata address"
-	case a.IsLoopback():
-		return "loopback"
-	case a.IsLinkLocalUnicast() || a.IsLinkLocalMulticast() || a.IsInterfaceLocalMulticast():
-		return "link-local"
 	case a.IsMulticast():
 		return "multicast"
-	case !allowPrivate && (a.IsPrivate() || cgnat.Contains(a)):
-		return "private address space not declared with allow_private"
 	}
-	return ""
+	why := ""
+	switch {
+	case a == metadataV4 || a == metadataV6:
+		why = "cloud metadata address"
+	case a.IsLoopback():
+		why = "loopback"
+	case a.IsLinkLocalUnicast():
+		why = "link-local"
+	case a.IsPrivate() || cgnat.Contains(a):
+		why = "private address space"
+	}
+	if why == "" {
+		return ""
+	}
+	if _, ok := explicit[a]; ok {
+		return ""
+	}
+	return why + " not listed in the signed static egress entries"
 }

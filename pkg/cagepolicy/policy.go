@@ -101,9 +101,16 @@ type EgressAllow struct {
 	Basis []Basis  `json:"basis"`
 }
 
-// NamedAllow is an owner-added egress item keyed by a DOMAIN. A domain has
-// no kernel tuple: it contributes NOTHING to EgressEndpoints. It is kept for
-// audit and for a future DNS-bound enforcer; until then it allows nothing.
+// NamedAllow is an owner-added egress item keyed by a HOSTNAME (exact name,
+// port, protocol). It is the SIGNED hostname allow list of a workload: part of
+// the signed review candidate, hashed, shown in the review diff (kind
+// "egress_named") and activated like every other egress entry. A name has no
+// kernel tuple, so it contributes NOTHING to EgressEndpoints. It takes effect
+// only through pkg/cagedns (daemon option cage.dns_refresh, default off),
+// which resolves exactly these names and applies the validated addresses via
+// the atomic allow-set replacement. The JSON key keeps its original name
+// ("egress_named_not_enforceable") because renaming it would change the hash of
+// every existing policy.
 type NamedAllow struct {
 	Name  string  `json:"name"`
 	Port  uint16  `json:"port"`
@@ -294,8 +301,9 @@ func (p Policy) EntryCount() int {
 	return len(p.Egress) + len(p.Exec) + len(p.Listen) + len(p.Files)
 }
 
-// NamedNotEnforced is the number of owner-added domain allows: they have no
-// kernel tuple and allow nothing until a DNS-bound enforcer exists.
+// NamedNotEnforced is the number of signed hostname allows. They have no
+// kernel tuple: they allow nothing by themselves and only take effect when
+// pkg/cagedns resolves them (cage.dns_refresh).
 func (p Policy) NamedNotEnforced() int { return len(p.EgressNamed) }
 
 // RecordOnly is the number of accepted db/secret items (audit only).
