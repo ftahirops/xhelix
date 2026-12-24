@@ -52,6 +52,7 @@ func main() {
 	root.AddCommand(newSafetyCmd())
 	root.AddCommand(newTLSCmd())
 	root.AddCommand(newTelemetryCmd())
+	root.AddCommand(newHealthCmd())
 	root.AddCommand(newTracePolicyCmd())
 	root.AddCommand(newProcTreeCmd())
 	root.AddCommand(newNetflowCmd())

@@ -1,0 +1,18 @@
+[Unit]
+Description=xhelix liveness check
+Documentation=https://github.com/xhelix/xhelix
+# This unit FAILING is the alert (heartbeat stale, API down, disk floor, store
+# over cap, a caged workload not verified). Attach delivery with a drop-in:
+#   [Unit]
+#   OnFailure=my-alert@%n.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/xhelixctl health
+TimeoutStartSec=30s
+Nice=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadOnlyPaths=/run/xhelix /var/lib/xhelix

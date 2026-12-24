@@ -1,0 +1,144 @@
+package main
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/xhelix/xhelix/pkg/cagearm"
+)
+
+type healthEnv struct {
+	run, state string
+	now        time.Time
+	free       uint64
+	cages      []cagearm.Status
+	apiErr     error
+}
+
+func newHealthEnv(t *testing.T) *healthEnv {
+	e := &healthEnv{run: t.TempDir(), state: t.TempDir(), now: time.Unix(2_000_000, 0), free: 50 << 30}
+	if err := os.WriteFile(filepath.Join(e.run, "xhelix.heartbeat"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.beat(e.now)
+	return e
+}
+
+func (e *healthEnv) beat(at time.Time) {
+	_ = os.Chtimes(filepath.Join(e.run, "xhelix.heartbeat"), at, at)
+}
+
+func (e *healthEnv) opts() healthOpts {
+	return healthOpts{RunDir: e.run, StateDir: e.state, MaxHeartbeatAge: 60 * time.Second, MinFreeBytes: 2 << 30,
+		MaxHotBytes: 3 << 30, MaxArchiveBytes: 1280 << 20, Now: func() time.Time { return e.now },
+		FreeOf:   func(string) (uint64, error) { return e.free, nil },
+		CageList: func() ([]cagearm.Status, error) { return e.cages, e.apiErr }}
+}
+
+func failed(fs []healthFinding) map[string]string {
+	out := map[string]string{}
+	for _, f := range fs {
+		if !f.OK {
+			out[f.Name] = f.Detail
+		}
+	}
+	return out
+}
+
+func TestHealthyHostPasses(t *testing.T) {
+	e := newHealthEnv(t)
+	e.cages = []cagearm.Status{{Workload: "a", State: cagearm.StateArmed}, {Workload: "b", State: cagearm.StateUnarmed}}
+	if bad := failed(runHealthChecks(e.opts())); len(bad) != 0 {
+		t.Fatalf("a healthy host failed: %v", bad)
+	}
+}
+
+// Each failure mode that went unnoticed on vps1 must be caught.
+func TestHealthCatchesWhatWentUnnoticed(t *testing.T) {
+	t.Run("daemon stopped: no heartbeat file", func(t *testing.T) {
+		e := newHealthEnv(t)
+		_ = os.Remove(filepath.Join(e.run, "xhelix.heartbeat"))
+		if _, ok := failed(runHealthChecks(e.opts()))["heartbeat"]; !ok {
+			t.Fatal("a stopped daemon was not reported")
+		}
+	})
+	t.Run("daemon hung: old heartbeat", func(t *testing.T) {
+		e := newHealthEnv(t)
+		e.beat(e.now.Add(-5 * time.Minute))
+		if d, ok := failed(runHealthChecks(e.opts()))["heartbeat"]; !ok || !strings.Contains(d, "hung or stopped") {
+			t.Fatalf("hung daemon: %q", d)
+		}
+	})
+	t.Run("API never started (the 18-day stale-socket case)", func(t *testing.T) {
+		e := newHealthEnv(t)
+		e.apiErr = errors.New("dial unix /run/xhelix/xhelix.sock: connect: connection refused")
+		if _, ok := failed(runHealthChecks(e.opts()))["api"]; !ok {
+			t.Fatal("a daemon with no API passed")
+		}
+	})
+	t.Run("disk almost full", func(t *testing.T) {
+		e := newHealthEnv(t)
+		e.free = 500 << 20
+		if _, ok := failed(runHealthChecks(e.opts()))["disk_free"]; !ok {
+			t.Fatal("low disk was not reported")
+		}
+	})
+	t.Run("store over its cap", func(t *testing.T) {
+		e := newHealthEnv(t)
+		if err := os.WriteFile(filepath.Join(e.state, "hot.db"), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(filepath.Join(e.state, "hot.db"), 4<<30); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := failed(runHealthChecks(e.opts()))["hot_store_size"]; !ok {
+			t.Fatal("a 4 GiB hot store passed a 3 GiB limit")
+		}
+	})
+	t.Run("archive over its cap", func(t *testing.T) {
+		e := newHealthEnv(t)
+		cold := filepath.Join(e.state, "cold")
+		if err := os.MkdirAll(cold, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		f := filepath.Join(cold, "ev-1.jsonl.gz")
+		if err := os.WriteFile(f, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Truncate(f, 2<<30)
+		if _, ok := failed(runHealthChecks(e.opts()))["archive_size"]; !ok {
+			t.Fatal("an oversized archive passed")
+		}
+	})
+	t.Run("old SQLite cold.db left behind", func(t *testing.T) {
+		e := newHealthEnv(t)
+		if err := os.WriteFile(filepath.Join(e.state, "cold.db"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := failed(runHealthChecks(e.opts()))["legacy_cold_db"]; !ok {
+			t.Fatal("a leftover cold.db was not reported")
+		}
+	})
+	t.Run("a caged workload whose cage is not in force", func(t *testing.T) {
+		e := newHealthEnv(t)
+		e.cages = []cagearm.Status{{Workload: "app1", State: cagearm.StateBroken, Reason: "armed in an earlier boot"}}
+		if d, ok := failed(runHealthChecks(e.opts()))["cage_app1"]; !ok || !strings.Contains(d, "earlier boot") {
+			t.Fatalf("broken cage: %q", d)
+		}
+	})
+}
+
+func TestHealthCommandExitStatus(t *testing.T) {
+	cmd := newHealthCmd()
+	cmd.SetArgs([]string{"--sock", filepath.Join(t.TempDir(), "none.sock"), "--run-dir", t.TempDir(), "--state-dir", t.TempDir()})
+	var out strings.Builder
+	cmd.SetOut(&out)
+	err := cmd.Execute()
+	if err == nil || !strings.Contains(err.Error(), "unhealthy") || !strings.Contains(out.String(), "FAIL heartbeat") || !strings.Contains(out.String(), "FAIL api") {
+		t.Fatalf("a missing daemon must fail with named checks: err=%v\n%s", err, out.String())
+	}
+}

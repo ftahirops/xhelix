@@ -14,7 +14,8 @@ if command -v systemctl >/dev/null 2>&1; then
     if [ "$1" = "configure" ]; then
         # Don't auto-start on install; operator opts in.
         echo "xhelix installed. Enable with:"
-        echo "    systemctl enable --now xhelix"
+        echo "    systemctl enable --now xhelix xhelix-health.timer"
+        echo "(enable the daemon at boot: caged workloads stay down until it is running)"
     fi
 fi
 

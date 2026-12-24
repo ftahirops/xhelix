@@ -1,0 +1,151 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/xhelix/xhelix/pkg/cagearm"
+)
+
+// `xhelixctl health` is the liveness check a timer runs every minute. It
+// exists because on vps1 the daemon was stopped for 4 days and its local API
+// never started for 18, and nothing noticed. It exits non-zero, printing one
+// line per failed check, so a failed systemd unit (and OnFailure=) is the
+// alert.
+
+type healthFinding struct {
+	Name   string
+	OK     bool
+	Detail string
+}
+
+type healthOpts struct {
+	RunDir          string
+	StateDir        string
+	MaxHeartbeatAge time.Duration
+	MinFreeBytes    uint64
+	MaxHotBytes     int64
+	MaxArchiveBytes int64
+
+	Now      func() time.Time
+	FreeOf   func(path string) (uint64, error)
+	CageList func() ([]cagearm.Status, error) // also the API liveness probe
+}
+
+func dirBytes(root string) int64 {
+	var n int64
+	_ = filepath.Walk(root, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && info.Mode().IsRegular() {
+			n += info.Size()
+		}
+		return nil
+	})
+	return n
+}
+
+func runHealthChecks(o healthOpts) []healthFinding {
+	var out []healthFinding
+	add := func(name string, ok bool, format string, a ...any) {
+		out = append(out, healthFinding{Name: name, OK: ok, Detail: fmt.Sprintf(format, a...)})
+	}
+
+	// 1. The daemon rewrites its heartbeat every 15 s and removes its pid file
+	// on a clean stop, so a missing or old heartbeat means it is not running.
+	hb := filepath.Join(o.RunDir, "xhelix.heartbeat")
+	if info, err := os.Stat(hb); err != nil {
+		add("heartbeat", false, "%s: %v (the daemon is not running)", hb, err)
+	} else if age := o.Now().Sub(info.ModTime()); age > o.MaxHeartbeatAge {
+		add("heartbeat", false, "last heartbeat %s ago (limit %s): the daemon is hung or stopped", age.Round(time.Second), o.MaxHeartbeatAge)
+	} else {
+		add("heartbeat", true, "%s ago", age.Round(time.Second))
+	}
+
+	// 2. The local API answers. Also gives the cage state for check 5.
+	var cages []cagearm.Status
+	cages, err := o.CageList()
+	if err != nil {
+		add("api", false, "the local API does not answer: %v", err)
+	} else {
+		add("api", true, "answers")
+	}
+
+	// 3. Free space on the state directory's filesystem.
+	if free, err := o.FreeOf(o.StateDir); err != nil {
+		add("disk_free", false, "cannot read free space of %s: %v", o.StateDir, err)
+	} else {
+		add("disk_free", free >= o.MinFreeBytes, "%.1f GiB free (floor %.1f GiB)", float64(free)/(1<<30), float64(o.MinFreeBytes)/(1<<30))
+	}
+
+	// 4. The stores stay within their caps. This is the check that would have
+	// caught the 52 GB cold.db on the day it started growing.
+	if info, err := os.Stat(filepath.Join(o.StateDir, "hot.db")); err == nil {
+		add("hot_store_size", info.Size() <= o.MaxHotBytes, "%.2f GiB (limit %.2f GiB)", float64(info.Size())/(1<<30), float64(o.MaxHotBytes)/(1<<30))
+	}
+	if n := dirBytes(filepath.Join(o.StateDir, "cold")); n > 0 || dirExistsAt(filepath.Join(o.StateDir, "cold")) {
+		add("archive_size", n <= o.MaxArchiveBytes, "%.2f GiB (limit %.2f GiB)", float64(n)/(1<<30), float64(o.MaxArchiveBytes)/(1<<30))
+	}
+	if info, err := os.Lstat(filepath.Join(o.StateDir, "cold.db")); err == nil && info.Size() > 0 {
+		add("legacy_cold_db", false, "an old SQLite cold.db of %.1f GiB is still on disk and unused; delete it", float64(info.Size())/(1<<30))
+	}
+
+	// 5. A caged workload whose cage is not armed must not be running.
+	if err == nil {
+		bad := 0
+		for _, st := range cages {
+			if st.State != cagearm.StateUnarmed && st.State != cagearm.StateArmed {
+				bad++
+				add("cage_"+st.Workload, false, "%s: %s", st.State, st.Reason)
+			}
+		}
+		if bad == 0 {
+			add("cages", true, "%d workload(s) checked, none unverified", len(cages))
+		}
+	}
+	return out
+}
+
+func dirExistsAt(p string) bool {
+	info, err := os.Stat(p)
+	return err == nil && info.IsDir()
+}
+
+func newHealthCmd() *cobra.Command {
+	var sock, runDir, stateDir string
+	o := healthOpts{MaxHeartbeatAge: 60 * time.Second, MinFreeBytes: 2 << 30, MaxHotBytes: 3 << 30, MaxArchiveBytes: 1280 << 20}
+	cmd := &cobra.Command{Use: "health", SilenceUsage: true, SilenceErrors: true,
+		Short: "Liveness check: heartbeat, API, disk floor, store caps, cage state (exit 1 on any failure)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			o.RunDir, o.StateDir, o.Now, o.FreeOf = runDir, stateDir, time.Now, freeBytesOf
+			o.CageList = func() ([]cagearm.Status, error) {
+				var list []cagearm.Status
+				return list, cageCall(sock, "cage.status", nil, &list)
+			}
+			var failed []string
+			for _, f := range runHealthChecks(o) {
+				state := "OK  "
+				if !f.OK {
+					state = "FAIL"
+					failed = append(failed, f.Name)
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "%s %s: %s\n", state, san(f.Name), san(f.Detail))
+			}
+			if len(failed) > 0 {
+				return fmt.Errorf("xhelix is unhealthy: %s", strings.Join(failed, ", "))
+			}
+			return nil
+		}}
+	cmd.Flags().StringVar(&sock, "sock", defaultSock, "daemon LocalAPI socket")
+	cmd.Flags().StringVar(&runDir, "run-dir", "/run/xhelix", "daemon runtime directory (heartbeat file)")
+	cmd.Flags().StringVar(&stateDir, "state-dir", "/var/lib/xhelix", "daemon state directory")
+	cmd.Flags().DurationVar(&o.MaxHeartbeatAge, "max-heartbeat-age", o.MaxHeartbeatAge, "fail if the heartbeat is older than this")
+	cmd.Flags().Uint64Var(&o.MinFreeBytes, "min-free-bytes", o.MinFreeBytes, "fail if the state filesystem has less free space")
+	cmd.Flags().Int64Var(&o.MaxHotBytes, "max-hot-bytes", o.MaxHotBytes, "fail if hot.db is larger")
+	cmd.Flags().Int64Var(&o.MaxArchiveBytes, "max-archive-bytes", o.MaxArchiveBytes, "fail if the event archive is larger")
+	return cmd
+}
