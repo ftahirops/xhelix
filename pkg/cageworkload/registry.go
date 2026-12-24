@@ -42,6 +42,9 @@ const (
 
 	KindSystemd  = "systemd"
 	KindLauncher = "launcher"
+	// KindContainer is a Docker/Podman container created under the cage slice
+	// (container.go). User is the numeric non-root uid:gid it runs as.
+	KindContainer = "container"
 
 	// MaxWorkloads bounds the registry; MaxFiles and MaxFileBytes bound what
 	// Load will read.
@@ -116,8 +119,13 @@ func (w Workload) Validate() error {
 		if w.User == "root" {
 			return fmt.Errorf("workload %q: a launcher workload must not run as root (root can leave its cage)", w.Name)
 		}
+	case KindContainer:
+		if w.Unit != "" {
+			return fmt.Errorf("workload %q: 'unit' is only for kind %q", w.Name, KindSystemd)
+		}
+		return validateContainerUser(w.Name, w.User)
 	default:
-		return fmt.Errorf("workload %q: kind %q must be %q or %q", w.Name, w.Kind, KindSystemd, KindLauncher)
+		return fmt.Errorf("workload %q: kind %q must be %q, %q or %q", w.Name, w.Kind, KindSystemd, KindLauncher, KindContainer)
 	}
 	return nil
 }
