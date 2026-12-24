@@ -4,12 +4,14 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/xhelix/xhelix/pkg/cagearm"
+	"github.com/xhelix/xhelix/pkg/cageworkload"
 )
 
 // `xhelixctl health` is the liveness check a timer runs every minute. It
@@ -39,6 +41,10 @@ type healthOpts struct {
 	Now      func() time.Time
 	FreeOf   func(path string) (uint64, error)
 	CageList func() ([]cagearm.Status, error) // also the API liveness probe
+	// LoadedWorkloads is what the running daemon loaded at start; DiskWorkloads
+	// is the registry directory now. Either nil skips the check.
+	LoadedWorkloads func() ([]string, error)
+	DiskWorkloads   func() ([]string, error)
 }
 
 func dirBytes(root string) int64 {
@@ -118,6 +124,42 @@ func runHealthChecks(o healthOpts) []healthFinding {
 			add("cages", true, "%d workload(s) checked, none unverified", len(cages))
 		}
 	}
+	// 6. The daemon reads the workload registry once, at start. A workload
+	// enrolled (or removed) afterwards is not collected, learned or caged by the
+	// running daemon; found on the test VM, where a new app showed "0 slices in
+	// scope" with no message at all.
+	if err == nil && o.LoadedWorkloads != nil && o.DiskWorkloads != nil {
+		loaded, e1 := o.LoadedWorkloads()
+		disk, e2 := o.DiskWorkloads()
+		switch {
+		case e1 != nil || e2 != nil:
+			add("registry", false, "cannot compare the workload registry: daemon=%v disk=%v", e1, e2)
+		default:
+			if only := setDiff(disk, loaded); len(only) > 0 {
+				add("registry", false, "registered on disk but not loaded by the running daemon: %s (restart xhelix to load them)", strings.Join(only, ", "))
+			} else if only := setDiff(loaded, disk); len(only) > 0 {
+				add("registry", false, "loaded by the running daemon but no longer registered: %s (restart xhelix)", strings.Join(only, ", "))
+			} else {
+				add("registry", true, "%d workload(s) loaded, in sync with the directory", len(loaded))
+			}
+		}
+	}
+	return out
+}
+
+// setDiff returns the sorted members of a that are not in b.
+func setDiff(a, b []string) []string {
+	in := map[string]bool{}
+	for _, s := range b {
+		in[s] = true
+	}
+	var out []string
+	for _, s := range a {
+		if !in[s] {
+			out = append(out, s)
+		}
+	}
+	sort.Strings(out)
 	return out
 }
 
@@ -137,6 +179,21 @@ func newHealthCmd() *cobra.Command {
 			o.CageList = func() ([]cagearm.Status, error) {
 				var list []cagearm.Status
 				return list, cageCall(sock, "cage.status", nil, &list)
+			}
+			o.LoadedWorkloads = func() ([]string, error) {
+				var names []string
+				return names, cageCall(sock, "cage.workloads", nil, &names)
+			}
+			o.DiskWorkloads = func() ([]string, error) {
+				reg, err := cageworkload.Load(cageworkload.DefaultDir)
+				if err != nil {
+					return nil, err
+				}
+				var names []string
+				for _, w := range reg.All() {
+					names = append(names, w.Name)
+				}
+				return names, nil
 			}
 			var failed []string
 			for _, f := range runHealthChecks(o) {

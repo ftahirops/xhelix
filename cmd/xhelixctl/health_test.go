@@ -161,6 +161,39 @@ func TestHealthStartGrace(t *testing.T) {
 	}
 }
 
+// A workload enrolled after the daemon started is invisible to it; health must say so.
+func TestHealthCatchesRegistryDrift(t *testing.T) {
+	set := func(names ...string) func() ([]string, error) {
+		return func() ([]string, error) { return names, nil }
+	}
+	check := func(loaded, disk func() ([]string, error)) (bool, string) {
+		e := newHealthEnv(t)
+		o := e.opts()
+		o.LoadedWorkloads, o.DiskWorkloads = loaded, disk
+		for _, f := range runHealthChecks(o) {
+			if f.Name == "registry" {
+				return f.OK, f.Detail
+			}
+		}
+		return false, "no registry finding"
+	}
+	if ok, d := check(set("app1", "app2"), set("app2", "app1")); !ok {
+		t.Fatalf("in-sync registries failed: %s", d)
+	}
+	if ok, d := check(set("app2"), set("app1", "app2")); ok || !strings.Contains(d, "not loaded by the running daemon: app1") || !strings.Contains(d, "restart xhelix") {
+		t.Fatalf("a workload enrolled after start: ok=%v %q", ok, d)
+	}
+	if ok, d := check(set("app1", "ghost"), set("app1")); ok || !strings.Contains(d, "no longer registered: ghost") {
+		t.Fatalf("a workload removed after start: ok=%v %q", ok, d)
+	}
+	if ok, _ := check(func() ([]string, error) { return nil, errors.New("api down") }, set("app1")); ok {
+		t.Fatal("an unreadable daemon list passed")
+	}
+	if ok, _ := check(set("app1"), func() ([]string, error) { return nil, errors.New("bad registry") }); ok {
+		t.Fatal("an unreadable registry directory passed")
+	}
+}
+
 func TestHealthCommandExitStatus(t *testing.T) {
 	cmd := newHealthCmd()
 	cmd.SetArgs([]string{"--sock", filepath.Join(t.TempDir(), "none.sock"), "--run-dir", t.TempDir(), "--state-dir", t.TempDir()})

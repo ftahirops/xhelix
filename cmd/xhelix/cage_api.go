@@ -152,6 +152,17 @@ func registerCageHandlers(srv *localapi.Server, guard func() egressguard.Guard, 
 		log.Warn("workload cage armed", "workload", rec.Workload, "policy_version", rec.PolicyVersion, "allowed_entries", rec.Entries)
 		return rec, nil
 	})
+	// The workloads this daemon process loaded at start. The registry is read
+	// once (an immutable snapshot), so one enrolled afterwards is invisible to
+	// scoped collection and learning until a restart; `xhelixctl health`
+	// compares this list with the directory so that cannot go unnoticed.
+	handle("workloads", func(cageReq) (any, error) {
+		names := []string{}
+		for _, w := range cageWorkloadRegistry(log).All() {
+			names = append(names, w.Name)
+		}
+		return names, nil
+	})
 	handle("verify", func(r cageReq) (any, error) { return armer.Verify(r.Workload), nil })
 	handle("status", func(cageReq) (any, error) { return armer.StatusAll(), nil })
 	handle("disarm", func(r cageReq) (any, error) {

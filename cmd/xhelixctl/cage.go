@@ -92,6 +92,7 @@ func printCageWorkload(out io.Writer, w cageworkload.Workload) error {
 		fmt.Fprintf(out, "\nThen: systemctl daemon-reload && systemctl start -- '%s' && systemctl restart -- '%s'\n", san(w.SliceUnit()), san(w.Unit))
 	}
 	fmt.Fprintf(out, "\nEnrolling moves the app into its slice. It is NOT caged by that: no policy exists yet.\n")
+	fmt.Fprintf(out, "The xhelix daemon reads the workload registry once, at start: after adding or removing a workload run\n    systemctl restart xhelix\nor scoped collection and learning will not see it (`xhelixctl health` reports the mismatch).\n")
 	return nil
 }
 
