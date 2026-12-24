@@ -1,0 +1,35 @@
+name: vm-nightly
+# The kernel proof suites (make vm-*) boot a QEMU guest with the real BPF
+# programs, so they need KVM and root. GitHub-hosted runners have neither:
+# this job needs a self-hosted runner labelled `kvm`. Without one it queues and
+# never runs, so register a runner (or run `make vm-all` by hand) before relying
+# on it. Each suite leaves multi-GB payloads under /tmp/xhelix-native-vm that
+# nothing here deletes: give the runner its own cleanup.
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+
+jobs:
+  vm-all:
+    runs-on: [self-hosted, linux, kvm]
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: BPF compiler prerequisites
+        run: sudo apt-get update && sudo apt-get install -y clang-18 libbpf-dev qemu-system-x86 python3
+      - name: compile sensor objects
+        run: make ebpf CLANG=clang-18
+      - name: every kernel proof suite
+        run: sudo -E env "PATH=$PATH" make vm-all
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vm-results-${{ github.sha }}
+          path: |
+            /tmp/xhelix-native-vm/preflight-*/serial.log
+            /tmp/xhelix-native-vm/preflight-*/result.json
+          if-no-files-found: ignore

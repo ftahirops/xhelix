@@ -231,6 +231,18 @@ vm-scope-build: ebpf
 vm-scope: vm-scope-build
 	PYTHONDONTWRITEBYTECODE=1 python3 tests/vm/run_preflight.py --scope
 
+# Every kernel proof suite, one after another, stopping at the first failure.
+# Each suite leaves a multi-GB rootfs and initramfs in /tmp/xhelix-native-vm;
+# this target does NOT delete them (an uncleaned run once filled 28 GB of a
+# shared disk), it reports how much space they use so the operator clears them.
+VM_SUITES := vm-lineage vm-dnscapture vm-scope vm-egressguard vm-replyproto vm-cageslice vm-cagesystemd
+.PHONY: vm-all
+vm-all:
+	@rc=0; for t in $(VM_SUITES); do \
+	  echo "=== $$t"; $(MAKE) --no-print-directory $$t || { rc=$$?; echo "=== $$t FAILED"; break; }; \
+	done; \
+	echo "=== VM payloads left on disk (clear them when done):"; du -sh /tmp/xhelix-native-vm 2>/dev/null; exit $$rc
+
 docs-pdf:
 	@which pandoc >/dev/null 2>&1 || (echo "pandoc required for PDF generation"; exit 1)
 	@which wkhtmltopdf >/dev/null 2>&1 || (echo "wkhtmltopdf required for PDF generation"; exit 1)
