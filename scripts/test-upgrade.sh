@@ -60,7 +60,7 @@ check_state() {
 
 # 2. upgrade.
 install /tmp/xhelix-new.deb
-[ "$(vm 'dpkg-query -W -f=${Version} xhelix')" = "$newv" ] || fail "upgrade did not install $newv"
+[ "$(vm "dpkg-query -W -f='\${Version}' xhelix")" = "$newv" ] || fail "upgrade did not install $newv"
 want_up "after upgrade"
 vm 'for i in 1 2 3 4 5 6; do sudo xhelixctl health >/dev/null && exit 0; sleep 5; done; exit 1' || fail "after upgrade: xhelixctl health failed"
 ok "after upgrade: xhelixctl health passes"
@@ -68,7 +68,7 @@ check_state "after upgrade"
 
 # 3. rollback.
 install /tmp/xhelix-old.deb
-[ "$(vm 'dpkg-query -W -f=${Version} xhelix')" = "$oldv" ] || fail "rollback did not install $oldv"
+[ "$(vm "dpkg-query -W -f='\${Version}' xhelix")" = "$oldv" ] || fail "rollback did not install $oldv"
 want_up "after rollback"
 check_state "after rollback"
 
