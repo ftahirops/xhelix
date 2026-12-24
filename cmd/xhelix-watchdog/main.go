@@ -209,7 +209,17 @@ func (w *watchdog) checkChainVerifies() (int, string) {
 	if _, err := os.Stat(w.chainDir); err != nil {
 		return 3, fmt.Sprintf("chain dir %s missing: %v", w.chainDir, err)
 	}
-	out, err := exec.Command(w.verifyBin, "--chain", w.chainDir, "--pub", w.pubHex).
+	// xhelix-verify --pub takes a KEY FILE path, not the hex itself.
+	tmp, err := os.CreateTemp("", "xhelix-watchdog-pub-")
+	if err != nil {
+		return 3, fmt.Sprintf("write pubkey file: %v", err)
+	}
+	defer os.Remove(tmp.Name())
+	_, werr := tmp.WriteString(w.pubHex)
+	if cerr := tmp.Close(); werr != nil || cerr != nil {
+		return 3, fmt.Sprintf("write pubkey file: %v %v", werr, cerr)
+	}
+	out, err := exec.Command(w.verifyBin, "--chain", w.chainDir, "--pub", tmp.Name()).
 		CombinedOutput()
 	if err != nil {
 		return 3, fmt.Sprintf("xhelix-verify failed: %v\n%s", err, out)
