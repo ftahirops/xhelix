@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/xhelix/xhelix/pkg/deception/sinkhole"
 )
@@ -51,7 +52,16 @@ func TestSinkholeBeaconLoggedToFile(t *testing.T) {
 	}
 	c.Write([]byte("beacon-payload\n"))
 	c.Close()
-	sh.Stop() // waits for handlers; log must be complete after this
+	// The accept loop is asynchronous: wait (bounded) for the end record
+	// before stopping, otherwise Stop can win the race with Accept.
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, _ := os.ReadFile(p); strings.Contains(string(b), `"type":"beacon_end"`) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	sh.Stop()
 	closer.Close()
 	b, _ := os.ReadFile(p)
 	for _, typ := range []string{"beacon_start", "beacon_end"} {
