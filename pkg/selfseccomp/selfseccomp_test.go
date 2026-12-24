@@ -168,7 +168,7 @@ func TestBaselineAllowsAllThreadsSoakFindings(t *testing.T) {
 	for _, n := range BaselineAllowList().Names {
 		allowed[n] = true
 	}
-	for _, need := range []string{"msync"} {
+	for _, need := range []string{"msync", "alarm"} {
 		if !allowed[need] {
 			t.Errorf("baseline allowlist lacks %s (seen in the all-threads audit soak)", need)
 		}

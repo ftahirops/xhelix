@@ -114,6 +114,12 @@ func baselineSyscallNames() []string {
 		"sigaltstack", "signalfd4",
 		"kill", "tkill", "tgkill",
 		"pause",
+		// alarm: not the daemon but a child it starts. pkg/lockout runs `who` to find a
+		// locked-out user's ttys, and glibc's utmp reader arms alarm() around its file
+		// lock. The filter is inherited by every child, so the allowlist has to cover
+		// what these helpers do (audit run of each exec'd tool, 2026-12-24: only `who`
+		// needed anything beyond the daemon's own list). amd64-only; arm64 has no alarm.
+		"alarm",
 
 		// File I/O
 		"read", "write", "pread64", "pwrite64", "readv", "writev",

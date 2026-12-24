@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"sync"
@@ -61,6 +62,30 @@ func main() {
 	if os.Getenv("XHELIX_DISPOSABLE_SECCOMPBITE") == "" || os.Getppid() != 1 {
 		fmt.Fprintln(os.Stderr, "refusing: run as a systemd child with XHELIX_DISPOSABLE_SECCOMPBITE=1 on a disposable VM")
 		os.Exit(2)
+	}
+	if len(os.Args) > 2 && os.Args[1] == "exec" {
+		// Child-tool audit: the allowlist is inherited by every process the daemon
+		// starts (nft, systemctl, journalctl...). Install it in AUDIT mode (a denied
+		// syscall is logged, not blocked) and exec the tool, then read the SECCOMP
+		// records in the kernel log to see what the tool needs beyond the list.
+		log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+		selfprotect.ApplyProcessHardening(log)
+		a := selfseccomp.BaselineAllowList()
+		a.Mode = selfseccomp.ModeAudit
+		if os.Getenv("SECCOMPBITE_ENFORCE") == "1" {
+			a.Mode = selfseccomp.ModeEnforce
+		}
+		if err := selfseccomp.Apply(a, log); err != nil {
+			fmt.Println("FAIL install:", err)
+			os.Exit(1)
+		}
+		bin, err := exec.LookPath(os.Args[2])
+		if err != nil {
+			fmt.Println("FAIL", err)
+			os.Exit(1)
+		}
+		fmt.Fprintln(os.Stderr, "exec", bin, os.Args[3:])
+		os.Exit(1 * boolToInt(syscall.Exec(bin, os.Args[2:], os.Environ()) != nil))
 	}
 	if e := personalityQuery(); e != 0 {
 		fmt.Println("FAIL personality is denied BEFORE the filter is installed:", e)
@@ -145,4 +170,11 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Println("PASS every probed thread got EPERM for a syscall outside the allowlist")
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
