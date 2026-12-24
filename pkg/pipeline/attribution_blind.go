@@ -20,38 +20,62 @@ import (
 // are never touched.
 
 const (
-	blindRepeatEvery = time.Hour // one weak signal per path per hour
-	blindMaxPaths    = 4096
+	blindRepeatEvery = time.Hour // one weak signal per identical change per hour
+	blindPathWindow  = time.Hour
+	blindPathMax     = 6 // and at most this many DIFFERENT changes per path per window
+	blindMaxKeys     = 4096
 )
 
-// blindLimiter is a bounded per-key "at most once per interval" gate.
-type blindLimiter struct {
-	mu   sync.Mutex
-	last map[string]time.Time
+// blindKey identifies one change: path, action and the new content hash, mode
+// and owner. Keying on the path alone let one legitimate (or hostile) write
+// spend the hour's budget and hide a different, real change to the same file
+// (independent review, 2026-12-24). A different change is a different key and
+// is reported at once, subject to the per-path cap.
+func blindKey(path, action string, tags map[string]string) string {
+	return path + "|" + action + "|" + tags["sha256"] + "|" + tags["file_mode"] + "|" + tags["file_uid"] + "|" + tags["file_gid"]
 }
 
-// allow reports whether key may alert now, and records it if so.
+// blindLimiter is a bounded sliding-window counter per key.
+type blindLimiter struct {
+	mu  sync.Mutex
+	hit map[string][]time.Time
+}
+
+// allow reports whether key may alert once per interval (see allowN).
 func (b *blindLimiter) allow(key string, now time.Time, every time.Duration) bool {
+	return b.allowN(key, now, every, 1)
+}
+
+// allowN reports whether key has had fewer than max alerts within window, and
+// records this one if so.
+func (b *blindLimiter) allowN(key string, now time.Time, window time.Duration, max int) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.last == nil {
-		b.last = make(map[string]time.Time)
+	if b.hit == nil {
+		b.hit = make(map[string][]time.Time)
 	}
-	if at, ok := b.last[key]; ok && now.Sub(at) < every {
+	times := b.hit[key][:0:0]
+	for _, at := range b.hit[key] {
+		if now.Sub(at) < window {
+			times = append(times, at)
+		}
+	}
+	if len(times) >= max {
+		b.hit[key] = times
 		return false
 	}
-	if len(b.last) >= blindMaxPaths {
-		for k, at := range b.last { // drop expired entries first
-			if now.Sub(at) >= every {
-				delete(b.last, k)
+	if _, known := b.hit[key]; !known && len(b.hit) >= blindMaxKeys {
+		for k, ts := range b.hit { // drop keys with nothing left in the window first
+			if len(ts) == 0 || now.Sub(ts[len(ts)-1]) >= window {
+				delete(b.hit, k)
 			}
 		}
-		if len(b.last) >= blindMaxPaths {
-			// Still full of live entries: forget them all rather than grow.
-			// The cost is at most one extra weak signal per path.
-			b.last = make(map[string]time.Time)
+		if len(b.hit) >= blindMaxKeys {
+			// Still full of live keys: forget them all rather than grow. The
+			// cost is at most a few extra weak signals.
+			b.hit = make(map[string][]time.Time)
 		}
 	}
-	b.last[key] = now
+	b.hit[key] = append(times, now)
 	return true
 }

@@ -84,6 +84,50 @@ func TestAttributionBlindDoesNotAffectAttributedEvents(t *testing.T) {
 	}
 }
 
+// One write (legitimate or hostile) must not spend the budget for a DIFFERENT
+// change to the same file: independent review finding, 2026-12-24.
+func TestAttributionBlindReportsADifferentChangeToTheSameFile(t *testing.T) {
+	var got []model.Alert
+	p := blindPipeline(true, &got)
+	write := func(sha string) {
+		ev := fimWrite("/root/.ssh/authorized_keys")
+		ev.Tags["sha256"] = sha
+		p.Handle(context.Background(), ev)
+	}
+	for i := 0; i < 50; i++ {
+		write("aaaa") // the same change over and over
+	}
+	if n := count(got, "brp.verify_protected_path"); n != 1 {
+		t.Fatalf("50 identical changes produced %d weak signals, want 1", n)
+	}
+	write("bbbb") // a different change within the hour: new content for the same file
+	if n := count(got, "brp.verify_protected_path"); n != 2 {
+		t.Fatalf("a different change to the same file was hidden by the first one: %d weak signals, want 2", n)
+	}
+	for i := 0; i < 30; i++ { // content that changes every time cannot flood either
+		write(string(rune('c' + i)))
+	}
+	if n := count(got, "brp.verify_protected_path"); n != blindPathMax {
+		t.Fatalf("a file that changes every time produced %d weak signals, want the per-path cap %d", n, blindPathMax)
+	}
+}
+
+func TestBlindLimiterWindowAndCounts(t *testing.T) {
+	var l blindLimiter
+	t0 := time.Unix(1_000_000, 0)
+	for i := 0; i < 3; i++ {
+		if !l.allowN("k", t0.Add(time.Duration(i)*time.Minute), time.Hour, 3) {
+			t.Fatalf("hit %d of 3 refused", i+1)
+		}
+	}
+	if l.allowN("k", t0.Add(10*time.Minute), time.Hour, 3) {
+		t.Fatal("a 4th hit inside the window was allowed")
+	}
+	if !l.allowN("k", t0.Add(61*time.Minute), time.Hour, 3) {
+		t.Fatal("hits did not expire after the window")
+	}
+}
+
 func TestBlindLimiterBoundedAndExpires(t *testing.T) {
 	var l blindLimiter
 	t0 := time.Unix(1_000_000, 0)
@@ -93,10 +137,10 @@ func TestBlindLimiterBoundedAndExpires(t *testing.T) {
 	if !l.allow("a", t0.Add(61*time.Minute), time.Hour) {
 		t.Fatal("must pass again after the interval")
 	}
-	for i := 0; i < 3*blindMaxPaths; i++ {
+	for i := 0; i < 3*blindMaxKeys; i++ {
 		l.allow(string(rune('a'+i%26))+time.Duration(i).String(), t0, time.Hour)
-		if len(l.last) > blindMaxPaths {
-			t.Fatalf("limiter grew to %d entries, cap %d", len(l.last), blindMaxPaths)
+		if len(l.hit) > blindMaxKeys {
+			t.Fatalf("limiter grew to %d entries, cap %d", len(l.hit), blindMaxKeys)
 		}
 	}
 }

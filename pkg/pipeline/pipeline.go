@@ -3186,8 +3186,14 @@ func (p *Pipeline) evaluateBRP(ev model.Event) {
 					if outcome == verify.OutcomePromote {
 						outcome = verify.OutcomeSuspicious // no actor is a scope artefact, not evidence
 					}
-					if outcome != verify.OutcomeBenign && !p.blindLimit.allow(facts.Path, time.Now(), blindRepeatEvery) {
-						outcome = verify.OutcomeBenign // already reported this path this hour
+					if outcome != verify.OutcomeBenign {
+						now := time.Now()
+						// The same change once an hour; a DIFFERENT change to the
+						// same file is reported at once, up to blindPathMax per hour.
+						if !p.blindLimit.allow(blindKey(facts.Path, facts.Action, ev.Tags), now, blindRepeatEvery) ||
+							!p.blindLimit.allowN("path|"+facts.Path, now, blindPathWindow, blindPathMax) {
+							outcome = verify.OutcomeBenign
+						}
 					}
 				}
 				switch outcome {
