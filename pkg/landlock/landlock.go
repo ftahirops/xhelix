@@ -135,6 +135,12 @@ func DefaultPolicy() Policy {
 			"/sys/fs/bpf",
 			//  - the egressguard lock file and the readiness endpoint
 			"/run/xhelix-runtime",
+			// Every child the daemon starts (journalctl, nft, systemctl...) gets
+			// /dev/null as its stdin from os/exec, opened read-write. /dev is read-only
+			// above, so under enforce the open failed with EACCES and the safetynet
+			// log reader never started (seen on a VM: "open /dev/null: permission
+			// denied"). A single file rule: nothing else under /dev becomes writable.
+			"/dev/null",
 		},
 	}
 }

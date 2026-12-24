@@ -71,7 +71,7 @@ func TestDefaultPolicyCoversWhatTheDaemonWrites(t *testing.T) {
 	for _, p := range DefaultPolicy().ReadWrite {
 		rw[p] = true
 	}
-	for _, need := range []string{"/var/lib/xhelix", "/var/log/xhelix", "/run/xhelix", "/run/xhelix-runtime", "/sys/fs/bpf", "/sys/kernel/tracing"} {
+	for _, need := range []string{"/var/lib/xhelix", "/var/log/xhelix", "/run/xhelix", "/run/xhelix-runtime", "/sys/fs/bpf", "/sys/kernel/tracing", "/dev/null"} {
 		if !rw[need] {
 			t.Errorf("default Landlock policy lacks read-write %s: enforcing it would silently break %s", need, strings.TrimPrefix(need, "/"))
 		}
