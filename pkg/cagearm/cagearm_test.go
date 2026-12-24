@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 
@@ -20,6 +22,7 @@ type fakeGuard struct {
 	installs  int
 	failNext  error
 	emptyOnly map[uint64]bool // slices that are populated: install refused
+	onInstall func()          // called at the start of every install
 }
 
 func newGuard() *fakeGuard {
@@ -27,6 +30,9 @@ func newGuard() *fakeGuard {
 }
 
 func (g *fakeGuard) InstallWorkloadPolicy(binary, pol, floor string, cg uint64, allowed []egressguard.Endpoint) (egressguard.WorkloadPolicyReceipt, error) {
+	if g.onInstall != nil {
+		g.onInstall()
+	}
 	if g.failNext != nil {
 		err := g.failNext
 		g.failNext = nil
@@ -429,5 +435,101 @@ func TestDisarmAfterSliceRecreation(t *testing.T) {
 	delete(e.g.emptyOnly, rec.SliceID-1)
 	if _, err := e.a.Arm("app1", ""); err != nil {
 		t.Fatalf("re-arming the recreated slice: %v", err)
+	}
+}
+
+// The receipt is what makes the start gate fail closed: "no receipt" reads as
+// "never caged". Reconcile used to delete it BEFORE re-arming, so a crash, an
+// OOM kill or a full disk inside Arm left a workload with no receipt and no
+// kernel cage, and it started uncaged. The receipt must exist at every instant.
+func TestReconcileNeverRemovesTheReceiptWhileRearming(t *testing.T) {
+	e := newEnv(t)
+	if _, err := e.a.Arm("app1", ""); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(e.a.path("app1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.boot = "boot-b"
+	e.g.installed = map[uint64]egressguard.WorkloadPolicyReceipt{}
+	sawReceipt := false
+	e.g.onInstall = func() {
+		if b, err := os.ReadFile(e.a.path("app1")); err == nil && string(b) == string(before) {
+			sawReceipt = true // the OLD receipt is still there while the new cage is installed
+		}
+	}
+	out := e.a.Reconcile()
+	if !sawReceipt {
+		t.Fatal("the receipt was gone while the cage was being re-armed: a crash here leaves the workload uncaged and the gate open")
+	}
+	if len(out) != 1 || out[0].State != StateArmed || out[0].Record.BootID != "boot-b" {
+		t.Fatalf("re-arm: %+v", out)
+	}
+	// A failed re-arm leaves the OLD receipt byte for byte, so the gate keeps refusing.
+	e.boot = "boot-c"
+	e.g.installed = map[uint64]egressguard.WorkloadPolicyReceipt{}
+	e.g.onInstall = nil
+	e.g.failNext = errors.New("kernel refused")
+	after, _ := os.ReadFile(e.a.path("app1"))
+	out = e.a.Reconcile()
+	now, err := os.ReadFile(e.a.path("app1"))
+	if err != nil || string(now) != string(after) {
+		t.Fatalf("a failed re-arm changed or removed the receipt (err=%v)", err)
+	}
+	if out[0].State != StateBroken || e.a.Verify("app1").State != StateBroken {
+		t.Fatalf("a failed re-arm must leave the workload refused: %+v", out)
+	}
+}
+
+// A transient stat error on the slice (EACCES, EIO, ENOTDIR here) is not "the
+// slice was replaced": treating it so skipped the kernel removal and deleted
+// the receipt, leaving a live cage with no receipt.
+func TestDisarmTransientSliceErrorKeepsReceiptAndCage(t *testing.T) {
+	e := newEnv(t)
+	rec, err := e.a.Arm("app1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	notADir := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(notADir, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	real := e.a.CgroupFS
+	e.a.CgroupFS = notADir // stat of <file>/xhelix.slice/... fails with ENOTDIR, not ENOENT
+	if err := e.a.Disarm("app1"); err == nil {
+		t.Fatal("a transient error was read as 'slice replaced' and the disarm went ahead")
+	}
+	e.a.CgroupFS = real
+	if _, ok := e.g.installed[rec.SliceID]; !ok {
+		t.Fatal("the kernel cage was removed although the disarm failed")
+	}
+	if e.a.Verify("app1").State != StateArmed {
+		t.Fatalf("a failed disarm must leave the cage armed with its receipt: %+v", e.a.Verify("app1"))
+	}
+	if err := e.a.Disarm("app1"); err != nil {
+		t.Fatalf("a normal disarm still works: %v", err)
+	}
+}
+
+// Two concurrent arms of one workload: exactly one installs.
+func TestConcurrentArmInstallsOnce(t *testing.T) {
+	e := newEnv(t)
+	var wg sync.WaitGroup
+	var okN, failN int32
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := e.a.Arm("app1", ""); err == nil {
+				atomic.AddInt32(&okN, 1)
+			} else {
+				atomic.AddInt32(&failN, 1)
+			}
+		}()
+	}
+	wg.Wait()
+	if okN != 1 || failN != 7 || e.g.installs != 1 {
+		t.Fatalf("ok=%d failed=%d installs=%d, want exactly one install", okN, failN, e.g.installs)
 	}
 }

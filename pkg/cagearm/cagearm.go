@@ -26,6 +26,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"syscall"
 	"time"
 
@@ -88,6 +89,10 @@ type Status struct {
 // Armer holds everything arming needs. Registry is read on every call (the
 // daemon's registry is an immutable snapshot, so this is cheap).
 type Armer struct {
+	// mu serialises Arm, Disarm and Reconcile: two concurrent cage.arm calls,
+	// or arm racing disarm, could otherwise interleave load, install and save
+	// and leave a kernel cage with no receipt.
+	mu       sync.Mutex
 	Dir      string
 	CgroupFS string // cgroup-v2 mount, "/sys/fs/cgroup"
 	Registry func() *cageworkload.Registry
@@ -141,6 +146,18 @@ func floorDigest(w cageworkload.Workload, p cagepolicy.Policy) string {
 
 // Arm installs the workload's active policy on its empty slice.
 func (a *Armer) Arm(name, sha string) (Record, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.arm(name, sha, false)
+}
+
+// arm does the work; the caller holds a.mu. replacing is set only by Reconcile:
+// the workload already has a receipt (from an earlier boot), which is left on
+// disk until save() atomically replaces it. It must NEVER be removed first:
+// a crash, an out-of-memory kill or a full disk between the removal and the new
+// receipt left a workload with no receipt and no kernel cage, and the start gate
+// reads "no receipt" as "never caged" and lets it start uncaged.
+func (a *Armer) arm(name, sha string, replacing bool) (Record, error) {
 	if a.Guard == nil {
 		return Record{}, errors.New("cage enforcement is unavailable (egress guard is not in enforce mode); nothing was armed")
 	}
@@ -148,13 +165,15 @@ func (a *Armer) Arm(name, sha string) (Record, error) {
 	if err != nil {
 		return Record{}, err
 	}
-	if cur, err := a.load(name); err == nil {
-		if st := a.Verify(name); st.State == StateArmed {
-			return cur, fmt.Errorf("workload %q is already armed (policy version %d)", name, cur.PolicyVersion)
+	if !replacing {
+		if cur, err := a.load(name); err == nil {
+			if st := a.Verify(name); st.State == StateArmed {
+				return cur, fmt.Errorf("workload %q is already armed (policy version %d)", name, cur.PolicyVersion)
+			}
+			return Record{}, fmt.Errorf("workload %q has a receipt that does not match the kernel; run `cage remove %s` first", name, name)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return Record{}, fmt.Errorf("workload %q has an unreadable receipt (%v); run `cage remove %s` first", name, err, name)
 		}
-		return Record{}, fmt.Errorf("workload %q has a receipt that does not match the kernel; run `cage remove %s` first", name, name)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return Record{}, fmt.Errorf("workload %q has an unreadable receipt (%v); run `cage remove %s` first", name, err, name)
 	}
 	sliceID, err := a.sliceID(w)
 	if err != nil {
@@ -247,6 +266,8 @@ func (a *Armer) Verify(name string) Status {
 
 // Disarm removes the cage. The kernel refuses unless the slice is empty.
 func (a *Armer) Disarm(name string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	rec, err := a.load(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("workload %q is not armed", name)
@@ -259,7 +280,14 @@ func (a *Armer) Disarm(name string) error {
 	if a.Guard == nil {
 		return errors.New("enforcement is unavailable; cannot remove the kernel cage")
 	}
-	if a.bootID() == rec.BootID && !a.sliceReplaced(name, rec) {
+	replaced, rerr := a.sliceReplaced(name, rec)
+	if rerr != nil {
+		// A transient error (EACCES, EIO, ...) is NOT "the slice was replaced":
+		// treating it so skipped the kernel removal and deleted the receipt,
+		// leaving a live cage with no receipt.
+		return fmt.Errorf("cannot tell whether the cage slice of %q still exists: %w", name, rerr)
+	}
+	if a.bootID() == rec.BootID && !replaced {
 		if err := a.Guard.RemoveWorkloadPolicy(rec.Receipt); err != nil {
 			return fmt.Errorf("remove the kernel cage: %w (the slice must be empty: stop the service first)", err)
 		}
@@ -276,14 +304,21 @@ func (a *Armer) Disarm(name string) error {
 }
 
 // sliceReplaced reports that the cgroup the receipt was armed on is gone: the
-// slice no longer exists or now has a different cgroup id.
-func (a *Armer) sliceReplaced(name string, rec Record) bool {
+// slice no longer exists (ENOENT) or now has a different cgroup id. Any OTHER
+// error is returned, never read as "replaced".
+func (a *Armer) sliceReplaced(name string, rec Record) (bool, error) {
 	w, err := a.workload(name)
 	if err != nil {
-		return false
+		return false, nil
 	}
 	id, err := a.sliceID(w)
-	return err != nil || id != rec.SliceID
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return true, nil
+		}
+		return false, err
+	}
+	return id != rec.SliceID, nil
 }
 
 // StatusAll reports every registered workload and every receipt on disk.
@@ -318,6 +353,8 @@ func (a *Armer) StatusAll() []Status {
 // that cannot be restored stays unarmed-in-kernel with its receipt, so the
 // start gate keeps the workload down (fail closed).
 func (a *Armer) Reconcile() []Status {
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	var out []Status
 	entries, err := os.ReadDir(a.Dir)
 	if err != nil {
@@ -336,14 +373,13 @@ func (a *Armer) Reconcile() []Status {
 					_ = a.StartSlice(w.SliceUnit())
 				}
 				old := *st.Record
-				if err := os.Remove(a.path(name)); err == nil {
-					if rec, err := a.Arm(name, old.SHA256); err != nil {
-						// Put the old receipt back: the gate must keep refusing.
-						_ = a.save(old)
-						st.Reason = "re-arm after reboot failed: " + err.Error()
-					} else {
-						st = Status{Workload: name, State: StateArmed, Record: &rec}
-					}
+				// The old receipt stays on disk throughout. A successful
+				// re-arm replaces it atomically; a failed one leaves it, so the
+				// start gate keeps refusing this workload (fail closed).
+				if rec, err := a.arm(name, old.SHA256, true); err != nil {
+					st.Reason = "re-arm after reboot failed: " + err.Error()
+				} else {
+					st = Status{Workload: name, State: StateArmed, Record: &rec}
 				}
 			}
 		}
