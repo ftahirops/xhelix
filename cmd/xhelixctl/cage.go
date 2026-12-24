@@ -265,19 +265,23 @@ func printCageDenials(out io.Writer, sock string) {
 	}
 	sort.Strings(names)
 	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "\nWORKLOAD\tDENIED\tDESTINATIONS\tALSO ALLOWED\tEVICTED\tLAST DENIAL\tEVENTS HELD BACK")
+	fmt.Fprintln(tw, "\nWORKLOAD\tALLOWED\tDENIED\tDESTINATIONS\tALSO ALLOWED\tEVICTED\tLAST DENIAL\tEVENTS HELD BACK")
 	for _, n := range names {
 		w := st.Workloads[n]
 		last := "-"
 		if !w.LastDenial.IsZero() {
 			last = w.LastDenial.Format(time.RFC3339)
 		}
-		fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d\t%s\t%d\n", san(w.Workload), w.Denied, w.Tuples, w.Mixed, w.Evicted, last, w.Suppressed)
+		fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d\t%d\t%s\t%d\n", san(w.Workload), w.Allowed, w.Denied, w.Tuples, w.Mixed, w.Evicted, last, w.Suppressed)
 	}
 	_ = tw.Flush()
 	for _, n := range names {
 		for _, t := range st.Workloads[n].Top {
-			fmt.Fprintf(out, "  %s  %s %s:%d/%s  denied %d, allowed %d\n", san(n), t.Op, san(t.IP), t.Port, san(t.Proto), t.Denied, t.Allowed)
+			host := san(t.IP)
+			if strings.Contains(host, ":") {
+				host = "[" + host + "]"
+			}
+			fmt.Fprintf(out, "  %s  %s %s:%d/%s  denied %d, allowed %d\n", san(n), t.Op, host, t.Port, san(t.Proto), t.Denied, t.Allowed)
 		}
 	}
 	if st.KernelLost > 0 || st.PollErrors > 0 {

@@ -124,8 +124,22 @@ func TestStatusListsMostDeniedDestinations(t *testing.T) {
 		t.Fatal(err)
 	}
 	top := l.Status().Workloads["app1"].Top
+	if got := l.Status().Workloads["app1"].Allowed; got != 0 {
+		t.Fatalf("allowed=%d", got)
+	}
 	if len(top) != maxTopTuples || top[0].Denied != 15 || top[0].IP != "10.0.0.15" || top[0].Proto != "tcp" || top[9].Denied != 6 {
 		t.Fatalf("top: %+v", top)
+	}
+}
+
+func TestStatusCountsAllowedAttempts(t *testing.T) {
+	c := &clock{time.Unix(1000, 0)}
+	l := newTest(&fakeSource{snap: snapOf(2, tup("1.0.0.1", 443, 2, 0), tup("1.1.1.1", 443, 0, 40), tup("9.9.9.9", 53, 0, 2))}, c)
+	if _, err := l.Poll(); err != nil {
+		t.Fatal(err)
+	}
+	if got := l.Status().Workloads["app1"].Allowed; got != 42 {
+		t.Fatalf("allowed=%d want 42", got)
 	}
 }
 
@@ -187,6 +201,39 @@ func TestJudgeDeniedOnlyMixedAndLaterAllowed(t *testing.T) {
 	}
 	if l.DeniedOnly("app1", "1.0.0.1", 443) {
 		t.Error("a tuple that later succeeded is still judged denied-only")
+	}
+}
+
+// An attacker floods unique destinations so the kernel LRU evicts most of
+// them. The evicted ones look never-seen, so a naive judge would learn them.
+// Once evictions are visible the judge must demand proof of success.
+func TestEvictionFlipsTheJudgeToProofOfSuccess(t *testing.T) {
+	c := &clock{time.Unix(1000, 0)}
+	src := &fakeSource{snap: snapOf(100, tup("1.0.0.1", 443, 5, 0), tup("1.1.1.1", 443, 0, 9))}
+	l := newTest(src, c)
+	if _, err := l.Poll(); err != nil {
+		t.Fatal(err)
+	}
+	if !l.DeniedOnly("app1", "1.0.0.1", 443) || l.DeniedOnly("app1", "1.1.1.1", 443) {
+		t.Fatal("precondition: the held tuples are judged")
+	}
+	// 95 of the 100 denials belong to tuples the kernel no longer holds.
+	if l.DeniedOnly("app1", "10.9.9.9", 443) == false {
+		// strict mode: a destination with no allowed attempt is not learnable
+		t.Fatal("an evicted tuple was judged learnable")
+	}
+	if l.DeniedOnly("app1", "1.1.1.1", 443) {
+		t.Fatal("a destination the cage allowed must stay learnable")
+	}
+	// Without evictions an unseen destination is NOT judged denied (pre-arm /
+	// observe-mode windows must not lose data).
+	src.snap = snapOf(5, tup("1.0.0.1", 443, 5, 0))
+	c.t = c.t.Add(time.Second)
+	if _, err := l.Poll(); err != nil {
+		t.Fatal(err)
+	}
+	if l.DeniedOnly("app1", "10.9.9.9", 443) {
+		t.Fatal("without evictions an unseen destination must be learnable")
 	}
 }
 

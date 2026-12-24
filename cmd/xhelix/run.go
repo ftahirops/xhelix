@@ -1880,7 +1880,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	}
 	mode := cfg.Detection.AlertMode
 	bus.SetRouter(func(a model.Alert) (bool, *model.Alert) {
-		if isTelemetryHealthAlert(a) {
+		if isTelemetryHealthAlert(a) || isCageDenyAlert(a) {
 			return true, nil
 		}
 		if mode == "detection" {

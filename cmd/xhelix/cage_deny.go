@@ -99,6 +99,16 @@ func startCageDeny(ctx context.Context, srv *localapi.Server, guard func() egres
 	log.Info("cage deny ledger started", "poll", cageDenyPollInterval)
 }
 
+// isCageDenyAlert reports the repeated-denials alert. It bypasses the
+// per-lineage verdict scoring (like the telemetry-health alerts): the ledger
+// event has no process or lineage (it is the kernel's account of what a whole
+// workload was refused), so a weak_signal weight could never accumulate to a
+// verdict and the operator would never see it. The ledger already rate limits
+// the event per workload and the rule has its own per-workload limit.
+func isCageDenyAlert(a model.Alert) bool {
+	return a.Event.Sensor == cagedeny.Sensor && a.RuleID == "workload_cage_repeated_denials"
+}
+
 // addCageDenialHealth adds the per-workload denial counters to telemetry.health.
 func addCageDenialHealth(out map[string]any) {
 	if l := cageDenyLedger.Load(); l != nil {

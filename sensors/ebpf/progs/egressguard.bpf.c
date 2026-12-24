@@ -332,7 +332,9 @@ static __always_inline int egress_judge(struct egress_deny_key *key)
 			sk.ip[2] = key->user_ip6[2];
 			sk.ip[3] = key->user_ip6[3];
 		}
+#ifndef XH_NO_STATS /* overhead A/B only (tests/vm/deny): never defined in a shipped build */
 		stat_account(&sk, ok);
+#endif
 	}
 	return ok;
 }
@@ -654,7 +656,9 @@ static __always_inline int bind_allowed(struct bpf_sock_addr *ctx)
 			.port = bpf_ntohs((__u16)ctx->user_port),
 			.kind = EGRESS_STAT_BIND,
 		};
+#ifndef XH_NO_STATS /* overhead A/B only (tests/vm/deny): never defined in a shipped build */
 		stat_account(&sk, ok);
+#endif
 	}
 	return ok;
 }

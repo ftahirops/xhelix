@@ -156,6 +156,7 @@ type Ledger struct {
 
 	judgeMu sync.RWMutex
 	judge   map[judgeKey]seen
+	strict  map[string]bool // workloads whose denials the kernel map no longer fully holds
 
 	status Status
 }
@@ -274,7 +275,9 @@ func (l *Ledger) Poll() ([]Event, error) {
 	}
 	byOwner := map[uint64][]tupleDelta{}
 	sumTuples := map[uint64]uint64{}
+	sumAllowed := map[uint64]uint64{}
 	var maxMono uint64
+	capHit := false
 	for _, t := range snap.Tuples {
 		if t.LastNS > maxMono {
 			maxMono = t.LastNS
@@ -282,7 +285,12 @@ func (l *Ledger) Poll() ([]Event, error) {
 		k := tupleKey{t.Owner, t.Kind, t.Protocol, t.Port, t.IP}
 		cur[k] = seen{t.Denied, t.Allowed}
 		sumTuples[t.Owner] += t.Denied
-		if name := names[t.Owner]; name != "" && len(judge) < maxJudgeTuples {
+		sumAllowed[t.Owner] += t.Allowed
+		if name := names[t.Owner]; name != "" {
+			if len(judge) >= maxJudgeTuples {
+				capHit = true
+				continue
+			}
 			jk := judgeKey{workload: name, bind: t.Kind == egressguard.StatKindBind, ip: t.IP.Unmap(), port: t.Port}
 			s := judge[jk]
 			s.denied += t.Denied
@@ -308,8 +316,22 @@ func (l *Ledger) Poll() ([]Event, error) {
 		}
 	}
 	l.last = cur
+	// A workload whose kernel tuple map evicted denials can no longer be
+	// judged by "this tuple was denied": the evicted tuples look exactly like
+	// never-seen ones, and an attacker can force evictions with a flood of
+	// unique destinations. For such a workload the judge flips to the exact
+	// proof the cage can always give: a destination is learnable only if the
+	// cage allowed at least one attempt (the allowed set is bounded by the
+	// policy, so it never evicts). Same fail-closed rule if the judge table
+	// itself is full.
+	strict := map[string]bool{}
+	for owner, total := range snap.TotalDenied {
+		if name := names[owner]; name != "" && (total > sumTuples[owner] || capHit) {
+			strict[name] = true
+		}
+	}
 	l.judgeMu.Lock()
-	l.judge = judge
+	l.judge, l.strict = judge, strict
 	l.judgeMu.Unlock()
 	l.status.MonoNS(maxMono)
 
@@ -372,7 +394,7 @@ func (l *Ledger) Poll() ([]Event, error) {
 			st.carry, st.carryNovel, st.suppressed = 0, 0, 0
 			st.carryTuples = map[tupleKey]struct{}{}
 		}
-		w := &WorkloadStatus{Workload: name, Denied: total, Tuples: 0, Evicted: evicted, LastDenial: st.lastDenial, Pending: st.carry, Suppressed: st.suppressed}
+		w := &WorkloadStatus{Workload: name, Denied: total, Tuples: 0, Allowed: sumAllowed[owner], Evicted: evicted, LastDenial: st.lastDenial, Pending: st.carry, Suppressed: st.suppressed}
 		ws[name] = w
 	}
 	for k, s := range cur {
@@ -405,7 +427,9 @@ func (l *Ledger) Poll() ([]Event, error) {
 // DeniedOnly reports whether the cage denied attempts at this destination of
 // this workload and none ever succeeded. The learner drops such tuples. It is
 // false for unknown workloads, for tuples never denied, and for tuples with
-// at least one allowed attempt (mixed: learn). ip is parsed leniently
+// at least one allowed attempt (mixed: learn). Once the kernel has evicted
+// denials of a workload (a flood of unique destinations), it is true for every
+// destination without an allowed attempt of that workload: see Poll. ip is parsed leniently
 // (IPv4-mapped IPv6 is unmapped).
 func (l *Ledger) DeniedOnly(workload, ip string, port uint16) bool {
 	a, err := netip.ParseAddr(ip)
@@ -424,6 +448,9 @@ func (l *Ledger) deniedOnly(k judgeKey) bool {
 	l.judgeMu.RLock()
 	defer l.judgeMu.RUnlock()
 	s, ok := l.judge[k]
+	if l.strict[k.workload] {
+		return s.allowed == 0 // evictions happened: only a proven success is learnable
+	}
 	return ok && s.denied > 0 && s.allowed == 0
 }
 
@@ -431,6 +458,7 @@ func (l *Ledger) deniedOnly(k judgeKey) bool {
 type WorkloadStatus struct {
 	Workload   string    `json:"workload"`
 	Denied     uint64    `json:"denied"`  // exact, since the kernel counters began
+	Allowed    uint64    `json:"allowed"` // attempts the cage let through (exact: bounded by the allow set)
 	Tuples     int       `json:"tuples"`  // distinct denied destinations still held
 	Mixed      int       `json:"mixed"`   // of which also had an allowed attempt
 	Evicted    uint64    `json:"evicted"` // denials whose tuple the LRU no longer holds
