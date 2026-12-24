@@ -95,9 +95,19 @@ type Options struct {
 	// prunes itself and then stops writing. 0 = DefaultMinFreeBytes;
 	// negative = no floor (tests).
 	MinFreeBytes int64
+
+	// Owner names the workload an event belongs to ("" = none). When set,
+	// every owner gets its own segments and the byte budget is shared
+	// fairly (budget.go): a noisy owner cannot evict the others' history.
+	// It runs on the flusher goroutine and must be cheap and safe for
+	// concurrent use.
+	Owner func(*model.Event) string
 }
 
 type segment struct {
+	owner string // "" = unowned; otherwise sanitised workload name (budget.go)
+	open  bool   // created by this process and still appendable (one per owner)
+	mod   int64  // file mtime (unix ns) for segments found at startup: an upper bound on their newest event
 	name  string
 	start int64 // unix nanoseconds at creation (from the name)
 	size  int64
@@ -121,6 +131,8 @@ type Store struct {
 	maxBytes      int64
 	segBytes      int64
 	minFree       int64
+	owner         func(*model.Event) string
+	ownerStat     map[string]*ownerCounters // guarded by segMu
 
 	queueMu   sync.Mutex
 	queue     []*model.Event // ring buffer-ish — append, drop-oldest on overflow
@@ -136,9 +148,6 @@ type Store struct {
 	segMu sync.Mutex
 	segs  []segment
 	total int64
-	// activeOpen: the last segment was created by this process and may be
-	// appended to. Segments found at startup are sealed.
-	activeOpen bool
 
 	// Counters.
 	submitted  atomic.Uint64
@@ -215,6 +224,8 @@ func New(opts Options) (*Store, error) {
 		maxBytes:      opts.MaxBytes,
 		segBytes:      seg,
 		minFree:       opts.MinFreeBytes,
+		owner:         opts.Owner,
+		ownerStat:     map[string]*ownerCounters{},
 		queue:         make([]*model.Event, 0, opts.QueueSize),
 		done:          make(chan struct{}),
 		flusherDone:   make(chan struct{}),
@@ -230,12 +241,21 @@ func New(opts Options) (*Store, error) {
 	return s, nil
 }
 
-func parseSegment(name string) (int64, bool) {
+// parseSegment reads "ev-<ns>.jsonl.gz" (unowned) or "ev-<ns>.<owner>.jsonl.gz".
+func parseSegment(name string) (start int64, owner string, ok bool) {
 	if !strings.HasPrefix(name, segPrefix) || !strings.HasSuffix(name, segSuffix) {
-		return 0, false
+		return 0, "", false
 	}
-	n, err := strconv.ParseInt(name[len(segPrefix):len(name)-len(segSuffix)], 10, 64)
-	return n, err == nil && n > 0
+	mid := name[len(segPrefix) : len(name)-len(segSuffix)]
+	num := mid
+	if i := strings.IndexByte(mid, '.'); i >= 0 {
+		num, owner = mid[:i], mid[i+1:]
+		if owner == "" || sanitizeOwner(owner) != owner {
+			return 0, "", false
+		}
+	}
+	n, err := strconv.ParseInt(num, 10, 64)
+	return n, owner, err == nil && n > 0
 }
 
 func (s *Store) loadSegments() error {
@@ -244,7 +264,7 @@ func (s *Store) loadSegments() error {
 		return fmt.Errorf("coldstore: list %s: %w", s.dir, err)
 	}
 	for _, e := range entries {
-		start, ok := parseSegment(e.Name())
+		start, owner, ok := parseSegment(e.Name())
 		if !ok || e.IsDir() {
 			continue
 		}
@@ -252,7 +272,7 @@ func (s *Store) loadSegments() error {
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		s.segs = append(s.segs, segment{name: e.Name(), start: start, size: info.Size()})
+		s.segs = append(s.segs, segment{name: e.Name(), start: start, size: info.Size(), owner: owner, mod: info.ModTime().UnixNano()})
 		s.total += info.Size()
 	}
 	sort.Slice(s.segs, func(i, j int) bool { return s.segs[i].start < s.segs[j].start })
@@ -465,9 +485,9 @@ func (s *Store) flushOnce() (err error) {
 	clear(s.queue[:n])
 	s.queue = s.queue[n:]
 	s.queueMu.Unlock()
-	if err := s.writeBatch(batch); err != nil {
+	if lost, err := s.writeBatchLost(batch); err != nil {
 		s.flushErrs.Add(1)
-		s.dropped.Add(uint64(len(batch)))
+		s.dropped.Add(uint64(lost))
 		if s.flushErr == nil {
 			s.flushErr = err
 		}
@@ -501,9 +521,30 @@ func (s *Store) noteWriteError(err error) {
 // even after the store deleted its own oldest segments.
 var errDiskLow = errors.New("coldstore: filesystem below the free-space floor; not writing")
 
-// writeBatch compresses the batch into one gzip member and appends it to the
-// active segment, then enforces the byte budget.
+// writeBatch writes one batch; see writeBatchLost.
 func (s *Store) writeBatch(batch []*model.Event) error {
+	_, err := s.writeBatchLost(batch)
+	return err
+}
+
+// writeBatchLost splits the batch by owner, compresses each part into one gzip
+// member and appends it to that owner's active segment, then enforces the
+// byte budget. It returns how many events could not be written and the first
+// error; parts that were written are counted as written even when another
+// part failed.
+func (s *Store) writeBatchLost(batch []*model.Event) (lost int, err error) {
+	for _, g := range s.groupByOwner(batch) {
+		if gerr := s.writeGroup(g.owner, g.events); gerr != nil {
+			lost += len(g.events)
+			if err == nil {
+				err = gerr
+			}
+		}
+	}
+	return lost, err
+}
+
+func (s *Store) writeGroup(owner string, batch []*model.Event) error {
 	var buf bytes.Buffer
 	zw, _ := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
 	enc := json.NewEncoder(zw)
@@ -522,16 +563,20 @@ func (s *Store) writeBatch(batch []*model.Event) error {
 		s.diskRefuse.Add(uint64(len(batch)))
 		return errDiskLow
 	}
-	if !s.activeOpen || len(s.segs) == 0 || s.segs[len(s.segs)-1].size+int64(buf.Len()) > s.segBytes && s.segs[len(s.segs)-1].size > 0 {
+	ai := s.activeIndexLocked(owner)
+	if ai < 0 || s.segs[ai].size+int64(buf.Len()) > s.segBytes && s.segs[ai].size > 0 {
+		if ai >= 0 {
+			s.segs[ai].open = false
+		}
 		start := time.Now().UnixNano()
 		if n := len(s.segs); n > 0 && start <= s.segs[n-1].start {
 			start = s.segs[n-1].start + 1
 		}
-		s.segs = append(s.segs, segment{name: fmt.Sprintf("%s%020d%s", segPrefix, start, segSuffix), start: start, known: true})
-		s.activeOpen = true
+		s.segs = append(s.segs, segment{name: segmentName(start, owner), start: start, known: true, owner: owner, open: true})
+		ai = len(s.segs) - 1
 		s.rotations.Add(1)
 	}
-	active := &s.segs[len(s.segs)-1]
+	active := &s.segs[ai]
 	f, err := os.OpenFile(filepath.Join(s.dir, active.name), os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o640)
 	if err != nil {
 		return fmt.Errorf("coldstore open segment: %w", err)
@@ -557,32 +602,39 @@ func (s *Store) writeBatch(batch []*model.Event) error {
 	}
 	s.written.Add(uint64(len(batch)))
 	s.batches.Add(1)
+	s.ownerCountersLocked(owner).written += uint64(len(batch))
 	s.enforceBudgetLocked()
 	return nil
 }
 
-// removeOldestLocked deletes the oldest segment. It never removes the only
-// (active) segment unless force is set.
+// removeAtLocked deletes segs[i] from disk and from the index.
+func (s *Store) removeAtLocked(i int) bool {
+	old := s.segs[i]
+	if err := os.Remove(filepath.Join(s.dir, old.name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false
+	}
+	s.segs = append(s.segs[:i], s.segs[i+1:]...)
+	s.total -= old.size
+	s.pruned.Add(1)
+	oc := s.ownerCountersLocked(old.owner)
+	oc.evictedSegs++
+	oc.evictedBytes += uint64(old.size)
+	return true
+}
+
+// removeOldestLocked deletes the oldest segment of the owner that holds the
+// most bytes (budget.go), so a noisy owner pays first. It never removes the
+// only segment unless force is set.
 func (s *Store) removeOldestLocked(force bool) bool {
 	if len(s.segs) == 0 || len(s.segs) == 1 && !force {
 		return false
 	}
-	old := s.segs[0]
-	if err := os.Remove(filepath.Join(s.dir, old.name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false
-	}
-	s.segs = s.segs[1:]
-	s.total -= old.size
-	s.pruned.Add(1)
-	if len(s.segs) == 0 {
-		s.activeOpen = false
-	}
-	return true
+	return s.removeAtLocked(s.victimLocked())
 }
 
-// enforceBudgetLocked deletes the oldest segments until the archive is within
-// MaxBytes. Because a segment is at most MaxBytes/8, the active segment alone
-// can never exceed the budget.
+// enforceBudgetLocked deletes segments, largest owner first, until the archive
+// is within MaxBytes. Because a segment is at most MaxBytes/8, a single
+// owner's active segment alone can never exceed the budget.
 func (s *Store) enforceBudgetLocked() {
 	for s.total > s.maxBytes {
 		if !s.removeOldestLocked(false) {
@@ -592,8 +644,8 @@ func (s *Store) enforceBudgetLocked() {
 }
 
 // freeSpaceOKLocked keeps the filesystem above the free-space floor: it
-// deletes this store's own oldest segments first, and reports false if the
-// floor still cannot be met (the caller then drops the batch).
+// deletes this store's own segments first (largest owner first), and reports
+// false if the floor still cannot be met (the caller then drops the batch).
 func (s *Store) freeSpaceOKLocked(need int64) bool {
 	if s.minFree < 0 {
 		return true
@@ -640,6 +692,9 @@ type Stats struct {
 	// LegacyDBBytes is the size of an old SQLite cold.db left next to the
 	// archive. It is not read or deleted by this store; the operator removes it.
 	LegacyDBBytes int64 `json:"legacy_db_bytes,omitempty"`
+	// Owners is the per-workload view of the archive (empty when nothing is
+	// owned).
+	Owners []OwnerStat `json:"owners,omitempty"`
 }
 
 // Stats returns a counter snapshot.
@@ -652,6 +707,7 @@ func (s *Store) Stats() Stats {
 	if nseg > 0 {
 		cur = s.segs[nseg-1].name
 	}
+	owners := s.ownerStatsLocked()
 	s.segMu.Unlock()
 	st := Stats{
 		Path:           s.dir,
@@ -671,6 +727,7 @@ func (s *Store) Stats() Stats {
 		PrunedSegments: s.pruned.Load(),
 		DiskLowRefused: s.diskRefuse.Load(),
 	}
+	st.Owners = owners
 	st.LegacyDBBytes = s.LegacyDBBytes()
 	s.errMu.Lock()
 	st.LastError, st.LastErrorAt = s.lastErr, s.lastErrAt
@@ -758,7 +815,7 @@ func (s *Store) learnBounds(name string, minT, maxT int64) {
 	s.segMu.Lock()
 	defer s.segMu.Unlock()
 	for i := range s.segs {
-		if s.segs[i].name == name && !s.segs[i].known && !(s.activeOpen && i == len(s.segs)-1) {
+		if s.segs[i].name == name && !s.segs[i].known && !s.segs[i].open {
 			s.segs[i].minT, s.segs[i].maxT, s.segs[i].known = minT, maxT, true
 		}
 	}
@@ -822,7 +879,8 @@ func (s *Store) scanSegment(name string, filter EventFilter) (out []model.Event,
 func (s *Store) RetentionDays() int { return s.retentionDays }
 
 // DropOldDays deletes segments older than RetentionDays. It returns the
-// names of the deleted segments. The active segment is never deleted here.
+// names of the deleted segments. An owner's active segment is never deleted
+// here.
 func (s *Store) DropOldDays(now time.Time) ([]string, error) {
 	if s.retentionDays < 0 {
 		return nil, nil
@@ -831,24 +889,15 @@ func (s *Store) DropOldDays(now time.Time) ([]string, error) {
 	s.segMu.Lock()
 	defer s.segMu.Unlock()
 	var dropped []string
-	for len(s.segs) > 1 && segmentEndsBefore(s.segs[0], s.segs[1], cutoff) {
-		name := s.segs[0].name
-		if !s.removeOldestLocked(false) {
-			break
+	for i := 0; i < len(s.segs); {
+		name := s.segs[i].name
+		if s.segs[i].open || !s.segmentEndsBeforeLocked(i, cutoff) || !s.removeAtLocked(i) {
+			i++
+			continue
 		}
 		dropped = append(dropped, name)
 	}
 	return dropped, nil
-}
-
-// segmentEndsBefore: everything in seg is older than cutoff. With known
-// bounds that is its newest event; otherwise the creation time of the next
-// segment (nothing was appended to seg after that).
-func segmentEndsBefore(seg, next segment, cutoff int64) bool {
-	if seg.known && seg.maxT != 0 {
-		return seg.maxT <= cutoff
-	}
-	return next.start <= cutoff
 }
 
 // DropDaysOverSize deletes the oldest segments until the archive is within

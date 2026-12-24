@@ -593,6 +593,10 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	coldArchiveLimits.MaxBytes = int64(cfg.Storage.Archive.MaxSizeMB) << 20
 	coldArchiveLimits.MinFreeBytes = int64(cfg.Storage.Archive.MinFreeMB) << 20
 	coldArchiveLimits.RetentionDays = int(cfg.Storage.Archive.RetentionDays)
+	if cfg.Sensors.EBPF.Scope == "workloads" {
+		coldArchiveLimits.Owner = coldArchiveOwner // per-workload archive budget share
+	}
+	cfgAudit.Witness("storage.novelty_filter", "pipeline.StoreFilter")
 	cfgAudit.Witness("storage.archive.max_size_mb", "coldstore.New")
 	cfgAudit.Witness("storage.archive.retention_days", "coldstore.New")
 	cfgAudit.Witness("storage.archive.min_free_mb", "coldstore.New")
@@ -1924,6 +1928,9 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// A periodic sweeper drops terminated flows. See pkg/connstate
 	// and pkg/cgroupclass.
 	cgroupClassifier := cgroupclass.New(0)
+	if cfg.Sensors.EBPF.Scope == "workloads" {
+		installWorkloadKeyer(cgroupClassifier, log) // workload of an event: fair admission, archive owner, novelty filter
+	}
 	connTable := connstate.New(0)
 
 	background.Go("verdict-sweep", func(ctx context.Context) {
@@ -3904,7 +3911,9 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		if egressObs != nil {
 			egressHealth = egressObs.Stats()
 		}
-		return map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "metrics_listener": metricsListenerState.Load(), "sources": lossMonitor.Snapshot(), "sensor_coverage": sensorCoverage, "bpf_lsm": bpflsmStatus, "alerts": bus.Stats(), "alert_dedupe": dedupeHealth, "rate_detector": rateDetectorHealth(baselineRate), "baseline_scorer": scorerTelemetryHealth(baselineScorer), "process_tree": procTree.Stats(), "file_taint": fileTaintHealth, "beacon": beaconHealth, "egress_observer": egressHealth, "dns_collector": dnsCollector.Stats(), "dns_exfil": dnsExfilHealth, "resource_budget_health": resourceHealth, "resource_budgets": resources}, nil
+		out := map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "metrics_listener": metricsListenerState.Load(), "sources": lossMonitor.Snapshot(), "sensor_coverage": sensorCoverage, "bpf_lsm": bpflsmStatus, "alerts": bus.Stats(), "alert_dedupe": dedupeHealth, "rate_detector": rateDetectorHealth(baselineRate), "baseline_scorer": scorerTelemetryHealth(baselineScorer), "process_tree": procTree.Stats(), "file_taint": fileTaintHealth, "beacon": beaconHealth, "egress_observer": egressHealth, "dns_collector": dnsCollector.Stats(), "dns_exfil": dnsExfilHealth, "resource_budget_health": resourceHealth, "resource_budgets": resources}
+		addWorkloadAdmissionHealth(out, foundation.ColdStore)
+		return out, nil
 	})
 	for _, key := range []string{"telemetry_metrics.enabled", "telemetry_metrics.listen"} {
 		cfgAudit.Witness(key, "telemetry-metrics")
@@ -4012,7 +4021,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// Cage arming needs the policy store that registerUnitLearningAPI just
 	// opened, and must finish (re-arming after a reboot) before the daemon
 	// reports ready, because caged workloads are ordered After=xhelix.service.
-	registerCageHandlers(apiSrv, func() egressguard.Guard { return foundation.EgressGuard }, log)
+	cageArmer := registerCageHandlers(apiSrv, func() egressguard.Guard { return foundation.EgressGuard }, log)
 	// Hostname-aware cage egress (pkg/cagedns); cage.dns_refresh, default off.
 	registerCageDNS(ctx, apiSrv, cfg.Cage.DNSRefresh, log)
 	registerBehaviorBaselineAPI(apiSrv, baselineScorer, func() error {
@@ -4717,8 +4726,37 @@ func runDaemon(parent context.Context, cfgPath string) error {
 			return fmt.Errorf("set secret-taint observation boundary: %w", err)
 		}
 	}
+	// Per-workload fair admission (scoped mode only): dispatch reads from a
+	// per-workload round-robin queue instead of straight from the sensors'
+	// channel. Nothing is dropped; an over-share workload is throttled and
+	// counted (telemetry health: workload_admission).
+	var dispatchEvents <-chan model.Event = events
+	if cfg.Sensors.EBPF.Scope == "workloads" {
+		in, runFair := startFairAdmission()
+		dispatchEvents = in
+		background.Go("fair-admission", func(fctx context.Context) { runFair(fctx, events) })
+	}
+	// Store-only novelty filter (config storage.novelty_filter, default off).
+	if cfg.Storage.NoveltyFilter {
+		if cfg.Sensors.EBPF.Scope != "workloads" {
+			log.Warn("storage.novelty_filter is on but sensors.ebpf.scope is not workloads: no workload can be armed, so nothing is filtered")
+		}
+		nf := &pipeline.NoveltyFilter{
+			Workload: currentWorkloadKey,
+			Alerts: func() uint64 {
+				st := bus.Stats()
+				return st.Submitted + st.Suppressed
+			},
+		}
+		noveltyState.Store(nf)
+		pipelineStoreSkp = nf
+		policies := storePolicySource{get: cagePolicyStore.Load}
+		background.Go("novelty-refresh", func(nctx context.Context) {
+			noveltyRefresh(nctx, nf, cageArmer, policies, log)
+		})
+	}
 	dispatchTask := lifecycle.StartTask(ctx, func(dispatchCtx context.Context) {
-		dispatch(dispatchCtx, log, events, bus, apiSrv, hot, ruleEngine, corrEngine,
+		dispatch(dispatchCtx, log, dispatchEvents, bus, apiSrv, hot, ruleEngine, corrEngine,
 			yaraScanner, intelMgr, mlDetector,
 			procTree, forensicsChain, imgCache, sessionTracker,
 			beaconDet, dnsexfilDet, baselineAgg,
@@ -5448,6 +5486,7 @@ func dispatch(
 		Workloads:                       workloads,
 		Log:                             log,
 		HotStore:                        hot,
+		StoreFilter:                     pipelineStoreSkp,
 		Rules:                           eng,
 		Correlator:                      corr,
 		YaraScanner:                     yaraScanner,

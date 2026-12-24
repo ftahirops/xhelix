@@ -121,6 +121,10 @@ type Pipeline struct {
 	Workloads                       *workloadidentity.Registry
 	Log                             *slog.Logger
 	HotStore                        *store.HotStore
+	// StoreFilter (optional) lets the hot/cold stores skip an event that is an
+	// exact instance of an armed workload's allowed policy entry. Persistence
+	// only: everything else in Handle runs for every event. nil = store all.
+	StoreFilter StoreFilter
 	Rules                           *rules.Engine
 	Correlator                      *correlator.Engine
 	YaraScanner                     *yara.Scanner
@@ -581,6 +585,10 @@ func (p *Pipeline) observeTLSPlaintext(ev model.Event) {
 }
 
 func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
+	var storeMark uint64
+	if p.StoreFilter != nil {
+		storeMark = p.StoreFilter.Mark() // alerts raised after this point veto skipping this event's storage
+	}
 	if ev.Tags == nil {
 		ev.Tags = map[string]string{}
 	}
@@ -2324,7 +2332,8 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	//   - heartbeat: drop (liveness only; chain already has it)
 	//   - ebpf.self: drop (daemon internal noise)
 	//   - everything else: persist
-	if p.ColdStore != nil && shouldPersistCold(ev) {
+	skipStores := p.StoreFilter != nil && p.StoreFilter.Skip(ev, storeMark)
+	if p.ColdStore != nil && !skipStores && shouldPersistCold(ev) {
 		evCopy := ev
 		p.ColdStore.Submit(&evCopy)
 	}
@@ -2333,7 +2342,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	// stall can no longer block this single dispatch goroutine and back-
 	// pressure sensors into event drops. If the writer was not started,
 	// Submit falls back to a synchronous Insert.
-	if p.HotStore != nil {
+	if p.HotStore != nil && !skipStores {
 		p.HotStore.Submit(ev)
 	}
 

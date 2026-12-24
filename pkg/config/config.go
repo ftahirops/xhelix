@@ -550,6 +550,13 @@ type StorageConfig struct {
 	// directory (pkg/coldstore). It is unrelated to Cold, which is the
 	// off-host S3 tier.
 	Archive ArchiveStorageConfig `yaml:"archive"`
+	// NoveltyFilter (default false): once a workload's cage is armed, events
+	// that are an EXACT instance of an allowed policy entry (exec path+sha256,
+	// egress ip/port/protocol) are counted per entry and not written to the
+	// hot/cold stores, except a 1-in-100 exemplar. Detection, rules,
+	// correlation, learning, shadow evaluation and the forensic chain still
+	// see every event. Only meaningful with sensors.ebpf.scope: workloads.
+	NoveltyFilter bool `yaml:"novelty_filter"`
 }
 
 // ArchiveStorageConfig bounds the local event archive. The byte budget is a
