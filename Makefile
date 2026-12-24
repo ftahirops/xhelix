@@ -105,6 +105,14 @@ verify-checksums:
 	@test -f $(DIST)/SHA256SUMS || (echo "no $(DIST)/SHA256SUMS — run 'make checksums'"; exit 1)
 	sha256sum -c $(DIST)/SHA256SUMS
 
+# dist/SHA256SUMS (packages + SBOM) and dist/sbom.cdx.json (CycloneDX, from
+# `go version -m` of the built binaries). Run after `make deb`. Sign with
+# scripts/sign-release.sh using an operator-supplied key; verify with
+# scripts/verify-release.sh.
+.PHONY: release-artifacts
+release-artifacts: build
+	scripts/release-artifacts.sh '$(VERSION)' '$(COMMIT)' '$(DIST)' $(BINARIES)
+
 # One-shot supply-chain gate: module integrity + vuln scan + SBOM +
 # checksums. Wire into release flows.
 supplychain: modverify govulncheck sbom checksums
