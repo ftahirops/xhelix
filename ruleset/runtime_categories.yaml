@@ -79,3 +79,8 @@ categories:
   policy.app.country-restricted: hard_deny
   dropped_binary_lifecycle: incident
   h2.slow_egress_fanout_24h: weak_signal
+  # Cage pivots (pkg/pipeline/cage_pivot.go): raised directly from state kept across
+  # events. hard_deny here is a ROUTING category only (the alert is shown, nothing is
+  # enforced): without it a single such finding scores 50 and never reaches the stream.
+  cage.loopback_relay: hard_deny
+  cage.dns_tunnel: hard_deny

@@ -182,6 +182,9 @@ func newCageAddCmd() *cobra.Command {
 			fmt.Fprintf(out, "Armed workload %s: policy version %d, %d allowed egress entries, slice cgroup id %d.\n", san(rec.Workload), rec.PolicyVersion, rec.Entries, rec.SliceID)
 			fmt.Fprintln(out, armed.describe())
 			fmt.Fprintln(out, inboundSummary(rec))
+			for _, w := range rec.LocalPivotWarnings {
+				fmt.Fprintln(out, "WARNING: "+san(w))
+			}
 			reg, err := cageworkload.Load(dir)
 			if err != nil {
 				return err
@@ -242,6 +245,14 @@ func newCageStatusCmd() *cobra.Command {
 				return err
 			}
 			printCageDenials(out, sock)
+			for _, st := range list {
+				if st.Record == nil {
+					continue
+				}
+				for _, w := range st.Record.LocalPivotWarnings {
+					fmt.Fprintf(out, "WARNING %s: %s\n", san(st.Workload), san(w))
+				}
+			}
 			return nil
 		}}
 	cmd.Flags().StringVar(&sock, "sock", defaultSock, "root-only daemon socket")

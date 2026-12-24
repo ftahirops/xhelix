@@ -30,6 +30,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/cagepivot"
 	"github.com/xhelix/xhelix/pkg/cagepolicy"
 	"github.com/xhelix/xhelix/pkg/cageworkload"
 	"github.com/xhelix/xhelix/pkg/egressguard"
@@ -75,6 +76,10 @@ type Record struct {
 	// class: the kernel enforces ports only, so they are NOT loaded (loading
 	// them as a port allow would widen them to every peer).
 	InboundPeerScopedNotEnforced int                               `json:"inbound_peer_scoped_not_enforced,omitempty"`
+	// LocalPivotWarnings: allowed egress tuples that name a local service
+	// (loopback, link-local, docker bridge). What listens there is not caged.
+	// Advisory only: recorded and shown, never blocks (pkg/cagepivot).
+	LocalPivotWarnings []string `json:"local_pivot_warnings,omitempty"`
 	Receipt                      egressguard.WorkloadPolicyReceipt `json:"receipt"`
 }
 
@@ -254,7 +259,8 @@ func (a *Armer) arm(name, sha string, replacing bool) (Record, error) {
 	}
 	rec := Record{Version: recordVersion, Workload: w.Name, Key: w.LearningKey(), SHA256: pol.SHA256,
 		PolicyVersion: pol.PolicyVersion, PolicyHash: pol.Hash, SliceID: sliceID, BootID: a.bootID(),
-		ArmedAt: a.now(), Entries: receipt.AllowedEntries, InboundPeerScopedNotEnforced: peerScoped, Receipt: receipt}
+		ArmedAt: a.now(), Entries: receipt.AllowedEntries, InboundPeerScopedNotEnforced: peerScoped, Receipt: receipt,
+		LocalPivotWarnings: localPivotWarnings(allowed)}
 	rec.Version = rec.wantVersion()
 	if err := a.save(rec); err != nil {
 		// The kernel policy is installed but there is no receipt: undo it so
@@ -584,4 +590,18 @@ func inboundPorts(listen []cagepolicy.ListenAllow) ([]egressguard.InboundPort, e
 		}
 	}
 	return out, nil
+}
+
+// localPivotWarnings turns the allowed tuples that name a local service into
+// the advisory warnings recorded in the receipt.
+func localPivotWarnings(allowed []egressguard.Endpoint) []string {
+	dests := make([]cagepivot.Dest, 0, len(allowed))
+	for _, e := range allowed {
+		proto := "tcp"
+		if e.Protocol == 17 {
+			proto = "udp"
+		}
+		dests = append(dests, cagepivot.Dest{IP: e.IP, Port: e.Port, Proto: proto})
+	}
+	return cagepivot.Warnings(dests)
 }
