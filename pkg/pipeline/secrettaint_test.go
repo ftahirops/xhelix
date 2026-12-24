@@ -368,3 +368,31 @@ func TestSecretTaint_PromotionAndContainment(t *testing.T) {
 		t.Errorf("tainted lineage tag = %q, want containment_required", got)
 	}
 }
+
+// A file-integrity event has no process, so it has no lineage to admit. It was
+// counted as a dropped admission and raised a false "telemetry loss" alarm each
+// time /etc/shadow changed (207 alarms in 18 days on vps1).
+func TestSecretTouchWithNoProcessIsNotALoss(t *testing.T) {
+	st := secrettaint.NewStore(0)
+	p := &Pipeline{SecretTaint: st}
+	for i := 0; i < 5; i++ {
+		ev := model.NewEvent("fim", model.SeverityWarn)
+		ev.Tags["create"], ev.Tags["path"] = "true", "/etc/shadow"
+		p.Handle(context.Background(), ev)
+		if ev.Tags["secret_class"] != "secret_file" || ev.Tags["secret_taint_skipped"] != "no_process" {
+			t.Fatalf("the secret class must still be stamped and the skip recorded: %v", ev.Tags)
+		}
+	}
+	s := secrettaint.AsMemStore(st).Stats()
+	if s.DroppedAdmissions != 0 || s.AdmissionAttempts != 0 {
+		t.Fatalf("a process-less touch was counted as an admission: attempts=%d dropped=%d", s.AdmissionAttempts, s.DroppedAdmissions)
+	}
+	// A touch from a real process is still admitted and tracked.
+	ev := model.NewEvent("ebpf.file", model.SeverityInfo)
+	ev.PID, ev.CGroupID = 4242, 77
+	ev.Tags["path"], ev.Tags["source_anchor_id"] = "/etc/shadow", "9"
+	p.Handle(context.Background(), ev)
+	if s := secrettaint.AsMemStore(st).Stats(); s.AdmissionAttempts != 1 || s.DroppedAdmissions != 0 {
+		t.Fatalf("a process-backed touch must still be admitted: %+v", s)
+	}
+}

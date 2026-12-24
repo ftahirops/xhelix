@@ -1958,26 +1958,40 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 		generation, generationObserved := secretProcessGeneration(ev)
 		if class, isSecret := secrettaint.ClassifyEvent(ev); isSecret {
 			lineage := secretTaintLineageID(p, ev)
-			touch := secrettaint.Touch{
-				PID:         ev.PID,
-				LineageID:   lineage,
-				SecretClass: class,
-				Path:        ev.Tags["path"],
-				At:          ev.Time,
-			}
-			var tracked bool
-			if generationStore, ok := p.SecretTaint.(secrettaint.GenerationStore); ok {
-				tracked = generationStore.ObserveTouchForGeneration(touch, generation)
+			if lineage == 0 && ev.PID == 0 && ev.CGroupID == 0 {
+				// A sensor with no process behind the event (file integrity
+				// watching /etc/shadow) has no lineage to admit. It used to
+				// be counted as a dropped admission and raised a
+				// "telemetry loss: detection visibility reduced" alarm for
+				// every such event: 207 of them in 18 days on vps1, 222
+				// /etc/shadow changes, each a false loss. Nothing was lost.
+				if ev.Tags == nil {
+					ev.Tags = map[string]string{}
+				}
+				ev.Tags["secret_class"] = string(class)
+				ev.Tags["secret_taint_skipped"] = "no_process"
 			} else {
-				tracked = p.SecretTaint.ObserveTouch(touch)
-			}
-			if ev.Tags == nil {
-				ev.Tags = map[string]string{}
-			}
-			ev.Tags["secret_class"] = string(class)
-			if !tracked {
-				ev.Tags["secret_taint"] = secrettaint.TaintTrackingOverflow.String()
-				excludeSecretLearning(&ev, "secret-taint lineage could not be retained")
+				touch := secrettaint.Touch{
+					PID:         ev.PID,
+					LineageID:   lineage,
+					SecretClass: class,
+					Path:        ev.Tags["path"],
+					At:          ev.Time,
+				}
+				var tracked bool
+				if generationStore, ok := p.SecretTaint.(secrettaint.GenerationStore); ok {
+					tracked = generationStore.ObserveTouchForGeneration(touch, generation)
+				} else {
+					tracked = p.SecretTaint.ObserveTouch(touch)
+				}
+				if ev.Tags == nil {
+					ev.Tags = map[string]string{}
+				}
+				ev.Tags["secret_class"] = string(class)
+				if !tracked {
+					ev.Tags["secret_taint"] = secrettaint.TaintTrackingOverflow.String()
+					excludeSecretLearning(&ev, "secret-taint lineage could not be retained")
+				}
 			}
 		}
 		// Stamp exact generation state. In durable mode a pre-existing process
