@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"gopkg.in/yaml.v3"
@@ -54,5 +55,21 @@ func TestProductionExampleLoadsAndIsStrict(t *testing.T) {
 func TestChainStaysOffByDefault(t *testing.T) {
 	if Default().Chain.Enabled {
 		t.Fatal("chain.enabled default changed")
+	}
+}
+
+// The chain's legacy-adoption opt-in exists, defaults to OFF (silent adoption would
+// let a deleted prefix plus a deleted checkpoint pass), and is read from YAML.
+func TestChainAdoptUnanchoredPrefixDefaultsOffAndLoads(t *testing.T) {
+	if Default().Chain.AdoptUnanchoredPrefix {
+		t.Fatal("chain.adopt_unanchored_prefix must default to false")
+	}
+	p := filepath.Join(t.TempDir(), "c.yaml")
+	if err := os.WriteFile(p, []byte("chain:\n  enabled: true\n  adopt_unanchored_prefix: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(p)
+	if err != nil || !cfg.Chain.AdoptUnanchoredPrefix {
+		t.Fatalf("not loaded: %v %+v", err, cfg.Chain)
 	}
 }

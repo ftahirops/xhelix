@@ -94,6 +94,14 @@ type Chain struct {
 	// return aborts the prune (test-only crash injection).
 	pruneHook func(i int) error
 
+	// AdoptUnanchoredPrefix: let pruning certify a chain whose first batch is
+	// not the genesis and has NO checkpoint at all (a chain pruned by a build
+	// that did not write checkpoints). Off by default: "no checkpoint" is also
+	// exactly what deleting the prefix AND the checkpoint looks like, and no code
+	// can tell the two apart, so adopting is the operator's explicit, logged
+	// decision (config chain.adopt_unanchored_prefix), needed once.
+	AdoptUnanchoredPrefix bool
+
 	// rotErr is the most recent pruning failure (guarded by mu). A failed
 	// checkpoint write stops pruning by design (nothing is deleted without a
 	// signed checkpoint covering it), so the chain then grows past its caps; the
@@ -335,9 +343,23 @@ func (c *Chain) rotateLocked() error {
 	// sees missing batches without a covering signed checkpoint. If the
 	// checkpoint cannot be written or the retained successor cannot be read,
 	// nothing is deleted (fail closed; the next finalize retries).
+	// AUTHENTICATE what is about to be certified: every batch from the oldest
+	// file through the first retained one must verify (signatures, links, and a
+	// genesis or covering checkpoint at the start). Otherwise a prefix deleted
+	// earlier by someone with file access (no key needed) would be turned into a
+	// signed, legitimate-looking state by the next prune.
+	pub, _ := c.PrivKey.Public().(ed25519.PublicKey)
+	if _, adopted, verr := verifyFiles(c.Dir, files[:remove+1], pub, c.AdoptUnanchoredPrefix); verr != nil {
+		return fmt.Errorf("chain prune: refusing to certify a chain range that does not verify: %w", verr)
+	} else if adopted {
+		slog.Warn("chain: adopting an unanchored first batch as the checkpoint anchor (chain.adopt_unanchored_prefix is set); the earlier prefix cannot be authenticated", "dir", c.Dir)
+	}
 	next, _, err := readBatch(files[remove])
 	if err != nil {
 		return fmt.Errorf("chain prune: read first retained batch: %w", err)
+	}
+	if _, pruned, cerr := loadCheckpoint(c.Dir, pub); cerr == nil && next.BatchID < pruned {
+		return fmt.Errorf("chain prune: refusing to move the checkpoint backwards (batch %d < %d already pruned)", next.BatchID, pruned)
 	}
 	if err := writeCheckpoint(c.Dir, c.PrivKey, next.PrevHash, next.BatchID, time.Now()); err != nil {
 		return fmt.Errorf("chain prune: write checkpoint: %w", err)
@@ -384,13 +406,25 @@ func Verify(dir string, pub ed25519.PublicKey) (int, error) {
 	if err != nil {
 		return 0, err
 	}
+	n, _, err := verifyFiles(dir, files, pub, false)
+	return n, err
+}
+
+// verifyFiles checks a sorted (oldest first) run of batch files: signatures,
+// body hashes, links between batches, and that the first batch is the genesis or
+// is covered by a valid signed checkpoint. The daemon runs it over the range it is
+// about to prune BEFORE signing a checkpoint, so a prefix deleted earlier cannot be
+// laundered into a signed state. adopt lets a first batch that is not the genesis
+// and has no checkpoint file at all pass (reported via the adopted result); it is
+// never used by Verify.
+func verifyFiles(dir string, files []string, pub ed25519.PublicKey, adopt bool) (n int, adopted bool, err error) {
 	var prevHash, cpAnchor [32]byte
 	var firstID, cpPruned uint64
 	var needCP, covered bool
 	for i, f := range files {
 		hdr, body, err := readBatch(f)
 		if err != nil {
-			return i, fmt.Errorf("read batch %s: %w", f, err)
+			return i, false, fmt.Errorf("read batch %s: %w", f, err)
 		}
 		if i == 0 {
 			prevHash = hdr.PrevHash
@@ -401,9 +435,14 @@ func Verify(dir string, pub ed25519.PublicKey) (int, error) {
 				firstID = hdr.BatchID
 				anchor, pruned, cerr := loadCheckpoint(dir, pub)
 				if cerr != nil {
-					return 0, fmt.Errorf("batch %d: a prefix of the chain is missing and no valid signed checkpoint covers it (%v)", hdr.BatchID, cerr)
+					if _, serr := os.Lstat(filepath.Join(dir, CheckpointFile)); adopt && errors.Is(serr, os.ErrNotExist) {
+						adopted = true // explicit operator opt-in: no checkpoint file exists at all
+					} else {
+						return 0, false, fmt.Errorf("batch %d: a prefix of the chain is missing and no valid signed checkpoint covers it (%v)", hdr.BatchID, cerr)
+					}
+				} else {
+					needCP, cpAnchor, cpPruned = true, anchor, pruned
 				}
-				needCP, cpAnchor, cpPruned = true, anchor, pruned
 			}
 		}
 		// The checkpoint anchor must be the PrevHash of a retained batch whose
@@ -415,21 +454,21 @@ func Verify(dir string, pub ed25519.PublicKey) (int, error) {
 			covered = true
 		}
 		if hdr.PrevHash != prevHash {
-			return i, fmt.Errorf("batch %d: prev_hash mismatch", hdr.BatchID)
+			return i, false, fmt.Errorf("batch %d: prev_hash mismatch", hdr.BatchID)
 		}
 		if got := sha256.Sum256(body); got != hdr.BodyHash {
-			return i, fmt.Errorf("batch %d: body_hash mismatch", hdr.BatchID)
+			return i, false, fmt.Errorf("batch %d: body_hash mismatch", hdr.BatchID)
 		}
 		signed := append(hdr.PrevHash[:], hdr.BodyHash[:]...)
 		if !ed25519.Verify(pub, signed, hdr.Signature[:]) {
-			return i, fmt.Errorf("batch %d: signature invalid", hdr.BatchID)
+			return i, false, fmt.Errorf("batch %d: signature invalid", hdr.BatchID)
 		}
 		prevHash = sha256.Sum256(append(headerBytes(hdr), body...))
 	}
 	if needCP && !covered {
-		return 0, fmt.Errorf("batch %d: a prefix of the chain is missing and no valid signed checkpoint covers it (checkpoint is stale or does not match)", firstID)
+		return 0, false, fmt.Errorf("batch %d: a prefix of the chain is missing and no valid signed checkpoint covers it (checkpoint is stale or does not match)", firstID)
 	}
-	return len(files), nil
+	return len(files), adopted, nil
 }
 
 // keyIDFor returns the 16-byte truncation of the public-key SHA-256.

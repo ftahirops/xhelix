@@ -3314,6 +3314,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				// Byte cap (default 1 GiB): the batch-count cap alone is
 				// several GB on a busy host.
 				forensicsChain.MaxBytes = cfg.Chain.MaxBytes
+				forensicsChain.AdoptUnanchoredPrefix = cfg.Chain.AdoptUnanchoredPrefix
 				if forensicsChain.MaxBytes <= 0 {
 					forensicsChain.MaxBytes = 1 << 30
 				}
