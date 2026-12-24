@@ -36,8 +36,8 @@ func newCageDNSCmd() *cobra.Command {
 			if st.LastError != "" {
 				fmt.Fprintf(out, "Last error: %s\n", san(st.LastError))
 			}
-			if st.DeclsError != "" {
-				fmt.Fprintf(out, "Declarations error (previous set kept): %s\n", san(st.DeclsError))
+			if len(st.LegacyFiles) > 0 {
+				fmt.Fprintf(out, "IGNORED unsigned declaration files in %s (they have no effect; hostnames now come only from the signed policy): %s\n", cagedns.DefaultDir, san(strings.Join(st.LegacyFiles, ", ")))
 			}
 			tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 			for _, w := range st.Workloads {

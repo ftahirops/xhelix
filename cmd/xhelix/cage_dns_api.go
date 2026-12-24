@@ -7,8 +7,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/cagearm"
 	"github.com/xhelix/xhelix/pkg/cagedns"
-	"github.com/xhelix/xhelix/pkg/egressguard"
 	"github.com/xhelix/xhelix/pkg/localapi"
 )
 
@@ -28,25 +28,58 @@ const cageDNSInterval = time.Minute
 
 var cageDNSRefresher atomic.Pointer[cagedns.Refresher]
 
-// cageDNSStatus builds the cage.dns payload.
-func cageDNSStatus(enabled bool, ref *cagedns.Refresher) cagedns.Status {
+// cageDNSStatus builds the cage.dns payload. legacy lists the retired,
+// UNSIGNED NAME.dns.json files still on disk: they have no effect.
+func cageDNSStatus(enabled bool, ref *cagedns.Refresher, legacy []string) cagedns.Status {
+	var st cagedns.Status
 	switch {
 	case !enabled:
-		return cagedns.Status{Enabled: false, Note: "cage.dns_refresh is false (default): no name is resolved", Workloads: []cagedns.WorkloadStatus{}}
+		st = cagedns.Status{Enabled: false, Note: "cage.dns_refresh is false (default): no name is resolved", Workloads: []cagedns.WorkloadStatus{}}
 	case ref == nil:
-		return cagedns.Status{Enabled: true, Running: false, Note: "no kernel allow-set updater is wired in this build: names are NOT resolved and nothing is changed", Workloads: []cagedns.WorkloadStatus{}}
+		st = cagedns.Status{Enabled: true, Running: false, Note: "no kernel allow-set updater is wired in this build: names are NOT resolved and nothing is changed", Workloads: []cagedns.WorkloadStatus{}}
+	default:
+		st = ref.Status()
 	}
-	return ref.Status()
+	st.LegacyFiles = legacy
+	return st
 }
 
-// cageStaticEndpoints is the workload's static policy allow list: the ACTIVE
-// signed policy, the same source the cage is armed from.
-func cageStaticEndpoints(workload string) ([]egressguard.Endpoint, error) {
-	pol, err := storePolicySource{get: cagePolicyStore.Load}.ActivePolicy("workload:"+workload, "")
+// cageAllowed is what the workload's ACTIVE SIGNED policy permits: its static
+// endpoints and its hostnames (the policy's egress_named list). The policy
+// comes from the same source the cage is armed from and is hash-verified; an
+// error means "no names, no change".
+func cageAllowed(workload string) (cagedns.Allowed, error) {
+	return allowedFromSource(storePolicySource{get: cagePolicyStore.Load}, workload)
+}
+
+func allowedFromSource(src cagearm.PolicySource, workload string) (cagedns.Allowed, error) {
+	pol, err := src.ActivePolicy("workload:"+workload, "")
 	if err != nil {
-		return nil, err
+		return cagedns.Allowed{}, err
 	}
-	return pol.EgressEndpoints()
+	eps, err := pol.EgressEndpoints()
+	if err != nil {
+		return cagedns.Allowed{}, err
+	}
+	names, err := cagedns.NamesFromPolicy(pol)
+	if err != nil {
+		return cagedns.Allowed{}, err
+	}
+	return cagedns.Allowed{Static: eps, Names: names}, nil
+}
+
+// legacyDNSFiles reports (and logs) leftover unsigned declaration files.
+func legacyDNSFiles(log *slog.Logger) []string {
+	files, err := cagedns.LegacyDeclFiles(cagedns.DefaultDir)
+	if err != nil {
+		log.Warn("cannot scan for retired dns declaration files", "err", err)
+		return nil
+	}
+	if len(files) > 0 {
+		log.Error("IGNORING unsigned hostname declaration files: hostnames now come only from the signed cage policy (egress_named); these files have no effect and should be removed",
+			"dir", cagedns.DefaultDir, "files", files)
+	}
+	return files
 }
 
 func registerCageDNS(ctx context.Context, srv *localapi.Server, enabled bool, log *slog.Logger) {
@@ -54,8 +87,7 @@ func registerCageDNS(ctx context.Context, srv *localapi.Server, enabled bool, lo
 		ref, err := cagedns.NewRefresher(cagedns.RefresherOptions{
 			Resolver: cagedns.NewResolver(cagedns.ResolverOptions{}),
 			Updater:  cageAllowUpdater,
-			Decls:    func() (map[string]cagedns.Decl, error) { return cagedns.LoadDir(cagedns.DefaultDir) },
-			Static:   cageStaticEndpoints,
+			Policy:   cageAllowed,
 			Armed:    cageArmedWorkloads,
 		})
 		if err != nil {
@@ -68,7 +100,45 @@ func registerCageDNS(ctx context.Context, srv *localapi.Server, enabled bool, lo
 	} else if enabled {
 		log.Warn("cage.dns_refresh is on but no kernel allow-set updater is wired: names are not resolved")
 	}
+	legacy := legacyDNSFiles(log)
 	srv.RegisterHandler("cage.dns", func(context.Context, json.RawMessage) (any, error) {
-		return cageDNSStatus(enabled, cageDNSRefresher.Load()), nil
+		return cageDNSStatus(enabled, cageDNSRefresher.Load(), legacy), nil
 	})
+}
+
+// hostnameView is the hostnames part of cage.arm / cage.status: the names the
+// workload's ACTIVE signed policy lists (resolved only when cage.dns_refresh
+// is on). HostnamesError is set when they could not be read.
+type hostnameView struct {
+	Hostnames      []cagedns.Name `json:"hostnames"`
+	HostnamesError string         `json:"hostnames_error,omitempty"`
+}
+
+type cageRecordView struct {
+	cagearm.Record
+	hostnameView
+}
+
+type cageStatusView struct {
+	cagearm.Status
+	hostnameView
+}
+
+func hostnamesOf(src cagearm.PolicySource, rec *cagearm.Record) hostnameView {
+	v := hostnameView{Hostnames: []cagedns.Name{}}
+	if rec == nil {
+		return v
+	}
+	pol, err := src.ActivePolicy(rec.Key, rec.SHA256)
+	if err != nil {
+		v.HostnamesError = err.Error()
+		return v
+	}
+	names, err := cagedns.NamesFromPolicy(pol)
+	if err != nil {
+		v.HostnamesError = err.Error()
+		return v
+	}
+	v.Hostnames = names
+	return v
 }

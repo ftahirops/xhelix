@@ -1,6 +1,6 @@
 //go:build linux && xhelix_vm
 
-// VM end-to-end of pkg/cagedns: REAL declaration file + REAL system resolver +
+// VM end-to-end of pkg/cagedns: hostnames from a (hash-verified) policy + REAL system resolver +
 // a FAKE AllowUpdater, the status payload served over a localapi socket and
 // read by the real `xhelixctl cage dns status`. It does NOT touch the kernel
 // cage (that needs agent EG's ReplaceAllows API) and does not use the daemon.
@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/cagedns"
+	"github.com/xhelix/xhelix/pkg/cagepolicy"
 	"github.com/xhelix/xhelix/pkg/egressguard"
 	"github.com/xhelix/xhelix/pkg/localapi"
 )
@@ -68,18 +69,22 @@ func main() {
 	dir := "/tmp/dnse2e"
 	_ = os.MkdirAll(dir, 0o755)
 	_ = os.Chmod(dir, 0o755)
-	decl := filepath.Join(dir, "dnsapp.dns.json")
-	if err := os.WriteFile(decl, []byte(`{"names":[{"host":"example.com","port":443,"proto":"tcp"}]}`), 0o644); err != nil {
-		panic(err)
-	}
 	static := []egressguard.Endpoint{{IP: netip.MustParseAddr("203.0.113.9"), Protocol: 6, Port: 5432}}
-	staticFn := func(string) ([]egressguard.Endpoint, error) { return static, nil }
-	declsFn := func() (map[string]cagedns.Decl, error) { return cagedns.LoadDir(dir) }
+	// the policy is the ONLY name source (the unsigned .dns.json path is gone)
+	pol := cagepolicy.Policy{Format: cagepolicy.PolicyFormat, FormatVersion: cagepolicy.FormatVersion, PolicyVersion: 1, Unit: "workload:dnsapp",
+		Egress:      []cagepolicy.EgressAllow{{IP: "203.0.113.9", Port: 5432, Proto: "tcp"}},
+		EgressNamed: []cagepolicy.NamedAllow{{Name: "example.com", Port: 443, Proto: "tcp"}}}
+	pol.Hash = pol.ComputeHash()
+	policyFn := func(string) (cagedns.Allowed, error) {
+		names, err := cagedns.NamesFromPolicy(pol)
+		return cagedns.Allowed{Static: static, Names: names}, err
+	}
+	armedFn := func() []string { return []string{"dnsapp"} }
 	ctx := context.Background()
 
 	fmt.Println("== real system resolver, fake updater ==")
 	upd := &fakeUpdater{}
-	ref, err := cagedns.NewRefresher(cagedns.RefresherOptions{Resolver: cagedns.NewResolver(cagedns.ResolverOptions{}), Updater: upd, Decls: declsFn, Static: staticFn})
+	ref, err := cagedns.NewRefresher(cagedns.RefresherOptions{Resolver: cagedns.NewResolver(cagedns.ResolverOptions{}), Updater: upd, Policy: policyFn, Armed: armedFn})
 	if err != nil {
 		panic(err)
 	}
@@ -99,7 +104,7 @@ func main() {
 
 	fmt.Println("== hostile resolver (rebinding to metadata + loopback) ==")
 	upd2 := &fakeUpdater{}
-	ref2, _ := cagedns.NewRefresher(cagedns.RefresherOptions{Resolver: cagedns.NewResolver(cagedns.ResolverOptions{Lookup: hostile{}}), Updater: upd2, Decls: declsFn, Static: staticFn})
+	ref2, _ := cagedns.NewRefresher(cagedns.RefresherOptions{Resolver: cagedns.NewResolver(cagedns.ResolverOptions{Lookup: hostile{}}), Updater: upd2, Policy: policyFn, Armed: armedFn})
 	ref2.Refresh(ctx)
 	st2 := ref2.Status()
 	check(upd2.calls == 0, "hostile answer never reaches the updater")

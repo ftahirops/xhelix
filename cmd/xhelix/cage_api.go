@@ -159,7 +159,7 @@ func registerCageHandlers(srv *localapi.Server, guard func() egressguard.Guard, 
 			return nil, err
 		}
 		log.Warn("workload cage armed", "workload", rec.Workload, "policy_version", rec.PolicyVersion, "allowed_entries", rec.Entries)
-		return rec, nil
+		return cageRecordView{Record: rec, hostnameView: hostnamesOf(armer.Policies, &rec)}, nil
 	})
 	// The workloads this daemon process loaded at start. The registry is read
 	// once (an immutable snapshot), so one enrolled afterwards is invisible to
@@ -173,7 +173,14 @@ func registerCageHandlers(srv *localapi.Server, guard func() egressguard.Guard, 
 		return names, nil
 	})
 	handle("verify", func(r cageReq) (any, error) { return armer.Verify(r.Workload), nil })
-	handle("status", func(cageReq) (any, error) { return armer.StatusAll(), nil })
+	handle("status", func(cageReq) (any, error) {
+		all := armer.StatusAll()
+		out := make([]cageStatusView, 0, len(all))
+		for _, st := range all {
+			out = append(out, cageStatusView{Status: st, hostnameView: hostnamesOf(armer.Policies, st.Record)})
+		}
+		return out, nil
+	})
 	handle("disarm", func(r cageReq) (any, error) {
 		if err := armer.Disarm(r.Workload); err != nil {
 			return nil, err
