@@ -238,6 +238,13 @@ func (r *Relay) watchSet(holders []int) []int {
 }
 
 func (r *Relay) watch(workload string, cagedPID int, l *Listener, holders []int) {
+	// A relay dials the moment it accepts, normally before this runs, so a
+	// snapshot alone would call that dial "already there". Socket inodes are
+	// handed out in rising order (per CPU, in batches), so a socket created
+	// after the one the relay accepted from the caged workload has a larger
+	// inode: that is "new" even when it is in the snapshot. Honest limit: the
+	// order is only exact within one CPU's batch.
+	floor := r.acceptedFloor(cagedPID, holders, l.Port)
 	base := map[uint64]bool{}
 	for _, d := range r.dials(r.watchSet(holders)) {
 		base[d.inode] = true
@@ -246,7 +253,7 @@ func (r *Relay) watch(workload string, cagedPID int, l *Listener, holders []int)
 	for _, delay := range r.cfg.Polls {
 		r.Sleep(delay)
 		for _, d := range r.dials(r.watchSet(holders)) {
-			if base[d.inode] || reported[d.inode] {
+			if reported[d.inode] || (base[d.inode] && !(floor > 0 && d.inode > floor)) {
 				continue
 			}
 			if r.cfg.Allowed != nil && r.cfg.Allowed(workload, Dest{IP: d.remote.Addr(), Port: d.remote.Port(), Proto: "tcp"}) {
@@ -259,6 +266,33 @@ func (r *Relay) watch(workload string, cagedPID int, l *Listener, holders []int)
 			}
 		}
 	}
+}
+
+// acceptedFloor is the smallest inode among the sockets the listener side
+// accepted from the caged process's loopback connections to port (0 if none
+// can be found: the snapshot alone then decides).
+func (r *Relay) acceptedFloor(cagedPID int, holders []int, port uint16) uint64 {
+	own := socketInodes(r.cfg.Root, cagedPID)
+	clientPorts := map[uint16]bool{}
+	for _, name := range []string{"net/tcp", "net/tcp6"} {
+		for _, s := range readTCP(filepath.Join(r.cfg.Root, strconv.Itoa(cagedPID), name), strings.HasSuffix(name, "6")) {
+			if s.state == 0x01 && own[s.inode] && s.remote.Port() == port && s.remote.Addr().IsLoopback() {
+				clientPorts[s.local.Port()] = true
+			}
+		}
+	}
+	var floor uint64
+	for _, pid := range holders {
+		have := socketInodes(r.cfg.Root, pid)
+		for _, name := range []string{"net/tcp", "net/tcp6"} {
+			for _, s := range readTCP(filepath.Join(r.cfg.Root, strconv.Itoa(pid), name), strings.HasSuffix(name, "6")) {
+				if s.state == 0x01 && have[s.inode] && s.local.Port() == port && clientPorts[s.remote.Port()] && (floor == 0 || s.inode < floor) {
+					floor = s.inode
+				}
+			}
+		}
+	}
+	return floor
 }
 
 type dial struct {

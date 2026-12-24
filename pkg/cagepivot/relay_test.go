@@ -189,8 +189,8 @@ func TestRelayNoFindingForPreexistingOrAllowed(t *testing.T) {
 		}
 	})
 	// the relay already holds a connection to the denied IP (pool / keepalive)
-	f.row(netip.MustParseAddr("10.0.0.5"), 51000, denied, 443, 0x01, 7001)
-	f.fd(200, 6, 7001)
+	f.row(netip.MustParseAddr("10.0.0.5"), 51000, denied, 443, 0x01, 5500)
+	f.fd(200, 6, 5500)
 	if r.CagedConnect("app1", 100, lo, 5432, t0) == nil {
 		t.Fatal("listener not found")
 	}
