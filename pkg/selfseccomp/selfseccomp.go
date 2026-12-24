@@ -209,10 +209,10 @@ func Compile(a AllowList, arch string) ([]instruction, error) {
 }
 
 // Apply compiles the allowlist for the host architecture and
-// installs it. Caller is the xhelix main goroutine; we install on
-// the calling thread but seccomp filters propagate to all threads
-// when combined with PR_SET_NO_NEW_PRIVS (which Phase G.1 already
-// set unconditionally).
+// installs it on EVERY thread with SECCOMP_FILTER_FLAG_TSYNC (a plain
+// seccomp(2) call binds only the calling thread; it does NOT propagate with
+// no_new_privs, which an earlier version of this comment wrongly claimed).
+// no_new_privs must already be set (selfprotect does this at startup).
 //
 // Apply respects a.Mode:
 //   - ModeOff:     no-op, returns nil

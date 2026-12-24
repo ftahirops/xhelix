@@ -6,10 +6,29 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime"
+	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
+
+const (
+	seccompSetModeFilter   = 1 // SECCOMP_SET_MODE_FILTER
+	seccompFilterFlagTSYNC = 1 // SECCOMP_FILTER_FLAG_TSYNC
+)
+
+// seccompInstallResult interprets the raw result of seccomp(SET_MODE_FILTER, TSYNC).
+// With TSYNC the kernel reports "a thread could not be synchronised" by returning that
+// thread's id (positive) with errno 0, NOT as an errno, so r1 must be checked too.
+func seccompInstallResult(r1 uintptr, errno syscall.Errno) error {
+	if errno != 0 {
+		return fmt.Errorf("install: SECCOMP_SET_MODE_FILTER: %w", errno)
+	}
+	if r1 != 0 {
+		return fmt.Errorf("install: SECCOMP_FILTER_FLAG_TSYNC could not synchronise thread %d (it already has an incompatible filter); the allowlist is NOT in force on every thread", r1)
+	}
+	return nil
+}
 
 // installForHost is the Linux-only side of Apply. Compiles for the
 // running arch, marshals into struct sock_fprog, calls seccomp(2)
@@ -46,11 +65,15 @@ func installForHost(a AllowList, log *slog.Logger) error {
 		Filter: &filters[0],
 	}
 
-	// SECCOMP_SET_MODE_FILTER = 1.
-	const seccompSetModeFilter = 1
-	if _, _, errno := unix.Syscall(unix.SYS_SECCOMP,
-		seccompSetModeFilter, 0, uintptr(unsafe.Pointer(&fprog))); errno != 0 {
-		return fmt.Errorf("install: SECCOMP_SET_MODE_FILTER: %w", errno)
+	// Without TSYNC a seccomp filter binds ONLY the calling thread (and threads it
+	// creates later). The Go runtime already runs a dozen OS threads by now, so a
+	// plain install left most of the daemon unfiltered: measured on a VM, 1 of 13
+	// threads carried the allowlist. TSYNC applies it to every thread atomically
+	// (and propagates no_new_privs, which is set first).
+	r1, _, errno := unix.Syscall(unix.SYS_SECCOMP,
+		seccompSetModeFilter, seccompFilterFlagTSYNC, uintptr(unsafe.Pointer(&fprog)))
+	if err := seccompInstallResult(r1, errno); err != nil {
+		return err
 	}
 
 	if log != nil {

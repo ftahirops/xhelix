@@ -23,12 +23,25 @@ import (
 // Effect: even if an attacker drops a setuid binary, our daemon
 // cannot be coerced into spawning one with elevated privileges. The
 // host's setuid binaries remain setuid for OTHER processes — this is
-// a per-process bit on us only.
+// a per-thread bit on us only (applied to every thread below).
 //
 // Reference: man 2 prctl, kernel/sys.c PR_SET_NO_NEW_PRIVS handler.
 func applyNoNewPrivs() error {
-	if _, _, errno := syscall.Syscall6(syscall.SYS_PRCTL,
+	// PR_SET_NO_NEW_PRIVS is a PER-THREAD flag (inherited only by children of the
+	// calling thread). A plain prctl lands on whichever OS thread the Go scheduler
+	// picked and leaves the daemon's other threads without it, so run it on ALL
+	// threads. AllThreadsSyscall needs a non-cgo binary (the daemon is
+	// CGO_ENABLED=0); in a cgo build it is unavailable and we fall back to the
+	// calling thread and say so.
+	if _, _, errno := syscall.AllThreadsSyscall6(syscall.SYS_PRCTL,
 		unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0); errno != 0 {
+		if errno == syscall.ENOTSUP {
+			if _, _, e2 := syscall.Syscall6(syscall.SYS_PRCTL,
+				unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0, 0); e2 != 0 {
+				return fmt.Errorf("PR_SET_NO_NEW_PRIVS: %w", e2)
+			}
+			return fmt.Errorf("PR_SET_NO_NEW_PRIVS: applied to the calling thread only (all-thread syscalls are not supported in a cgo build)")
+		}
 		return fmt.Errorf("PR_SET_NO_NEW_PRIVS: %w", errno)
 	}
 	return nil
