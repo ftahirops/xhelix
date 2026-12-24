@@ -16,8 +16,14 @@ fi
 # Reload systemd on install/upgrade.
 if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || true
-    if [ "$1" = "configure" ]; then
-        # Don't auto-start on install; operator opts in.
+    if [ "$1" = "configure" ] && [ -n "$2" ]; then
+        # Upgrade (a previous version is configured): keep the operator's choice.
+        # The daemon was stopped by prerm; start it again if it is enabled.
+        if systemctl is-enabled --quiet xhelix.service 2>/dev/null; then
+            systemctl restart xhelix.service || true
+        fi
+    elif [ "$1" = "configure" ]; then
+        # Fresh install. Don't auto-start; operator opts in.
         echo "xhelix installed. Enable with:"
         echo "    systemctl enable --now xhelix xhelix-health.timer"
         echo "(enable the daemon at boot: caged workloads stay down until it is running)"

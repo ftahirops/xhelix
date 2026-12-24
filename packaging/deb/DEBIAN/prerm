@@ -2,10 +2,20 @@
 set -e
 
 if command -v systemctl >/dev/null 2>&1; then
-    if [ "$1" = "remove" ] || [ "$1" = "upgrade" ]; then
+    case "$1" in
+    remove)
+        # Uninstall: stop and disable. Only here: an upgrade must keep the
+        # daemon enabled (it used to disable it, so every package upgrade
+        # silently turned the agent off until someone enabled it again).
         systemctl stop xhelix.service 2>/dev/null || true
         systemctl disable xhelix.service 2>/dev/null || true
-    fi
+        systemctl disable --now xhelix-health.timer 2>/dev/null || true
+        ;;
+    upgrade|deconfigure)
+        # Stop so the binary can be replaced; postinst restarts it if enabled.
+        systemctl stop xhelix.service 2>/dev/null || true
+        ;;
+    esac
 fi
 
 exit 0

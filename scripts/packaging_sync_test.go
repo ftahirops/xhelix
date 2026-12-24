@@ -116,3 +116,37 @@ func TestShippedUnitsRunPathsExistAtBoot(t *testing.T) {
 		}
 	}
 }
+
+// An upgrade must not switch the daemon off. The prerm used to run
+// `systemctl disable` for "upgrade" as well as "remove", so every package
+// upgrade left the security agent disabled (found on the test VM, 2026-12-24).
+// Disable belongs to the remove branch only, and postinst must restart an
+// enabled daemon after an upgrade.
+func TestPrermDoesNotDisableOnUpgrade(t *testing.T) {
+	raw, err := os.ReadFile("../packaging/deb/DEBIAN/prerm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	branch := ""
+	for _, line := range strings.Split(string(raw), "\n") {
+		l := strings.TrimSpace(line)
+		switch {
+		case l == "remove)" || l == "remove|purge)":
+			branch = "remove"
+		case strings.HasSuffix(l, ")") && !strings.Contains(l, " ") && l != "esac":
+			branch = l // upgrade|deconfigure) and any other
+		case l == ";;":
+			branch = ""
+		}
+		if strings.Contains(l, "systemctl disable") && branch != "remove" {
+			t.Errorf("prerm runs %q outside the remove branch (branch=%q): an upgrade would disable the daemon", l, branch)
+		}
+	}
+	post, err := os.ReadFile("../packaging/deb/DEBIAN/postinst")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(post), `[ -n "$2" ]`) || !strings.Contains(string(post), "systemctl restart xhelix.service") {
+		t.Error("postinst must restart an enabled daemon after an upgrade (configure with a previous version)")
+	}
+}
