@@ -527,3 +527,40 @@ func TestRenderGatedDropIn(t *testing.T) {
 		t.Fatal("launcher workload rendered a drop-in")
 	}
 }
+
+func TestRenderHardeningDropIn(t *testing.T) {
+	w := sys("project1", "php-fpm@project1.service")
+	got, err := RenderHardeningDropIn(w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"[Service]\n", "NoNewPrivileges=yes\n", "ProtectSystem=strict\n", "CapabilityBoundingSet=\n",
+		"RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\n", "SystemCallFilter=@system-service\n"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("hardening drop-in lacks %q:\n%s", want, got)
+		}
+	}
+	// Directives that break ordinary apps must stay out of the default profile.
+	for _, line := range strings.Split(got, "\n") {
+		if strings.HasPrefix(line, "#") {
+			continue // comments may mention them
+		}
+		for _, never := range []string{"MemoryDenyWriteExecute=", "PrivateNetwork=", "ReadWritePaths="} {
+			if strings.HasPrefix(line, never) {
+				t.Errorf("the default profile must not set %s", never)
+			}
+		}
+	}
+	if _, err := RenderHardeningDropIn(launch("node2", "node2")); err == nil {
+		t.Error("a launcher workload rendered a systemd drop-in")
+	}
+	// The returned list is a copy: callers cannot weaken the shared profile.
+	d := HardeningDirectives()
+	d[0] = "NoNewPrivileges=no"
+	if HardeningDirectives()[0] != "NoNewPrivileges=yes" {
+		t.Error("HardeningDirectives exposes the shared slice")
+	}
+	if HardeningDropInPath(w) != "/etc/systemd/system/php-fpm@project1.service.d/20-xhelix-hardening.conf" {
+		t.Errorf("path %s", HardeningDropInPath(w))
+	}
+}
