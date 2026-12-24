@@ -1,0 +1,89 @@
+# xhelix production preset (OPTIONAL example; NOT the packaged default).
+#
+# Copy to /etc/xhelix/xhelix.yaml deliberately, after reading every comment.
+# Goal: bounded disk use, scoped collection, a tamper-evident chain with hard
+# caps, and a staged (audit first, then enforce) hardening rollout.
+#
+# Prerequisites
+#   - Register at least one workload BEFORE starting the daemon (it reads the
+#     registry once at start):
+#       xhelixctl cage workload add --name NAME --kind systemd --unit UNIT.service
+#       sudo mkdir -p /etc/xhelix/workloads.d
+#     With scope "workloads" and no registered workload nothing is collected.
+#   - Enable the liveness check so a dead daemon is noticed:
+#       systemctl enable --now xhelix xhelix-health.timer
+#     xhelix-health.timer runs `xhelixctl health` periodically; alert on its
+#     unit failing (OnFailure= or your monitoring). Also see
+#     examples/journald-xhelix.conf so the reason for a stop survives in the
+#     journal.
+
+preset: server
+
+agent:
+  pid_file: /run/xhelix/xhelix.pid
+  state_dir: /var/lib/xhelix
+  log_dir: /var/log/xhelix
+
+logging:
+  level: info
+  format: text
+  destination: stdout
+
+storage:
+  hot:
+    path: /var/lib/xhelix/hot.db
+    retention_hours: 24
+    max_size_mb: 2048
+  # Local compressed event archive: hard caps, enforced on every write.
+  archive:
+    max_size_mb: 1024      # hard byte budget
+    retention_days: 3      # older data is deleted even when under budget
+    min_free_mb: 2048      # below this free space the archive prunes, then stops writing
+
+sensors:
+  ebpf:
+    enabled: true
+    ringbuf_size_mb: 8
+    # Scoped collection: only processes inside a registered workload's cage
+    # slice are collected; everything else is filtered in the kernel.
+    scope: workloads
+
+alerts:
+  sinks:
+    - kind: stdout
+    - kind: file
+      path: /var/log/xhelix/alerts.jsonl
+      rotate_size_mb: 100
+      keep: 7
+  severity_threshold: notice
+
+# Tamper-evident hash-chained event log. Both caps apply, oldest batches are
+# pruned first, whichever is hit first. xhelix-verify still verifies the
+# retained range from its first batch. Long-window forensics belongs off-host
+# (chain.mirror), pruning a prefix is not detectable locally.
+chain:
+  enabled: true
+  max_batches: 2000        # file-count cap
+  max_bytes: 1073741824    # 1 GiB total size cap
+
+# Staged hardening rollout of the daemon itself. Both blocks are set to the
+# AUDIT stage here on purpose.
+#
+# SOAK INSTRUCTION (do not skip):
+#   1. Run with the values below for at least 24-48 hours under normal load
+#      (include a restart, a rule reload and a package upgrade in that window).
+#   2. seccomp audit: look for denied-syscall records
+#        journalctl -k | grep -i seccomp     (or: ausearch -m SECCOMP)
+#      landlock dry-run: look for "would deny" lines in the daemon log
+#        journalctl -u xhelix | grep -i landlock
+#   3. If both are clean, change seccomp.mode to "enforce" and
+#      landlock.mode to "enforce" ONE AT A TIME, restart, run `xhelixctl health`,
+#      and soak again. Landlock enforce is irreversible for the running process:
+#      a wrong allowlist makes the daemon unable to write its state. Add any
+#      needed paths via landlock.extra_read_write / extra_read_only first.
+#   4. Rollback: set the mode back to audit/dry-run (or off) and restart.
+hardening:
+  seccomp:
+    mode: audit            # audit -> enforce after the soak above
+  landlock:
+    mode: dry-run          # dry-run -> enforce after the soak above
