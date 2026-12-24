@@ -8,6 +8,11 @@ chmod 0750 /var/lib/xhelix /var/log/xhelix /run/xhelix
 mkdir -p /run/xhelix-runtime
 chmod 0755 /run/xhelix-runtime
 
+# Same directories at every boot (/run is a tmpfs): see /etc/tmpfiles.d/xhelix.conf.
+if command -v systemd-tmpfiles >/dev/null 2>&1; then
+    systemd-tmpfiles --create /etc/tmpfiles.d/xhelix.conf || true
+fi
+
 # Reload systemd on install/upgrade.
 if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || true

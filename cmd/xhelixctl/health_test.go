@@ -33,7 +33,7 @@ func (e *healthEnv) beat(at time.Time) {
 }
 
 func (e *healthEnv) opts() healthOpts {
-	return healthOpts{RunDir: e.run, StateDir: e.state, MaxHeartbeatAge: 60 * time.Second, MinFreeBytes: 2 << 30,
+	return healthOpts{RunDir: e.run, StateDir: e.state, StartGrace: 90 * time.Second, MaxHeartbeatAge: 60 * time.Second, MinFreeBytes: 2 << 30,
 		MaxHotBytes: 3 << 30, MaxArchiveBytes: 1280 << 20, Now: func() time.Time { return e.now },
 		FreeOf:   func(string) (uint64, error) { return e.free, nil },
 		CageList: func() ([]cagearm.Status, error) { return e.cages, e.apiErr }}
@@ -130,6 +130,35 @@ func TestHealthCatchesWhatWentUnnoticed(t *testing.T) {
 			t.Fatalf("broken cage: %q", d)
 		}
 	})
+}
+
+// The first heartbeat appears ~30 s after a start (measured on the test VM);
+// a restart must not raise a false alarm, a daemon that never writes one must.
+func TestHealthStartGrace(t *testing.T) {
+	e := newHealthEnv(t)
+	hb := filepath.Join(e.run, "xhelix.heartbeat")
+	pid := filepath.Join(e.run, "xhelix.pid")
+	_ = os.Remove(hb)
+	if err := os.WriteFile(pid, []byte("123"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(pid, e.now.Add(-20*time.Second), e.now.Add(-20*time.Second))
+	if bad := failed(runHealthChecks(e.opts())); len(bad) != 0 {
+		t.Fatalf("a daemon started 20 s ago with no heartbeat yet must pass: %v", bad)
+	}
+	_ = os.Chtimes(pid, e.now.Add(-5*time.Minute), e.now.Add(-5*time.Minute))
+	if _, ok := failed(runHealthChecks(e.opts()))["heartbeat"]; !ok {
+		t.Fatal("a daemon running for 5 minutes that never wrote a heartbeat passed")
+	}
+	// a stale heartbeat just after a restart (the old file is still there) is also a start
+	if err := os.WriteFile(hb, []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(hb, e.now.Add(-10*time.Minute), e.now.Add(-10*time.Minute))
+	_ = os.Chtimes(pid, e.now.Add(-10*time.Second), e.now.Add(-10*time.Second))
+	if bad := failed(runHealthChecks(e.opts())); len(bad) != 0 {
+		t.Fatalf("a stale heartbeat 10 s after a restart must pass: %v", bad)
+	}
 }
 
 func TestHealthCommandExitStatus(t *testing.T) {

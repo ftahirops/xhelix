@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -52,5 +53,66 @@ func TestReleaseBuildsRulesetFromSource(t *testing.T) {
 	s := string(b)
 	if !strings.Contains(s, "ignore_patterns('ruleset'") || !strings.Contains(s, "shutil.copytree(ROOT / 'ruleset', stage / 'usr/share/xhelix/ruleset')") {
 		t.Fatal("release.py must skip the packaging ruleset copy and copy ROOT/ruleset into the payload")
+	}
+}
+
+// Every /run path a shipped unit needs at start must exist at BOOT. /run is a
+// tmpfs and the package's postinst only runs at install time, so a path named in
+// ReadWritePaths=/ReadOnlyPaths= (no leading '-') that nothing recreates makes
+// the unit fail with status=226/NAMESPACE after every reboot: the daemon
+// crash-looped forever on the test VM (2026-12-24). A path is covered by
+// RuntimeDirectory= in the same unit or a d/D line in the shipped tmpfiles.d.
+func TestShippedUnitsRunPathsExistAtBoot(t *testing.T) {
+	units, err := filepath.Glob("../packaging/deb/etc/systemd/system/*.service")
+	if err != nil || len(units) == 0 {
+		t.Fatalf("no shipped units found: %v", err)
+	}
+	covered := map[string]bool{}
+	confs, _ := filepath.Glob("../packaging/deb/etc/tmpfiles.d/*.conf")
+	for _, c := range confs {
+		raw, err := os.ReadFile(c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			f := strings.Fields(line)
+			if len(f) >= 2 && (f[0] == "d" || f[0] == "D" || f[0] == "d!") && strings.HasPrefix(f[1], "/run/") {
+				covered[strings.TrimRight(f[1], "/")] = true
+			}
+		}
+	}
+	for _, u := range units {
+		raw, err := os.ReadFile(u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		local := map[string]bool{}
+		for k := range covered {
+			local[k] = true
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			if v, ok := strings.CutPrefix(strings.TrimSpace(line), "RuntimeDirectory="); ok {
+				for _, d := range strings.Fields(v) {
+					local["/run/"+d] = true
+				}
+			}
+		}
+		for _, line := range strings.Split(string(raw), "\n") {
+			line = strings.TrimSpace(line)
+			for _, key := range []string{"ReadWritePaths=", "ReadOnlyPaths=", "InaccessiblePaths="} {
+				v, ok := strings.CutPrefix(line, key)
+				if !ok {
+					continue
+				}
+				for _, p := range strings.Fields(v) {
+					if strings.HasPrefix(p, "-") || !strings.HasPrefix(p, "/run/") { // '-' = optional
+						continue
+					}
+					if !local[strings.TrimRight(p, "/")] {
+						t.Errorf("%s: %s%s does not exist after a reboot (/run is a tmpfs): add it to packaging/deb/etc/tmpfiles.d/xhelix.conf or RuntimeDirectory=", filepath.Base(u), key, p)
+					}
+				}
+			}
+		}
 	}
 }

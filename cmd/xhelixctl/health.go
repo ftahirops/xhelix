@@ -28,6 +28,10 @@ type healthOpts struct {
 	RunDir          string
 	StateDir        string
 	MaxHeartbeatAge time.Duration
+	// StartGrace: the first heartbeat is written ~30 s after the daemon starts
+	// (measured on a fresh install), so a missing or old heartbeat is only a
+	// failure once the pid file, which is written at start, is older than this.
+	StartGrace      time.Duration
 	MinFreeBytes    uint64
 	MaxHotBytes     int64
 	MaxArchiveBytes int64
@@ -57,9 +61,17 @@ func runHealthChecks(o healthOpts) []healthFinding {
 	// 1. The daemon rewrites its heartbeat every 15 s and removes its pid file
 	// on a clean stop, so a missing or old heartbeat means it is not running.
 	hb := filepath.Join(o.RunDir, "xhelix.heartbeat")
+	starting := false // pid file written within StartGrace: a start, not a hang
+	if info, err := os.Stat(filepath.Join(o.RunDir, "xhelix.pid")); err == nil && o.Now().Sub(info.ModTime()) < o.StartGrace {
+		starting = true
+	}
 	if info, err := os.Stat(hb); err != nil {
-		add("heartbeat", false, "%s: %v (the daemon is not running)", hb, err)
-	} else if age := o.Now().Sub(info.ModTime()); age > o.MaxHeartbeatAge {
+		if starting {
+			add("heartbeat", true, "no heartbeat yet: the daemon started less than %s ago", o.StartGrace)
+		} else {
+			add("heartbeat", false, "%s: %v (the daemon is not running)", hb, err)
+		}
+	} else if age := o.Now().Sub(info.ModTime()); age > o.MaxHeartbeatAge && !starting {
 		add("heartbeat", false, "last heartbeat %s ago (limit %s): the daemon is hung or stopped", age.Round(time.Second), o.MaxHeartbeatAge)
 	} else {
 		add("heartbeat", true, "%s ago", age.Round(time.Second))
@@ -116,7 +128,7 @@ func dirExistsAt(p string) bool {
 
 func newHealthCmd() *cobra.Command {
 	var sock, runDir, stateDir string
-	o := healthOpts{MaxHeartbeatAge: 60 * time.Second, MinFreeBytes: 2 << 30, MaxHotBytes: 3 << 30, MaxArchiveBytes: 1280 << 20}
+	o := healthOpts{StartGrace: 90 * time.Second, MaxHeartbeatAge: 60 * time.Second, MinFreeBytes: 2 << 30, MaxHotBytes: 3 << 30, MaxArchiveBytes: 1280 << 20}
 	cmd := &cobra.Command{Use: "health", SilenceUsage: true, SilenceErrors: true,
 		Short: "Liveness check: heartbeat, API, disk floor, store caps, cage state (exit 1 on any failure)",
 		Args:  cobra.NoArgs,
