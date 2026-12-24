@@ -7,12 +7,15 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/xhelix/xhelix/pkg/cagearm"
+	"github.com/xhelix/xhelix/pkg/cagedeny"
 	"github.com/xhelix/xhelix/pkg/cagedns"
 	"github.com/xhelix/xhelix/pkg/cageworkload"
 )
@@ -235,11 +238,55 @@ func newCageStatusCmd() *cobra.Command {
 				}
 				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", san(st.Workload), san(string(st.State)), pol, entries, st.hostnamesColumn(), san(st.Reason))
 			}
-			return tw.Flush()
+			if err := tw.Flush(); err != nil {
+				return err
+			}
+			printCageDenials(out, sock)
+			return nil
 		}}
 	cmd.Flags().StringVar(&sock, "sock", defaultSock, "root-only daemon socket")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "JSON output")
 	return cmd
+}
+
+// printCageDenials is the denied-connection table of `cage status`: what the
+// kernel cage refused per workload (exact count), how many distinct
+// destinations, and how many denials the kernel's bounded map no longer holds
+// a destination for.
+func printCageDenials(out io.Writer, sock string) {
+	var st cagedeny.Status
+	if err := cageCall(sock, "cage.denied", nil, &st); err != nil {
+		fmt.Fprintf(out, "\nDenied connections: not available (%s)\n", san(err.Error()))
+		return
+	}
+	names := make([]string, 0, len(st.Workloads))
+	for n := range st.Workloads {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "\nWORKLOAD\tALLOWED\tDENIED\tDESTINATIONS\tALSO ALLOWED\tEVICTED\tLAST DENIAL\tEVENTS HELD BACK")
+	for _, n := range names {
+		w := st.Workloads[n]
+		last := "-"
+		if !w.LastDenial.IsZero() {
+			last = w.LastDenial.Format(time.RFC3339)
+		}
+		fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d\t%d\t%s\t%d\n", san(w.Workload), w.Allowed, w.Denied, w.Tuples, w.Mixed, w.Evicted, last, w.Suppressed)
+	}
+	_ = tw.Flush()
+	for _, n := range names {
+		for _, t := range st.Workloads[n].Top {
+			host := san(t.IP)
+			if strings.Contains(host, ":") {
+				host = "[" + host + "]"
+			}
+			fmt.Fprintf(out, "  %s  %s %s:%d/%s  denied %d, allowed %d\n", san(n), t.Op, host, t.Port, san(t.Proto), t.Denied, t.Allowed)
+		}
+	}
+	if st.KernelLost > 0 || st.PollErrors > 0 {
+		fmt.Fprintf(out, "kernel could not record %d verdicts; %d failed counter reads (last: %s)\n", st.KernelLost, st.PollErrors, san(st.LastError))
+	}
 }
 
 func newCageRemoveCmd() *cobra.Command {

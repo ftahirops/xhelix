@@ -52,6 +52,115 @@ _Static_assert(sizeof(struct egress_deny_value) == 8, "egress deny value ABI mus
 _Static_assert(sizeof(struct egress_policy_state) == 16, "egress policy state ABI must be 16 bytes");
 _Static_assert(sizeof(struct egress_allow_value) == 8, "egress allow value ABI must be 8 bytes");
 
+/* Cage verdict accounting (deny marker). Every decision of the connect,
+ * sendmsg and bind hooks that was taken under an armed policy is counted per
+ * (policy owner cgroup, family, protocol, port, destination), so userspace
+ * can attribute a denial to a workload and a tuple, and can tell a tuple that
+ * was only ever denied from one that also succeeded (learning must not learn
+ * the former). "owner" is the cgroup whose policy or deny row decided, i.e.
+ * the cage slice (a workload's process may sit in a child cgroup).
+ *
+ *   xh_egress_denied   LRU hash: unique destinations are attacker controlled,
+ *                      so this map must never fill up and must never stop
+ *                      recording; the price is that cold tuples can be
+ *                      evicted. Evictions are visible: userspace compares the
+ *                      exact per-owner total with the sum of tuple counts.
+ *   xh_egress_allowed  plain hash: written only on a hit of an explicit allow
+ *                      row, so it is bounded by the allow set, not by traffic.
+ *   xh_egress_deny_total exact per-owner denied count; never evicts for the
+ *                      tuple flood. A failed insert is counted in
+ *                      xh_egress_stat_lost, never ignored silently.
+ * Port is host byte order; an IPv4 address is in ip[0] (network byte order
+ * bytes), IPv6 fills ip[0..3]. kind 1 = connect/sendmsg, 2 = bind (ip zero). */
+#define EGRESS_STAT_EGRESS 1
+#define EGRESS_STAT_BIND 2
+
+struct egress_stat_key {
+	__u64 owner;
+	__u32 family;
+	__u32 protocol;
+	__u32 port;
+	__u32 kind;
+	__u32 ip[4];
+};
+
+struct egress_stat_val {
+	__u64 count;
+	__u64 first_ns;
+	__u64 last_ns;
+};
+
+_Static_assert(sizeof(struct egress_stat_key) == 40, "egress stat key ABI must be 40 bytes");
+_Static_assert(sizeof(struct egress_stat_val) == 24, "egress stat value ABI must be 24 bytes");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct egress_stat_key);
+	__type(value, struct egress_stat_val);
+} xh_egress_denied SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 32768);
+	__type(key, struct egress_stat_key);
+	__type(value, struct egress_stat_val);
+} xh_egress_allowed SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 8192);
+	__type(key, __u64);
+	__type(value, struct egress_stat_val);
+} xh_egress_deny_total SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u64);
+} xh_egress_stat_lost SEC(".maps");
+
+static __always_inline void stat_lost(void)
+{
+	__u32 zero = 0;
+	__u64 *lost = bpf_map_lookup_elem(&xh_egress_stat_lost, &zero);
+	if (lost)
+		__sync_fetch_and_add(lost, 1);
+}
+
+#define STAT_BUMP(NAME, KEYP, NOW)                                                   \
+	do {                                                                         \
+		struct egress_stat_val *v_ = bpf_map_lookup_elem(&NAME, KEYP);       \
+		if (v_) {                                                            \
+			__sync_fetch_and_add(&v_->count, 1);                         \
+			v_->last_ns = (NOW);                                         \
+		} else {                                                             \
+			struct egress_stat_val init_ = { 1, (NOW), (NOW) };          \
+			if (bpf_map_update_elem(&NAME, KEYP, &init_, BPF_NOEXIST)) { \
+				v_ = bpf_map_lookup_elem(&NAME, KEYP);               \
+				if (v_) {                                            \
+					__sync_fetch_and_add(&v_->count, 1);         \
+					v_->last_ns = (NOW);                         \
+				} else {                                             \
+					stat_lost();                                 \
+				}                                                    \
+			}                                                            \
+		}                                                                    \
+	} while (0)
+
+static __always_inline void stat_account(struct egress_stat_key *sk, int allowed)
+{
+	__u64 now = bpf_ktime_get_ns();
+	if (allowed) {
+		STAT_BUMP(xh_egress_allowed, sk, now);
+		return;
+	}
+	STAT_BUMP(xh_egress_denied, sk, now);
+	__u64 owner = sk->owner;
+	STAT_BUMP(xh_egress_deny_total, &owner, now);
+}
+
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 32768);
@@ -140,23 +249,32 @@ static __always_inline void egress_normalize_mapped(struct egress_deny_key *key)
 	key->user_ip6[3] = 0;
 }
 
-static __always_inline int egress_allowed(struct egress_deny_key *key)
+/* *owner receives the cgroup whose row decided (the deny row, the policy that
+ * refused, or the first policy that allowed); 0 when no policy applied. */
+static __always_inline int egress_allowed(struct egress_deny_key *key, __u64 *owner)
 {
+	__u64 allow_owner = 0;
 	struct egress_deny_key candidate = *key;
 	__u64 now = bpf_ktime_get_ns();
 	for (int level = 0; level < EGRESS_ANCESTOR_SCAN; level++) {
 		__u64 cgroup_id = bpf_get_current_ancestor_cgroup_id(level);
-		if (!cgroup_id)
+		if (!cgroup_id) {
+			*owner = allow_owner;
 			return 1;
+		}
 		candidate.cgroup_id = cgroup_id;
 		struct egress_deny_value *value = bpf_map_lookup_elem(&xh_egress_denies, &candidate);
-		if (value && value->expires_at_ns > now)
+		if (value && value->expires_at_ns > now) {
+			*owner = cgroup_id;
 			return 0;
+		}
 		struct egress_policy_state *policy = bpf_map_lookup_elem(&xh_egress_policies, &cgroup_id);
 		if (policy) {
 			struct egress_policy_state snapshot = *policy;
-			if (snapshot.state != EGRESS_POLICY_ACTIVE || !snapshot.generation || snapshot.pad)
+			if (snapshot.state != EGRESS_POLICY_ACTIVE || !snapshot.generation || snapshot.pad) {
+				*owner = cgroup_id;
 				return 0;
+			}
 			/* Allow rows are generation-scoped: the key tail carries the low 32
 			 * bits of the generation, so two generations of one cgroup coexist
 			 * while userspace swaps an ACTIVE allow set (ReplaceWorkloadAllows).
@@ -164,11 +282,17 @@ static __always_inline int egress_allowed(struct egress_deny_key *key)
 			struct egress_deny_key allow_key = candidate;
 			allow_key.tail_pad = (__u32)snapshot.generation;
 			struct egress_allow_value *allow = bpf_map_lookup_elem(&xh_egress_allows, &allow_key);
-			if (!allow || allow->generation != snapshot.generation)
+			if (!allow || allow->generation != snapshot.generation) {
+				*owner = cgroup_id;
 				return 0;
+			}
 			struct egress_policy_state *confirm = bpf_map_lookup_elem(&xh_egress_policies, &cgroup_id);
-			if (!confirm || confirm->state != snapshot.state || confirm->generation != snapshot.generation || confirm->pad)
+			if (!confirm || confirm->state != snapshot.state || confirm->generation != snapshot.generation || confirm->pad) {
+				*owner = cgroup_id;
 				return 0;
+			}
+			if (!allow_owner)
+				allow_owner = cgroup_id;
 			/* Continue up the hierarchy: a parent policy or deny must also
 			 * authorize this tuple. A child allow never overrides its parent. */
 		}
@@ -176,7 +300,43 @@ static __always_inline int egress_allowed(struct egress_deny_key *key)
 		 * contain a live deny or an active default-deny policy. */
 	}
 	/* A hierarchy deeper than our bounded scan is not safe to allow. */
-	return bpf_get_current_ancestor_cgroup_id(EGRESS_ANCESTOR_SCAN) ? 0 : 1;
+	if (bpf_get_current_ancestor_cgroup_id(EGRESS_ANCESTOR_SCAN)) {
+		*owner = key->cgroup_id;
+		return 0;
+	}
+	*owner = allow_owner;
+	return 1;
+}
+
+/* The connect/sendmsg verdict plus its accounting. Decisions under no policy
+ * (owner 0) are not counted: the hooks run for cgroups with only a temporary
+ * deny row or none, and counting those would make the allowed path pay for
+ * traffic nobody asked about. */
+static __always_inline int egress_judge(struct egress_deny_key *key)
+{
+	__u64 owner = 0;
+	int ok = egress_allowed(key, &owner);
+	if (owner) {
+		struct egress_stat_key sk = {
+			.owner = owner,
+			.family = key->family,
+			.protocol = key->protocol,
+			.port = bpf_ntohs((__u16)key->user_port),
+			.kind = EGRESS_STAT_EGRESS,
+		};
+		if (key->family == AF_INET) {
+			sk.ip[0] = key->user_ip4;
+		} else {
+			sk.ip[0] = key->user_ip6[0];
+			sk.ip[1] = key->user_ip6[1];
+			sk.ip[2] = key->user_ip6[2];
+			sk.ip[3] = key->user_ip6[3];
+		}
+#ifndef XH_NO_STATS /* overhead A/B only (tests/vm/deny): never defined in a shipped build */
+		stat_account(&sk, ok);
+#endif
+	}
+	return ok;
 }
 
 /* Packet hooks cover already-connected sockets and raw sockets that emit a
@@ -377,7 +537,7 @@ int xh_egress_connect4(struct bpf_sock_addr *ctx)
 		.user_port = ctx->user_port,
 		.user_ip4 = ctx->user_ip4,
 	};
-	return egress_allowed(&key);
+	return egress_judge(&key);
 }
 
 SEC("cgroup/connect6")
@@ -397,7 +557,7 @@ int xh_egress_connect6(struct bpf_sock_addr *ctx)
 	key.user_ip6[2] = ctx->user_ip6[2];
 	key.user_ip6[3] = ctx->user_ip6[3];
 	egress_normalize_mapped(&key);
-	return egress_allowed(&key);
+	return egress_judge(&key);
 }
 
 /* sendmsg hooks cover unconnected UDP sendto/sendmsg destinations. */
@@ -411,7 +571,7 @@ int xh_egress_sendmsg4(struct bpf_sock_addr *ctx)
 		.user_port = ctx->user_port,
 		.user_ip4 = ctx->user_ip4,
 	};
-	return egress_allowed(&key);
+	return egress_judge(&key);
 }
 
 SEC("cgroup/sendmsg6")
@@ -428,7 +588,7 @@ int xh_egress_sendmsg6(struct bpf_sock_addr *ctx)
 	key.user_ip6[2] = ctx->user_ip6[2];
 	key.user_ip6[3] = ctx->user_ip6[3];
 	egress_normalize_mapped(&key);
-	return egress_allowed(&key);
+	return egress_judge(&key);
 }
 
 
@@ -438,18 +598,22 @@ int xh_egress_sendmsg6(struct bpf_sock_addr *ctx)
  *   - TCP port 0 (an ephemeral listener) is refused: it is a listener outside
  *     the allowed set. UDP port 0 is allowed (client sockets bind it).
  *   - Protocols other than TCP/UDP (SCTP, raw, ...) are refused. */
-static __always_inline int bind_allowed(struct bpf_sock_addr *ctx)
+static __always_inline int bind_decide(struct bpf_sock_addr *ctx, __u64 *owner)
 {
+	__u64 allow_owner = 0;
 	__u32 protocol = ctx->protocol;
 	__u32 port = bpf_ntohs((__u16)ctx->user_port);
 	for (int level = 0; level < EGRESS_ANCESTOR_SCAN; level++) {
 		__u64 cgroup_id = bpf_get_current_ancestor_cgroup_id(level);
-		if (!cgroup_id)
+		if (!cgroup_id) {
+			*owner = allow_owner;
 			return 1;
+		}
 		struct egress_policy_state *policy = bpf_map_lookup_elem(&xh_bind_policies, &cgroup_id);
 		if (!policy)
 			continue;
 		struct egress_policy_state snapshot = *policy;
+		*owner = cgroup_id;
 		if (snapshot.state != EGRESS_POLICY_ACTIVE || !snapshot.generation || snapshot.pad)
 			return 0;
 		if (protocol != 6 && protocol != 17)
@@ -466,9 +630,37 @@ static __always_inline int bind_allowed(struct bpf_sock_addr *ctx)
 		struct egress_policy_state *confirm = bpf_map_lookup_elem(&xh_bind_policies, &cgroup_id);
 		if (!confirm || confirm->state != snapshot.state || confirm->generation != snapshot.generation || confirm->pad)
 			return 0;
+		if (!allow_owner)
+			allow_owner = cgroup_id;
 	}
 	/* A hierarchy deeper than the bounded scan is not safe to allow. */
-	return bpf_get_current_ancestor_cgroup_id(EGRESS_ANCESTOR_SCAN) ? 0 : 1;
+	if (bpf_get_current_ancestor_cgroup_id(EGRESS_ANCESTOR_SCAN)) {
+		*owner = bpf_get_current_cgroup_id();
+		return 0;
+	}
+	*owner = allow_owner;
+	return 1;
+}
+
+/* A bind is counted under the policy's cgroup like an egress verdict, with
+ * the port only (the bind address is not part of the policy). */
+static __always_inline int bind_allowed(struct bpf_sock_addr *ctx)
+{
+	__u64 owner = 0;
+	int ok = bind_decide(ctx, &owner);
+	if (owner) {
+		struct egress_stat_key sk = {
+			.owner = owner,
+			.family = ctx->family,
+			.protocol = ctx->protocol,
+			.port = bpf_ntohs((__u16)ctx->user_port),
+			.kind = EGRESS_STAT_BIND,
+		};
+#ifndef XH_NO_STATS /* overhead A/B only (tests/vm/deny): never defined in a shipped build */
+		stat_account(&sk, ok);
+#endif
+	}
+	return ok;
 }
 
 SEC("cgroup/bind4")

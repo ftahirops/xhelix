@@ -93,6 +93,10 @@ type Window struct {
 	ExePaths              map[string]uint64      `json:"exe_paths,omitempty"`       // kernel exec path(s) of the digest
 	ShaSources            map[string]uint64      `json:"sha_sources,omitempty"`     // exec_bound / fork_inherited
 	UnattributedFlowBytes uint64                 `json:"unattributed_flow_bytes,omitempty"`
+	// DeniedNotLearned counts attempts at destinations ("ip|port", "bind|port")
+	// the workload cage only ever denied: they were removed from the learned
+	// features at flush (unit_deny.go) and are kept here only as a count.
+	DeniedNotLearned      map[string]uint64      `json:"denied_not_learned,omitempty"`
 	DroppedFeatures       map[string]uint64      `json:"dropped_features,omitempty"`
 	IncompleteReasons     []string               `json:"incomplete_reasons,omitempty"`
 	Validity              *WindowValidity        `json:"validity,omitempty"`
@@ -202,6 +206,10 @@ type Config struct {
 	// a registered workload's cage slice under its workload key
 	// (UnitFromCgroupWith). Nil: unit identity only.
 	WorkloadResolver WorkloadResolver
+	// DenyJudge, when set and returning non-nil, lets a flushed workload
+	// window drop destinations the cage only denied (unit_deny.go). It is a
+	// func so the daemon can bind it after the aggregator exists.
+	DenyJudge func() DenyJudge
 	// SubjectGate is consulted per unit event (e.g. persistent learning
 	// incidents scoped to the unit). A non-nil error excludes the window.
 	// Results are cached per (subject, UTC second).
@@ -460,6 +468,7 @@ func (a *Aggregator) FlushReady(now time.Time) []*Window {
 	out := a.flushQ
 	a.flushQ = nil
 	for _, w := range out {
+		a.pruneDenied(w)
 		w.truncateTopN(a.cfg.MaxKeysPerWindow)
 		if a.cfg.UnitLearning {
 			a.finalizeUnitValidity(w, false)
@@ -478,6 +487,9 @@ func (a *Aggregator) FlushAll() []*Window {
 	for _, w := range a.tracks {
 		w.truncateTopN(a.cfg.MaxKeysPerWindow)
 		out = append(out, w)
+	}
+	for _, w := range out { // queued windows too: they were not pruned yet
+		a.pruneDenied(w)
 	}
 	if a.cfg.UnitLearning {
 		now := time.Now().UTC()

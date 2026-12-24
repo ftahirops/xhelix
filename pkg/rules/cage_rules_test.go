@@ -65,3 +65,39 @@ func TestCageEscapeRuleIsEmittedDirectly(t *testing.T) {
 	}
 	t.Fatal("workload_left_cage_slice not found")
 }
+
+// Repeated cage denials fire only on the ledger's summary event, and only
+// above the thresholds; a forged tag set on another sensor does nothing.
+func TestCageRepeatedDenialsRule(t *testing.T) {
+	core, err := LoadDir("../../ruleset/core")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fired := 0
+	eng, err := NewEngine(func(a model.Alert) {
+		if a.RuleID == "workload_cage_repeated_denials" {
+			fired++
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Load(core); err != nil {
+		t.Fatal(err)
+	}
+	send := func(sensor, kind, probing string) {
+		ev := model.NewEvent(sensor, model.SeverityWarn)
+		ev.Tags["kind"], ev.Tags["probing"] = kind, probing
+		eng.Eval(context.Background(), ev)
+	}
+	send("cage.deny", "cage_deny_summary", "false") // a stray refusal
+	send("cage.deny", "cage_deny_tuple", "true")    // per-destination record, not the summary
+	send("ebpf.net", "cage_deny_summary", "true")   // forged on another sensor
+	if fired != 0 {
+		t.Fatalf("fired %d times on harmless input", fired)
+	}
+	send("cage.deny", "cage_deny_summary", "true")
+	if fired != 1 {
+		t.Fatalf("fired %d times, want 1", fired)
+	}
+}

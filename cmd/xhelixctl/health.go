@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/xhelix/xhelix/pkg/cagearm"
+	"github.com/xhelix/xhelix/pkg/cagedeny"
 	"github.com/xhelix/xhelix/pkg/cageworkload"
 )
 
@@ -21,8 +22,11 @@ import (
 // alert.
 
 type healthFinding struct {
-	Name   string
-	OK     bool
+	Name string
+	OK   bool
+	// Warn marks a finding that is reported but does not fail the check
+	// (OK stays true): something to look at, not a dead daemon.
+	Warn   bool
 	Detail string
 }
 
@@ -58,6 +62,13 @@ type healthOpts struct {
 	// RootScan lists uid-0 processes in a workload's cage slice (health_root.go).
 	// nil skips the check.
 	RootScan func(workload string) ([]cagearm.RootProc, error)
+	// Denials is the cage deny ledger's state (pkg/cagedeny). nil skips the
+	// check. A workload with sustained denials is a WARNING, never a failure:
+	// the cage did its job, but the operator should know it is being probed.
+	Denials func() (cagedeny.Status, error)
+	// DenialWindow: a workload counts as "sustained" when its last denial is
+	// newer than this and it has at least cagedeny.ProbingDenied of them.
+	DenialWindow time.Duration
 }
 
 func dirBytes(root string) int64 {
@@ -141,6 +152,10 @@ func runHealthChecks(o healthOpts) []healthFinding {
 	if err == nil && o.RootScan != nil {
 		out = append(out, rootProcFindings(cages, o.RootScan)...)
 	}
+	// 5c. Sustained cage denials: warn, do not fail.
+	if err == nil && o.Denials != nil {
+		out = append(out, denialFindings(o)...)
+	}
 	// 5b. The chain directory is within its byte cap (cap + one batch of slack).
 	if o.ChainDir != "" && dirExistsAt(o.ChainDir) {
 		n := dirBytes(o.ChainDir)
@@ -184,6 +199,30 @@ func runHealthChecks(o healthOpts) []healthFinding {
 	return out
 }
 
+func denialFindings(o healthOpts) []healthFinding {
+	st, err := o.Denials()
+	if err != nil {
+		return []healthFinding{{Name: "cage_denials", OK: true, Warn: true, Detail: "cannot read the cage denial counters: " + err.Error()}}
+	}
+	var out []healthFinding
+	names := make([]string, 0, len(st.Workloads))
+	for n := range st.Workloads {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		w := st.Workloads[n]
+		if w.Denied >= cagedeny.ProbingDenied && !w.LastDenial.IsZero() && o.Now().Sub(w.LastDenial) <= o.DenialWindow {
+			out = append(out, healthFinding{Name: "cage_denials_" + n, OK: true, Warn: true,
+				Detail: fmt.Sprintf("%d connection attempts refused by the cage (%d destinations), last %s ago; the workload is probing or its policy is incomplete (see `xhelixctl cage status`)", w.Denied, w.Tuples, o.Now().Sub(w.LastDenial).Round(time.Second))})
+		}
+	}
+	if len(out) == 0 {
+		out = append(out, healthFinding{Name: "cage_denials", OK: true, Detail: "no sustained denials"})
+	}
+	return out
+}
+
 // setDiff returns the sorted members of a that are not in b.
 func setDiff(a, b []string) []string {
 	in := map[string]bool{}
@@ -218,6 +257,11 @@ func newHealthCmd() *cobra.Command {
 				return list, cageCall(sock, "cage.status", nil, &list)
 			}
 			o.RootScan = func(w string) ([]cagearm.RootProc, error) { return scanSliceForRoot("/sys/fs/cgroup", "/proc", w) }
+			o.DenialWindow = 10 * time.Minute
+			o.Denials = func() (cagedeny.Status, error) {
+				var st cagedeny.Status
+				return st, cageCall(sock, "cage.denied", nil, &st)
+			}
 			o.ArchiveErrorWindow = 10 * time.Minute
 			o.ArchiveError = func() (string, time.Time, error) {
 				var st struct {
@@ -245,6 +289,9 @@ func newHealthCmd() *cobra.Command {
 			var failed []string
 			for _, f := range runHealthChecks(o) {
 				state := "OK  "
+				if f.Warn {
+					state = "WARN"
+				}
 				if !f.OK {
 					state = "FAIL"
 					failed = append(failed, f.Name)
