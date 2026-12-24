@@ -102,7 +102,8 @@ func newEnv(t *testing.T) *env {
 	}
 	e.a = &Armer{Dir: filepath.Join(t.TempDir(), "cage"), CgroupFS: e.root, Registry: func() *cageworkload.Registry { return reg },
 		Policies: fakePolicies{by: map[string]cagepolicy.Policy{"workload:app1": sealed("workload:app1", sha1, 3, 443, 5432)}},
-		Guard:    e.g, BootID: func() string { return e.boot }}
+		Guard:    e.g, BootID: func() string { return e.boot },
+		Identity: func(cageworkload.Workload) (UnitIdentity, error) { return UnitIdentity{User: "1001"}, nil }}
 	return e
 }
 

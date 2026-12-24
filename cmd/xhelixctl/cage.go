@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
@@ -69,6 +70,10 @@ func newCageWorkloadListCmd(dir *string) *cobra.Command {
 	return cmd
 }
 
+// cageIdentity answers who a workload runs as; tests replace it (the real one
+// runs systemctl).
+var cageIdentity cagearm.IdentityFunc = cagearm.SystemctlIdentity
+
 func printCageWorkload(out io.Writer, w cageworkload.Workload) error {
 	fmt.Fprintf(out, "Workload      %s\nKind          %s\n", san(w.Name), san(w.Kind))
 	if w.Kind == cageworkload.KindSystemd {
@@ -77,6 +82,9 @@ func printCageWorkload(out io.Writer, w cageworkload.Workload) error {
 		fmt.Fprintf(out, "Runs as       %s (start it with: xhelixctl cage run %s -- /absolute/command args)\n", san(w.User), san(w.Name))
 	}
 	fmt.Fprintf(out, "Cage slice    %s\nLearning key  %s\n", san(w.SlicePath()), san(w.LearningKey()))
+	if v := cagearm.CheckWorkloadRoot(w, cageIdentity, nil); v.Refuse {
+		fmt.Fprintf(out, "\nWARNING       %s\n              `cage add` will REFUSE to arm this workload: root can leave its cage slice.\n", san(v.Reason))
+	}
 	fmt.Fprintf(out, "\nNothing is installed or restarted by xhelix. To enroll the workload, install:\n")
 	fmt.Fprintf(out, "\n--- %s\n%s", san(cageworkload.SliceUnitPath(w.Name)), cageworkload.RenderSliceUnit(w))
 	if w.Kind == cageworkload.KindSystemd {
@@ -261,6 +269,9 @@ func cageGate(name, sock, receiptsDir string) error {
 		return nil
 	case cagearm.StateArmed:
 		return nil
+	}
+	if strings.HasPrefix(st.Reason, cagearm.RootReasonPrefix) {
+		return fmt.Errorf("cage gate: %s REFUSED because it runs as root (%s). A root process can leave its cage slice, so the cage would not hold; run the service as a dedicated non-root account (User=)", san(name), san(st.Reason))
 	}
 	return fmt.Errorf("cage gate: %s cage is not in force: %s; refusing to start", san(name), san(st.Reason))
 }

@@ -98,6 +98,14 @@ type Armer struct {
 	// StartSlice makes systemd create the slice cgroup (used when re-arming
 	// after a reboot, before the workload starts). nil: not attempted.
 	StartSlice func(sliceUnit string) error
+	// Identity reports the account a workload runs as. Arm REFUSES a workload
+	// that runs as root (root can leave its cage slice) or whose account
+	// cannot be determined; nil refuses every Arm. Verify applies the same
+	// check when set, so a unit changed to root after arming is not "armed".
+	Identity IdentityFunc
+	// Resolve maps account names to uids for Identity's answer (nil: the
+	// local passwd file).
+	Resolve UIDResolver
 }
 
 func (a *Armer) now() time.Time {
@@ -147,6 +155,9 @@ func (a *Armer) Arm(name, sha string) (Record, error) {
 	w, err := a.workload(name)
 	if err != nil {
 		return Record{}, err
+	}
+	if v := CheckWorkloadRoot(w, a.Identity, a.Resolve); v.Refuse {
+		return Record{}, fmt.Errorf("refusing to arm workload %q: %s", name, v.Reason)
 	}
 	if cur, err := a.load(name); err == nil {
 		if st := a.Verify(name); st.State == StateArmed {
@@ -240,6 +251,12 @@ func (a *Armer) Verify(name string) Status {
 	if err := a.Guard.VerifyWorkloadPolicy(rec.Receipt); err != nil {
 		st.Reason = "kernel state does not match the receipt: " + err.Error()
 		return st
+	}
+	if a.Identity != nil {
+		if v := CheckWorkloadRoot(w, a.Identity, a.Resolve); v.Refuse {
+			st.Reason = v.Reason
+			return st
+		}
 	}
 	st.State = StateArmed
 	return st

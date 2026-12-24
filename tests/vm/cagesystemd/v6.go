@@ -70,7 +70,8 @@ func runV6(portA string) {
 		}
 		return &cagearm.Armer{Dir: cagearm.DefaultDir, CgroupFS: cgRoot, Registry: func() *cageworkload.Registry { return reg },
 				Policies: fixedPolicy{pol}, Guard: inst, BootID: func() string { return bootID },
-				StartSlice: func(unit string) error { _, err := run("systemctl", "start", "--", unit); return err }},
+				StartSlice: func(unit string) error { _, err := run("systemctl", "start", "--", unit); return err },
+				Identity:   cagearm.SystemctlIdentity},
 			func() { _ = guard.Close() }
 	}
 	// The daemon's cage.verify, served on the real socket the gate dials.
