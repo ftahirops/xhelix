@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"strings"
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/cageworkload"
@@ -32,6 +33,21 @@ func CheckWorkloadRoot(w cageworkload.Workload, identity IdentityFunc, resolve U
 func SystemctlIdentity(w cageworkload.Workload) (UnitIdentity, error) {
 	if w.Kind == cageworkload.KindLauncher {
 		return UnitIdentity{User: w.User}, nil
+	}
+	if w.Kind == cageworkload.KindContainer {
+		// No systemd unit: the account is the registry's numeric uid:gid (the
+		// same value `cage run-container` passes as --user). Both must be
+		// non-zero: a root group is refused like LaunchArgs refuses gid 0.
+		uid, gid, ok := strings.Cut(w.User, ":")
+		_, _, uidOK := numericID(uid)
+		g, _, gidOK := numericID(gid)
+		if !ok || !uidOK || !gidOK {
+			return UnitIdentity{}, fmt.Errorf("container user %q is not a numeric uid:gid", w.User)
+		}
+		if g == 0 {
+			return UnitIdentity{}, fmt.Errorf("container user %q has gid 0 (root group)", w.User)
+		}
+		return UnitIdentity{User: uid, UID: uid}, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
