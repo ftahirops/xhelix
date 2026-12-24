@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/cagearm"
+	"github.com/xhelix/xhelix/pkg/cagedeny"
 )
 
 type healthEnv struct {
@@ -54,6 +55,41 @@ func TestHealthyHostPasses(t *testing.T) {
 	e.cages = []cagearm.Status{{Workload: "a", State: cagearm.StateArmed}, {Workload: "b", State: cagearm.StateUnarmed}}
 	if bad := failed(runHealthChecks(e.opts())); len(bad) != 0 {
 		t.Fatalf("a healthy host failed: %v", bad)
+	}
+}
+
+// Sustained cage denials are a warning, never a failure; old or few denials
+// and an unreadable ledger are not a failure either (but unreadable is shown).
+func TestHealthWarnsOnSustainedCageDenialsWithoutFailing(t *testing.T) {
+	e := newHealthEnv(t)
+	e.cages = []cagearm.Status{{Workload: "app1", State: cagearm.StateArmed}}
+	o := e.opts()
+	o.DenialWindow = 10 * time.Minute
+	st := cagedeny.Status{Workloads: map[string]*cagedeny.WorkloadStatus{
+		"app1": {Workload: "app1", Denied: 500, Tuples: 12, LastDenial: e.now.Add(-time.Minute)},
+		"old":  {Workload: "old", Denied: 500, LastDenial: e.now.Add(-time.Hour)},
+		"few":  {Workload: "few", Denied: 3, LastDenial: e.now},
+	}}
+	var derr error
+	o.Denials = func() (cagedeny.Status, error) { return st, derr }
+	fs := runHealthChecks(o)
+	if bad := failed(fs); len(bad) != 0 {
+		t.Fatalf("denials must not fail health: %v", bad)
+	}
+	warned := map[string]bool{}
+	for _, f := range fs {
+		if f.Warn {
+			warned[f.Name] = true
+		}
+	}
+	if len(warned) != 1 || !warned["cage_denials_app1"] {
+		t.Fatalf("want exactly app1 warned, got %v", warned)
+	}
+	derr = errors.New("method not found")
+	for _, f := range runHealthChecks(o) {
+		if f.Name == "cage_denials" && (!f.Warn || !f.OK) {
+			t.Fatalf("an unreadable ledger must be visible as a warning: %+v", f)
+		}
 	}
 }
 

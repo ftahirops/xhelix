@@ -966,10 +966,14 @@ func (e *ebpfBackend) ensureLoadedLocked() error {
 	if err := validateInboundABI(spec); err != nil {
 		return err
 	}
+	// Same for the verdict accounting that marks denials (deny marker).
+	if err := validateStatABI(spec); err != nil {
+		return err
+	}
 	// All maps are pinned so reopened programs share exactly the same state.
 	// Deny values carry monotonic expiry timestamps and are reconstructed only
 	// within this boot-scoped pin namespace.
-	for _, name := range []string{egressMapName, egressPolicyName, egressAllowName, egressInboundName, bindPoliciesName, bindPortsName} {
+	for _, name := range []string{egressMapName, egressPolicyName, egressAllowName, egressInboundName, bindPoliciesName, bindPortsName, statDeniedName, statAllowedName, statTotalName, statLostName} {
 		spec.Maps[name].Pinning = ebpf.PinByName
 	}
 	coll, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{Maps: ebpf.MapOptions{PinPath: filepath.Join(e.pinRoot, "maps")}})

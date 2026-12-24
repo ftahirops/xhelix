@@ -88,6 +88,7 @@ func newUnitLearning(cfg config.BaselineUnitLearningConfig, baselineDir string, 
 		SubjectGate:      unitSubjectGate(incidents),
 		SubjectRangeGate: unitSubjectRangeGate(incidents),
 		WorkloadResolver: cageWorkloadResolver(log),
+		DenyJudge:        cageDenyJudge, // drop destinations the cage only denied (pkg/cagedeny)
 	}
 	if gate != nil {
 		acfg.RequiredEvidencePolicy = gate.PolicyHash()

@@ -3,12 +3,14 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"text/tabwriter"
 	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/xhelix/xhelix/pkg/baseline"
+	"github.com/xhelix/xhelix/pkg/cagedeny"
 	"github.com/xhelix/xhelix/pkg/localapi"
 	"github.com/xhelix/xhelix/pkg/telemetryhealth"
 	"github.com/xhelix/xhelix/sensors"
@@ -43,6 +45,7 @@ func newTelemetryCmd() *cobra.Command {
 					MaxQueued   int    `json:"max_queued"`
 					MaxWaitNs   int64  `json:"max_wait_ns"`
 				} `json:"workload_admission"`
+				CageDenials *cagedeny.Status `json:"cage_denials"`
 				ArchiveOwners []struct {
 					Owner        string `json:"owner"`
 					Bytes        int64  `json:"bytes"`
@@ -183,6 +186,25 @@ func newTelemetryCmd() *cobra.Command {
 				for _, a := range report.WorkloadAdmission {
 					fmt.Fprintf(w, "%s\t%d\t%d\t%d\t%d\t%d\t%s\t%s\n", san(a.Workload), a.Admitted, a.Dispatched, a.Queued, a.MaxQueued, a.Throttled,
 						time.Duration(a.ThrottledNs).Round(time.Millisecond), time.Duration(a.MaxWaitNs).Round(time.Microsecond))
+				}
+			}
+			if cd := report.CageDenials; cd != nil {
+				fmt.Fprintf(w, "\nCAGE DENIALS (workload)\tDENIED\tDESTINATIONS\tEVICTED\tEVENTS HELD BACK\tLAST DENIAL\n")
+				names := make([]string, 0, len(cd.Workloads))
+				for n := range cd.Workloads {
+					names = append(names, n)
+				}
+				sort.Strings(names)
+				for _, n := range names {
+					c := cd.Workloads[n]
+					last := "-"
+					if !c.LastDenial.IsZero() {
+						last = c.LastDenial.Format(time.RFC3339)
+					}
+					fmt.Fprintf(w, "%s\t%d\t%d\t%d\t%d\t%s\n", san(c.Workload), c.Denied, c.Tuples, c.Evicted, c.Suppressed, last)
+				}
+				if cd.KernelLost > 0 || cd.PollErrors > 0 {
+					fmt.Fprintf(w, "kernel lost %d verdict records; %d failed counter reads\n", cd.KernelLost, cd.PollErrors)
 				}
 			}
 			if len(report.ArchiveOwners) > 0 {

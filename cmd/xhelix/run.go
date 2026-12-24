@@ -3914,6 +3914,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		}
 		out := map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "metrics_listener": metricsListenerState.Load(), "sources": lossMonitor.Snapshot(), "sensor_coverage": sensorCoverage, "bpf_lsm": bpflsmStatus, "alerts": bus.Stats(), "alert_dedupe": dedupeHealth, "rate_detector": rateDetectorHealth(baselineRate), "baseline_scorer": scorerTelemetryHealth(baselineScorer), "process_tree": procTree.Stats(), "file_taint": fileTaintHealth, "beacon": beaconHealth, "egress_observer": egressHealth, "dns_collector": dnsCollector.Stats(), "dns_exfil": dnsExfilHealth, "resource_budget_health": resourceHealth, "resource_budgets": resources}
 		addWorkloadAdmissionHealth(out, foundation.ColdStore)
+		addCageDenialHealth(out)
 		return out, nil
 	})
 	for _, key := range []string{"telemetry_metrics.enabled", "telemetry_metrics.listen"} {
@@ -4026,6 +4027,8 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// Hostname-aware cage egress (pkg/cagedns); cage.dns_refresh, default off.
 	wireCageAllowUpdater(cageArmer)
 	registerCageDNS(ctx, apiSrv, cfg.Cage.DNSRefresh, log)
+	// Cage deny marker: kernel denial counters -> events, alerts, learning judge.
+	startCageDeny(ctx, apiSrv, func() egressguard.Guard { return foundation.EgressGuard }, cageArmer, events, hostname, log)
 	registerBehaviorBaselineAPI(apiSrv, baselineScorer, func() error {
 		if err := intelligenceGate.Check(); err != nil {
 			return err

@@ -96,3 +96,30 @@ remediation: |
   workload's egress cage; if that service has network access, the workload has
   it too. Confirm the workload is meant to use this socket (a database socket
   of its own stack, for example) and add it to the workload's learned set.
+---
+id: workload_cage_repeated_denials
+category: weak_signal
+desc: A caged workload keeps attempting connections its cage denies (probing or an exfiltration attempt)
+severity: warn
+mitre: [T1041, T1046]
+match: |
+  event.sensor == "cage.deny" &&
+  event.tags["kind"] == "cage_deny_summary" &&
+  event.tags["probing"] == "true"
+tags: [cage_escape, cage_denied, exfiltration]
+rate_limit:
+  per_minute: 2
+  per_key: comm
+remediation: |
+  The kernel cage refused these connect/sendmsg/bind attempts, so no data left
+  through them (probing is set when one interval holds 20 or more refusals, or
+  3 or more destinations refused for the first time; the thresholds live in
+  pkg/cagedeny because CEL here cannot compare numeric tags), but a healthy workload with a complete policy does not keep
+  asking for destinations outside it. src_workload names the workload; denied is
+  the number of refusals in this interval, novel the destinations refused for the
+  first time, tuples how many distinct destinations were tried. Either the
+  policy is missing a real dependency (review the learned items and the
+  workload's `cage status`), or the workload is compromised and is probing for
+  a way out: look at its recent exec and file events. Denied destinations are
+  never learned (denied_not_learned in the profile windows), so approving the
+  workload's items does not approve this traffic.
