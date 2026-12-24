@@ -48,6 +48,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/localapi"
 	"github.com/xhelix/xhelix/pkg/longwindow"
 	"github.com/xhelix/xhelix/pkg/maintenancechain"
+	"github.com/xhelix/xhelix/pkg/model"
 	"github.com/xhelix/xhelix/pkg/nonce"
 	"github.com/xhelix/xhelix/pkg/passport"
 	"github.com/xhelix/xhelix/pkg/pkglifecycle"
@@ -219,6 +220,9 @@ var coldArchiveLimits struct {
 	MaxBytes      int64
 	MinFreeBytes  int64
 	RetentionDays int
+	// Owner, when set (scoped mode), gives every workload its own archive
+	// segments and budget share (pkg/coldstore budget.go).
+	Owner func(*model.Event) string
 }
 
 func newFoundationContext(parent context.Context, stateDir string, sharedResources ...*budget.Inventory) (*foundationContext, error) {
@@ -383,6 +387,7 @@ func newFoundationContext(parent context.Context, stateDir string, sharedResourc
 		RetentionDays: limits.RetentionDays,
 		MaxBytes:      limits.MaxBytes,
 		MinFreeBytes:  limits.MinFreeBytes,
+		Owner:         limits.Owner,
 	}); err != nil {
 		slog.Warn("event archive unavailable; events are not archived", "err", err)
 	} else {

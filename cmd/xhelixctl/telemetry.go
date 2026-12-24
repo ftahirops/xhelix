@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/xhelix/xhelix/pkg/baseline"
@@ -31,6 +32,31 @@ func newTelemetryCmd() *cobra.Command {
 				Sources         []telemetryhealth.Health   `json:"sources"`
 				Alerts          json.RawMessage            `json:"alerts"`
 				RateDetector    baseline.RateDetectorStats `json:"rate_detector"`
+				// Per-workload resource bounds (scoped mode).
+				WorkloadAdmission []struct {
+					Workload    string `json:"workload"`
+					Admitted    uint64 `json:"admitted"`
+					Dispatched  uint64 `json:"dispatched"`
+					Throttled   uint64 `json:"throttled"`
+					ThrottledNs int64  `json:"throttled_wait_ns"`
+					Queued      int    `json:"queued"`
+					MaxQueued   int    `json:"max_queued"`
+					MaxWaitNs   int64  `json:"max_wait_ns"`
+				} `json:"workload_admission"`
+				ArchiveOwners []struct {
+					Owner        string `json:"owner"`
+					Bytes        int64  `json:"bytes"`
+					Segments     int    `json:"segments"`
+					Written      uint64 `json:"written"`
+					EvictedSegs  uint64 `json:"evicted_segments"`
+					EvictedBytes uint64 `json:"evicted_bytes"`
+				} `json:"archive_owners"`
+				NoveltyFilter []struct {
+					Workload  string `json:"workload"`
+					Entry     string `json:"entry"`
+					Skipped   uint64 `json:"skipped"`
+					Exemplars uint64 `json:"exemplars_stored"`
+				} `json:"novelty_filter"`
 				SensorCoverage  []struct {
 					Name    string              `json:"name"`
 					Healthy bool                `json:"healthy"`
@@ -150,6 +176,25 @@ func newTelemetryCmd() *cobra.Command {
 						}
 						fmt.Fprintf(w, "%s\t%d\t%d\t%.4f\n", san(wl.Slice), wl.Emitted, wl.Lost, pct)
 					}
+				}
+			}
+			if len(report.WorkloadAdmission) > 0 {
+				fmt.Fprintf(w, "\nWORKLOAD ADMISSION\tADMITTED\tDISPATCHED\tQUEUED\tMAX QUEUED\tTHROTTLED\tTHROTTLED WAIT\tMAX QUEUE WAIT\n")
+				for _, a := range report.WorkloadAdmission {
+					fmt.Fprintf(w, "%s\t%d\t%d\t%d\t%d\t%d\t%s\t%s\n", san(a.Workload), a.Admitted, a.Dispatched, a.Queued, a.MaxQueued, a.Throttled,
+						time.Duration(a.ThrottledNs).Round(time.Millisecond), time.Duration(a.MaxWaitNs).Round(time.Microsecond))
+				}
+			}
+			if len(report.ArchiveOwners) > 0 {
+				fmt.Fprintf(w, "\nARCHIVE OWNER\tBYTES\tSEGMENTS\tEVENTS WRITTEN\tEVICTED SEGMENTS\tEVICTED BYTES\n")
+				for _, o := range report.ArchiveOwners {
+					fmt.Fprintf(w, "%s\t%d\t%d\t%d\t%d\t%d\n", san(o.Owner), o.Bytes, o.Segments, o.Written, o.EvictedSegs, o.EvictedBytes)
+				}
+			}
+			if len(report.NoveltyFilter) > 0 {
+				fmt.Fprintf(w, "\nNOVELTY FILTER WORKLOAD\tALLOWED ENTRY\tNOT STORED\tEXEMPLARS STORED\n")
+				for _, n := range report.NoveltyFilter {
+					fmt.Fprintf(w, "%s\t%s\t%d\t%d\n", san(n.Workload), san(n.Entry), n.Skipped, n.Exemplars)
 				}
 			}
 			if report.BPFLSM.Mode != "" {
