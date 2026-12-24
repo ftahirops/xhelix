@@ -159,3 +159,18 @@ func TestBaselineAllowsLandlockAndPidfd(t *testing.T) {
 		}
 	}
 }
+
+// Syscalls the all-threads audit soak on a real install (VM, 2026-12-24)
+// recorded as would-be-denied, each with the code that makes it. Keep this list
+// in step with the comments in allowlist_baseline.go.
+func TestBaselineAllowsAllThreadsSoakFindings(t *testing.T) {
+	allowed := map[string]bool{}
+	for _, n := range BaselineAllowList().Names {
+		allowed[n] = true
+	}
+	for _, need := range []string{"msync"} {
+		if !allowed[need] {
+			t.Errorf("baseline allowlist lacks %s (seen in the all-threads audit soak)", need)
+		}
+	}
+}

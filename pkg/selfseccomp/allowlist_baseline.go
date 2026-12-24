@@ -101,6 +101,11 @@ func baselineSyscallNames() []string {
 		// Memory
 		"mmap", "mmap2", "munmap", "mprotect", "madvise", "mremap",
 		"mlock", "mlock2", "mlockall", "munlock", "munlockall",
+		// msync: github.com/dgraph-io/ristretto/v2/z MmapFile.Sync/Munmap flushes a
+		// file-backed mapping before unmapping it. Seen only at daemon shutdown (3-5
+		// calls per stop) in the all-threads audit soak (2026-12-24); denied it would
+		// make that flush fail silently. Same number on amd64 and arm64 tables here.
+		"msync",
 		"brk",
 
 		// Signals
