@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -29,6 +30,13 @@ const (
 type scopeState struct {
 	mu  sync.Mutex
 	ids map[uint64]string // slice cgroup id -> path, as loaded in xh_scope
+	// names: FNV hash of a slice's cgroup path -> workload index, as loaded in
+	// xh_scope_names. The kernel's cgroup_mkdir hook puts a slice in scope at
+	// creation if its path hashes to a registered name. idxPath is the inverse
+	// (index -> path) so ids the kernel registered can be adopted.
+	names   map[uint64]uint32
+	nameIdx map[string]uint32
+	idxPath map[uint32]string
 	// retired keeps the final counters of slices that left scope (removed or
 	// recreated), per path, so a workload's totals never go backwards.
 	retired map[string]scopeAcct
@@ -36,8 +44,43 @@ type scopeState struct {
 
 // scopeAcct mirrors struct xh_scope_acct.
 type scopeAcct struct {
-	Emitted uint64
-	Lost    uint64
+	Emitted      uint64
+	Lost         uint64
+	LostBytes    uint64 // flow bytes the kernel could not report
+	FlowFallback uint64 // byte reports that bypassed aggregation
+	Used         uint64 // fairness budget in use (not a total)
+	Flows        uint32 // live flow-table entries
+	_            uint32
+}
+
+func (a scopeAcct) add(o scopeAcct) scopeAcct {
+	a.Emitted += o.Emitted
+	a.Lost += o.Lost
+	a.LostBytes += o.LostBytes
+	a.FlowFallback += o.FlowFallback
+	return a
+}
+
+// sliceNameHash is the key of xh_scope_names: FNV-1a 64 of the slice's cgroup
+// path relative to the cgroup root ("/xhelix.slice/xhelix-NAME.slice"), exactly
+// as tp_cgroup_mkdir computes it from the tracepoint's path. ok is false when
+// the path has no such form or is too long for the kernel hook (96 bytes); such
+// a slice is still put in scope by the refresh, just not at creation.
+func sliceNameHash(path string) (uint64, bool) {
+	i := strings.LastIndex(path, "/xhelix.slice/")
+	if i < 0 {
+		return 0, false
+	}
+	rel := path[i:]
+	if len(rel) >= 96 {
+		return 0, false
+	}
+	h := uint64(0xcbf29ce484222325)
+	for j := 0; j < len(rel); j++ {
+		h ^= uint64(rel[j])
+		h *= 0x100000001b3
+	}
+	return h, true
 }
 
 // initScope arms scoped collection. It fails (and the sensor does not start)
@@ -48,12 +91,15 @@ func (b *linuxBackend) initScope(coll *ebpf.Collection) error {
 		return nil
 	}
 	mode, scope := coll.Maps["xh_scope_mode"], coll.Maps["xh_scope"]
-	if mode == nil || scope == nil || coll.Maps["xh_scope_stats"] == nil || coll.Maps["xh_scope_acct"] == nil {
+	if mode == nil || scope == nil || coll.Maps["xh_scope_stats"] == nil || coll.Maps["xh_scope_acct"] == nil || coll.Maps["xh_scope_names"] == nil {
 		return errors.New("ebpf: scoped collection requested but the sensor object has no scope maps (stale xhelix-progs.o)")
 	}
 	b.scope.mu.Lock()
 	b.scope.ids = map[uint64]string{}
 	b.scope.retired = map[string]scopeAcct{}
+	b.scope.names = map[uint64]uint32{}
+	b.scope.nameIdx = map[string]uint32{}
+	b.scope.idxPath = map[uint32]string{}
 	b.scope.mu.Unlock()
 	if err := b.refreshScopeIn(coll); err != nil {
 		return fmt.Errorf("ebpf: load scope: %w", err)
@@ -84,7 +130,8 @@ func (b *linuxBackend) refreshScopeIn(coll *ebpf.Collection) error {
 		return errors.New("scope maps missing")
 	}
 	want := map[uint64]string{}
-	for _, path := range b.cfg.ScopeSlices() {
+	paths := b.cfg.ScopeSlices()
+	for _, path := range paths {
 		var st syscall.Stat_t
 		if err := syscall.Stat(path, &st); err != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR || st.Ino == 0 {
 			continue // the slice does not exist (yet): nothing of it is in scope
@@ -97,10 +144,68 @@ func (b *linuxBackend) refreshScopeIn(coll *ebpf.Collection) error {
 	b.scope.mu.Lock()
 	defer b.scope.mu.Unlock()
 	var firstErr error
+	note := func(err error) {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	// Registered names first: the kernel's cgroup_mkdir hook consults this map,
+	// so a slice created from now on is in scope at creation. Slices that do not
+	// exist yet are registered too (that is the point).
+	wantNames := map[uint64]uint32{}
+	for _, path := range paths {
+		h, ok := sliceNameHash(path)
+		if !ok {
+			continue
+		}
+		idx, have := b.scope.nameIdx[path]
+		if !have {
+			idx = uint32(len(b.scope.nameIdx)) + 1
+			b.scope.nameIdx[path] = idx
+			b.scope.idxPath[idx] = path
+		}
+		wantNames[h] = idx
+	}
+	if names := coll.Maps["xh_scope_names"]; names != nil {
+		for h, idx := range wantNames {
+			if cur, have := b.scope.names[h]; !have || cur != idx {
+				if err := names.Update(h, idx, ebpf.UpdateAny); err != nil {
+					note(err)
+					continue
+				}
+				b.scope.names[h] = idx
+			}
+		}
+		for h := range b.scope.names {
+			if _, keep := wantNames[h]; !keep {
+				if err := names.Delete(h); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+					note(err)
+					continue
+				}
+				delete(b.scope.names, h)
+			}
+		}
+	}
+	if mode := coll.Maps["xh_scope_mode"]; mode != nil {
+		// the kernel enforces per-workload ring fairness only with 2+ workloads
+		note(mode.Update(uint32(1), uint32(len(paths)), ebpf.UpdateAny))
+	}
+	// Adopt the slices the kernel put in scope itself (cgroup_mkdir), so they are
+	// retired like any other when their directory goes away.
+	var kid uint64
+	var kidx uint32
+	for it := scope.Iterate(); it.Next(&kid, &kidx); {
+		if _, known := b.scope.ids[kid]; known {
+			continue
+		}
+		if p, ok := b.scope.idxPath[kidx]; ok {
+			b.scope.ids[kid] = p
+		}
+	}
 	for id := range b.scope.ids {
 		if _, keep := want[id]; !keep {
-			if err := scope.Delete(id); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) && firstErr == nil {
-				firstErr = err
+			if err := scope.Delete(id); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+				note(err)
 				continue
 			}
 			// Out of scope first, then fold its final counters into the
@@ -108,31 +213,24 @@ func (b *linuxBackend) refreshScopeIn(coll *ebpf.Collection) error {
 			var last scopeAcct
 			if err := acct.Lookup(id, &last); err == nil {
 				r := b.scope.retired[b.scope.ids[id]]
-				r.Emitted, r.Lost = r.Emitted+last.Emitted, r.Lost+last.Lost
-				b.scope.retired[b.scope.ids[id]] = r
+				b.scope.retired[b.scope.ids[id]] = r.add(last)
 			}
 			_ = acct.Delete(id)
 			delete(b.scope.ids, id)
 		}
 	}
-	index := uint32(len(b.scope.ids))
 	for id, path := range want {
 		if _, have := b.scope.ids[id]; have {
 			continue
 		}
-		index++
 		// The accounting entry must exist before the slice is in scope, or
 		// its first events would not be counted.
 		if err := acct.Update(id, scopeAcct{}, ebpf.UpdateNoExist); err != nil && !errors.Is(err, ebpf.ErrKeyExist) {
-			if firstErr == nil {
-				firstErr = err
-			}
+			note(err)
 			continue
 		}
-		if err := scope.Update(id, index, ebpf.UpdateAny); err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
+		if err := scope.Update(id, b.scope.nameIdx[path], ebpf.UpdateAny); err != nil {
+			note(err)
 			continue
 		}
 		b.scope.ids[id] = path
@@ -164,7 +262,7 @@ func (b *linuxBackend) scopeHealth() (mode string, slices int, scopedOut, inScop
 		return scopeModeHost, 0, 0, 0, nil
 	}
 	for path, a := range b.scopeAccountingIn(b.coll) {
-		workloads = append(workloads, sensors.ScopeWorkload{Slice: path, Emitted: a.Emitted, Lost: a.Lost})
+		workloads = append(workloads, sensors.ScopeWorkload{Slice: path, Emitted: a.Emitted, Lost: a.Lost, LostBytes: a.LostBytes, FlowFallback: a.FlowFallback})
 	}
 	sort.Slice(workloads, func(i, j int) bool { return workloads[i].Slice < workloads[j].Slice })
 	b.scope.mu.Lock()
@@ -217,9 +315,7 @@ func (b *linuxBackend) scopeAccountingIn(coll *ebpf.Collection) map[string]scope
 	for id, path := range b.scope.ids {
 		var cur scopeAcct
 		if err := acct.Lookup(id, &cur); err == nil {
-			r := out[path]
-			r.Emitted, r.Lost = r.Emitted+cur.Emitted, r.Lost+cur.Lost
-			out[path] = r
+			out[path] = out[path].add(cur)
 		}
 	}
 	return out

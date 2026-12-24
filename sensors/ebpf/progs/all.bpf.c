@@ -469,17 +469,34 @@ static __always_inline void xh_rb_inc(__u32 idx) {
    depth, /xhelix.slice/xhelix-<name>.slice = ancestor level 2 (root is 0),
    so membership is one ancestor lookup whatever the process's own depth.
    xh_scope_stats[0] = events of out-of-scope processes (not emitted; this is
-   filtering, NOT loss), [1] = in-scope reserve attempts.
+   filtering, NOT loss), [1] = in-scope reserve attempts, [2] = slices put in
+   scope by the cgroup_mkdir tracepoint (not by the userspace refresh).
 
    Scope follows the CURRENT task. A socket closed by an out-of-scope process
-   on behalf of an in-scope one is not reported (documented limit). */
+   on behalf of an in-scope one: its pending flow BYTES are still reported (on
+   behalf of the flow's owner, see xh_flow_drain), but its net_close record is
+   not (documented limit). */
 #define XH_SCOPE_LEVEL 2
+/* xh_scope_mode[1] = how many slices are in scope (written by userspace); the
+   per-workload ring fairness below is only enforced when it is >= 2. */
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY);
-    __uint(max_entries, 1);
+    __uint(max_entries, 2);
     __type(key, __u32);
     __type(value, __u32);
 } xh_scope_mode SEC(".maps");
+
+/* Registered slice NAMES: FNV-1a 64 of the cgroup path of a slice, e.g.
+   "/xhelix.slice/xhelix-app1.slice" -> workload index. The cgroup_mkdir
+   tracepoint below uses it to put a slice into xh_scope AT CREATION TIME, so
+   a process started in a brand-new (or recreated) slice is in scope from its
+   first instruction instead of after the next userspace refresh. */
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(max_entries, 1024);
+    __type(key, __u64);
+    __type(value, __u32);
+} xh_scope_names SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
@@ -490,7 +507,7 @@ struct {
 
 struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-    __uint(max_entries, 2);
+    __uint(max_entries, 3);
     __type(key, __u32);
     __type(value, __u64);
 } xh_scope_stats SEC(".maps");
@@ -505,6 +522,11 @@ struct {
 struct xh_scope_acct {
     __u64 emitted;
     __u64 lost;
+    __u64 lost_bytes;    /* flow bytes the kernel could not report (see xh_flow_flush) */
+    __u64 flow_fallback; /* byte reports that bypassed aggregation (xh_flow_agg full or over this workload's share) */
+    __u64 used;          /* ring bytes this workload wrote since it last saw the ring under 1/4 full (fairness) */
+    __u32 flows;         /* live xh_flow_agg entries of this workload */
+    __u32 _pad;
 };
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
@@ -562,10 +584,41 @@ static __always_inline int xh_in_scope(__u64 *slice) {
     return 0;
 }
 
-static __always_inline void *xh_reserve_prio(__u64 size, int low) {
-    __u64 slice;
-    if (!xh_in_scope(&slice))
+/* Per-workload ring fairness. The ring is shared, so one workload that floods
+   it (consumer slower than the producer, or stalled) would make every other
+   workload lose events and be charged for it. When two or more workloads are in
+   scope and the ring is more than 1/4 full, a workload may write only a bounded
+   amount more before ITS events are shed (and charged to IT): LOW events after
+   1/8 of the ring, HIGH events after 1/2. The workload's budget is refilled each
+   time it sees the ring under 1/4 full. So a flooder is held to at most 3/4 of
+   the ring and the rest stays available to the others. The counters are
+   plain racy adds: the budget is approximate by design. Returns 1 = shed. */
+static __always_inline int xh_fair_shed(__u64 slice, __u64 size, int low) {
+    if (!slice)
         return 0;
+    __u32 one = 1;
+    __u32 *n = bpf_map_lookup_elem(&xh_scope_mode, &one);
+    if (!n || *n < 2)
+        return 0;
+    struct xh_scope_acct *a = bpf_map_lookup_elem(&xh_scope_acct, &slice);
+    if (!a)
+        return 0;
+    __u64 avail = bpf_ringbuf_query(&xh_events, BPF_RB_AVAIL_DATA);
+    __u64 total = bpf_ringbuf_query(&xh_events, BPF_RB_RING_SIZE);
+    if (avail * 4 <= total) {
+        a->used = 0;
+        return 0;
+    }
+    if (a->used > (low ? total / 8 : total / 2))
+        return 1;
+    __sync_fetch_and_add(&a->used, size);
+    return 0;
+}
+
+/* The reserve itself, for a caller that already knows which workload the event
+   belongs to (the slice is charged, not the current task's). fair = apply the
+   per-workload fairness above. */
+static __always_inline void *xh_reserve_core(__u64 size, __u64 slice, int low, int fair) {
     xh_rb_inc(0);
     if (low) {
         __u64 avail = bpf_ringbuf_query(&xh_events, BPF_RB_AVAIL_DATA);
@@ -577,6 +630,12 @@ static __always_inline void *xh_reserve_prio(__u64 size, int low) {
             return 0;
         }
     }
+    if (fair && xh_fair_shed(slice, size, low)) {
+        xh_rb_inc(1);
+        xh_rb_inc(low ? XH_STAT_LOW_SHED : XH_STAT_HIGH_RESERVE_FAIL);
+        xh_scope_account(slice, 1);
+        return 0;
+    }
     void *event = bpf_ringbuf_reserve(&xh_events, size, 0);
     if (!event) {
         xh_rb_inc(1);
@@ -584,6 +643,13 @@ static __always_inline void *xh_reserve_prio(__u64 size, int low) {
     }
     xh_scope_account(slice, event ? 0 : 1);
     return event;
+}
+
+static __always_inline void *xh_reserve_prio(__u64 size, int low) {
+    __u64 slice;
+    if (!xh_in_scope(&slice))
+        return 0;
+    return xh_reserve_core(size, slice, low, 1);
 }
 static __always_inline void *xh_reserve(__u64 size) { return xh_reserve_prio(size, 0); }
 static __always_inline void *xh_reserve_lo(__u64 size) { return xh_reserve_prio(size, 1); }
@@ -2183,9 +2249,26 @@ static __always_inline void xh_emit_netbytes_return(struct pt_regs *ctx) {
    once per XH_FLOW_FLUSH_NS while the flow is busy, and the remainder when the
    socket closes. Every byte is in exactly one event, so the sum of the
    `bytes` field over a flow's events is exact; only the event COUNT changes.
-   If an event cannot be written the bytes are put back and go out with the
-   next one. Unconnected UDP (peer differs per datagram) is not aggregated.
-   Host mode is unchanged: one event per call. */
+   If a periodic report cannot be written the bytes are put back and go out
+   with the next one. The report at close cannot be retried, so it is made at
+   HIGH priority and on behalf of the flow's OWNER (the workload stored in the
+   entry), not of whoever closes the socket: the closer may be a process
+   outside every workload, and a full or half-full ring must not make a flow's
+   last bytes vanish. If even that fails the bytes are counted in the owner's
+   lost_bytes. Unconnected UDP (peer differs per datagram) is not aggregated.
+   Host mode is unchanged: one event per call.
+
+   The key is the socket pointer, which the kernel reuses, and two workloads
+   can share one socket. So the entry also records WHO and WHAT the flow is
+   (owner slice, family, ports, addresses, first sender's header). An update
+   that does not match the entry (a reused socket address whose old entry
+   was never closed, a reconnected UDP socket, a second workload on the
+   socket) first reports the old entry's pending bytes as the OLD flow, then
+   starts a new entry.
+
+   Residual race (not fixable without per-flow locks): a send that has already
+   looked its entry up while another CPU closes the socket adds to an entry
+   that is being deleted, so at most that one call's bytes can be lost. */
 #define XH_FLOW_FLUSH_NS    (10ULL * 1000000000ULL)
 /* Byte trigger: a flow is reported as soon as this much is pending, so the
    kernel never holds back more than this on an idle connection. It used to be
@@ -2194,17 +2277,29 @@ static __always_inline void xh_emit_netbytes_return(struct pt_regs *ctx) {
    showed 4 KB on a real kernel, 2026-12-24). It also keeps a delta inside the
    u32 bytes field. */
 #define XH_FLOW_FLUSH_BYTES (1ULL << 20)
+/* One workload may hold at most this many xh_flow_agg entries (a quarter of
+   the map): the rest of its sockets are reported per call (counted as
+   flow_fallback), so a workload with a huge socket count cannot push every
+   other workload onto the per-call path. */
+#define XH_FLOW_PER_WORKLOAD 16384
 struct xh_flow_key {
     __u64 sk;
     __u64 dir;
 };
 struct xh_flow_agg {
-    __u64 pending; /* bytes not yet reported */
-    __u64 last_ns; /* last report */
-    __u8 quic;
-    __u8 protocol;
-    __u8 _pad[6];
+    __u64 pending;   /* bytes not yet reported */
+    __u64 last_ns;   /* last report */
+    __u64 slice;     /* owner workload (cage slice cgroup id) */
+    __u8  quic;
+    __u8  protocol;
+    __u16 family;
+    __u16 sport;     /* host order */
+    __u16 dport;     /* host order */
+    __u8  daddr[16];
+    __u8  saddr[16];
+    struct xh_event_hdr hdr; /* header of the flow's first send/recv */
 };
+_Static_assert(sizeof(struct xh_flow_agg) == 152, "xh_flow_agg layout (mirrored in tests/vm/scopehard)");
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 65536);
@@ -2218,22 +2313,111 @@ static __always_inline int xh_scope_mode_on(void) {
     return mode && *mode;
 }
 
-/* Take everything pending for (sk, dir) and report it. remove: the socket is
-   closing, drop the entry afterwards. */
+/* Reserve one entry of the workload's flow budget. 0 = over budget. */
+static __always_inline int xh_flow_charge(__u64 slice) {
+    struct xh_scope_acct *w = bpf_map_lookup_elem(&xh_scope_acct, &slice);
+    if (!w)
+        return 1;
+    if (w->flows >= XH_FLOW_PER_WORKLOAD)
+        return 0;
+    __sync_fetch_and_add(&w->flows, 1);
+    return 1;
+}
+
+static __always_inline void xh_flow_uncharge(__u64 slice) {
+    struct xh_scope_acct *w = bpf_map_lookup_elem(&xh_scope_acct, &slice);
+    if (w && w->flows)
+        __sync_fetch_and_add(&w->flows, (__u32)-1); /* BPF has no fetch_sub */
+}
+
+static __always_inline void xh_flow_count_fallback(__u64 slice) {
+    struct xh_scope_acct *w = bpf_map_lookup_elem(&xh_scope_acct, &slice);
+    if (w)
+        __sync_fetch_and_add(&w->flow_fallback, 1);
+}
+
+static __always_inline void xh_flow_count_lost_bytes(__u64 slice, __u64 bytes) {
+    struct xh_scope_acct *w = bpf_map_lookup_elem(&xh_scope_acct, &slice);
+    if (w)
+        __sync_fetch_and_add(&w->lost_bytes, bytes);
+}
+
+/* Write one net_bytes event for flow entry `a` from the entry's own record of
+   the flow (the live socket may belong to a newer flow, and the current task
+   may be outside every workload). high: the report cannot be retried (close,
+   stale entry): HIGH priority, never shed by the ring-half-full rule or the
+   fairness budget, charged to the entry's owner. 1 = written. */
+static __always_inline int xh_flow_report(struct xh_flow_agg *a, __u8 dir, __u32 bytes, int high) {
+    struct xh_net_bytes_evt *e = xh_reserve_core(sizeof(*e), a->slice, !high, !high);
+    if (!e)
+        return 0;
+    __u64 cur = 0;
+    if (xh_scope_lookup(&cur) && cur == a->slice) {
+        xh_fill_hdr(&e->hdr, XH_EV_NET_BYTES); /* same workload: the real reporter */
+    } else {
+        __builtin_memcpy(&e->hdr, &a->hdr, sizeof(e->hdr)); /* the flow's first sender */
+        e->hdr.ts_ns = bpf_ktime_get_ns();
+        e->hdr.event_boot_ns = bpf_ktime_get_boot_ns();
+    }
+    e->family = a->family;
+    __builtin_memcpy(e->daddr, a->daddr, 16);
+    __builtin_memcpy(e->saddr, a->saddr, 16);
+    e->dport = a->dport;
+    e->sport = a->sport;
+    e->bytes = bytes;
+    e->dir = dir;
+    e->quic = a->quic;
+    e->protocol = a->protocol;
+    e->_pad = 0;
+    bpf_ringbuf_submit(e, 0);
+    return 1;
+}
+
+/* Take everything pending for entry a and report it. final: the flow is over
+   (socket close, or the entry is stale): nothing can be retried, so what cannot
+   be written is counted as lost bytes. Otherwise it is put back. The count is
+   clamped to the u32 `bytes` field: the excess goes out in a second report, and
+   anything beyond that (8 GiB held back, only possible if emission failed for
+   a very long time) is kept pending, or counted as lost bytes when final. */
+static __always_inline void xh_flow_drain(struct xh_flow_agg *a, __u8 dir, int final) {
+    __u64 take = __sync_lock_test_and_set(&a->pending, 0);
+    #pragma unroll
+    for (int i = 0; i < 2 && take; i++) {
+        __u64 chunk = take > 0xffffffffULL ? 0xffffffffULL : take;
+        if (!xh_flow_report(a, dir, (__u32)chunk, final)) {
+            if (final)
+                xh_flow_count_lost_bytes(a->slice, take);
+            else
+                __sync_fetch_and_add(&a->pending, take); /* ring full: keep the bytes */
+            return;
+        }
+        take -= chunk;
+    }
+    if (take) {
+        if (final)
+            xh_flow_count_lost_bytes(a->slice, take);
+        else
+            __sync_fetch_and_add(&a->pending, take);
+    }
+}
+
+/* Close flush of (sk, dir): report what is pending and forget the flow. */
 static __always_inline void xh_flow_flush(struct sock *sk, __u8 dir, int remove) {
     struct xh_flow_key k = { .sk = (__u64)sk, .dir = dir };
     struct xh_flow_agg *a = bpf_map_lookup_elem(&xh_flow_agg, &k);
     if (!a)
         return;
-    __u64 take = __sync_lock_test_and_set(&a->pending, 0);
-    if (take) {
-        if (take > 0xffffffffULL)
-            take = 0xffffffffULL; /* cannot happen: flushed at XH_FLOW_FLUSH_BYTES */
-        if (!xh_emit_net_bytes_now(sk, (__u32)take, dir, a->quic, a->protocol, 0) && !remove)
-            __sync_fetch_and_add(&a->pending, take); /* ring full: keep the bytes */
-    }
-    if (remove)
+    xh_flow_drain(a, dir, remove);
+    if (remove) {
+        xh_flow_uncharge(a->slice);
         bpf_map_delete_elem(&xh_flow_agg, &k);
+    }
+}
+
+static __always_inline int xh_flow_same(struct xh_flow_agg *a, __u64 slice, __u16 family,
+                                        __u16 sport, __u16 dport, __u8 protocol) {
+    return a->slice == slice && a->family == family && a->sport == sport &&
+           a->dport == dport && a->protocol == protocol;
 }
 
 static __always_inline void xh_emit_net_bytes(struct sock *sk,
@@ -2246,10 +2430,14 @@ static __always_inline void xh_emit_net_bytes(struct sock *sk,
         xh_emit_net_bytes_now(sk, size, dir, quic, protocol, msg);
         return;
     }
-    if (!xh_scope_member())
+    __u64 slice = 0;
+    if (!xh_scope_lookup(&slice))
         return; /* out of scope: no state, no event */
-    __u16 dport = 0;
+    __u16 family = 0, sport = 0, dport = 0;
+    BPF_CORE_READ_INTO(&family, sk, __sk_common.skc_family);
+    BPF_CORE_READ_INTO(&sport, sk, __sk_common.skc_num);
     BPF_CORE_READ_INTO(&dport, sk, __sk_common.skc_dport);
+    dport = bpf_ntohs(dport);
     if (protocol == 17 && dport == 0) { /* unconnected UDP: peer is per datagram */
         xh_emit_net_bytes_now(sk, size, dir, quic, protocol, msg);
         return;
@@ -2257,12 +2445,38 @@ static __always_inline void xh_emit_net_bytes(struct sock *sk,
     struct xh_flow_key k = { .sk = (__u64)sk, .dir = dir };
     __u64 now = bpf_ktime_get_ns();
     struct xh_flow_agg *a = bpf_map_lookup_elem(&xh_flow_agg, &k);
+    if (a && !xh_flow_same(a, slice, family, sport, dport, protocol)) {
+        /* Not the flow this entry was made for (reused socket address, a
+           reconnected UDP socket, another workload on the same socket): the old
+           flow's bytes go out as the OLD flow, charged to its owner. */
+        xh_flow_drain(a, dir, 1);
+        xh_flow_uncharge(a->slice);
+        bpf_map_delete_elem(&xh_flow_agg, &k);
+        a = 0;
+    }
     if (!a) {
         /* First activity in this direction: report it now and start a window. */
-        struct xh_flow_agg fresh = { .pending = 0, .last_ns = now, .quic = quic, .protocol = protocol };
+        if (!xh_flow_charge(slice)) { /* this workload holds its share of the table */
+            xh_flow_count_fallback(slice);
+            xh_emit_net_bytes_now(sk, size, dir, quic, protocol, msg);
+            return;
+        }
+        struct xh_flow_agg fresh = {};
+        fresh.last_ns = now;
+        fresh.slice = slice;
+        fresh.quic = quic;
+        fresh.protocol = protocol;
+        fresh.family = family;
+        fresh.sport = sport;
+        fresh.dport = dport;
+        if (family == 2 || family == 10)
+            xh_sock_addrs(sk, family, &fresh.daddr, &fresh.saddr);
+        xh_fill_hdr(&fresh.hdr, XH_EV_NET_BYTES);
         if (bpf_map_update_elem(&xh_flow_agg, &k, &fresh, BPF_NOEXIST) != 0) {
+            xh_flow_uncharge(slice);
             a = bpf_map_lookup_elem(&xh_flow_agg, &k);
             if (!a) { /* table full: fall back to one event per call (exact) */
+                xh_flow_count_fallback(slice);
                 xh_emit_net_bytes_now(sk, size, dir, quic, protocol, msg);
                 return;
             }
@@ -2285,7 +2499,7 @@ static __always_inline void xh_emit_net_bytes(struct sock *sk,
     /* One thread wins the right to report this window. */
     if (__sync_val_compare_and_swap(&a->last_ns, last, now) != last)
         return;
-    xh_flow_flush(sk, dir, 0);
+    xh_flow_drain(a, dir, 0);
 }
 
 static __always_inline int xh_emit_net_bytes_now(struct sock *sk,
@@ -3297,6 +3511,74 @@ int kp_cgroup_attach_task(struct pt_regs *ctx) {
     e->target_pid = leader ? BPF_CORE_READ(leader, tgid) : 0;
     e->threadgroup = (__u32)PT_REGS_PARM3(ctx);
     bpf_ringbuf_submit(e, 0);
+    return 0;
+}
+
+/* The same report from the stable tracepoint cgroup:cgroup_attach_task: the
+   FALLBACK the loader attaches only when the kprobe above cannot be (a static
+   function: it can be inlined or renamed .isra/.constprop). It fires AFTER the
+   move succeeded, so "is the mover in scope" is judged on where the mover is
+   NOW: a process moving ITSELF out of its slice is already outside it and is
+   not reported; moves of other tasks, of threads and inside the slice are. The
+   loader counts that as degraded coverage. The tracepoint carries the
+   destination id and the moved task's pid (a thread id for a cgroup.threads
+   move) and no thread-group flag: threadgroup = 3. */
+SEC("tp/cgroup/cgroup_attach_task")
+int tp_cgroup_attach_task(struct trace_event_raw_cgroup_migrate *ctx) {
+    if (!xh_scope_mode_on())
+        return 0;
+    __u64 slice = 0;
+    if (!xh_scope_lookup(&slice) || !slice)
+        return 0;
+    struct xh_cgroup_move_evt *e = xh_reserve(sizeof(*e));
+    if (!e)
+        return 0;
+    xh_fill_hdr(&e->hdr, XH_EV_CGROUP_MOVE);
+    e->src_slice_id = slice;
+    e->dst_cgroup_id = ctx->dst_id;
+    e->target_pid = (__u32)ctx->pid;
+    e->threadgroup = 3;
+    bpf_ringbuf_submit(e, 0);
+    return 0;
+}
+
+/* A cage slice is put in scope AT CREATION. Userspace only refreshes xh_scope
+   every couple of seconds, so a process started in a freshly created (or
+   recreated) slice before the next refresh would be invisible: it would exec,
+   connect and write with no event and no loss count. cgroup_mkdir fires before
+   the new directory becomes visible (before kernfs_activate), so before any
+   task can enter it. If the slice's path hashes to a registered workload name
+   (xh_scope_names, filled by userspace) the new cgroup id goes straight into
+   xh_scope, with its accounting entry. */
+#define XH_SLICE_PATH_MAX 96
+SEC("tp/cgroup/cgroup_mkdir")
+int tp_cgroup_mkdir(struct trace_event_raw_cgroup *ctx) {
+    if (ctx->level != XH_SCOPE_LEVEL || !xh_scope_mode_on())
+        return 0;
+    char path[XH_SLICE_PATH_MAX];
+    unsigned int loc = ctx->__data_loc_path;
+    const char *src = (const char *)((void *)ctx + (loc & 0xFFFF));
+    long n = bpf_probe_read_kernel_str(path, sizeof(path), src);
+    if (n <= 1 || n >= (long)sizeof(path))
+        return 0; /* too long to be a registered slice name */
+    __u64 h = 0xcbf29ce484222325ULL; /* FNV-1a 64, same as scope_linux.go */
+    for (int i = 0; i < XH_SLICE_PATH_MAX - 1; i++) {
+        if (i >= n - 1)
+            break;
+        h ^= (__u8)path[i];
+        h *= 0x100000001b3ULL;
+    }
+    __u32 *idx = bpf_map_lookup_elem(&xh_scope_names, &h);
+    if (!idx)
+        return 0;
+    __u64 id = ctx->id;
+    struct xh_scope_acct fresh = {};
+    if (bpf_map_update_elem(&xh_scope_acct, &id, &fresh, BPF_NOEXIST) != 0 &&
+        !bpf_map_lookup_elem(&xh_scope_acct, &id))
+        return 0;
+    if (bpf_map_update_elem(&xh_scope, &id, idx, BPF_ANY) != 0)
+        return 0;
+    xh_scope_inc(2);
     return 0;
 }
 

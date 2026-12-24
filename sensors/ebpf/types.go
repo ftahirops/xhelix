@@ -164,11 +164,19 @@ type Config struct {
 	// the kernel emits events ONLY for processes inside one of the returned
 	// cage-slice cgroup directories (absolute cgroup-v2 paths, each at depth
 	// 2 below the cgroup root: <root>/xhelix.slice/xhelix-<name>.slice).
-	// It is called at start and every ScopeRefresh (default 2s), so a slice
-	// that appears or is recreated is picked up. nil = host-wide collection.
+	// It is called at start and every ScopeRefresh (default 2s). A registered
+	// slice that is created (or recreated) later is put in scope by the kernel
+	// AT CREATION (cgroup_mkdir hook, matched by name), so a process started in
+	// it at once is seen; the refresh keeps the name table and the accounting
+	// in step and picks up registry changes within one interval, and is the
+	// only mechanism if that hook cannot attach (reported as a skipped
+	// program). nil = host-wide collection.
 	// With scoping on and no slice present, nothing is collected.
 	ScopeSlices  func() []string
 	ScopeRefresh time.Duration
+	// NoCgroupMoveKprobe makes the cgroup-move kprobe unavailable, so the
+	// loader takes its tracepoint fallback. For proving that fallback only.
+	NoCgroupMoveKprobe bool
 	// FloodWindow/FloodThreshold/FloodCooldown tune the flood-shed alarm:
 	// raise it when >= FloodThreshold LOW-priority events were shed within
 	// FloodWindow, at most once per FloodCooldown. Zero = 5s / 1000 / 30s.
