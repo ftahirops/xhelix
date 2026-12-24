@@ -219,3 +219,21 @@ func TestCheckpointWriteFailureDeletesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// A failed prune must be VISIBLE. rotateLocked's error used to be discarded, so a
+// failing checkpoint write silently stopped pruning and the chain grew without
+// bound (the same shape as the disk-full incidents).
+func TestPruneFailureIsRecordedNotDiscarded(t *testing.T) {
+	_, _, _, c := prunedChain(t, 2, 0)
+	if msg, at := c.LastPruneError(); msg != "" || !at.IsZero() {
+		t.Fatalf("a healthy chain reports a prune error: %q", msg)
+	}
+	boom := errors.New("injected prune failure")
+	c.pruneHook = func(int) error { return boom }
+	c.MaxBatches = 1
+	addN(t, c, 2) // each finalized batch triggers a prune attempt that fails
+	msg, at := c.LastPruneError()
+	if !strings.Contains(msg, "injected prune failure") || at.IsZero() {
+		t.Fatalf("the prune failure was discarded: %q", msg)
+	}
+}

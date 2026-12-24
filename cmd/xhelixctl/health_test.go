@@ -221,6 +221,37 @@ func TestHealthCatchesArchiveWriteFailures(t *testing.T) {
 	}
 }
 
+func TestHealthCatchesAChainGrowingPastItsCap(t *testing.T) {
+	e := newHealthEnv(t)
+	chainDir := filepath.Join(e.state, "chain")
+	if err := os.MkdirAll(chainDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	o := e.opts()
+	o.ChainDir, o.MaxChainBytes = chainDir, 1<<20
+	find := func() (bool, string) {
+		for _, f := range runHealthChecks(o) {
+			if f.Name == "chain_size" {
+				return f.OK, f.Detail
+			}
+		}
+		return false, "no chain_size finding"
+	}
+	if ok, d := find(); !ok {
+		t.Fatalf("an empty chain directory failed: %s", d)
+	}
+	f := filepath.Join(chainDir, "000001.bin")
+	if err := os.WriteFile(f, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(f, 3<<20); err != nil {
+		t.Fatal(err)
+	}
+	if ok, d := find(); ok || !strings.Contains(d, "pruning is failing") {
+		t.Fatalf("a chain 3x over its cap passed: ok=%v %q", ok, d)
+	}
+}
+
 func TestHealthCommandExitStatus(t *testing.T) {
 	cmd := newHealthCmd()
 	cmd.SetArgs([]string{"--sock", filepath.Join(t.TempDir(), "none.sock"), "--run-dir", t.TempDir(), "--state-dir", t.TempDir()})

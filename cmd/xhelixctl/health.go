@@ -45,6 +45,11 @@ type healthOpts struct {
 	// is the registry directory now. Either nil skips the check.
 	LoadedWorkloads func() ([]string, error)
 	DiskWorkloads   func() ([]string, error)
+	// ChainDir/MaxChainBytes: the tamper-evident chain must stay within its cap.
+	// It is pruned oldest-first, but a failed checkpoint write stops pruning by
+	// design, so a growing directory is the visible sign of that failure.
+	ChainDir      string
+	MaxChainBytes int64
 	// ArchiveError is the event archive's most recent write failure (empty
 	// message = none). nil skips the check.
 	ArchiveError func() (msg string, at time.Time, err error)
@@ -136,6 +141,12 @@ func runHealthChecks(o healthOpts) []healthFinding {
 	if err == nil && o.RootScan != nil {
 		out = append(out, rootProcFindings(cages, o.RootScan)...)
 	}
+	// 5b. The chain directory is within its byte cap (cap + one batch of slack).
+	if o.ChainDir != "" && dirExistsAt(o.ChainDir) {
+		n := dirBytes(o.ChainDir)
+		add("chain_size", n <= o.MaxChainBytes, "%.2f GiB (limit %.2f GiB): if this is over, pruning is failing (see the daemon log: \"chain pruning failed\")", float64(n)/(1<<30), float64(o.MaxChainBytes)/(1<<30))
+	}
+
 	// 6a. The event archive is not dropping events. On vps1 it dropped 100% of
 	// bursts for 3 days (52 loss alarms) and nothing recorded why.
 	if err == nil && o.ArchiveError != nil {
@@ -251,6 +262,8 @@ func newHealthCmd() *cobra.Command {
 	cmd.Flags().DurationVar(&o.MaxHeartbeatAge, "max-heartbeat-age", o.MaxHeartbeatAge, "fail if the heartbeat is older than this")
 	cmd.Flags().Uint64Var(&o.MinFreeBytes, "min-free-bytes", o.MinFreeBytes, "fail if the state filesystem has less free space")
 	cmd.Flags().Int64Var(&o.MaxHotBytes, "max-hot-bytes", o.MaxHotBytes, "fail if hot.db is larger")
+	cmd.Flags().StringVar(&o.ChainDir, "chain-dir", "/var/lib/xhelix/chain", "tamper-evident chain directory (empty: skip the size check)")
+	cmd.Flags().Int64Var(&o.MaxChainBytes, "max-chain-bytes", 1<<30+256<<20, "fail if the chain directory is larger (default: the 1 GiB cap plus slack)")
 	cmd.Flags().Int64Var(&o.MaxArchiveBytes, "max-archive-bytes", o.MaxArchiveBytes, "fail if the event archive is larger")
 	return cmd
 }

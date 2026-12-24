@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -92,6 +93,15 @@ type Chain struct {
 	// pruneHook, if set, runs before each pruned file is removed; a non-nil
 	// return aborts the prune (test-only crash injection).
 	pruneHook func(i int) error
+
+	// rotErr is the most recent pruning failure (guarded by mu). A failed
+	// checkpoint write stops pruning by design (nothing is deleted without a
+	// signed checkpoint covering it), so the chain then grows past its caps; the
+	// error used to be discarded, which is the silent-growth shape of the
+	// 2026-05-24 and 2026-12-01 disk incidents.
+	rotErr   string
+	rotErrAt time.Time
+	rotLogAt time.Time
 }
 
 // New creates (or resumes) a chain rooted at dir.
@@ -278,7 +288,9 @@ func (c *Chain) finalizeBatchLocked() (FinalizedBatch, error) {
 	// rotation (legacy unbounded growth). Operators should set this
 	// in config — typical: 2000-5000.
 	if c.MaxBatches > 0 || c.MaxBytes > 0 {
-		_ = c.rotateLocked()
+		if err := c.rotateLocked(); err != nil {
+			c.noteRotateErrorLocked(err, now)
+		}
 	}
 	return finalized, nil
 }
@@ -567,4 +579,22 @@ func batchFiles(dir string) ([]string, error) {
 	}
 	sort.Strings(out)
 	return out, nil
+}
+
+// noteRotateErrorLocked records a pruning failure and logs it at most once a
+// minute (a failing disk must not flood the log). Caller holds c.mu.
+func (c *Chain) noteRotateErrorLocked(err error, now time.Time) {
+	c.rotErr, c.rotErrAt = err.Error(), now
+	if now.Sub(c.rotLogAt) >= time.Minute {
+		c.rotLogAt = now
+		slog.Warn("chain pruning failed: the chain is growing past its caps until this is fixed", "err", err, "dir", c.Dir)
+	}
+}
+
+// LastPruneError is the most recent pruning failure and when it happened; the
+// message is empty if pruning has not failed since the chain was opened.
+func (c *Chain) LastPruneError() (string, time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.rotErr, c.rotErrAt
 }
