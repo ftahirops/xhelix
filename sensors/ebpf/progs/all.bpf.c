@@ -2187,7 +2187,13 @@ static __always_inline void xh_emit_netbytes_return(struct pt_regs *ctx) {
    next one. Unconnected UDP (peer differs per datagram) is not aggregated.
    Host mode is unchanged: one event per call. */
 #define XH_FLOW_FLUSH_NS    (10ULL * 1000000000ULL)
-#define XH_FLOW_FLUSH_BYTES (1ULL << 30) /* keeps a delta inside the u32 bytes field */
+/* Byte trigger: a flow is reported as soon as this much is pending, so the
+   kernel never holds back more than this on an idle connection. It used to be
+   1 GiB: a burst then went unreported until the next write or the close, an
+   unbounded delay for volume rules (an 82 MB burst on an open idle connection
+   showed 4 KB on a real kernel, 2026-12-24). It also keeps a delta inside the
+   u32 bytes field. */
+#define XH_FLOW_FLUSH_BYTES (1ULL << 20)
 struct xh_flow_key {
     __u64 sk;
     __u64 dir;

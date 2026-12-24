@@ -110,6 +110,11 @@ func worker() {
 				os.Exit(8)
 			}
 		}
+		// Stay connected and silent: whatever the kernel still holds back is
+		// only reported if it does not wait for close.
+		if h, _ := strconv.Atoi(os.Getenv("SCOPE_STREAM_HOLD_MS")); h > 0 {
+			time.Sleep(time.Duration(h) * time.Millisecond)
+		}
 		conn.Close()
 	}
 }
@@ -135,6 +140,18 @@ type streamTally struct {
 	port   string
 	events int
 	bytes  uint64
+}
+
+func (st *streamTally) snapshot() (events int, bytes uint64) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.events, st.bytes
+}
+
+func (st *streamTally) reset() {
+	st.mu.Lock()
+	st.events, st.bytes = 0, 0
+	st.mu.Unlock()
 }
 
 func (st *streamTally) add(ev model.Event) {
@@ -490,6 +507,37 @@ func main() {
 		fmt.Sprintf("sensor_reported=%d sent=%d peer_received=%d", sBytes, wantBytes, drained.Load()))
 	check("p4_a_handful_of_events_not_one_per_write", sEvents >= 2 && sEvents <= 8,
 		fmt.Sprintf("net_bytes events for the flow=%d for %d writes (first activity + periodic + remainder at close)", sEvents, writes))
+
+	// ---- p4b: a burst, then silence on a connection that stays OPEN ----
+	// The kernel reports on the next write or at close. With a 1 GiB byte
+	// trigger an 80 MB burst followed by silence was never reported until the
+	// connection closed: for a volume rule ("50 MB out in a minute") that is an
+	// unbounded delay. The bytes still held back must stay below a small bound.
+	{
+		const bWrites, bSize, hold = 20000, 4096, 4000
+		stream.reset()
+		cmd := exec.Command(os.Args[0])
+		cmd.Env = append(os.Environ(), "SCOPE_WORKER=1", "SCOPE_STREAM_WRITES="+strconv.Itoa(bWrites), "SCOPE_STREAM_SIZE="+strconv.Itoa(bSize),
+			"SCOPE_STREAM_PORT="+stream.port, "SCOPE_STREAM_HOLD_MS="+strconv.Itoa(hold))
+		fd, err := unix.Open(unit1, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			fatal("open unit1", err)
+		}
+		cmd.SysProcAttr = &syscall.SysProcAttr{UseCgroupFD: true, CgroupFD: fd}
+		if err := cmd.Start(); err != nil {
+			fatal("burst worker", err)
+		}
+		time.Sleep(2500 * time.Millisecond) // the writes are done; the connection is idle and open
+		_, mid := stream.snapshot()
+		_ = cmd.Wait()
+		unix.Close(fd)
+		settle()
+		_, final := stream.snapshot()
+		const total = bWrites * bSize
+		check("p4b_burst_on_an_idle_open_connection_is_reported_before_close", mid+(1<<20) >= total,
+			fmt.Sprintf("reported while still open=%d of %d bytes (held back %d, bound 1 MiB)", mid, total, int64(total)-int64(mid)))
+		check("p4b_total_still_exact_after_close", final == total, fmt.Sprintf("final=%d want=%d", final, total))
+	}
 
 	// ---- p2: the daemon received exactly what the kernel emitted ----
 	acct := func(slice string) (emitted, lost uint64) {
