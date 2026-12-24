@@ -108,6 +108,7 @@ func newCageArmer(guard func() egressguard.Guard, log *slog.Logger) *cagearm.Arm
 		Policies:   storePolicySource{get: cagePolicyStore.Load},
 		BootID:     hostBootID,
 		StartSlice: systemctlStartSlice,
+		Identity:   cagearm.SystemctlIdentity, // Arm refuses root workloads (pkg/cagearm/rootcheck.go)
 	}
 	if g := guard(); g != nil && g.Mode() == egressguard.ModeEnforce {
 		if inst, ok := g.(cagearm.Installer); ok {

@@ -15,6 +15,9 @@ type CageWorkloadResolver struct {
 	ByCgroupPath func(cgroupPath string) (name string, ok bool)
 	// BySliceID: the workload whose cage slice has this cgroup id.
 	BySliceID func(sliceID uint64) (name string, ok bool)
+	// UnixAllowed: the workload may connect to this unix socket path without a
+	// report (its learned set). nil: only the built-in system sockets are allowed.
+	UnixAllowed func(workload, path string) bool
 }
 
 // procCgroupPath reads the cgroup-v2 path of a live process. A variable so

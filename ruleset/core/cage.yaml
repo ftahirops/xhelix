@@ -39,3 +39,60 @@ tags: [defense_evasion, cage_escape]
 remediation: |
   The moved task exited, or its slice is no longer registered, before its new
   cgroup could be read. Check the workload's recent activity.
+---
+id: workload_runs_as_root
+category: weak_signal
+desc: A process of a registered workload's cage slice runs as uid 0
+severity: warn
+mitre: [T1611, T1548]
+match: |
+  event.uid == 0 &&
+  event.tags["cage_workload"] != ""
+tags: [defense_evasion, cage_escape]
+rate_limit:
+  per_minute: 1
+  per_key: pid
+remediation: |
+  Root can write cgroup.procs and move itself out of the cage slice, so this
+  workload is not reliably caged. cage_workload names it. Run the service as a
+  dedicated non-root account (User= in the unit, or the launcher's --user);
+  `xhelixctl cage add` refuses root workloads and `xhelixctl health` fails
+  while a uid-0 process is in an armed slice.
+---
+id: workload_unix_connect_high_risk
+category: incident
+desc: A caged workload connected to a unix socket that grants host authority (docker, containerd, system bus, systemd, ssh agent)
+severity: critical
+mitre: [T1611, T1559]
+match: |
+  event.sensor == "ebpf.net" &&
+  event.tags["unix_connect"] == "true" &&
+  event.tags["unix_risk"] == "high"
+tags: [defense_evasion, cage_escape, unix_socket_pivot]
+remediation: |
+  The cage restricts the workload's own network egress, not what a local
+  service does on its behalf. A connection to docker.sock or containerd can
+  start a root container (an uncaged network path and host root); the system
+  bus and systemd's private socket can start units; an ssh agent signs with
+  the owner's keys. unix_path and unix_risk_kind say which socket. Treat the
+  workload as compromised unless it is meant to talk to that service, and if it
+  is, that service belongs inside the cage policy, not beside it.
+---
+id: workload_unix_connect_unlisted
+category: weak_signal
+desc: A caged workload connected to a unix socket that is not a known system socket or in its learned set
+severity: warn
+mitre: [T1559]
+match: |
+  event.sensor == "ebpf.net" &&
+  event.tags["unix_connect"] == "true" &&
+  event.tags["unix_risk"] == "unlisted"
+tags: [cage_escape, unix_socket_pivot]
+rate_limit:
+  per_minute: 6
+  per_key: rule
+remediation: |
+  A local service reached through a unix socket is not covered by the
+  workload's egress cage; if that service has network access, the workload has
+  it too. Confirm the workload is meant to use this socket (a database socket
+  of its own stack, for example) and add it to the workload's learned set.

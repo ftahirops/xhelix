@@ -851,6 +851,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	// invisible without this ordering.
 	p.enrichExecutableIdentity(ctx, &ev)
 	p.enrichCgroupMove(&ev)
+	p.enrichCageWorkload(&ev) // cage_workload / unix_risk tags (pkg/pipeline/cage_workload_tags.go)
 
 	// Resolve declared application identity before legacy baseline admission.
 	p.identifyApplication(&ev)

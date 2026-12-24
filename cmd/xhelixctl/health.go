@@ -50,6 +50,9 @@ type healthOpts struct {
 	ArchiveError func() (msg string, at time.Time, err error)
 	// ArchiveErrorWindow: a failure older than this no longer fails health.
 	ArchiveErrorWindow time.Duration
+	// RootScan lists uid-0 processes in a workload's cage slice (health_root.go).
+	// nil skips the check.
+	RootScan func(workload string) ([]cagearm.RootProc, error)
 }
 
 func dirBytes(root string) int64 {
@@ -129,6 +132,10 @@ func runHealthChecks(o healthOpts) []healthFinding {
 			add("cages", true, "%d workload(s) checked, none unverified", len(cages))
 		}
 	}
+	// 5b. No process of a caged workload's slice may hold uid 0.
+	if err == nil && o.RootScan != nil {
+		out = append(out, rootProcFindings(cages, o.RootScan)...)
+	}
 	// 6a. The event archive is not dropping events. On vps1 it dropped 100% of
 	// bursts for 3 days (52 loss alarms) and nothing recorded why.
 	if err == nil && o.ArchiveError != nil {
@@ -199,6 +206,7 @@ func newHealthCmd() *cobra.Command {
 				var list []cagearm.Status
 				return list, cageCall(sock, "cage.status", nil, &list)
 			}
+			o.RootScan = func(w string) ([]cagearm.RootProc, error) { return scanSliceForRoot("/sys/fs/cgroup", "/proc", w) }
 			o.ArchiveErrorWindow = 10 * time.Minute
 			o.ArchiveError = func() (string, time.Time, error) {
 				var st struct {
