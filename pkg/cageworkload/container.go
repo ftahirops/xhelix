@@ -494,7 +494,8 @@ Requires=%[2]s docker.service
 
 [Service]
 Type=simple
-# Start gate: refuse to start unless the cage is verified (or the workload was never caged).
+# Start gate: unless the cage is verified (or the workload was never caged) systemd SKIPS the start:
+# "systemctl start" still returns 0, the unit stays inactive, and no container is created.
 ExecCondition=+%[3]s cage verify %[1]s
 # A stale container with this name would make docker run fail (or keep an uncaged one alive).
 ExecStartPre=-/usr/bin/docker rm -f %[1]s
