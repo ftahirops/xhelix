@@ -80,6 +80,11 @@ type Chain struct {
 	// off-host.
 	MaxBatches int
 
+	// MaxBytes caps the total size of the *.bin files kept in Dir, with the
+	// same oldest-first pruning as MaxBatches (whichever cap is hit first
+	// wins). The newest batch is always kept. 0 = no byte cap.
+	MaxBytes int64
+
 	mu          sync.Mutex
 	current     []model.Event
 	bodyBytes   int
@@ -270,7 +275,7 @@ func (c *Chain) finalizeBatchLocked() (FinalizedBatch, error) {
 	// Rotate: delete oldest batches if we exceed MaxBatches. 0 = no
 	// rotation (legacy unbounded growth). Operators should set this
 	// in config — typical: 2000-5000.
-	if c.MaxBatches > 0 {
+	if c.MaxBatches > 0 || c.MaxBytes > 0 {
 		_ = c.rotateLocked()
 	}
 	return finalized, nil
@@ -284,13 +289,32 @@ func (c *Chain) rotateLocked() error {
 	if err != nil {
 		return err
 	}
-	excess := len(files) - c.MaxBatches
-	if excess <= 0 {
-		return nil
-	}
 	// batchFiles returns sorted by name (which is hex batch ID) —
 	// oldest first.
-	for i := 0; i < excess; i++ {
+	remove := 0
+	if c.MaxBatches > 0 && len(files) > c.MaxBatches {
+		remove = len(files) - c.MaxBatches
+	}
+	if c.MaxBytes > 0 {
+		sizes := make([]int64, len(files))
+		var total int64
+		for i, f := range files {
+			if st, err := os.Stat(f); err == nil {
+				sizes[i] = st.Size()
+			}
+			total += sizes[i]
+		}
+		// Drop what the batch cap already removes, then keep dropping the
+		// oldest until under the byte cap. Never drop the newest batch.
+		for i := 0; i < remove; i++ {
+			total -= sizes[i]
+		}
+		for remove < len(files)-1 && total > c.MaxBytes {
+			total -= sizes[remove]
+			remove++
+		}
+	}
+	for i := 0; i < remove; i++ {
 		_ = os.Remove(files[i])
 	}
 	return nil
@@ -330,6 +354,14 @@ func Verify(dir string, pub ed25519.PublicKey) (int, error) {
 		hdr, body, err := readBatch(f)
 		if err != nil {
 			return i, fmt.Errorf("read batch %s: %w", f, err)
+		}
+		if i == 0 && hdr.BatchID != 0 {
+			// Oldest-first rotation removed the prefix. The first retained
+			// batch is the anchor: its PrevHash is covered by its signature
+			// (checked below), so the retained range is verified from here.
+			// Deleting a prefix is not detectable locally (use the off-host
+			// mirror for that); inner gaps and edits still are.
+			prevHash = hdr.PrevHash
 		}
 		if hdr.PrevHash != prevHash {
 			return i, fmt.Errorf("batch %d: prev_hash mismatch", hdr.BatchID)

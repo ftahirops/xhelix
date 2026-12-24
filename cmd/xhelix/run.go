@@ -3304,6 +3304,12 @@ func runDaemon(parent context.Context, cfgPath string) error {
 					maxBatches = 2000
 				}
 				forensicsChain.MaxBatches = maxBatches
+				// Byte cap (default 1 GiB): the batch-count cap alone is
+				// several GB on a busy host.
+				forensicsChain.MaxBytes = cfg.Chain.MaxBytes
+				if forensicsChain.MaxBytes <= 0 {
+					forensicsChain.MaxBytes = 1 << 30
+				}
 				if mirrorCfg := cfg.Chain.Mirror; mirrorCfg.URL != "" {
 					if strings.TrimSpace(mirrorCfg.HostID) == "" {
 						mirrorAlert("off-host chain mirror is configured without an explicit host_id", 0)

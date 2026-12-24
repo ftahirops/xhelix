@@ -979,6 +979,9 @@ type ChainConfig struct {
 	// 0 = use default (2000). Negative = unbounded (legacy unsafe;
 	// destroyed disk in 2026-05-24 incident — 5571 files / 20GB in 28h).
 	MaxBatches int `yaml:"max_batches"`
+	// MaxBytes caps the total bytes of *.bin batch files under Dir (oldest
+	// pruned first, same as MaxBatches). 0 = use default (1 GiB).
+	MaxBytes int64 `yaml:"max_bytes"`
 }
 
 // ChainMirrorConfig opts into best-effort off-host chain mirroring. A URL
