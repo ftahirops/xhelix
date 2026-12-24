@@ -4023,6 +4023,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// reports ready, because caged workloads are ordered After=xhelix.service.
 	cageArmer := registerCageHandlers(apiSrv, func() egressguard.Guard { return foundation.EgressGuard }, log)
 	// Hostname-aware cage egress (pkg/cagedns); cage.dns_refresh, default off.
+	wireCageAllowUpdater(cageArmer)
 	registerCageDNS(ctx, apiSrv, cfg.Cage.DNSRefresh, log)
 	registerBehaviorBaselineAPI(apiSrv, baselineScorer, func() error {
 		if err := intelligenceGate.Check(); err != nil {

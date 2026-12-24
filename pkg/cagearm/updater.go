@@ -3,7 +3,6 @@ package cagearm
 import (
 	"errors"
 	"fmt"
-	"sync"
 
 	"github.com/xhelix/xhelix/pkg/egressguard"
 )
@@ -28,21 +27,22 @@ type AllowReplacer interface {
 	ReplaceWorkloadAllows(egressguard.WorkloadPolicyReceipt, []egressguard.Endpoint) (egressguard.WorkloadPolicyReceipt, error)
 }
 
+// armerUpdater takes the ARMER's lock (not its own): a replacement must be
+// serialised against Arm, Disarm and Reconcile, which all hold Armer.mu.
 type armerUpdater struct {
-	mu sync.Mutex // one replacement at a time; Armer itself has no lock
-	a  *Armer
+	a *Armer
 }
 
 // NewAllowUpdater adapts an Armer to AllowUpdater.
 func NewAllowUpdater(a *Armer) AllowUpdater { return &armerUpdater{a: a} }
 
 func (u *armerUpdater) ReplaceAllows(workload string, endpoints []egressguard.Endpoint) error {
-	u.mu.Lock()
-	defer u.mu.Unlock()
 	a := u.a
 	if a == nil || a.Guard == nil {
 		return errors.New("cage enforcement is unavailable; the allow set was not changed")
 	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
 	replacer, ok := a.Guard.(AllowReplacer)
 	if !ok {
 		return errors.New("the egress guard cannot replace an allow set; the allow set was not changed")
