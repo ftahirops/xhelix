@@ -1199,6 +1199,8 @@ func monotonicNanos() (uint64, error) {
 // ambiguous and stays a hard failure.
 var errCgroupGone = errors.New("egressguard: cgroup no longer exists")
 
+func isCgroupGone(err error) bool { return errors.Is(err, errCgroupGone) }
+
 func openUniqueCgroup(root string, id uint64) (int, string, error) {
 	matches := 0
 	visited := 0

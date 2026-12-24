@@ -296,7 +296,17 @@ func (e *ebpfBackend) loadPinnedPolicyStateLocked() error {
 	// deleted caged slice made Reconcile fail on every start, and the daemon
 	// (which refuses readiness when custody cannot be reconciled) crash-looped
 	// until the host rebooted.
+	if len(vanished) > 0 {
+		if err := requireCgroup2(e.root); err != nil {
+			return err
+		}
+	}
 	for _, id := range vanished {
+		// Prove the cgroup is gone EVERYWHERE before deleting the pins and
+		// rows of what may be a live cage (misconfigured dedicated root).
+		if err := vanishedForSure(systemCgroupRoot, id); err != nil {
+			return err
+		}
 		if err := e.pruneVanishedCgroupLocked(id); err != nil {
 			return fmt.Errorf("egressguard: prune custody of vanished cgroup %d: %w", id, err)
 		}
