@@ -45,3 +45,23 @@ func TestCageRulesFireOnCgroupMoveVerdict(t *testing.T) {
 		t.Fatalf("after an unverifiable move: %v", fired)
 	}
 }
+
+// In the shipped default (detection.alert_mode: visibility) an incident-category
+// rule with weight 50 only adds to a chain score and is swallowed below the
+// threshold: a process leaving its cage slice raised NO alert on a real VM.
+// A cage escape is a definitive fact, so it must be a hard_deny (emitted directly).
+func TestCageEscapeRuleIsEmittedDirectly(t *testing.T) {
+	core, err := LoadDir("../../ruleset/core")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range core {
+		if r.ID == "workload_left_cage_slice" {
+			if r.Category != model.CategoryHardDeny {
+				t.Fatalf("workload_left_cage_slice category = %v, want hard_deny", r.Category)
+			}
+			return
+		}
+	}
+	t.Fatal("workload_left_cage_slice not found")
+}

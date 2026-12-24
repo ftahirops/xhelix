@@ -148,6 +148,15 @@ func sameSet(a, b map[egressguard.Endpoint]struct{}) bool {
 	return true
 }
 
+// Forget drops everything known about a workload's kernel set. Call it when
+// the cage is removed: a cage armed again later starts from the static policy,
+// so its first cycle must reconcile at once (no stale "applied", no rate limit).
+func (r *Refresher) Forget(workload string) {
+	r.mu.Lock()
+	delete(r.work, workload)
+	r.mu.Unlock()
+}
+
 // Refresh runs one cycle over every managed workload.
 func (r *Refresher) Refresh(ctx context.Context) {
 	r.runMu.Lock()
@@ -161,9 +170,23 @@ func (r *Refresher) Refresh(ctx context.Context) {
 		managed[w] = true
 	}
 	r.mu.Unlock()
+	armed := map[string]bool{}
 	for _, w := range r.o.Armed() {
 		managed[w] = true
+		armed[w] = true
 	}
+	// A workload with no cage right now (removed, or not yet re-armed) has no
+	// kernel set we know of: forget what was applied, so that when it is armed
+	// again (fresh kernel set = static policy) the next cycle reconciles at once
+	// instead of believing the old set is still in force or waiting out the
+	// update rate limit.
+	r.mu.Lock()
+	for w, ws := range r.work {
+		if !armed[w] {
+			ws.haveApplied, ws.applied, ws.updates = false, nil, 0
+		}
+	}
+	r.mu.Unlock()
 
 	names := make([]string, 0, len(managed))
 	for w := range managed {

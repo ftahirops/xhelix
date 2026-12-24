@@ -15,6 +15,21 @@ import (
 // Hostname-aware cage egress: `cage.dns` on the daemon socket and, when
 // cage.dns_refresh is on, the refresher loop (pkg/cagedns).
 
+// refreshCageDNSNow resolves the names of every armed workload immediately.
+// Without it a freshly armed workload that uses hostnames is denied until the
+// next ticker run (up to cageDNSInterval): its names are not in the kernel set
+// yet (found on a VM: the first app4 connects after `cage add` got EPERM).
+// A no-op when hostname refresh is off.
+func refreshCageDNSNow() {
+	ref := cageDNSRefresher.Load()
+	if ref == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	ref.Refresh(ctx)
+}
+
 // cageAllowUpdater is the kernel-side "replace the allow set of an armed
 // cage" adapter. It is nil until the integrator wires the egressguard API
 // (agent EG); while nil the refresher does NOT run and `cage.dns` says so,

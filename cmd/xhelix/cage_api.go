@@ -159,6 +159,7 @@ func registerCageHandlers(srv *localapi.Server, guard func() egressguard.Guard, 
 			return nil, err
 		}
 		log.Warn("workload cage armed", "workload", rec.Workload, "policy_version", rec.PolicyVersion, "allowed_entries", rec.Entries)
+		refreshCageDNSNow() // the new cage's names must not wait for the next tick
 		return cageRecordView{Record: rec, hostnameView: hostnamesOf(armer.Policies, &rec)}, nil
 	})
 	// The workloads this daemon process loaded at start. The registry is read
@@ -184,6 +185,9 @@ func registerCageHandlers(srv *localapi.Server, guard func() egressguard.Guard, 
 	handle("disarm", func(r cageReq) (any, error) {
 		if err := armer.Disarm(r.Workload); err != nil {
 			return nil, err
+		}
+		if ref := cageDNSRefresher.Load(); ref != nil {
+			ref.Forget(r.Workload) // its kernel set is gone; a later arm starts from the static policy
 		}
 		log.Warn("workload cage removed", "workload", r.Workload)
 		return map[string]any{"ok": true}, nil

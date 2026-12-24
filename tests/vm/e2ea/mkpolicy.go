@@ -3,7 +3,7 @@
 // mkpolicy writes a hand-sealed cage policy for the stand-in policy source of
 // the xhelix_vm daemon build (cmd/xhelix/cage_policy_source_vm.go). TEST ONLY.
 //
-//	mkpolicy OUTDIR NAME VERSION ip:port/proto [ip:port/proto ...]
+//	mkpolicy OUTDIR NAME VERSION [ip:port/proto | listen:tcp:PORT | name:host:port/proto ...]
 package main
 
 import (
@@ -38,6 +38,20 @@ func main() {
 				os.Exit(2)
 			}
 			p.Listen = append(p.Listen, cagepolicy.ListenAllow{Proto: pp[0], Port: uint16(port)})
+			continue
+		}
+		if rest, ok := strings.CutPrefix(spec, "name:"); ok { // name:example.com:443/tcp
+			proto := "tcp"
+			if i := strings.LastIndex(rest, "/"); i >= 0 {
+				rest, proto = rest[:i], rest[i+1:]
+			}
+			i := strings.LastIndex(rest, ":")
+			port, err := strconv.Atoi(rest[i+1:])
+			if i < 0 || err != nil {
+				fmt.Fprintln(os.Stderr, "bad name spec", spec)
+				os.Exit(2)
+			}
+			p.EgressNamed = append(p.EgressNamed, cagepolicy.NamedAllow{Name: rest[:i], Port: uint16(port), Proto: proto})
 			continue
 		}
 		proto := "tcp"
