@@ -1,0 +1,33 @@
+# Pivots around the workload cage (kept apart from cage.yaml).
+#
+# The cage restricts what a workload's own processes can connect to. It does
+# not restrict what a local service does on the workload's behalf, so a
+# workload that may reach a local listener may reach whatever that listener
+# can. These rules report that; they never block. Derived tags come from
+# pkg/pipeline/cage_pivot.go and are never trusted from an event.
+#
+# Two further detections raise alerts directly because they need state kept
+# across events, not a single-event match: cage.loopback_relay (the uncaged
+# listener a caged workload connected to then dialled out to a destination the
+# cage does not allow) and cage.dns_tunnel (a caged workload's queries look
+# like DNS tunnelling).
+---
+id: workload_connects_uncaged_local_listener
+category: weak_signal
+desc: A caged workload connected to a loopback port whose listener is not inside any cage
+severity: notice
+mitre: [T1090, T1572]
+match: |
+  event.sensor == "ebpf.net" &&
+  event.tags["pivot_listener"] == "uncaged"
+tags: [cage_escape, loopback_pivot]
+rate_limit:
+  per_minute: 2
+  per_key: rule
+remediation: |
+  The workload's own egress is caged, but pivot_listener_comm (pid
+  pivot_listener_pid) is not: anything it can reach, the workload can reach
+  through it. A database or cache the workload is meant to use is the normal
+  case. A forwarder (socat, ssh -L, nginx stream, a proxy) is the escape;
+  cage.loopback_relay fires when the listener then dials out to an address
+  the workload's policy does not allow.

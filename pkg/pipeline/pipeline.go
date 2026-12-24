@@ -164,6 +164,9 @@ type Pipeline struct {
 	// CageWorkloads resolves cage slices to registered workloads for the
 	// cgroup-move report (cgroup_move.go). nil leaves those events untagged.
 	CageWorkloads    *CageWorkloadResolver
+	// CagePivot: detectors for what a cage does not cover (loopback relay, DNS
+	// tunnel; cage_pivot.go). nil disables them.
+	CagePivot        *CagePivot
 	unitForks        unitForkImages
 	procBootstrap    procBootstrapState // digest bootstrap for pre-existing processes
 	CGroupClassifier *cgroupclass.Classifier
@@ -598,6 +601,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	delete(ev.Tags, "session_origin_ip")
 	delete(ev.Tags, "session_audit_id")
 	if ev.Sensor == "ebpf.dns" {
+		p.observeCageDNS(ev) // per-workload DNS-tunnel heuristic (cage_pivot.go)
 		p.handleDNSCapture(ev)
 		return
 	}
@@ -860,6 +864,7 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	p.enrichExecutableIdentity(ctx, &ev)
 	p.enrichCgroupMove(&ev)
 	p.enrichCageWorkload(&ev) // cage_workload / unix_risk tags (pkg/pipeline/cage_workload_tags.go)
+	p.enrichCagePivot(&ev)    // loopback-relay listener tags + watch (pkg/pipeline/cage_pivot.go)
 
 	// Resolve declared application identity before legacy baseline admission.
 	p.identifyApplication(&ev)
