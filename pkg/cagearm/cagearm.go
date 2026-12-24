@@ -202,7 +202,7 @@ func (a *Armer) arm(name, sha string, replacing bool) (Record, error) {
 	}
 	if !replacing {
 		if cur, err := a.load(name); err == nil {
-			if st := a.Verify(name); st.State == StateArmed {
+			if st := a.verify(name); st.State == StateArmed {
 				return cur, fmt.Errorf("workload %q is already armed (policy version %d)", name, cur.PolicyVersion)
 			}
 			return Record{}, fmt.Errorf("workload %q has a receipt that does not match the kernel; run `cage remove %s` first", name, name)
@@ -275,7 +275,19 @@ func (a *Armer) bootID() string {
 }
 
 // Verify reports whether the workload's cage is armed and matches the kernel.
+// It takes the armer lock: an allow-set replacement changes the kernel before
+// it rewrites the receipt, and a start gate that looked in between reported
+// "kernel state does not match the receipt" and refused a healthy workload
+// (seen on a VM at boot, when the hostname refresher's first cycle ran while
+// the units were starting).
 func (a *Armer) Verify(name string) Status {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.verify(name)
+}
+
+// verify is Verify for a caller that already holds a.mu.
+func (a *Armer) verify(name string) Status {
 	st := Status{Workload: name, State: StateUnarmed}
 	rec, err := a.load(name)
 	if errors.Is(err, os.ErrNotExist) {
@@ -446,7 +458,7 @@ func (a *Armer) Reconcile() []Status {
 			continue
 		}
 		name := n[:len(n)-5]
-		st := a.Verify(name)
+		st := a.verify(name)
 		if st.State == StateBroken && st.Record != nil && st.Record.BootID != a.bootID() {
 			if w, err := a.workload(name); err == nil && a.Guard != nil {
 				if a.StartSlice != nil {

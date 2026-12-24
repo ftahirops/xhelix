@@ -49,7 +49,7 @@ func (u *armerUpdater) ReplaceAllows(workload string, endpoints []egressguard.En
 	}
 	// Only an armed cage that matches the kernel can be updated: replacing the
 	// set of a cage whose state is in doubt would hide the doubt.
-	if st := a.Verify(workload); st.State != StateArmed {
+	if st := a.verify(workload); st.State != StateArmed {
 		return fmt.Errorf("workload %q is not armed and verified (%s %s); the allow set was not changed", workload, st.State, st.Reason)
 	}
 	rec, err := a.load(workload)
