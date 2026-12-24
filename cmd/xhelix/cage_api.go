@@ -159,6 +159,7 @@ func registerCageHandlers(srv *localapi.Server, guard func() egressguard.Guard, 
 			return nil, err
 		}
 		log.Warn("workload cage armed", "workload", rec.Workload, "policy_version", rec.PolicyVersion, "allowed_entries", rec.Entries)
+		refreshCageDNSNow() // the new cage's names must not wait for the next tick
 		return cageRecordView{Record: rec, hostnameView: hostnamesOf(armer.Policies, &rec)}, nil
 	})
 	// The workloads this daemon process loaded at start. The registry is read
