@@ -126,7 +126,7 @@ match: |
   event.sensor == "ebpf.net" &&
   event.tags["kind"] == "net_connect" &&
   has(event.tags.flow_out_bytes_window) &&
-  int(event.tags["flow_out_bytes_window"]) > 52428800
+  int(string(event.tags["flow_out_bytes_window"])) > 52428800
 tags: [exfiltration, volume_breach]
 remediation: |
   Process has exceeded 50MB outbound in 1m. Pull the per-image flow

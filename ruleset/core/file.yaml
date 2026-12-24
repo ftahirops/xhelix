@@ -176,7 +176,7 @@ mitre: [T1505.003]
 match: |
   event.sensor == "fim.scanner" &&
   event.tags["webshell_match"] == "true" &&
-  int(event.tags["score"]) >= 5
+  int(string(event.tags["score"])) >= 5
 tags: [persistence, web]
 remediation: Inspect file content; correlate with web access logs.
 test_id: FIM-03
@@ -462,7 +462,7 @@ mitre: [T1053.003, T1059]
 match: |
   event.sensor == "fim" &&
   event.tags["cron_suspicion"] != "" &&
-  int(event.tags["cron_suspicion"]) >= 50
+  int(string(event.tags["cron_suspicion"])) >= 50
 tags: [persistence, post_exploitation]
 remediation: |
   The classifier scored this cron file >=50/100 on malware-shape
