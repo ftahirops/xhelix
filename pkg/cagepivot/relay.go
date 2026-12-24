@@ -246,13 +246,12 @@ func (r *Relay) watch(workload string, cagedPID int, l *Listener, holders []int)
 	// order is only exact within one CPU's batch.
 	floor := r.acceptedFloor(cagedPID, holders, l.Port)
 	base := map[uint64]bool{}
-	for _, d := range r.dials(r.watchSet(holders)) {
-		base[d.inode] = true
-	}
 	reported := map[uint64]bool{}
-	for _, delay := range r.cfg.Polls {
-		r.Sleep(delay)
+	scan := func(first bool) {
 		for _, d := range r.dials(r.watchSet(holders)) {
+			if first {
+				base[d.inode] = true
+			}
 			if reported[d.inode] || (base[d.inode] && !(floor > 0 && d.inode > floor)) {
 				continue
 			}
@@ -265,6 +264,13 @@ func (r *Relay) watch(workload string, cagedPID int, l *Listener, holders []int)
 					DialerPID: d.pid, Remote: d.remote, At: time.Now()})
 			}
 		}
+	}
+	// The first look is the snapshot AND already a verdict: the relay's
+	// upstream connection may be gone (rejected by the far end) by the first poll.
+	scan(true)
+	for _, delay := range r.cfg.Polls {
+		r.Sleep(delay)
+		scan(false)
 	}
 }
 
