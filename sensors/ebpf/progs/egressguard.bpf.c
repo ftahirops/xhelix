@@ -3,6 +3,7 @@
  * optional cgroup hooks do not change the main sensor object's load path. */
 #include "headers/vmlinux.h"
 #include <bpf/bpf_helpers.h>
+#include <bpf/bpf_endian.h>
 
 #ifndef AF_INET
 #define AF_INET 2
@@ -86,6 +87,33 @@ struct {
 	__type(value, __u32);
 } xh_egress_inbound SEC(".maps");
 
+
+/* Inbound (bind) policy. A cage whose cgroup has a row here may bind() only
+ * the (protocol, port) pairs listed for its generation; everything else gets
+ * EPERM. Same CLOSED/ACTIVE generation protocol as the egress policy. A cgroup
+ * with no row is not inbound-enforced. The port key is host byte order. */
+struct egress_bind_key {
+	__u64 cgroup_id;
+	__u32 protocol;
+	__u32 port;
+};
+
+_Static_assert(sizeof(struct egress_bind_key) == 16, "egress bind key ABI must be 16 bytes");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u64);
+	__type(value, struct egress_policy_state);
+} xh_bind_policies SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct egress_bind_key);
+	__type(value, struct egress_allow_value);
+} xh_bind_ports SEC(".maps");
+
 /* 0x0000ffff in network byte order: the third word of ::ffff:a.b.c.d. */
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
 #define EGRESS_V4MAPPED_WORD 0xffff0000U
@@ -129,7 +157,13 @@ static __always_inline int egress_allowed(struct egress_deny_key *key)
 			struct egress_policy_state snapshot = *policy;
 			if (snapshot.state != EGRESS_POLICY_ACTIVE || !snapshot.generation || snapshot.pad)
 				return 0;
-			struct egress_allow_value *allow = bpf_map_lookup_elem(&xh_egress_allows, &candidate);
+			/* Allow rows are generation-scoped: the key tail carries the low 32
+			 * bits of the generation, so two generations of one cgroup coexist
+			 * while userspace swaps an ACTIVE allow set (ReplaceWorkloadAllows).
+			 * The value still carries the full generation. */
+			struct egress_deny_key allow_key = candidate;
+			allow_key.tail_pad = (__u32)snapshot.generation;
+			struct egress_allow_value *allow = bpf_map_lookup_elem(&xh_egress_allows, &allow_key);
 			if (!allow || allow->generation != snapshot.generation)
 				return 0;
 			struct egress_policy_state *confirm = bpf_map_lookup_elem(&xh_egress_policies, &cgroup_id);
@@ -174,7 +208,9 @@ static __always_inline int egress_allowed_skb(struct __sk_buff *skb,
 			/* Inbound-accepted TCP replies are not cage-initiated egress, so
 			 * they need no allow tuple; an ACTIVE policy is still required. */
 			if (!inbound) {
-				struct egress_allow_value *allow = bpf_map_lookup_elem(&xh_egress_allows, key);
+				struct egress_deny_key allow_key = *key;
+				allow_key.tail_pad = (__u32)snapshot.generation;
+				struct egress_allow_value *allow = bpf_map_lookup_elem(&xh_egress_allows, &allow_key);
 				if (!allow || allow->generation != snapshot.generation)
 					return 0;
 			}
@@ -393,6 +429,58 @@ int xh_egress_sendmsg6(struct bpf_sock_addr *ctx)
 	key.user_ip6[3] = ctx->user_ip6[3];
 	egress_normalize_mapped(&key);
 	return egress_allowed(&key);
+}
+
+
+/* bind4/bind6: 1 = allow, 0 = EPERM. Walks the caller's cgroup ancestry like
+ * the egress hooks, so a child cgroup or any descendant process is covered and
+ * a parent cage cannot be bypassed from below.
+ *   - TCP port 0 (an ephemeral listener) is refused: it is a listener outside
+ *     the allowed set. UDP port 0 is allowed (client sockets bind it).
+ *   - Protocols other than TCP/UDP (SCTP, raw, ...) are refused. */
+static __always_inline int bind_allowed(struct bpf_sock_addr *ctx)
+{
+	__u32 protocol = ctx->protocol;
+	__u32 port = bpf_ntohs((__u16)ctx->user_port);
+	for (int level = 0; level < EGRESS_ANCESTOR_SCAN; level++) {
+		__u64 cgroup_id = bpf_get_current_ancestor_cgroup_id(level);
+		if (!cgroup_id)
+			return 1;
+		struct egress_policy_state *policy = bpf_map_lookup_elem(&xh_bind_policies, &cgroup_id);
+		if (!policy)
+			continue;
+		struct egress_policy_state snapshot = *policy;
+		if (snapshot.state != EGRESS_POLICY_ACTIVE || !snapshot.generation || snapshot.pad)
+			return 0;
+		if (protocol != 6 && protocol != 17)
+			return 0;
+		if (port == 0) {
+			if (protocol == 6)
+				return 0;
+		} else {
+			struct egress_bind_key key = { .cgroup_id = cgroup_id, .protocol = protocol, .port = port };
+			struct egress_allow_value *allow = bpf_map_lookup_elem(&xh_bind_ports, &key);
+			if (!allow || allow->generation != snapshot.generation)
+				return 0;
+		}
+		struct egress_policy_state *confirm = bpf_map_lookup_elem(&xh_bind_policies, &cgroup_id);
+		if (!confirm || confirm->state != snapshot.state || confirm->generation != snapshot.generation || confirm->pad)
+			return 0;
+	}
+	/* A hierarchy deeper than the bounded scan is not safe to allow. */
+	return bpf_get_current_ancestor_cgroup_id(EGRESS_ANCESTOR_SCAN) ? 0 : 1;
+}
+
+SEC("cgroup/bind4")
+int xh_egress_bind4(struct bpf_sock_addr *ctx)
+{
+	return bind_allowed(ctx);
+}
+
+SEC("cgroup/bind6")
+int xh_egress_bind6(struct bpf_sock_addr *ctx)
+{
+	return bind_allowed(ctx);
 }
 
 char LICENSE[] SEC("license") = "GPL";

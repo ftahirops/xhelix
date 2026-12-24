@@ -33,6 +33,12 @@ const (
 	egressSKBName        = "xh_egress_skb"
 	egressSockOpsName    = "xh_egress_sockops"
 	egressInboundName    = "xh_egress_inbound"
+	bindPoliciesName     = "xh_bind_policies"
+	bindPortsName        = "xh_bind_ports"
+	bindProg4Name        = "xh_egress_bind4"
+	bindProg6Name        = "xh_egress_bind6"
+	bindPolicyLimit      = 4096
+	bindPortLimit        = 16384
 	egressMapLimit       = 32768
 	egressPolicyLimit    = 4096
 	egressAllowLimit     = 32768
@@ -61,6 +67,10 @@ type ebpfBackend struct {
 	denies      *ebpf.Map
 	policies    *ebpf.Map
 	allows      *ebpf.Map
+	bindPols    *ebpf.Map // inbound (bind) policy rows, see inbound_linux.go
+	bindPorts   *ebpf.Map
+	inLinks     map[uint64][]link.Link
+	inState     map[uint64]egressPolicyState
 	links       map[uint64][]link.Link
 	entryExpiry map[[48]byte]uint64
 	allowKeys   map[[48]byte]uint64
@@ -88,7 +98,7 @@ var egressHooks = [HookCount]egressHookSpec{
 
 func newEBPFBackend(mode Mode) *ebpfBackend { return newEBPFBackendForRoot(mode, "") }
 func newEBPFBackendForRoot(mode Mode, dedicatedRoot string) *ebpfBackend {
-	return &ebpfBackend{mode: mode, root: dedicatedRoot, links: make(map[uint64][]link.Link), entryExpiry: make(map[[48]byte]uint64), allowKeys: make(map[[48]byte]uint64), policyState: make(map[uint64]egressPolicyState)}
+	return &ebpfBackend{mode: mode, root: dedicatedRoot, links: make(map[uint64][]link.Link), inLinks: make(map[uint64][]link.Link), inState: make(map[uint64]egressPolicyState), entryExpiry: make(map[[48]byte]uint64), allowKeys: make(map[[48]byte]uint64), policyState: make(map[uint64]egressPolicyState)}
 }
 func (e *ebpfBackend) Name() string   { return "ebpf-cgroup-connect" }
 func (e *ebpfBackend) Mode() Mode     { return e.mode }
@@ -295,9 +305,21 @@ func (e *ebpfBackend) InstallDefaultDenyPolicy(cgroupID uint64, allowed []Endpoi
 	} else if !errors.Is(err, ebpf.ErrKeyNotExist) {
 		return receipt, fmt.Errorf("egressguard: inspect existing policy: %w", err)
 	}
+	gen := current.Generation
+	closed := current
+	if !existing {
+		gen, err = monotonicNanos()
+		if err != nil {
+			return receipt, err
+		}
+		if gen == 0 {
+			gen = 1
+		}
+		closed = egressPolicyState{Generation: gen, State: egressPolicyClosed}
+	}
 	missingKeys := 0
 	for _, key := range keys {
-		if _, found := e.allowKeys[key]; !found {
+		if _, found := e.allowKeys[allowKeyFor(key, gen)]; !found {
 			missingKeys++
 		}
 	}
@@ -313,25 +335,13 @@ func (e *ebpfBackend) InstallDefaultDenyPolicy(cgroupID uint64, allowed []Endpoi
 			if generation != current.Generation {
 				return receipt, errors.New("egressguard: closed policy contains a different generation")
 			}
-			if _, requested := seen[key]; !requested {
+			if _, requested := seen[baseAllowKey(key)]; !requested {
 				return receipt, errors.New("egressguard: closed policy contains an unexpected staged tuple")
 			}
 		}
 	}
 	if len(e.allowKeys)+missingKeys > egressAllowLimit {
 		return receipt, errors.New("egressguard: default-deny allow map capacity exhausted")
-	}
-	gen := current.Generation
-	closed := current
-	if !existing {
-		gen, err = monotonicNanos()
-		if err != nil {
-			return receipt, err
-		}
-		if gen == 0 {
-			gen = 1
-		}
-		closed = egressPolicyState{Generation: gen, State: egressPolicyClosed}
 	}
 	if err := e.policies.Put(cgroupID, closed); err != nil {
 		return receipt, fmt.Errorf("egressguard: install closed policy state: %w", err)
@@ -361,7 +371,8 @@ func (e *ebpfBackend) InstallDefaultDenyPolicy(cgroupID uint64, allowed []Endpoi
 		}
 		return DefaultDenyPolicyReceipt{}, cause
 	}
-	for _, key := range keys {
+	for _, base := range keys {
+		key := allowKeyFor(base, gen)
 		if generation, staged := e.allowKeys[key]; staged && generation == gen {
 			var observed egressAllowValue
 			if err := e.allows.Lookup(key, &observed); err != nil || observed.Generation != gen {
@@ -411,16 +422,16 @@ func (e *ebpfBackend) InstallDefaultDenyPolicy(cgroupID uint64, allowed []Endpoi
 	}
 	// Check each allow tuple one final time after activation. A failed readback
 	// closes the policy generation before returning failure.
-	for _, key := range keys {
+	for _, base := range keys {
 		var value egressAllowValue
-		if err := e.allows.Lookup(key, &value); err != nil || value.Generation != gen {
+		if err := e.allows.Lookup(allowKeyFor(base, gen), &value); err != nil || value.Generation != gen {
 			if err == nil {
 				err = errors.New("generation mismatch")
 			}
 			return rollback(fmt.Errorf("egressguard: final allowlist readback: %w", err))
 		}
 	}
-	receipt = DefaultDenyPolicyReceipt{CGroupID: cgroupID, Generation: gen, AllowedEntries: len(keys), PolicyActive: true, ExpectedProgramIDs: expected, ObservedProgramIDs: observed}
+	receipt = DefaultDenyPolicyReceipt{CGroupID: cgroupID, Generation: gen, AllowedEntries: len(keys), AllowSetDigest: allowSetDigest(keys), PolicyActive: true, ExpectedProgramIDs: expected, ObservedProgramIDs: observed}
 	if !receipt.Verified() {
 		return rollback(errors.New("egressguard: default-deny policy receipt failed validation"))
 	}
@@ -436,11 +447,11 @@ func (e *ebpfBackend) verifyExistingDefaultDenyLocked(cgroupID uint64, state egr
 	for _, key := range keys {
 		want[key] = struct{}{}
 		var value egressAllowValue
-		if err := e.allows.Lookup(key, &value); err != nil || value.Generation != state.Generation {
+		if err := e.allows.Lookup(allowKeyFor(key, state.Generation), &value); err != nil || value.Generation != state.Generation {
 			return receipt, errors.New("egressguard: existing policy differs from requested exact allow tuples")
 		}
 	}
-	count, err := e.countAllowEntriesLocked(cgroupID, state.Generation)
+	count, err := e.countActiveAllowLocked(cgroupID, state.Generation)
 	if err != nil {
 		return receipt, err
 	}
@@ -458,7 +469,7 @@ func (e *ebpfBackend) verifyExistingDefaultDenyLocked(cgroupID uint64, state egr
 	if !nonzeroProgramIDs(expected) || expected != observed {
 		return receipt, errors.New("egressguard: existing policy hook ownership failed readback")
 	}
-	receipt = DefaultDenyPolicyReceipt{CGroupID: cgroupID, Generation: state.Generation, AllowedEntries: len(want), PolicyActive: true, ExpectedProgramIDs: expected, ObservedProgramIDs: observed}
+	receipt = DefaultDenyPolicyReceipt{CGroupID: cgroupID, Generation: state.Generation, AllowedEntries: len(want), AllowSetDigest: allowSetDigest(keys), PolicyActive: true, ExpectedProgramIDs: expected, ObservedProgramIDs: observed}
 	if !receipt.Verified() {
 		return DefaultDenyPolicyReceipt{}, errors.New("egressguard: existing policy receipt failed validation")
 	}
@@ -515,6 +526,19 @@ func (e *ebpfBackend) VerifyWorkloadPolicyReceipt(receipt WorkloadPolicyReceipt)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.verifyWorkloadReceiptLocked(receipt)
+}
+
+func (e *ebpfBackend) verifyWorkloadReceiptLocked(receipt WorkloadPolicyReceipt) error {
+	if err := e.verifyEgressReceiptLocked(receipt); err != nil {
+		return err
+	}
+	return e.verifyInboundReceiptLocked(receipt.CGroupID, receipt.Inbound)
+}
+
+// verifyEgressReceiptLocked checks everything the receipt records except the
+// inbound policy.
+func (e *ebpfBackend) verifyEgressReceiptLocked(receipt WorkloadPolicyReceipt) error {
 	if e.policies == nil || e.allows == nil || e.collection == nil || len(e.links[receipt.CGroupID]) != len(egressHooks) {
 		return errors.New("egressguard: active owned policy maps and hooks unavailable")
 	}
@@ -526,12 +550,15 @@ func (e *ebpfBackend) VerifyWorkloadPolicyReceipt(receipt WorkloadPolicyReceipt)
 	if !ok || local != current || current.State != egressPolicyActive || current.Generation != receipt.Generation {
 		return errors.New("egressguard: active policy generation differs from workload receipt")
 	}
-	count, err := e.countAllowEntriesLocked(receipt.CGroupID, receipt.Generation)
+	count, digest, err := e.activeAllowSetLocked(receipt.CGroupID, receipt.Generation)
 	if err != nil {
 		return err
 	}
 	if count != receipt.AllowedEntries {
 		return errors.New("egressguard: active allow tuple count differs from workload receipt")
+	}
+	if receipt.AllowSetDigest != "" && receipt.AllowSetDigest != digest {
+		return errors.New("egressguard: active allow tuple set differs from workload receipt")
 	}
 	expected, err := e.expectedProgramIDsForCgroupLocked(receipt.CGroupID)
 	if err != nil {
@@ -601,7 +628,7 @@ func (e *ebpfBackend) removeDefaultDenyPolicy(cgroupID uint64, receipt *Workload
 		if current.State != egressPolicyActive || current.Generation != receipt.Generation {
 			return errors.New("egressguard: active policy generation differs from workload receipt")
 		}
-		count, err := e.countAllowEntriesLocked(cgroupID, receipt.Generation)
+		count, err := e.countActiveAllowLocked(cgroupID, receipt.Generation)
 		if err != nil {
 			return err
 		}
@@ -634,6 +661,10 @@ func (e *ebpfBackend) removeDefaultDenyPolicy(cgroupID uint64, receipt *Workload
 			return fmt.Errorf("egressguard: remove default-deny allow tuple: %w", err)
 		}
 		delete(e.allowKeys, key)
+	}
+	// The inbound (bind) policy goes with the cage: closed, emptied, detached.
+	if err := e.removeInboundLocked(cgroupID); err != nil {
+		return err
 	}
 	if !hasDenyEntriesForCgroup(e.entryExpiry, cgroupID) {
 		if err := e.unpinCgroupLinksLocked(cgroupID); err != nil {
@@ -928,10 +959,17 @@ func (e *ebpfBackend) ensureLoadedLocked() error {
 			return errors.New("egressguard: BPF object lacks connect/sendmsg, cgroup_skb egress or sockops programs")
 		}
 	}
+	// Inbound (bind) enforcement and the generation-scoped allow key arrive
+	// together in one object revision. An older object lacks these, and using
+	// it would silently drop inbound enforcement or mis-key every allow tuple:
+	// reject it whole.
+	if err := validateInboundABI(spec); err != nil {
+		return err
+	}
 	// All maps are pinned so reopened programs share exactly the same state.
 	// Deny values carry monotonic expiry timestamps and are reconstructed only
 	// within this boot-scoped pin namespace.
-	for _, name := range []string{egressMapName, egressPolicyName, egressAllowName, egressInboundName} {
+	for _, name := range []string{egressMapName, egressPolicyName, egressAllowName, egressInboundName, bindPoliciesName, bindPortsName} {
 		spec.Maps[name].Pinning = ebpf.PinByName
 	}
 	coll, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{Maps: ebpf.MapOptions{PinPath: filepath.Join(e.pinRoot, "maps")}})
@@ -945,19 +983,31 @@ func (e *ebpfBackend) ensureLoadedLocked() error {
 		coll.Close()
 		return errors.New("egressguard: required egress policy maps missing after load")
 	}
+	bpm, bportm := coll.Maps[bindPoliciesName], coll.Maps[bindPortsName]
+	if bpm == nil || bportm == nil {
+		coll.Close()
+		return errors.New("egressguard: required inbound policy maps missing after load")
+	}
 	e.collection, e.denies, e.policies, e.allows = coll, m, pm, am
+	e.bindPols, e.bindPorts = bpm, bportm
 	if err := e.loadPinnedPolicyStateLocked(); err != nil {
 		for _, ls := range e.links {
 			for _, l := range ls {
 				_ = l.Close()
 			}
 		}
+		for _, ls := range e.inLinks {
+			closeLinks(ls)
+		}
 		clear(e.links)
+		clear(e.inLinks)
+		clear(e.inState)
 		clear(e.policyState)
 		clear(e.entryExpiry)
 		clear(e.allowKeys)
 		coll.Close()
 		e.collection, e.denies, e.policies, e.allows = nil, nil, nil, nil
+		e.bindPols, e.bindPorts = nil, nil
 		return err
 	}
 	return nil
@@ -1047,6 +1097,9 @@ func (e *ebpfBackend) detachIfUnusedLocked(cgroup uint64) {
 	if _, exists := e.policyState[cgroup]; exists {
 		return
 	}
+	if len(e.inLinks[cgroup]) != 0 {
+		return
+	}
 	for key := range e.entryExpiry {
 		if binary.LittleEndian.Uint64(key[:8]) == cgroup {
 			return
@@ -1075,10 +1128,16 @@ func (e *ebpfBackend) Close() error {
 		}
 		delete(e.links, id)
 	}
+	for id, ls := range e.inLinks {
+		closeLinks(ls)
+		delete(e.inLinks, id)
+	}
+	clear(e.inState)
 	clear(e.entryExpiry)
 	clear(e.allowKeys)
 	clear(e.policyState)
 	if e.collection != nil {
+		e.bindPols, e.bindPorts = nil, nil
 		e.collection.Close()
 		e.collection = nil
 		e.denies = nil
