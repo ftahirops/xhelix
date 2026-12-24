@@ -22,7 +22,7 @@ import (
 // PRINT the unit files for the owner to install.
 func newCageCmd() *cobra.Command {
 	root := &cobra.Command{Use: "cage", Short: "Workload cage: per-application default-deny egress (registry only so far; nothing is caged by these commands)"}
-	root.AddCommand(newCageWorkloadCmd(), newCageAddCmd(), newCageStatusCmd(), newCageRemoveCmd(), newCageVerifyCmd())
+	root.AddCommand(newCageWorkloadCmd(), newCageAddCmd(), newCageStatusCmd(), newCageRemoveCmd(), newCageVerifyCmd(), newCageRunCmd())
 	return root
 }
 
@@ -74,7 +74,7 @@ func printCageWorkload(out io.Writer, w cageworkload.Workload) error {
 	if w.Kind == cageworkload.KindSystemd {
 		fmt.Fprintf(out, "Unit          %s\n", san(w.Unit))
 	} else {
-		fmt.Fprintf(out, "Runs as       %s (started through the xhelix launcher; not built yet)\n", san(w.User))
+		fmt.Fprintf(out, "Runs as       %s (start it with: xhelixctl cage run %s -- /absolute/command args)\n", san(w.User), san(w.Name))
 	}
 	fmt.Fprintf(out, "Cage slice    %s\nLearning key  %s\n", san(w.SlicePath()), san(w.LearningKey()))
 	fmt.Fprintf(out, "\nNothing is installed or restarted by xhelix. To enroll the workload, install:\n")
@@ -85,6 +85,9 @@ func printCageWorkload(out io.Writer, w cageworkload.Workload) error {
 			return err
 		}
 		fmt.Fprintf(out, "\n--- %s\n%s", san(cageworkload.DropInPath(w)), drop)
+		if hard, err := cageworkload.RenderHardeningDropIn(w); err == nil {
+			fmt.Fprintf(out, "\nOptional sandboxing (recommended; check the app still works with it):\n--- %s\n%s", san(cageworkload.HardeningDropInPath(w)), hard)
+		}
 		// Single quotes are safe: the validated unit and name cannot contain one.
 		fmt.Fprintf(out, "\nThen: systemctl daemon-reload && systemctl start -- '%s' && systemctl restart -- '%s'\n", san(w.SliceUnit()), san(w.Unit))
 	}
@@ -228,44 +231,47 @@ func newCageRemoveCmd() *cobra.Command {
 	return cmd
 }
 
+// cageGate is the start gate decision, shared by `cage verify` (the unit's
+// ExecCondition) and `cage run` (the launcher). nil means "may start": the
+// workload was never caged, or its cage is armed and the daemon verified it.
+// It fails CLOSED: a receipt that cannot be checked keeps the workload down.
+func cageGate(name, sock, receiptsDir string) error {
+	if name == "" || filepath.Base(name) != name || name == "." || name == ".." {
+		return fmt.Errorf("invalid workload name")
+	}
+	receipt := filepath.Join(receiptsDir, name+".json")
+	_, statErr := os.Lstat(receipt)
+	hasReceipt := statErr == nil
+	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+		return fmt.Errorf("cage gate: cannot inspect the receipt of %s: %v", san(name), statErr)
+	}
+	var st cagearm.Status
+	if err := cageCall(sock, "cage.verify", map[string]any{"workload": name}, &st); err != nil {
+		if !hasReceipt {
+			return nil // never caged: nothing to wait for
+		}
+		return fmt.Errorf("cage gate: %s is caged but the xhelix daemon cannot confirm it (%v); refusing to start", san(name), err)
+	}
+	switch st.State {
+	case cagearm.StateUnarmed:
+		if hasReceipt {
+			return fmt.Errorf("cage gate: %s has a receipt but the daemon reports it unarmed; refusing to start", san(name))
+		}
+		return nil
+	case cagearm.StateArmed:
+		return nil
+	}
+	return fmt.Errorf("cage gate: %s cage is not in force: %s; refusing to start", san(name), san(st.Reason))
+}
+
 // newCageVerifyCmd is the service start gate. Exit status is the answer:
 //
 //	0  the workload is not caged (no receipt), or its cage is armed and verified
 //	1  anything else, including "cannot ask the daemon while a receipt exists"
-//
-// It fails CLOSED: a receipt that cannot be checked keeps the workload down.
 func newCageVerifyCmd() *cobra.Command {
 	var sock, dir string
 	cmd := &cobra.Command{Use: "verify <workload>", Short: "Start gate: succeed only if the workload is not caged or its cage is verified", Args: cobra.ExactArgs(1), SilenceUsage: true,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			name := args[0]
-			if filepath.Base(name) != name || name == "." || name == ".." {
-				return fmt.Errorf("invalid workload name")
-			}
-			receipt := filepath.Join(dir, name+".json")
-			_, statErr := os.Lstat(receipt)
-			hasReceipt := statErr == nil
-			if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
-				return fmt.Errorf("cage gate: cannot inspect the receipt of %s: %v", san(name), statErr)
-			}
-			var st cagearm.Status
-			if err := cageCall(sock, "cage.verify", map[string]any{"workload": name}, &st); err != nil {
-				if !hasReceipt {
-					return nil // never caged: nothing to wait for
-				}
-				return fmt.Errorf("cage gate: %s is caged but the xhelix daemon cannot confirm it (%v); refusing to start", san(name), err)
-			}
-			switch st.State {
-			case cagearm.StateUnarmed:
-				if hasReceipt {
-					return fmt.Errorf("cage gate: %s has a receipt but the daemon reports it unarmed; refusing to start", san(name))
-				}
-				return nil
-			case cagearm.StateArmed:
-				return nil
-			}
-			return fmt.Errorf("cage gate: %s cage is not in force: %s; refusing to start", san(name), san(st.Reason))
-		}}
+		RunE: func(cmd *cobra.Command, args []string) error { return cageGate(args[0], sock, dir) }}
 	cmd.Flags().StringVar(&sock, "sock", defaultSock, "root-only daemon socket")
 	cmd.Flags().StringVar(&dir, "receipts", cagearm.DefaultDir, "cage receipt directory")
 	return cmd

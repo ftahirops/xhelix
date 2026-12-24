@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"os/user"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -174,5 +176,83 @@ func TestCageStatusAndRemove(t *testing.T) {
 	}
 	if out, err := runCageCmd("remove", "app1", "--sock", sock); err != nil || !strings.Contains(out, "start gate") {
 		t.Fatalf("remove: %v\n%s", err, out)
+	}
+}
+
+// cage run: launches through systemd-run only when every check passes.
+func TestCageRun(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "workloads.d")
+	for _, w := range []cageworkload.Workload{
+		{Name: "app2", Kind: cageworkload.KindLauncher, User: "app2user"},
+		{Name: "rootish", Kind: cageworkload.KindLauncher, User: "rootalias"},
+		{Name: "project1", Kind: cageworkload.KindSystemd, Unit: "php-fpm@project1.service"},
+	} {
+		if err := cageworkload.Add(dir, w); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var execed []string
+	oldExec, oldLook, oldEUID, oldPath, oldStat := cageRunExec, cageRunLookup, cageRunEUID, cageRunPath, cageRunStat
+	defer func() {
+		cageRunExec, cageRunLookup, cageRunEUID, cageRunPath, cageRunStat = oldExec, oldLook, oldEUID, oldPath, oldStat
+	}()
+	cageRunExec = func(bin string, argv []string, _ []string) error { execed = append([]string{bin}, argv...); return nil }
+	cageRunLookup = func(name string) (*user.User, error) {
+		switch name {
+		case "app2user":
+			return &user.User{Uid: "1001", Gid: "1002"}, nil
+		case "rootalias":
+			return &user.User{Uid: "0", Gid: "0"}, nil // an account that is uid 0 under another name
+		}
+		return nil, errors.New("unknown user")
+	}
+	cageRunEUID = func() int { return 0 }
+	cageRunPath = func(string) (string, error) { return "/usr/bin/systemd-run", nil }
+	cageRunStat = func(string) (os.FileInfo, error) { return nil, nil }
+	missing := filepath.Join(t.TempDir(), "no-daemon.sock")
+	run := func(args ...string) error {
+		execed = nil
+		_, err := runCageCmd(append([]string{"run"}, append(args, "--dir", dir, "--sock", missing, "--receipts", t.TempDir())...)...)
+		return err
+	}
+
+	if err := run("app2", "/usr/bin/python3", "/opt/app2/run.py"); err != nil {
+		t.Fatalf("a valid launch was refused: %v", err)
+	}
+	if len(execed) < 8 || execed[0] != "/usr/bin/systemd-run" || execed[1] != "systemd-run" ||
+		!strings.Contains(strings.Join(execed, " "), "--slice=xhelix-app2.slice --uid=1001 --gid=1002") ||
+		execed[len(execed)-1] != "/opt/app2/run.py" {
+		t.Fatalf("exec argv: %q", execed)
+	}
+	for label, args := range map[string][]string{
+		"unknown workload":     {"ghost", "/bin/true"},
+		"systemd workload":     {"project1", "/bin/true"},
+		"uid 0 under an alias": {"rootish", "/bin/true"},
+		"relative command":     {"app2", "python3"},
+	} {
+		if err := run(args...); err == nil || execed != nil {
+			t.Errorf("%s: err=%v execed=%q; must refuse and not exec", label, err, execed)
+		}
+	}
+	// not root
+	cageRunEUID = func() int { return 1000 }
+	if err := run("app2", "/bin/true"); err == nil || execed != nil {
+		t.Errorf("non-root caller: err=%v execed=%q", err, execed)
+	}
+	cageRunEUID = func() int { return 0 }
+	// slice unit not installed
+	cageRunStat = func(string) (os.FileInfo, error) { return nil, os.ErrNotExist }
+	if err := run("app2", "/bin/true"); err == nil || !strings.Contains(err.Error(), "not installed") || execed != nil {
+		t.Errorf("missing slice unit: err=%v execed=%q", err, execed)
+	}
+	cageRunStat = func(string) (os.FileInfo, error) { return nil, nil }
+	// caged (receipt exists) but the daemon cannot confirm: the launcher refuses like the unit gate
+	rec := t.TempDir()
+	if err := os.WriteFile(filepath.Join(rec, "app2.json"), []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	execed = nil
+	if _, err := runCageCmd("run", "app2", "/bin/true", "--dir", dir, "--sock", missing, "--receipts", rec); err == nil || !strings.Contains(err.Error(), "cannot confirm") || execed != nil {
+		t.Errorf("caged workload with the daemon down: err=%v execed=%q; the launcher must fail closed", err, execed)
 	}
 }
