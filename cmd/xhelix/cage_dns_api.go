@@ -42,7 +42,7 @@ func cageDNSStatus(enabled bool, ref *cagedns.Refresher) cagedns.Status {
 // cageStaticEndpoints is the workload's static policy allow list: the ACTIVE
 // signed policy, the same source the cage is armed from.
 func cageStaticEndpoints(workload string) ([]egressguard.Endpoint, error) {
-	pol, err := storePolicySource{get: cagePolicyStore.Load}.ActivePolicy("workload:"+workload, "")
+	pol, err := cagePolicySource().ActivePolicy("workload:"+workload, "")
 	if err != nil {
 		return nil, err
 	}
