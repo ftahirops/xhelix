@@ -121,7 +121,7 @@ func (r *Resolver) takeToken() bool {
 }
 
 // Explicit is the set of exact addresses the signed policy's static egress
-// entries already list. An answer address in a restricted range (loopback,
+// entries already list ON THE SAME PORT AND PROTOCOL as the name being resolved. An answer address in a restricted range (loopback,
 // link-local, metadata, private, CGNAT) is accepted ONLY if it is in this set;
 // nil means none is.
 type Explicit map[netip.Addr]struct{}
@@ -130,7 +130,7 @@ type Explicit map[netip.Addr]struct{}
 // invalid address in the answer refuses the WHOLE answer: a mixed answer is
 // a compromised or rebinding resolver, not a partly usable one. The cache
 // holds the validated answer for its (clamped) TTL; the restricted-range rule
-// is re-applied on every call because explicit is per workload.
+// is re-applied on every call because explicit is per name (address+port+protocol).
 func (r *Resolver) Resolve(ctx context.Context, host string, explicit Explicit) ([]netip.Addr, error) {
 	if err := ValidateHost(host); err != nil {
 		return nil, err
