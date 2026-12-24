@@ -512,3 +512,18 @@ func TestStrayUnit(t *testing.T) {
 		t.Error("empty registry found a stray")
 	}
 }
+
+func TestRenderGatedDropIn(t *testing.T) {
+	w := sys("project1", "php-fpm@project1.service")
+	got, err := RenderGatedDropIn(w)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "[Unit]\nAfter=xhelix.service\n\n[Service]\nSlice=xhelix-project1.slice\nExecCondition=+/usr/local/bin/xhelixctl cage verify project1\n"
+	if !strings.Contains(got, want) {
+		t.Fatalf("gated drop-in:\n%s", got)
+	}
+	if _, err := RenderGatedDropIn(launch("node2", "node2")); err == nil {
+		t.Fatal("launcher workload rendered a drop-in")
+	}
+}

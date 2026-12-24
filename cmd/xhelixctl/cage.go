@@ -2,12 +2,16 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"text/tabwriter"
 
 	"github.com/spf13/cobra"
 
+	"github.com/xhelix/xhelix/pkg/cagearm"
 	"github.com/xhelix/xhelix/pkg/cageworkload"
 )
 
@@ -18,7 +22,7 @@ import (
 // PRINT the unit files for the owner to install.
 func newCageCmd() *cobra.Command {
 	root := &cobra.Command{Use: "cage", Short: "Workload cage: per-application default-deny egress (registry only so far; nothing is caged by these commands)"}
-	root.AddCommand(newCageWorkloadCmd())
+	root.AddCommand(newCageWorkloadCmd(), newCageAddCmd(), newCageStatusCmd(), newCageRemoveCmd(), newCageVerifyCmd())
 	return root
 }
 
@@ -132,4 +136,137 @@ func newCageWorkloadRemoveCmd(dir *string) *cobra.Command {
 			fmt.Fprintf(cmd.OutOrStdout(), "Removed workload %s from the registry. Its slice unit and drop-in, if installed, are untouched.\n", san(args[0]))
 			return nil
 		}}
+}
+
+// cageCall asks the daemon (root-only socket).
+func cageCall(sock, method string, req map[string]any, out any) error {
+	raw, err := callRaw(sock, method, req)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(raw, out)
+}
+
+func newCageAddCmd() *cobra.Command {
+	var sock, sha, dir string
+	cmd := &cobra.Command{Use: "add <workload>", Short: "Arm the kernel egress cage of a workload from its ACTIVE signed policy (its slice must be empty: stop the service first)", Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var rec cagearm.Record
+			if err := cageCall(sock, "cage.arm", map[string]any{"workload": args[0], "sha256": sha}, &rec); err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			fmt.Fprintf(out, "Armed workload %s: policy version %d, %d allowed egress entries, slice cgroup id %d.\n", san(rec.Workload), rec.PolicyVersion, rec.Entries, rec.SliceID)
+			reg, err := cageworkload.Load(dir)
+			if err != nil {
+				return err
+			}
+			w, ok := reg.ByName(rec.Workload)
+			if !ok || w.Kind != cageworkload.KindSystemd {
+				fmt.Fprintf(out, "\nStart the workload through its launcher; it now starts caged.\n")
+				return nil
+			}
+			gated, err := cageworkload.RenderGatedDropIn(w)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "\nInstall this start gate, then start the service. Nothing is installed or restarted by xhelix.\n\n--- %s\n%s", san(cageworkload.DropInPath(w)), gated)
+			fmt.Fprintf(out, "\nThen: systemctl daemon-reload && systemctl start -- '%s'\n", san(w.Unit))
+			return nil
+		}}
+	cmd.Flags().StringVar(&sock, "sock", defaultSock, "root-only daemon socket")
+	cmd.Flags().StringVar(&sha, "sha", "", "sha256 of the workload's main binary, when it has several active policies")
+	cmd.Flags().StringVar(&dir, "dir", cageworkload.DefaultDir, "workload registry directory")
+	return cmd
+}
+
+func newCageStatusCmd() *cobra.Command {
+	var sock string
+	var asJSON bool
+	cmd := &cobra.Command{Use: "status", Short: "Show each workload's cage state, verified against the kernel", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			var list []cagearm.Status
+			if err := cageCall(sock, "cage.status", nil, &list); err != nil {
+				return err
+			}
+			out := cmd.OutOrStdout()
+			if asJSON {
+				return json.NewEncoder(out).Encode(list)
+			}
+			if len(list) == 0 {
+				fmt.Fprintln(out, "No workloads registered.")
+				return nil
+			}
+			tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+			fmt.Fprintln(tw, "WORKLOAD\tSTATE\tPOLICY\tENTRIES\tNOTE")
+			for _, st := range list {
+				pol, entries := "-", "-"
+				if st.Record != nil {
+					pol, entries = fmt.Sprintf("v%d", st.Record.PolicyVersion), fmt.Sprint(st.Record.Entries)
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", san(st.Workload), san(string(st.State)), pol, entries, san(st.Reason))
+			}
+			return tw.Flush()
+		}}
+	cmd.Flags().StringVar(&sock, "sock", defaultSock, "root-only daemon socket")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "JSON output")
+	return cmd
+}
+
+func newCageRemoveCmd() *cobra.Command {
+	var sock string
+	cmd := &cobra.Command{Use: "remove <workload>", Short: "Remove a workload's kernel cage (its slice must be empty: stop the service first)", Args: cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var ok map[string]any
+			if err := cageCall(sock, "cage.disarm", map[string]any{"workload": args[0]}, &ok); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Removed the cage of %s. Remove its start gate from the drop-in too, or the service will not start.\n", san(args[0]))
+			return nil
+		}}
+	cmd.Flags().StringVar(&sock, "sock", defaultSock, "root-only daemon socket")
+	return cmd
+}
+
+// newCageVerifyCmd is the service start gate. Exit status is the answer:
+//
+//	0  the workload is not caged (no receipt), or its cage is armed and verified
+//	1  anything else, including "cannot ask the daemon while a receipt exists"
+//
+// It fails CLOSED: a receipt that cannot be checked keeps the workload down.
+func newCageVerifyCmd() *cobra.Command {
+	var sock, dir string
+	cmd := &cobra.Command{Use: "verify <workload>", Short: "Start gate: succeed only if the workload is not caged or its cage is verified", Args: cobra.ExactArgs(1), SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			name := args[0]
+			if filepath.Base(name) != name || name == "." || name == ".." {
+				return fmt.Errorf("invalid workload name")
+			}
+			receipt := filepath.Join(dir, name+".json")
+			_, statErr := os.Lstat(receipt)
+			hasReceipt := statErr == nil
+			if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+				return fmt.Errorf("cage gate: cannot inspect the receipt of %s: %v", san(name), statErr)
+			}
+			var st cagearm.Status
+			if err := cageCall(sock, "cage.verify", map[string]any{"workload": name}, &st); err != nil {
+				if !hasReceipt {
+					return nil // never caged: nothing to wait for
+				}
+				return fmt.Errorf("cage gate: %s is caged but the xhelix daemon cannot confirm it (%v); refusing to start", san(name), err)
+			}
+			switch st.State {
+			case cagearm.StateUnarmed:
+				if hasReceipt {
+					return fmt.Errorf("cage gate: %s has a receipt but the daemon reports it unarmed; refusing to start", san(name))
+				}
+				return nil
+			case cagearm.StateArmed:
+				return nil
+			}
+			return fmt.Errorf("cage gate: %s cage is not in force: %s; refusing to start", san(name), san(st.Reason))
+		}}
+	cmd.Flags().StringVar(&sock, "sock", defaultSock, "root-only daemon socket")
+	cmd.Flags().StringVar(&dir, "receipts", cagearm.DefaultDir, "cage receipt directory")
+	return cmd
 }

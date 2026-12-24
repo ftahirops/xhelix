@@ -145,6 +145,7 @@ func registerPolicyAPI(server *localapi.Server, u *unitLearning, acquire func(co
 		if err != nil {
 			openErr = err
 		} else {
+			cagePolicyStore.Store(st)
 			svc = &policyService{store: st, acquire: acquire, now: func() time.Time { return time.Now().UTC() }}
 			if ssvc != nil {
 				ssvc.Resume()

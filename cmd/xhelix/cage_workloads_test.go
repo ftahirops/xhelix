@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/baseline"
+	"github.com/xhelix/xhelix/pkg/cagepolicy"
 	"github.com/xhelix/xhelix/pkg/cageworkload"
 	"github.com/xhelix/xhelix/pkg/config"
 	"github.com/xhelix/xhelix/pkg/model"
@@ -240,5 +241,25 @@ func TestSliceWorkloadByID(t *testing.T) {
 	}
 	if got, ok := sliceWorkloadByID(reg, root, ids["app2"]); ok {
 		t.Errorf("removed slice still resolves to %q", got)
+	}
+}
+
+func TestPickActiveSHA(t *testing.T) {
+	a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+	st := func(unit, sha string, active bool) cagepolicy.ActiveState {
+		return cagepolicy.ActiveState{Unit: unit, SHA256: sha, Active: active}
+	}
+	if got, err := pickActiveSHA("workload:app1", []cagepolicy.ActiveState{st("workload:app1", a, true), st("workload:app2", b, true), st("workload:app1", b, false)}); err != nil || got != a {
+		t.Fatalf("one active policy: %q %v", got, err)
+	}
+	for label, states := range map[string][]cagepolicy.ActiveState{
+		"none":             nil,
+		"only other unit":  {st("workload:app2", a, true)},
+		"only deactivated": {st("workload:app1", a, false)},
+		"several":          {st("workload:app1", a, true), st("workload:app1", b, true)},
+	} {
+		if got, err := pickActiveSHA("workload:app1", states); err == nil {
+			t.Errorf("%s: picked %q", label, got)
+		}
 	}
 }

@@ -2079,6 +2079,17 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// Socket lives inside /run/xhelix/ — the systemd unit grants
 	// ReadWritePaths for that directory but not for /run itself.
 	apiSock := filepath.Join(daemonRunDir, "xhelix.sock")
+	// A socket file left by an earlier process that did not shut down
+	// cleanly makes bind fail ("address already in use"): the daemon then
+	// runs with NO local API, so xhelixctl and the workload start gate cannot
+	// reach it (seen on vps1 after the disk-full incident, 2026-12-02).
+	// Server.Start never unlinks, so remove a stale one here, once, only if
+	// nothing is listening on it.
+	if removed, err := localapi.RemoveStaleSocket(apiSock); err != nil {
+		log.Warn("local API socket path is not usable", "path", apiSock, "err", err)
+	} else if removed {
+		log.Warn("removed a stale local API socket left by an earlier process", "path", apiSock)
+	}
 	apiSrv = localapi.NewServer(apiSock,
 		localapi.OptionAllowUIDs(0), // root only by default
 	)
@@ -3989,6 +4000,10 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	})
 	unitLearningAgg.Store(unitLearner.aggregator())
 	registerUnitLearningAPI(apiSrv, unitLearner, learningControl, reputationService.Load, unitLearningDisabled)
+	// Cage arming needs the policy store that registerUnitLearningAPI just
+	// opened, and must finish (re-arming after a reboot) before the daemon
+	// reports ready, because caged workloads are ordered After=xhelix.service.
+	registerCageHandlers(apiSrv, func() egressguard.Guard { return foundation.EgressGuard }, log)
 	registerBehaviorBaselineAPI(apiSrv, baselineScorer, func() error {
 		if err := intelligenceGate.Check(); err != nil {
 			return err

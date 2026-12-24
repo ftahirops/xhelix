@@ -1133,6 +1133,13 @@ func monotonicNanos() (uint64, error) {
 // openUniqueCgroup resolves the kernel cgroup ID to exactly one directory below
 // the configured root. WalkDir does not follow symlinks; openat then rechecks
 // each path component with O_NOFOLLOW to reduce path substitution races.
+// errCgroupGone: no directory beneath the dedicated root has this cgroup ID.
+// A cgroup that does not exist holds no process, so a policy bound to it
+// restricts nothing; custody reconciliation may then prune it (see
+// pruneVanishedCgroupLocked). More than one match is NOT this error: that is
+// ambiguous and stays a hard failure.
+var errCgroupGone = errors.New("egressguard: cgroup no longer exists")
+
 func openUniqueCgroup(root string, id uint64) (int, string, error) {
 	matches := 0
 	visited := 0
@@ -1181,6 +1188,9 @@ func openUniqueCgroup(root string, id uint64) (int, string, error) {
 	})
 	if err != nil {
 		return -1, "", fmt.Errorf("egressguard: scan dedicated cgroup subtree: %w", err)
+	}
+	if matches == 0 {
+		return -1, "", fmt.Errorf("%w: cgroup ID resolves to 0 directories beneath dedicated root", errCgroupGone)
 	}
 	if matches != 1 {
 		return -1, "", fmt.Errorf("egressguard: cgroup ID resolves to %d directories beneath dedicated root", matches)

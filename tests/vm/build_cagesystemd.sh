@@ -15,4 +15,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o "$output/xhelix" ./cmd/xhel
 CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o "$output/xhelixctl" ./cmd/xhelixctl
 install -m 0444 dist/bpf/xhelix-progs.o "$output/xhelix-progs.o"
 # Same config the vps1 daemon runs (packaged default + sensors.ebpf.enabled).
-install -m 0444 "${CAGESYSTEMD_CONFIG:-/etc/xhelix/xhelix.yaml}" "$output/xhelix-default.yaml"
+# The scope setting is stripped: V4 needs a host-wide daemon and V5 adds its own
+# scope line, whatever the host's live config says.
+grep -v '^[[:space:]]*scope:[[:space:]]' "${CAGESYSTEMD_CONFIG:-/etc/xhelix/xhelix.yaml}" > "$output/xhelix-default.yaml"
+chmod 0444 "$output/xhelix-default.yaml"

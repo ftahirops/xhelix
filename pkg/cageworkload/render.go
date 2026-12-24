@@ -23,6 +23,29 @@ RefuseManualStop=yes
 `, w.Name, w.Name)
 }
 
+// GateCommand is the start gate: it exits 0 when the workload is not caged
+// (no receipt) or its cage is armed and verified, and non-zero otherwise.
+const GateCommand = "/usr/local/bin/xhelixctl"
+
+// RenderGatedDropIn is the drop-in for an ARMED workload. On top of Slice= it
+// orders the service after the daemon (which re-arms every cage before it
+// reports ready) and refuses to start the service unless its cage is verified.
+// The '+' prefix runs the check with full privileges outside the service's
+// sandbox. Install it only after the policy is active (`cage add`).
+func RenderGatedDropIn(w Workload) (string, error) {
+	if w.Kind != KindSystemd {
+		return "", fmt.Errorf("workload %q: only %q workloads have a drop-in", w.Name, KindSystemd)
+	}
+	return fmt.Sprintf(`# Installed for xhelix workload %q (caged). Do not remove while it is caged.
+[Unit]
+After=xhelix.service
+
+[Service]
+Slice=%s
+ExecCondition=+%s cage verify %s
+`, w.Name, w.SliceUnit(), GateCommand, w.Name), nil
+}
+
 // RenderDropIn is the enrollment drop-in for a systemd workload: it only
 // places the service in its cage slice. The fail-closed start gate
 // (ExecCondition) is added by the cage-arming step, which ships the command

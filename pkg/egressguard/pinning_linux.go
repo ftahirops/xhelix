@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 	"golang.org/x/sys/unix"
 )
@@ -249,8 +251,13 @@ func (e *ebpfBackend) loadPinnedPolicyStateLocked() error {
 			// Staged tuples from an interrupted activation remain closed.
 		}
 	}
+	var vanished []uint64
 	for id := range ids {
 		fd, _, err := openUniqueCgroup(e.root, id)
+		if errors.Is(err, errCgroupGone) {
+			vanished = append(vanished, id)
+			continue
+		}
 		if err != nil {
 			return fmt.Errorf("egressguard: pinned cgroup %d cannot be reconciled: %w", id, err)
 		}
@@ -260,6 +267,17 @@ func (e *ebpfBackend) loadPinnedPolicyStateLocked() error {
 			return err
 		}
 		e.links[id] = linksForGroup
+	}
+	// Custody of a cgroup that no longer exists. Before this was handled, one
+	// deleted caged slice made Reconcile fail on every start, and the daemon
+	// (which refuses readiness when custody cannot be reconciled) crash-looped
+	// until the host rebooted.
+	for _, id := range vanished {
+		if err := e.pruneVanishedCgroupLocked(id); err != nil {
+			return fmt.Errorf("egressguard: prune custody of vanished cgroup %d: %w", id, err)
+		}
+		delete(ids, id)
+		slog.Warn("egressguard: pruned custody of a cgroup that no longer exists", "cgroup_id", id)
 	}
 	linksDir := filepath.Join(e.pinRoot, "links")
 	entries, err := os.ReadDir(linksDir)
@@ -277,6 +295,62 @@ func (e *ebpfBackend) loadPinnedPolicyStateLocked() error {
 		if _, exists := ids[id]; !exists {
 			return fmt.Errorf("egressguard: orphaned pinned links for cgroup %d; preserving and refusing admission", id)
 		}
+	}
+	return nil
+}
+
+// pruneVanishedCgroupLocked removes every kernel row and pin held for a cgroup
+// that does not exist: its policy row, allow and deny tuples, and its pinned
+// hook links. Only entries of the exact shape the backend itself creates are
+// removed; anything else under the link-pin directory is an error and nothing
+// further is touched.
+func (e *ebpfBackend) pruneVanishedCgroupLocked(id uint64) error {
+	dir := filepath.Join(e.pinRoot, "links", strconv.FormatUint(id, 10))
+	var pins []string
+	if entries, err := os.ReadDir(dir); err == nil {
+		known := map[string]bool{}
+		for _, hook := range egressHooks {
+			known[hook.name] = true
+		}
+		for _, entry := range entries {
+			if entry.IsDir() || !known[entry.Name()] {
+				return fmt.Errorf("unexpected entry %q in the link pins of a vanished cgroup", entry.Name())
+			}
+			pins = append(pins, filepath.Join(dir, entry.Name()))
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := e.policies.Delete(id); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return fmt.Errorf("delete policy row: %w", err)
+	}
+	for key := range e.allowKeys {
+		if binary.LittleEndian.Uint64(key[:8]) != id {
+			continue
+		}
+		if err := e.allows.Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return fmt.Errorf("delete allow tuple: %w", err)
+		}
+		delete(e.allowKeys, key)
+	}
+	for key := range e.entryExpiry {
+		if binary.LittleEndian.Uint64(key[:8]) != id {
+			continue
+		}
+		if err := e.denies.Delete(key); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return fmt.Errorf("delete deny tuple: %w", err)
+		}
+		delete(e.entryExpiry, key)
+	}
+	delete(e.policyState, id)
+	delete(e.links, id)
+	for _, pin := range pins {
+		if err := os.Remove(pin); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove link pin: %w", err)
+		}
+	}
+	if err := os.Remove(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove link-pin directory: %w", err)
 	}
 	return nil
 }

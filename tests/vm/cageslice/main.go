@@ -358,6 +358,37 @@ func main() {
 	a, b, raw = probeInto(unit2, portA, portB)
 	check("v2d_after_daemon_restart_other_workload_unchanged", a == "denied" && b == "ok", raw)
 
+	// ---- V8: a caged slice is DELETED; the next backend start must still reconcile ----
+	// Before the fix the daemon refused readiness ("cgroup ID resolves to 0
+	// directories") on every start and crash-looped until the host rebooted.
+	slice5 := filepath.Join(root, "xhelix-orphan.slice")
+	mkdir(slice5)
+	orphanID := cgroupID(slice5)
+	r5, err := egressguard.InstallDefaultDenyPolicy(backend, orphanID, []egressguard.Endpoint{{IP: netip.MustParseAddr("127.0.0.1"), Protocol: 6, Port: portA}})
+	check("v8_orphan_slice_armed", err == nil && r5.Verified(), fmt.Sprintf("err=%v", err))
+	pinGlob := fmt.Sprintf("/sys/fs/bpf/xhelix/egressguard/*/links/%d", orphanID)
+	before, _ := filepath.Glob(pinGlob)
+	if err := rmdirRetry(slice5); err != nil {
+		fatal("rmdir orphan slice", err)
+	}
+	closeBackend()
+	backend, name = egressguard.SelectBackendWithDedicatedRoot(egressguard.ModeEnforce, root)
+	if name != "ebpf-cgroup-connect" {
+		fatal("backend reselection after orphan", errors.New(name))
+	}
+	rerr := backend.(interface{ Reconcile() error }).Reconcile()
+	after, _ := filepath.Glob(pinGlob)
+	check("v8_reconcile_succeeds_after_a_caged_slice_was_deleted", rerr == nil, fmt.Sprintf("err=%v", rerr))
+	check("v8_orphan_pins_were_removed", len(before) == 1 && len(after) == 0, fmt.Sprintf("pins before=%d after=%d", len(before), len(after)))
+	a, b, raw = probeInto(unit2, portA, portB)
+	check("v8_other_workloads_still_enforced_after_prune", a == "denied" && b == "ok", raw)
+	a, b, raw = probeInto(unit1, portA, portB)
+	check("v8_first_workload_still_enforced_after_prune", a == "ok" && b == "denied", raw)
+	slice6 := filepath.Join(root, "xhelix-after.slice")
+	mkdir(slice6)
+	r6, err := egressguard.InstallDefaultDenyPolicy(backend, cgroupID(slice6), []egressguard.Endpoint{{IP: netip.MustParseAddr("127.0.0.1"), Protocol: 6, Port: portA}})
+	check("v8_new_slice_can_be_armed_after_prune", err == nil && r6.Verified(), fmt.Sprintf("err=%v", err))
+
 	// ---- V5: local-host behaviour under the cage ----
 	runV5(backend, root, portA)
 

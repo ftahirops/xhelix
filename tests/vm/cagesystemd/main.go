@@ -456,5 +456,8 @@ func main() {
 
 	// ---- V5: the whole daemon in scoped mode ----
 	runV5(wl)
+
+	// ---- V6: enforcement end to end (kernel + systemd + the start gate) ----
+	runV6(portA)
 	finish(0)
 }

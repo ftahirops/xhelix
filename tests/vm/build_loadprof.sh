@@ -11,4 +11,6 @@ CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o "$output/xhelix" ./cmd/xhel
 CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o "$output/xhelixctl" ./cmd/xhelixctl
 install -m 0444 dist/bpf/xhelix-progs.o "$output/xhelix-progs.o"
 # Same config the vps1 daemon runs (packaged default + sensors.ebpf.enabled).
-install -m 0444 "${LOADPROF_CONFIG:-/etc/xhelix/xhelix.yaml}" "$output/xhelix.yaml"
+# Host-wide by design (the profile measures the unscoped pipeline): strip any scope line.
+grep -v '^[[:space:]]*scope:[[:space:]]' "${LOADPROF_CONFIG:-/etc/xhelix/xhelix.yaml}" > "$output/xhelix.yaml"
+chmod 0444 "$output/xhelix.yaml"
