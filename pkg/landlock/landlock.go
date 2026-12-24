@@ -126,6 +126,15 @@ func DefaultPolicy() Policy {
 			"/var/tmp",
 			// Lock files for helpers (nft, chattr) — usually under /run
 			"/run/lock",
+			// Found by enforcing on a real install (2026-12-24): without these
+			// the daemon loses coverage with only a log line.
+			//  - tracefs: kretprobes (tcp_sendmsg, udpv6_sendmsg: byte
+			//    counting) attach through kprobe_events and were skipped
+			"/sys/kernel/tracing", "/sys/kernel/debug/tracing",
+			//  - bpffs: egressguard pins its maps and links under /sys/fs/bpf/xhelix
+			"/sys/fs/bpf",
+			//  - the egressguard lock file and the readiness endpoint
+			"/run/xhelix-runtime",
 		},
 	}
 }

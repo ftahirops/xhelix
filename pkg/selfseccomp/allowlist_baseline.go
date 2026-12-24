@@ -133,6 +133,14 @@ func baselineSyscallNames() []string {
 		"link", "linkat", "symlink", "symlinkat",
 		"copy_file_range", "sendfile",
 		"memfd_create",
+		// Found by the first audit-mode soak on a real install (2026-12-24):
+		// the daemon's own process management (pidfd) and its Landlock setup,
+		// which runs AFTER the seccomp filter is installed, so the landlock
+		// syscalls must be allowed or enforce mode would break Landlock.
+		"pidfd_open", "pidfd_send_signal",
+		// Disk-space checks (health, archive floor, store sizing).
+		"statfs", "fstatfs",
+		"landlock_create_ruleset", "landlock_add_rule", "landlock_restrict_self",
 
 		// Networking
 		"socket", "socketpair",

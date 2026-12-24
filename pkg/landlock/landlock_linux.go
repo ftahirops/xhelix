@@ -3,6 +3,7 @@
 package landlock
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -79,6 +80,13 @@ func handledAccessFS(abi int) uint64 {
 }
 
 // roAccessFS is the access bitmask we grant for read-only paths.
+// fileOnlyAccess is the subset of rights valid on a regular file.
+const fileOnlyAccess = uint64(unix.LANDLOCK_ACCESS_FS_EXECUTE |
+	unix.LANDLOCK_ACCESS_FS_WRITE_FILE |
+	unix.LANDLOCK_ACCESS_FS_READ_FILE |
+	unix.LANDLOCK_ACCESS_FS_TRUNCATE |
+	unix.LANDLOCK_ACCESS_FS_IOCTL_DEV)
+
 func roAccessFS(abi int) uint64 {
 	return uint64(
 		unix.LANDLOCK_ACCESS_FS_EXECUTE |
@@ -112,23 +120,27 @@ func enforce(p Policy, abi int, log *slog.Logger) error {
 	roMask := roAccessFS(abi)
 	rwMask := rwAccessFS(abi)
 	added := 0
-	for _, path := range p.ReadOnly {
-		if err := addPathRule(int(rsFD), path, roMask); err != nil {
-			if log != nil {
-				log.Warn("landlock: skip read-only path", "path", path, "err", err)
+	// A path that does not exist is skipped (a host without /var/log/secure).
+	// Any OTHER failure aborts BEFORE restrict_self: restricting with a
+	// silently shortened allowlist cripples the daemon in ways that only show
+	// up as missing telemetry.
+	for _, set := range []struct {
+		paths []string
+		mask  uint64
+		kind  string
+	}{{p.ReadOnly, roMask, "read-only"}, {p.ReadWrite, rwMask, "read-write"}} {
+		for _, path := range set.paths {
+			if err := addPathRule(int(rsFD), path, set.mask); err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					if log != nil {
+						log.Info("landlock: path does not exist, skipped", "kind", set.kind, "path", path)
+					}
+					continue
+				}
+				return fmt.Errorf("landlock: %s rule for %s: %w (not restricting)", set.kind, path, err)
 			}
-			continue
+			added++
 		}
-		added++
-	}
-	for _, path := range p.ReadWrite {
-		if err := addPathRule(int(rsFD), path, rwMask); err != nil {
-			if log != nil {
-				log.Warn("landlock: skip read-write path", "path", path, "err", err)
-			}
-			continue
-		}
-		added++
 	}
 
 	if log != nil {
@@ -171,6 +183,14 @@ func addPathRule(rsFD int, path string, access uint64) error {
 		return fmt.Errorf("open: %w", err)
 	}
 	defer fd.Close()
+	// A rule on a regular file may carry only file rights: the kernel rejects
+	// directory rights on a file with EINVAL. The default policy lists log
+	// FILES (auth.log, syslog, dpkg.log) with the directory read mask, so
+	// every one of those rules failed, was skipped with a warning, and the
+	// daemon could no longer read them once the restriction was active.
+	if info, serr := fd.Stat(); serr == nil && !info.IsDir() {
+		access &= fileOnlyAccess
+	}
 	rule := pathBeneathAttr{
 		AllowedAccess: access,
 		ParentFD:      int32(fd.Fd()),

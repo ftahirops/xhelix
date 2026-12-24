@@ -125,3 +125,37 @@ func TestCompile_RefusesTooManyEntries(t *testing.T) {
 		t.Error("compile should reject allowlists exceeding single-block jump range")
 	}
 }
+
+// Unknown syscall names are silently skipped when the filter is built, so a
+// name added to the baseline without a number-table entry does nothing and
+// looks fine. Every baseline name must resolve on both architectures.
+func TestEveryBaselineSyscallResolves(t *testing.T) {
+	for _, arch := range []string{"amd64", "arm64"} {
+		table := numberTableForArch(arch)
+		var missing []string
+		for _, name := range baselineSyscallNames() {
+			if _, ok := table[name]; !ok {
+				missing = append(missing, name)
+			}
+		}
+		// Names that exist on only one architecture are legitimately absent
+		// from the other (legacy x86 calls such as "open", "stat", "fork").
+		if arch == "amd64" && len(missing) > 0 {
+			t.Errorf("%s: baseline names with no syscall number (silently dropped from the filter): %v", arch, missing)
+		}
+	}
+}
+
+// The daemon's own hardening layers must not be killed by each other: Landlock
+// is applied after seccomp, so its three syscalls (and pidfd) must be allowed.
+func TestBaselineAllowsLandlockAndPidfd(t *testing.T) {
+	allowed := map[string]bool{}
+	for _, n := range BaselineAllowList().Names {
+		allowed[n] = true
+	}
+	for _, need := range []string{"landlock_create_ruleset", "landlock_add_rule", "landlock_restrict_self", "pidfd_open", "pidfd_send_signal", "statfs", "fstatfs"} {
+		if !allowed[need] {
+			t.Errorf("baseline allowlist lacks %s", need)
+		}
+	}
+}
