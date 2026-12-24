@@ -123,18 +123,73 @@ func TestDroppedMiddleBatchDetected(t *testing.T) {
 	}
 }
 
-// KNOWN LIMIT, not a goal. The verifier anchors on the FIRST RETAINED batch's
-// signed previous-hash, because the chain legitimately prunes its oldest batches
-// (chain.max_batches / chain.max_bytes) and the old rule made every pruned chain
-// fail verification. The price: deleting a prefix of the chain is accepted. Only
-// the off-host mirror (or a signed pruning checkpoint, not built yet) covers it.
-// When the checkpoint lands this test must change to expect detection of a
-// prefix removal that is not recorded in the checkpoint.
-func TestDroppedFirstBatchIsAKnownLimit(t *testing.T) {
+// Dropping the first batch of an UNPRUNED chain leaves a first batch whose
+// PrevHash is not genesis and no checkpoint exists: detected, batch named.
+func TestDroppedFirstBatchOfUnprunedChainDetected(t *testing.T) {
 	dir, key, files := fixture(t)
 	os.Remove(files[0])
 	code, out := runVerify(t, "--chain", dir, "--pub", key)
-	if code != 0 || !strings.Contains(out, "OK: 3 batches verified") {
+	if code != 1 || !strings.Contains(out, "batch 1:") || !strings.Contains(out, "no valid signed checkpoint covers it") {
+		t.Fatalf("code=%d out=%q", code, out)
+	}
+}
+
+// prunedFixture builds a chain pruned by max_batches (or max_bytes) through
+// the real chain package, so a checkpoint.json exists.
+func prunedFixture(t *testing.T, maxBatches int, maxBytes int64) (dir, keyFile string, files []string) {
+	t.Helper()
+	dir = t.TempDir()
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	c, err := chain.New(dir, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.BatchCap = 1
+	c.MaxBatches = maxBatches
+	c.MaxBytes = maxBytes
+	for i := 0; i < 12; i++ {
+		if err := c.Add(model.NewEvent("test", model.SeverityInfo)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keyFile = filepath.Join(t.TempDir(), "pub.hex")
+	os.WriteFile(keyFile, []byte(hex.EncodeToString(pub)), 0o600)
+	files, _ = filepath.Glob(filepath.Join(dir, "*.bin"))
+	return
+}
+
+func TestLegitimatelyPrunedChainPasses(t *testing.T) {
+	dir, key, files := prunedFixture(t, 5, 0)
+	if len(files) != 5 {
+		t.Fatalf("files=%d", len(files))
+	}
+	code, out := runVerify(t, "--chain", dir, "--pub", key)
+	if code != 0 || !strings.Contains(out, "OK: 5 batches verified") {
+		t.Fatalf("code=%d out=%q", code, out)
+	}
+	dir, key, files = prunedFixture(t, 0, 3000)
+	if len(files) == 0 || len(files) >= 12 {
+		t.Fatalf("max_bytes did not prune: %d", len(files))
+	}
+	if code, out := runVerify(t, "--chain", dir, "--pub", key); code != 0 {
+		t.Fatalf("max_bytes pruned chain: code=%d out=%q", code, out)
+	}
+}
+
+func TestPrefixBeyondCheckpointDetected(t *testing.T) {
+	dir, key, files := prunedFixture(t, 5, 0)
+	os.Remove(files[0])
+	code, out := runVerify(t, "--chain", dir, "--pub", key)
+	if code != 1 || !strings.Contains(out, "batch 8:") || !strings.Contains(out, "no valid signed checkpoint covers it") {
+		t.Fatalf("code=%d out=%q", code, out)
+	}
+}
+
+func TestDeletedCheckpointDetectedByCLI(t *testing.T) {
+	dir, key, _ := prunedFixture(t, 5, 0)
+	os.Remove(filepath.Join(dir, chain.CheckpointFile))
+	code, out := runVerify(t, "--chain", dir, "--pub", key)
+	if code != 1 || !strings.Contains(out, "no valid signed checkpoint covers it") {
 		t.Fatalf("code=%d out=%q", code, out)
 	}
 }

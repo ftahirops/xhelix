@@ -34,7 +34,8 @@ func TestRotation_CapsBatchCount(t *testing.T) {
 	entries, _ := os.ReadDir(dir)
 	count := 0
 	for _, e := range entries {
-		if !e.IsDir() {
+		// checkpoint.json is not a batch file.
+		if !e.IsDir() && e.Name() != CheckpointFile {
 			count++
 		}
 	}
