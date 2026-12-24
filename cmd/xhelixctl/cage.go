@@ -275,6 +275,11 @@ func printCageDenials(out io.Writer, sock string) {
 		fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d\t%s\t%d\n", san(w.Workload), w.Denied, w.Tuples, w.Mixed, w.Evicted, last, w.Suppressed)
 	}
 	_ = tw.Flush()
+	for _, n := range names {
+		for _, t := range st.Workloads[n].Top {
+			fmt.Fprintf(out, "  %s  %s %s:%d/%s  denied %d, allowed %d\n", san(n), t.Op, san(t.IP), t.Port, san(t.Proto), t.Denied, t.Allowed)
+		}
+	}
 	if st.KernelLost > 0 || st.PollErrors > 0 {
 		fmt.Fprintf(out, "kernel could not record %d verdicts; %d failed counter reads (last: %s)\n", st.KernelLost, st.PollErrors, san(st.LastError))
 	}

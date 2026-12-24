@@ -382,7 +382,19 @@ func (l *Ledger) Poll() ([]Event, error) {
 				if s.allowed > 0 {
 					w.Mixed++
 				}
+				w.Top = append(w.Top, TupleView{Op: opName(k.kind), IP: ipString(k.ip), Port: k.port, Proto: protoName(k.proto), Denied: s.denied, Allowed: s.allowed})
 			}
+		}
+	}
+	for _, w := range ws {
+		sort.Slice(w.Top, func(i, j int) bool {
+			if w.Top[i].Denied != w.Top[j].Denied {
+				return w.Top[i].Denied > w.Top[j].Denied
+			}
+			return w.Top[i].IP+w.Top[i].Proto < w.Top[j].IP+w.Top[j].Proto
+		})
+		if len(w.Top) > maxTopTuples {
+			w.Top = w.Top[:maxTopTuples]
 		}
 	}
 	l.status.Workloads = ws
@@ -425,6 +437,34 @@ type WorkloadStatus struct {
 	LastDenial time.Time `json:"last_denial,omitempty"`
 	Pending    uint64    `json:"pending"`    // denied delta waiting for the summary budget
 	Suppressed uint64    `json:"suppressed"` // tuple events dropped by the budget
+	// Top is the most-denied destinations still held by the kernel (at most 10).
+	Top []TupleView `json:"top,omitempty"`
+}
+
+// TupleView is one denied destination as shown to the operator.
+type TupleView struct {
+	Op      string `json:"op"` // connect | bind
+	IP      string `json:"ip,omitempty"`
+	Port    uint16 `json:"port"`
+	Proto   string `json:"proto"`
+	Denied  uint64 `json:"denied"`
+	Allowed uint64 `json:"allowed"` // attempts of the same tuple the cage let through
+}
+
+const maxTopTuples = 10
+
+func opName(kind uint32) string {
+	if kind == egressguard.StatKindBind {
+		return "bind"
+	}
+	return "connect"
+}
+
+func ipString(a netip.Addr) string {
+	if !a.IsValid() {
+		return ""
+	}
+	return a.String()
 }
 
 // Status is the ledger's overall state.
@@ -455,6 +495,7 @@ func (l *Ledger) Status() Status {
 	s.Workloads = make(map[string]*WorkloadStatus, len(l.status.Workloads))
 	for k, v := range l.status.Workloads {
 		c := *v
+		c.Top = append([]TupleView(nil), v.Top...)
 		s.Workloads[k] = &c
 	}
 	return s

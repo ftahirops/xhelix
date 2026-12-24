@@ -113,6 +113,22 @@ func TestFloodIsRateLimitedAndLosesNoCount(t *testing.T) {
 	}
 }
 
+func TestStatusListsMostDeniedDestinations(t *testing.T) {
+	c := &clock{time.Unix(1000, 0)}
+	var ts []egressguard.DenyTuple
+	for i := 0; i < 15; i++ {
+		ts = append(ts, tup(netip.AddrFrom4([4]byte{10, 0, 0, byte(i + 1)}).String(), 443, uint64(i+1), 0))
+	}
+	l := newTest(&fakeSource{snap: snapOf(120, ts...)}, c)
+	if _, err := l.Poll(); err != nil {
+		t.Fatal(err)
+	}
+	top := l.Status().Workloads["app1"].Top
+	if len(top) != maxTopTuples || top[0].Denied != 15 || top[0].IP != "10.0.0.15" || top[0].Proto != "tcp" || top[9].Denied != 6 {
+		t.Fatalf("top: %+v", top)
+	}
+}
+
 func TestEvictionIsAccounted(t *testing.T) {
 	c := &clock{time.Unix(1000, 0)}
 	src := &fakeSource{snap: snapOf(100, tup("1.1.1.1", 80, 40, 0))}
