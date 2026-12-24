@@ -140,6 +140,11 @@ func TestObserveCageDNSTunnelAndBenign(t *testing.T) {
 	if len(alerts) != 1 || alerts[0].RuleID != "cage.dns_tunnel" {
 		t.Fatalf("want exactly one cage.dns_tunnel alert, got %d", len(alerts))
 	}
+	// The raw capture record must not ride along: the alert bus cannot size or
+	// snapshot it and silently drops the alert (found on a VM).
+	if alerts[0].Event.Raw != nil {
+		t.Fatalf("alert carries the raw DNS capture (%T): the bus would drop it", alerts[0].Event.Raw)
+	}
 	if alerts[0].Event.Tags["cage_workload"] != "app1" || alerts[0].Event.Tags["dnstunnel_reg_domain"] != "evil.net" {
 		t.Fatalf("alert lacks identity: %v", alerts[0].Event.Tags)
 	}

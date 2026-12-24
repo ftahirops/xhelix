@@ -159,6 +159,7 @@ func (p *Pipeline) enrichCagePivot(ev *model.Event) {
 		cp.connEv = map[uint16]model.Event{}
 	}
 	keep := *ev
+	keep.Raw = nil
 	keep.Tags = pivotCloneTags(ev.Tags)
 	cp.connEv[uint16(port)] = keep
 	cp.mu.Unlock()
@@ -235,6 +236,7 @@ func (p *Pipeline) observeCageDNS(ev model.Event) {
 	ae := ev
 	ae.Tags = pivotCloneTags(ev.Tags)
 	ae.Severity = model.SeverityHigh
+	ae.Raw = nil // the bus cannot size/snapshot a capture record and would drop the alert
 	ae.Tags["cage_workload"] = w
 	ae.Tags["dns_qname"] = name
 	ae.Tags["dns_qtype"] = qtype
