@@ -457,7 +457,9 @@ func TestPolicyWiringUsesRealShadowGate(t *testing.T) {
 		rel, _ := filepath.Rel(root, path)
 		if d.IsDir() {
 			switch rel {
-			case ".git", "vendor", "node_modules":
+			// ".claude": agent worktrees under the repo hold copies of these files
+			// and are not part of the build (Go ignores dot-directories).
+			case ".git", ".claude", "vendor", "node_modules":
 				return filepath.SkipDir
 			}
 			return nil

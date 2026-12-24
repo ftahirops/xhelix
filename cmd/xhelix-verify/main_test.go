@@ -123,11 +123,18 @@ func TestDroppedMiddleBatchDetected(t *testing.T) {
 	}
 }
 
-func TestDroppedFirstBatchDetected(t *testing.T) {
+// KNOWN LIMIT, not a goal. The verifier anchors on the FIRST RETAINED batch's
+// signed previous-hash, because the chain legitimately prunes its oldest batches
+// (chain.max_batches / chain.max_bytes) and the old rule made every pruned chain
+// fail verification. The price: deleting a prefix of the chain is accepted. Only
+// the off-host mirror (or a signed pruning checkpoint, not built yet) covers it.
+// When the checkpoint lands this test must change to expect detection of a
+// prefix removal that is not recorded in the checkpoint.
+func TestDroppedFirstBatchIsAKnownLimit(t *testing.T) {
 	dir, key, files := fixture(t)
 	os.Remove(files[0])
 	code, out := runVerify(t, "--chain", dir, "--pub", key)
-	if code != 1 || !strings.Contains(out, "after 0 batches") || !strings.Contains(out, "prev_hash mismatch") {
+	if code != 0 || !strings.Contains(out, "OK: 3 batches verified") {
 		t.Fatalf("code=%d out=%q", code, out)
 	}
 }
