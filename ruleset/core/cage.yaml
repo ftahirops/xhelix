@@ -11,7 +11,7 @@
 # has used them to leave.
 ---
 id: workload_left_cage_slice
-category: incident
+category: hard_deny
 desc: A process of a registered workload moved a task out of the workload's cage slice
 severity: critical
 mitre: [T1562, T1611]
