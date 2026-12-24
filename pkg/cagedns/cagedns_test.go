@@ -385,12 +385,71 @@ func TestRefresherUnionAndOnlyOnChange(t *testing.T) {
 	}
 }
 
+// With nothing resolved the desired set is the static policy. The kernel's
+// real state is unknown on first sight (pins survive a restart), so the first
+// cycle reconciles ONCE to exactly the static set; later cycles do nothing.
 func TestRefresherNoCallWhenNothingResolvedAndStaticOnly(t *testing.T) {
 	rig := newRig(t, oneName(), ep("203.0.113.9", 5432))
 	rig.look.fail(errors.New("servfail"))
 	rig.ref.Refresh(context.Background())
-	if rig.upd.calls != 0 {
-		t.Fatalf("update with nothing resolved: %d", rig.upd.calls)
+	if rig.upd.calls != 1 || ips(rig.upd.last) != "203.0.113.9:5432" {
+		t.Fatalf("first sight must reconcile the kernel to the static set once: calls=%d last=%q", rig.upd.calls, ips(rig.upd.last))
+	}
+	rig.clock.Add(5 * time.Minute)
+	rig.ref.Refresh(context.Background())
+	if rig.upd.calls != 1 {
+		t.Fatalf("an unchanged set was pushed again: %d calls", rig.upd.calls)
+	}
+}
+
+// Independent review finding: after a daemon restart the kernel still holds the
+// previous run's set. Assuming it held only the static policy meant
+// "desired == static" never reached the kernel and revoked addresses stayed
+// allowed. A FRESH refresher must reconcile an armed workload even when its
+// declaration was removed while the daemon was down.
+func TestRefresherFirstSightReconcilesArmedWorkloadWithoutDeclaration(t *testing.T) {
+	clock := &fakeClock{t: time.Unix(1_700_000_000, 0)}
+	upd := &fakeUpdater{}
+	ref, err := NewRefresher(RefresherOptions{
+		Resolver: NewResolver(ResolverOptions{Lookup: &fakeLookup{ans: map[string][]string{}, ttl: time.Minute}, Now: clock.Now, RatePerSecond: 1000, Burst: 1000}),
+		Updater:  upd, Now: clock.Now,
+		Decls: func() (map[string]Decl, error) { return map[string]Decl{}, nil }, // declaration gone
+		Static: func(string) ([]egressguard.Endpoint, error) {
+			return []egressguard.Endpoint{ep("203.0.113.9", 5432)}, nil
+		},
+		Armed: func() []string { return []string{"dnsapp"} },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref.Refresh(context.Background())
+	if upd.calls != 1 || ips(upd.last) != "203.0.113.9:5432" {
+		t.Fatalf("the stale dynamic set was not narrowed back to the static policy: calls=%d last=%q", upd.calls, ips(upd.last))
+	}
+	ref.Refresh(context.Background())
+	if upd.calls != 1 {
+		t.Fatalf("pushed again: %d", upd.calls)
+	}
+}
+
+// The kernel state stays "unknown" until a replace has SUCCEEDED, so a failed
+// first reconcile is retried every cycle, not assumed done.
+func TestRefresherFailedFirstReconcileIsRetried(t *testing.T) {
+	rig := newRig(t, oneName(), ep("203.0.113.9", 5432))
+	rig.look.fail(errors.New("servfail"))
+	rig.upd.err = errors.New("not armed")
+	rig.ref.Refresh(context.Background())
+	rig.ref.Refresh(context.Background())
+	if rig.upd.calls != 2 {
+		t.Fatalf("a failed first reconcile was not retried: %d calls", rig.upd.calls)
+	}
+	rig.upd.mu.Lock()
+	rig.upd.err = nil
+	rig.upd.mu.Unlock()
+	rig.ref.Refresh(context.Background())
+	rig.ref.Refresh(context.Background())
+	if rig.upd.calls != 3 {
+		t.Fatalf("after one success it must stop: %d calls", rig.upd.calls)
 	}
 }
 

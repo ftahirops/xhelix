@@ -534,3 +534,20 @@ func TestConcurrentArmInstallsOnce(t *testing.T) {
 		t.Fatalf("ok=%d failed=%d installs=%d, want exactly one install", okN, failN, e.g.installs)
 	}
 }
+
+func TestReceiptWorkloadsListsOnlyReceipts(t *testing.T) {
+	e := newEnv(t)
+	if got := e.a.ReceiptWorkloads(); len(got) != 0 {
+		t.Fatalf("before arming: %v", got)
+	}
+	if _, err := e.a.Arm("app1", ""); err != nil {
+		t.Fatal(err)
+	}
+	// noise that is not a receipt must not be listed
+	_ = os.WriteFile(filepath.Join(e.a.Dir, "app1.json.tmp"), []byte("x"), 0o600)
+	_ = os.WriteFile(filepath.Join(e.a.Dir, "notes.txt"), []byte("x"), 0o600)
+	_ = os.Mkdir(filepath.Join(e.a.Dir, "dir.json"), 0o700)
+	if got := e.a.ReceiptWorkloads(); len(got) != 1 || got[0] != "app1" {
+		t.Fatalf("receipts: %v", got)
+	}
+}

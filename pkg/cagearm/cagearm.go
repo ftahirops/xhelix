@@ -383,6 +383,24 @@ func (a *Armer) sliceReplaced(name string, rec Record) (bool, error) {
 	return id != rec.SliceID, nil
 }
 
+// ReceiptWorkloads lists the workloads that have a receipt (cheap: no kernel or
+// systemd calls). The hostname refresher reconciles each of them on first sight.
+func (a *Armer) ReceiptWorkloads() []string {
+	entries, err := os.ReadDir(a.Dir)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		n := e.Name()
+		if !e.IsDir() && len(n) > 5 && n[len(n)-5:] == ".json" {
+			out = append(out, n[:len(n)-5])
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
 // StatusAll reports every registered workload and every receipt on disk.
 func (a *Armer) StatusAll() []Status {
 	names := map[string]bool{}

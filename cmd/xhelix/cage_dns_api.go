@@ -21,6 +21,9 @@ import (
 // rather than resolving names it cannot apply.
 var cageAllowUpdater cagedns.AllowUpdater
 
+// cageArmedWorkloads lists workloads with a cage receipt (set with the updater).
+var cageArmedWorkloads func() []string
+
 const cageDNSInterval = time.Minute
 
 var cageDNSRefresher atomic.Pointer[cagedns.Refresher]
@@ -53,6 +56,7 @@ func registerCageDNS(ctx context.Context, srv *localapi.Server, enabled bool, lo
 			Updater:  cageAllowUpdater,
 			Decls:    func() (map[string]cagedns.Decl, error) { return cagedns.LoadDir(cagedns.DefaultDir) },
 			Static:   cageStaticEndpoints,
+			Armed:    cageArmedWorkloads,
 		})
 		if err != nil {
 			log.Error("cage dns refresher not started", "err", err)

@@ -39,7 +39,12 @@ type RefresherOptions struct {
 	Decls func() (map[string]Decl, error)
 	// Static returns the workload's static policy endpoints. An error skips
 	// the workload this cycle (nothing is changed).
-	Static            func(workload string) ([]egressguard.Endpoint, error)
+	Static func(workload string) ([]egressguard.Endpoint, error)
+	// Armed lists every workload that has an armed cage (usually the receipt
+	// directory). Each is reconciled on first sight even without a declaration, so
+	// a declaration removed while the daemon was down still narrows the kernel set
+	// back to the static policy. nil: only declared workloads are managed.
+	Armed             func() []string
 	Now               func() time.Time
 	MinUpdateInterval time.Duration
 	MaxStale          time.Duration
@@ -163,6 +168,11 @@ func (r *Refresher) Refresh(ctx context.Context) {
 		managed[w] = true
 	}
 	r.mu.Unlock()
+	if r.o.Armed != nil {
+		for _, w := range r.o.Armed() {
+			managed[w] = true
+		}
+	}
 
 	names := make([]string, 0, len(managed))
 	for w := range managed {
@@ -192,11 +202,12 @@ func (r *Refresher) refreshOne(ctx context.Context, workload string, decl Decl, 
 	for _, e := range static {
 		staticSet[e] = struct{}{}
 	}
-	if !ws.haveApplied {
-		// The cage was armed from the static policy; that is what the kernel
-		// holds until the first successful update.
-		ws.applied, ws.haveApplied = staticSet, true
-	}
+	// The kernel's allow set is UNKNOWN until one replace has succeeded: the
+	// kernel pins survive a daemon restart, so it may still hold addresses from a
+	// previous run's names (independent review, 2026-12-24). Assuming it holds
+	// only the static policy made "desired == static" skip the update forever and
+	// left revoked addresses allowed. haveApplied is set only by a successful
+	// ReplaceAllows, so the first cycle always reconciles.
 	want := map[Name]bool{}
 	for _, n := range decl.Names {
 		want[n] = true
@@ -251,7 +262,7 @@ func (r *Refresher) refreshOne(ctx context.Context, workload string, decl Decl, 
 			desired[egressguard.Endpoint{IP: a, Protocol: n.ProtoNumber(), Port: n.Port}] = struct{}{}
 		}
 	}
-	if sameSet(desired, ws.applied) {
+	if ws.haveApplied && sameSet(desired, ws.applied) {
 		return
 	}
 	if ws.updates > 0 && now.Sub(ws.lastUpdate) < r.o.MinUpdateInterval {
@@ -262,7 +273,7 @@ func (r *Refresher) refreshOne(ctx context.Context, workload string, decl Decl, 
 		r.lastErr = workload + ": " + ws.lastErr
 		return // applied unchanged: the kernel still holds the old set
 	}
-	ws.applied, ws.lastUpdate = desired, now
+	ws.applied, ws.haveApplied, ws.lastUpdate = desired, true, now
 	ws.updates++
 }
 

@@ -121,7 +121,10 @@ func newCageArmer(guard func() egressguard.Guard, log *slog.Logger) *cagearm.Arm
 // wireCageAllowUpdater connects the hostname refresher (cage.dns_refresh) to the
 // kernel's atomic allow-set replacement through the armer. It must run before
 // registerCageDNS. Without it the refresher never starts.
-func wireCageAllowUpdater(a *cagearm.Armer) { cageAllowUpdater = cagearm.NewAllowUpdater(a) }
+func wireCageAllowUpdater(a *cagearm.Armer) {
+	cageAllowUpdater = cagearm.NewAllowUpdater(a)
+	cageArmedWorkloads = a.ReceiptWorkloads
+}
 
 // registerCageHandlers wires cage.* and re-arms caged workloads. It must run
 // BEFORE the daemon reports ready, so a workload ordered After=xhelix.service
