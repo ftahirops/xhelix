@@ -274,3 +274,20 @@ func TestLoadPublicKeyForms(t *testing.T) {
 		t.Error("non-hex 64-char key accepted")
 	}
 }
+
+// A raw 32-byte key whose first or last byte is whitespace used to be trimmed to 31
+// bytes before the raw-length check and rejected (about 5% of random keys; seen as a
+// flaky TestLoadPublicKeyForms). The raw form must be recognised before trimming.
+func TestLoadPublicKeyRawKeyWithWhitespaceEdgeBytes(t *testing.T) {
+	d := t.TempDir()
+	for name, edge := range map[string][2]byte{"last-newline": {0x41, '\n'}, "first-space": {' ', 0x41}, "both": {'\t', '\r'}} {
+		key := bytes.Repeat([]byte{0x7f}, ed25519.PublicKeySize)
+		key[0], key[len(key)-1] = edge[0], edge[1]
+		f := filepath.Join(d, name)
+		os.WriteFile(f, key, 0o600)
+		got, err := loadPublicKey(f)
+		if err != nil || !bytes.Equal(got, key) {
+			t.Errorf("%s: raw key with whitespace edge byte not loaded: %v", name, err)
+		}
+	}
+}

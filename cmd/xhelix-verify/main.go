@@ -55,6 +55,11 @@ func loadPublicKey(path string) (ed25519.PublicKey, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Raw form FIRST, untrimmed: a random 32-byte key can start or end with a
+	// whitespace byte, and trimming it first turned ~5% of raw keys into 31 bytes.
+	if len(body) == ed25519.PublicKeySize {
+		return ed25519.PublicKey(body), nil
+	}
 	body = []byte(strings.TrimSpace(string(body)))
 	// Hex form?
 	if len(body) == ed25519.PublicKeySize*2 {
