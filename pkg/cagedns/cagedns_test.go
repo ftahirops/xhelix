@@ -677,12 +677,22 @@ func TestRefresherLoopbackAndMetadataRefusedUnlessStaticallyListed(t *testing.T)
 		if ips(rig.upd.last) != "203.0.113.9:5432" {
 			t.Errorf("%s reached the kernel: %s", bad, ips(rig.upd.last))
 		}
-		// listed exactly in the static policy (any port): then it is allowed on the name's port
-		rig2 := newRig(t, oneName(), ep(bad, 80))
+		// listed in the static policy on a DIFFERENT port: the signed policy never
+		// allowed bad:443, so DNS must not create that tuple (security review
+		// 2026-12-24: the exemption used to be workload-wide by IP only).
+		rig3 := newRig(t, oneName(), ep(bad, 80))
+		rig3.look.set("api.example.com", bad)
+		rig3.ref.Refresh(context.Background())
+		if ips(rig3.upd.last) != bad+":80" {
+			t.Errorf("%s listed only on port 80 was widened to the name's port: %s", bad, ips(rig3.upd.last))
+		}
+		// listed exactly (same address, port and protocol) in the static policy: the
+		// name may resolve to it, and nothing beyond what the policy already holds appears.
+		rig2 := newRig(t, oneName(), ep(bad, 443))
 		rig2.look.set("api.example.com", bad)
 		rig2.ref.Refresh(context.Background())
-		if ips(rig2.upd.last) != bad+":443,"+bad+":80" && ips(rig2.upd.last) != bad+":80,"+bad+":443" {
-			t.Errorf("%s explicitly listed was not applied: %s", bad, ips(rig2.upd.last))
+		if ips(rig2.upd.last) != bad+":443" {
+			t.Errorf("%s explicitly listed on the name's port was not applied: %s", bad, ips(rig2.upd.last))
 		}
 	}
 }

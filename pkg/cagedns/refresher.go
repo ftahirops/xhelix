@@ -190,10 +190,8 @@ func (r *Refresher) refreshOne(ctx context.Context, workload string, now time.Ti
 		return
 	}
 	staticSet := map[egressguard.Endpoint]struct{}{}
-	explicit := Explicit{}
 	for _, e := range allowed.Static {
 		staticSet[e] = struct{}{}
-		explicit[e.IP] = struct{}{}
 	}
 	// A bad name list (too many, wildcard, IP literal, duplicate...) is
 	// refused WHOLE and the workload falls back to its static set: the policy
@@ -233,6 +231,16 @@ func (r *Refresher) refreshOne(ctx context.Context, workload string, now time.Ti
 	}
 	results := make([]result, 0, len(decl.Names))
 	for _, n := range decl.Names {
+		// The restricted-range exemption is per NAME: only an address the signed
+		// policy already allows on THIS name's port and protocol may resolve to a
+		// loopback/metadata/private address. A workload-wide exemption by IP let a
+		// name on port 443 create <loopback>:443 because <loopback>:80 was listed.
+		explicit := Explicit{}
+		for _, e := range allowed.Static {
+			if e.Port == n.Port && e.Protocol == n.ProtoNumber() {
+				explicit[e.IP] = struct{}{}
+			}
+		}
 		a, err := r.o.Resolver.Resolve(ctx, n.Host, explicit)
 		results = append(results, result{n, a, err})
 	}
