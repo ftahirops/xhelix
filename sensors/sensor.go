@@ -30,6 +30,13 @@ type ScopeWorkload struct {
 	Slice   string // cage-slice cgroup directory
 	Emitted uint64 // events written to the ring for this workload
 	Lost    uint64 // events of this workload the kernel could not write
+	// LostBytes: flow bytes (net_bytes deltas) the kernel could not report at
+	// the end of a flow. Their events are also counted in Lost.
+	LostBytes uint64
+	// FlowFallback: byte reports that bypassed the in-kernel flow aggregation
+	// because the flow table was full or this workload held its share of it.
+	// Each is a per-call event, bounded by the workload's ring fairness budget.
+	FlowFallback uint64
 }
 
 type Health struct {

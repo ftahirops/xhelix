@@ -569,6 +569,7 @@ func (b *linuxBackend) loadELF(parent context.Context, path string) error {
 
 	// Attach tracepoint and kprobe programs by name pattern
 	secStates := map[string]string{} // section -> attach state (for kprobe/kretprobe pairing)
+	var moveHooks []deferredProg     // cgroup-move: tracepoint + kprobe fallback
 	for name, prog := range coll.Programs {
 		ps := spec.Programs[name]
 		if ps == nil {
@@ -672,7 +673,25 @@ func (b *linuxBackend) loadELF(parent context.Context, path string) error {
 			continue
 		case sec == "uretprobe/SSL_read":
 			continue
-		case sec == "kprobe/cgroup_attach_task", sec == "kprobe/cgroup_post_fork":
+		case sec == "tp/cgroup/cgroup_attach_task", sec == "kprobe/cgroup_attach_task":
+			// One report, two possible hooks: the stable tracepoint is the
+			// primary and the kprobe (a static function: it can be inlined or
+			// renamed) only a fallback, so they are decided together after
+			// the loop and never both attached (that would double-report).
+			moveHooks = append(moveHooks, deferredProg{name: name, sec: sec, prog: prog})
+			continue
+		case sec == "tp/cgroup/cgroup_mkdir":
+			// Puts a registered slice in scope at creation (scoped mode only;
+			// it emits nothing in host mode, so there a missing tracepoint
+			// loses no coverage). In scoped mode a failure is a skipped
+			// program: coverage incomplete, and the slice-creation blind
+			// window falls back to the userspace refresh interval.
+			lnk, err = link.Tracepoint("cgroup", "cgroup_mkdir", prog, nil)
+			if err != nil && b.cfg.ScopeSlices == nil {
+				b.recordProgramHealth(name, sec, "not_loaded", "scoped-mode hook; tracepoint unavailable: "+err.Error())
+				continue
+			}
+		case sec == "kprobe/cgroup_post_fork":
 			// Scoped-mode reports of a workload process moving a task to
 			// another cgroup (by writing cgroup.procs, or by starting a child
 			// there with CLONE_INTO_CGROUP). They emit nothing in host mode,
@@ -733,6 +752,7 @@ func (b *linuxBackend) loadELF(parent context.Context, path string) error {
 			}
 		}
 	}
+	b.attachCgroupMoveHooks(moveHooks)
 	if b.cfg.DNSCapture {
 		if bad := dnsPairMismatches(secStates); len(bad) > 0 {
 			b.dnsAttrBroken.Store(true)
