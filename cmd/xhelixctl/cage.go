@@ -172,6 +172,7 @@ func newCageAddCmd() *cobra.Command {
 			}
 			out := cmd.OutOrStdout()
 			fmt.Fprintf(out, "Armed workload %s: policy version %d, %d allowed egress entries, slice cgroup id %d.\n", san(rec.Workload), rec.PolicyVersion, rec.Entries, rec.SliceID)
+			fmt.Fprintln(out, inboundSummary(rec))
 			reg, err := cageworkload.Load(dir)
 			if err != nil {
 				return err

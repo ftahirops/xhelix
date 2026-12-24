@@ -13,6 +13,7 @@ import (
 
 	"github.com/xhelix/xhelix/pkg/cagearm"
 	"github.com/xhelix/xhelix/pkg/cageworkload"
+	"github.com/xhelix/xhelix/pkg/egressguard"
 	"github.com/xhelix/xhelix/pkg/localapi"
 )
 
@@ -254,5 +255,25 @@ func TestCageRun(t *testing.T) {
 	execed = nil
 	if _, err := runCageCmd("run", "app2", "/bin/true", "--dir", dir, "--sock", missing, "--receipts", rec); err == nil || !strings.Contains(err.Error(), "cannot confirm") || execed != nil {
 		t.Errorf("caged workload with the daemon down: err=%v execed=%q; the launcher must fail closed", err, execed)
+	}
+}
+
+func TestInboundSummary(t *testing.T) {
+	rec := func(in *egressguard.InboundReceipt) cagearm.Record {
+		var r cagearm.Record
+		r.Receipt.Inbound = in
+		return r
+	}
+	if got := inboundSummary(rec(nil)); !strings.Contains(got, "egress only") {
+		t.Errorf("no inbound receipt: %q", got)
+	}
+	got := inboundSummary(rec(&egressguard.InboundReceipt{Generation: 1, ProgramIDs: [2]uint32{1, 2}}))
+	if !strings.Contains(got, "WARNING") || !strings.Contains(got, "NO listen entries") || !strings.Contains(got, "will not start") {
+		t.Errorf("an empty listen set must warn loudly: %q", got)
+	}
+	got = inboundSummary(rec(&egressguard.InboundReceipt{Generation: 1, ProgramIDs: [2]uint32{1, 2},
+		Ports: []egressguard.InboundPort{{Protocol: 6, Port: 8080}, {Protocol: 17, Port: 53}}}))
+	if !strings.Contains(got, "tcp/8080") || !strings.Contains(got, "udp/53") || strings.Contains(got, "WARNING") {
+		t.Errorf("listen set: %q", got)
 	}
 }
