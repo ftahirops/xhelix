@@ -12,6 +12,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"log"
@@ -98,9 +99,9 @@ func listAnchorsHandler(st *source.Store) http.HandlerFunc {
 			// which JavaScript Numbers can't represent precisely
 			// beyond 2^53. Treat as opaque tokens on the wire.
 			fmt.Fprintf(w,
-				`{"id":"%d","kind":%q,"actor":%q,"source_ip":%q,"unit":%q,"created":%q,"parent_anchor_id":"%d","event_count":%d}`,
-				uint64(a.ID), a.Kind.String(), jsonEsc(a.Actor), a.SourceIP,
-				jsonEsc(a.Unit), a.CreatedAt.UTC().Format(time.RFC3339), parent, cnt)
+				`{"id":"%d","kind":%s,"actor":%s,"source_ip":%s,"unit":%s,"created":%s,"parent_anchor_id":"%d","event_count":%d}`,
+				uint64(a.ID), jsonStr(a.Kind.String()), jsonStr(a.Actor), jsonStr(a.SourceIP),
+				jsonStr(a.Unit), jsonStr(a.CreatedAt.UTC().Format(time.RFC3339)), parent, cnt)
 		}
 		fmt.Fprint(w, `]`)
 	}
@@ -120,26 +121,10 @@ func withCORS(h http.Handler) http.Handler {
 	})
 }
 
-// jsonEsc minimal JSON-escape for actor / unit fields. Avoids pulling
-// encoding/json for this hot list endpoint; only handles the cases
-// realistic operator inputs produce.
-func jsonEsc(s string) string {
-	r := ""
-	for _, c := range s {
-		switch c {
-		case '"', '\\':
-			r += "\\" + string(c)
-		case '\n':
-			r += "\\n"
-		case '\t':
-			r += "\\t"
-		default:
-			if c < 0x20 {
-				r += " "
-			} else {
-				r += string(c)
-			}
-		}
-	}
-	return r
+// jsonStr returns s as a JSON string literal. Actor / unit / IP come
+// from the monitored host, so they must be escaped by encoding/json
+// (not %q, which emits Go escapes such as \x7f that are invalid JSON).
+func jsonStr(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
 }
