@@ -186,6 +186,9 @@ func registerCageHandlers(srv *localapi.Server, guard func() egressguard.Guard, 
 		if err := armer.Disarm(r.Workload); err != nil {
 			return nil, err
 		}
+		if ref := cageDNSRefresher.Load(); ref != nil {
+			ref.Forget(r.Workload) // its kernel set is gone; a later arm starts from the static policy
+		}
 		log.Warn("workload cage removed", "workload", r.Workload)
 		return map[string]any{"ok": true}, nil
 	})

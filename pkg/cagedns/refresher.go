@@ -148,6 +148,15 @@ func sameSet(a, b map[egressguard.Endpoint]struct{}) bool {
 	return true
 }
 
+// Forget drops everything known about a workload's kernel set. Call it when
+// the cage is removed: a cage armed again later starts from the static policy,
+// so its first cycle must reconcile at once (no stale "applied", no rate limit).
+func (r *Refresher) Forget(workload string) {
+	r.mu.Lock()
+	delete(r.work, workload)
+	r.mu.Unlock()
+}
+
 // Refresh runs one cycle over every managed workload.
 func (r *Refresher) Refresh(ctx context.Context) {
 	r.runMu.Lock()
