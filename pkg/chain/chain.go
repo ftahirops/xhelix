@@ -73,18 +73,25 @@ type Chain struct {
 	// × hundreds of batches/hour). Recommended: 2000-5000 for typical
 	// workloads (covers ~6-24h of history at default event volume).
 	//
-	// Rotation breaks chain.Verify back to genesis after old batches
-	// are removed; the verifier still validates any contiguous range
-	// from the oldest surviving batch forward. This is the right
-	// tradeoff for an endpoint EDR — long-window forensics belongs
-	// off-host.
+	// Pruning writes a signed checkpoint.json (see checkpoint.go) before
+	// deleting, so chain.Verify can tell legitimate pruning from a deleted
+	// prefix. Long-window forensics still belongs off-host.
 	MaxBatches int
+
+	// MaxBytes caps the total size of the *.bin files kept in Dir, with the
+	// same oldest-first pruning as MaxBatches (whichever cap is hit first
+	// wins). The newest batch is always kept. 0 = no byte cap.
+	MaxBytes int64
 
 	mu          sync.Mutex
 	current     []model.Event
 	bodyBytes   int
 	nextBatchID uint64
 	prevHash    [32]byte
+
+	// pruneHook, if set, runs before each pruned file is removed; a non-nil
+	// return aborts the prune (test-only crash injection).
+	pruneHook func(i int) error
 }
 
 // New creates (or resumes) a chain rooted at dir.
@@ -270,7 +277,7 @@ func (c *Chain) finalizeBatchLocked() (FinalizedBatch, error) {
 	// Rotate: delete oldest batches if we exceed MaxBatches. 0 = no
 	// rotation (legacy unbounded growth). Operators should set this
 	// in config — typical: 2000-5000.
-	if c.MaxBatches > 0 {
+	if c.MaxBatches > 0 || c.MaxBytes > 0 {
 		_ = c.rotateLocked()
 	}
 	return finalized, nil
@@ -284,14 +291,54 @@ func (c *Chain) rotateLocked() error {
 	if err != nil {
 		return err
 	}
-	excess := len(files) - c.MaxBatches
-	if excess <= 0 {
-		return nil
-	}
 	// batchFiles returns sorted by name (which is hex batch ID) —
 	// oldest first.
-	for i := 0; i < excess; i++ {
-		_ = os.Remove(files[i])
+	remove := 0
+	if c.MaxBatches > 0 && len(files) > c.MaxBatches {
+		remove = len(files) - c.MaxBatches
+	}
+	if c.MaxBytes > 0 {
+		sizes := make([]int64, len(files))
+		var total int64
+		for i, f := range files {
+			if st, err := os.Stat(f); err == nil {
+				sizes[i] = st.Size()
+			}
+			total += sizes[i]
+		}
+		// Drop what the batch cap already removes, then keep dropping the
+		// oldest until under the byte cap. Never drop the newest batch.
+		for i := 0; i < remove; i++ {
+			total -= sizes[i]
+		}
+		for remove < len(files)-1 && total > c.MaxBytes {
+			total -= sizes[remove]
+			remove++
+		}
+	}
+	if remove == 0 {
+		return nil
+	}
+	// Record the new anchor BEFORE deleting anything, so the verifier never
+	// sees missing batches without a covering signed checkpoint. If the
+	// checkpoint cannot be written or the retained successor cannot be read,
+	// nothing is deleted (fail closed; the next finalize retries).
+	next, _, err := readBatch(files[remove])
+	if err != nil {
+		return fmt.Errorf("chain prune: read first retained batch: %w", err)
+	}
+	if err := writeCheckpoint(c.Dir, c.PrivKey, next.PrevHash, next.BatchID, time.Now()); err != nil {
+		return fmt.Errorf("chain prune: write checkpoint: %w", err)
+	}
+	for i := 0; i < remove; i++ {
+		if c.pruneHook != nil {
+			if err := c.pruneHook(i); err != nil {
+				return err
+			}
+		}
+		if err := os.Remove(files[i]); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -325,11 +372,35 @@ func Verify(dir string, pub ed25519.PublicKey) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	var prevHash [32]byte
+	var prevHash, cpAnchor [32]byte
+	var firstID, cpPruned uint64
+	var needCP, covered bool
 	for i, f := range files {
 		hdr, body, err := readBatch(f)
 		if err != nil {
 			return i, fmt.Errorf("read batch %s: %w", f, err)
+		}
+		if i == 0 {
+			prevHash = hdr.PrevHash
+			if prevHash != ([32]byte{}) {
+				// The chain does not start at genesis, so a prefix is
+				// missing. That is legitimate only if the daemon pruned it
+				// and recorded a signed checkpoint covering it.
+				firstID = hdr.BatchID
+				anchor, pruned, cerr := loadCheckpoint(dir, pub)
+				if cerr != nil {
+					return 0, fmt.Errorf("batch %d: a prefix of the chain is missing and no valid signed checkpoint covers it (%v)", hdr.BatchID, cerr)
+				}
+				needCP, cpAnchor, cpPruned = true, anchor, pruned
+			}
+		}
+		// The checkpoint anchor must be the PrevHash of a retained batch whose
+		// id equals the pruned count. Normally that is the first batch; after a
+		// crash between writing the checkpoint and deleting the pruned files
+		// it can be a later one (the checkpoint is written first on purpose).
+		// A stale checkpoint matches no retained batch.
+		if needCP && hdr.PrevHash == cpAnchor && hdr.BatchID == cpPruned {
+			covered = true
 		}
 		if hdr.PrevHash != prevHash {
 			return i, fmt.Errorf("batch %d: prev_hash mismatch", hdr.BatchID)
@@ -342,6 +413,9 @@ func Verify(dir string, pub ed25519.PublicKey) (int, error) {
 			return i, fmt.Errorf("batch %d: signature invalid", hdr.BatchID)
 		}
 		prevHash = sha256.Sum256(append(headerBytes(hdr), body...))
+	}
+	if needCP && !covered {
+		return 0, fmt.Errorf("batch %d: a prefix of the chain is missing and no valid signed checkpoint covers it (checkpoint is stale or does not match)", firstID)
 	}
 	return len(files), nil
 }
