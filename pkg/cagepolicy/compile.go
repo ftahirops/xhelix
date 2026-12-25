@@ -393,6 +393,9 @@ func normPort(s string) string {
 	return s
 }
 
+// concreteTransport reports a key transport that names exactly tcp or udp.
+func concreteTransport(t string) bool { return t == "tcp" || t == "udp" }
+
 type deniedRef struct{ id, key, marker, peer, transport string }
 
 // denyIndex indexes rejected and deferred items by normalised behaviour.
@@ -418,10 +421,12 @@ func denyIndex(c review.Candidate) denyIdx {
 // classes must match (or the denial must be peer-less).
 func (d denyIdx) conflict(a behaviour) (deniedRef, bool) {
 	for _, r := range d[a.class+"\x00"+a.id] {
-		if a.class == "egress" && a.transport != "" && r.transport != "" && a.transport != r.transport {
-			// An egress key carries its transport: a denial of UDP never
-			// blocks the TCP tuple. A transport-less (legacy) key on either
-			// side covers every transport of its ip:port.
+		if a.class == "egress" && concreteTransport(a.transport) && concreteTransport(r.transport) && a.transport != r.transport {
+			// An egress key carries its transport: a denial of concrete UDP
+			// never blocks the TCP tuple. A transport-less (legacy) or
+			// "unknown" key on either side covers every transport of its
+			// ip:port (a bare connect() names no transport, so rejecting it
+			// must not leave a tcp/udp allow open).
 			continue
 		}
 		if a.class != "listen" || a.peer == "" || r.peer == "" || a.peer == r.peer {
