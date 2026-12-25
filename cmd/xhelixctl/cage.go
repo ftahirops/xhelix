@@ -27,7 +27,8 @@ import (
 // PRINT the unit files for the owner to install.
 func newCageCmd() *cobra.Command {
 	root := &cobra.Command{Use: "cage", Short: "Workload cage: per-application default-deny egress (registry only so far; nothing is caged by these commands)"}
-	root.AddCommand(newCageWorkloadCmd(), newCageAddCmd(), newCageStatusCmd(), newCageRemoveCmd(), newCageVerifyCmd(), newCageRunCmd(), newCageRunContainerCmd(), newCageDNSCmd())
+	root.AddCommand(newCageWorkloadCmd(), newCageAddCmd(), newCageStatusCmd(), newCageRemoveCmd(), newCageVerifyCmd(), newCageRunCmd(), newCageRunContainerCmd(), newCageDNSCmd(),
+		newCageBoundaryCmd(), newCageExplainCmd()) // read-only views: cage_explain.go
 	return root
 }
 
