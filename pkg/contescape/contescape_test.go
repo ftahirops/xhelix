@@ -155,3 +155,20 @@ func TestBasename(t *testing.T) {
 		t.Fatal("basename of bare name failed")
 	}
 }
+
+// runc re-execs itself as "runc:[2:INIT]" (the comm of every container's init
+// before it drops to the container user); VM-observed on every container start
+// as a high-severity pivot_root/unshare finding.
+func TestRuncInitCommIsKnownRuntime(t *testing.T) {
+	for _, comm := range []string{"runc:[2:INIT]", "runc:[1:CHILD]", "runc:[0:PARENT]"} {
+		if f := Classify(Spec{Syscall: SyscallPivotRoot, Comm: comm, CGroupClass: "container"}); f.Severity >= SeverityHigh {
+			t.Errorf("pivot_root by %s: severity %s, want below high", comm, f.Severity)
+		}
+		if f := Classify(Spec{Syscall: SyscallUnshare, Flags: CLONE_NEWNS | CLONE_NEWPID, Comm: comm, CGroupClass: "container"}); f.Severity >= SeverityHigh {
+			t.Errorf("unshare by %s: severity %s, want below high", comm, f.Severity)
+		}
+	}
+	if isKnownRuntime("runcx") || isKnownRuntime("runc:[evil") {
+		t.Error("only runc:[N:NAME] is the runtime's init comm")
+	}
+}
