@@ -91,6 +91,23 @@ type Verdict struct {
 	Key    string // same key forms as the review items / cagepolicy.Compile
 	Proto  string // "tcp" | "udp" | "" (display)
 	Marker string // explicit_deny | learn_block | ""
+	// Entry is 1 + the index (Evaluator.EgressEntries) of the exact egress
+	// tuple an Allowed (known-protocol) egress verdict matched; 0 otherwise.
+	Entry int
+}
+
+// EgressEntry is one exact outbound tuple of the policy: a REQUIRED coverage
+// dependency of the gate (F1).
+type EgressEntry struct {
+	Addr  netip.Addr
+	Port  uint16
+	Proto uint8
+}
+
+// Key is the canonical "<ip>|<port>|<tcp|udp>" form used in windows and
+// reports.
+func (e EgressEntry) Key() string {
+	return e.Addr.String() + "|" + strconv.Itoa(int(e.Port)) + "|" + protoName(e.Proto)
 }
 
 type egressKey struct {
@@ -112,12 +129,13 @@ type denyRef struct {
 // Evaluator is the immutable lookup structure built once from one policy
 // version. Eval is safe for concurrent use.
 type Evaluator struct {
-	egress map[egressKey]struct{}
-	exec   map[execKey]struct{}
-	listen map[listenKey]struct{}
-	fileC  map[string]struct{} // write-capable classes
-	fileP  map[string]struct{} // write-capable exact paths
-	deny   map[string][]denyRef
+	egress  map[egressKey]int // value: index into entries
+	entries []EgressEntry
+	exec    map[execKey]struct{}
+	listen  map[listenKey]struct{}
+	fileC   map[string]struct{} // write-capable classes
+	fileP   map[string]struct{} // write-capable exact paths
+	deny    map[string][]denyRef
 
 	// CannotShadow lists accepted entries the shadow cannot judge.
 	CannotShadow []string
@@ -138,7 +156,7 @@ func NewEvaluator(p cagepolicy.Policy) (*Evaluator, error) {
 		return nil, err
 	}
 	e := &Evaluator{
-		egress: map[egressKey]struct{}{}, exec: map[execKey]struct{}{}, listen: map[listenKey]struct{}{},
+		egress: map[egressKey]int{}, exec: map[execKey]struct{}{}, listen: map[listenKey]struct{}{},
 		fileC: map[string]struct{}{}, fileP: map[string]struct{}{}, deny: map[string][]denyRef{},
 	}
 	for _, d := range p.NotAllowed {
@@ -164,11 +182,19 @@ func NewEvaluator(p cagepolicy.Policy) (*Evaluator, error) {
 		if denied("egress:" + a.IP + "|" + strconv.Itoa(int(a.Port))) {
 			continue
 		}
+		var pr uint8
 		switch a.Proto {
 		case "tcp":
-			e.egress[egressKey{ip, a.Port, protoTCP}] = struct{}{}
+			pr = protoTCP
 		case "udp":
-			e.egress[egressKey{ip, a.Port, protoUDP}] = struct{}{}
+			pr = protoUDP
+		default:
+			continue
+		}
+		k := egressKey{ip.WithZone("").Unmap(), a.Port, pr}
+		if _, dup := e.egress[k]; !dup {
+			e.egress[k] = len(e.entries)
+			e.entries = append(e.entries, EgressEntry{Addr: k.addr, Port: k.port, Proto: pr})
 		}
 	}
 	for _, a := range p.Exec {
@@ -284,6 +310,10 @@ func (e *Evaluator) addDeny(key, marker string) {
 	e.deny[k] = append(e.deny[k], denyRef{marker: marker, peer: peer})
 }
 
+// EgressEntries returns the policy's exact outbound tuples (the required
+// coverage dependencies), in policy order. The slice must not be modified.
+func (e *Evaluator) EgressEntries() []EgressEntry { return e.entries }
+
 // Eval judges one observation. It performs no allocation for an allowed
 // event.
 func (e *Evaluator) Eval(o Observation) Verdict {
@@ -294,8 +324,8 @@ func (e *Evaluator) Eval(o Observation) Verdict {
 		}
 		a := o.Addr.WithZone("").Unmap()
 		if o.Proto != 0 {
-			if _, ok := e.egress[egressKey{a, o.Port, o.Proto}]; ok {
-				return Verdict{Result: Allowed}
+			if idx, ok := e.egress[egressKey{a, o.Port, o.Proto}]; ok {
+				return Verdict{Result: Allowed, Entry: idx + 1}
 			}
 		} else {
 			_, t := e.egress[egressKey{a, o.Port, protoTCP}]

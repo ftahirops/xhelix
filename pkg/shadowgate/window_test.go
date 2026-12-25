@@ -70,14 +70,14 @@ func TestComputeReportGapBreaksTheRun(t *testing.T) {
 		if h == 60 {
 			continue // a missing hour (e.g. daemon down)
 		}
-		ws = append(ws, Window{Format: WindowFormat, Hour: start.Add(time.Duration(h) * time.Hour), State: StateComplete, Evaluated: map[string]uint64{"egress": 5}, Allowed: 5})
+		ws = append(ws, Window{Format: WindowFormat, Hour: start.Add(time.Duration(h) * time.Hour), State: StateComplete, Evaluated: map[string]uint64{"egress": 5}, Allowed: 5, EgressCovered: allCovered()})
 	}
 	g := ComputeReport(ReportInput{Unit: tUnit, SHA: tSHA, Policy: p, Record: rec, Windows: ws, Machine: tMachine, Now: start.Add(200 * time.Hour)})
 	if g.Shadow.RunWindows != 139 || g.Result != cagepolicy.GateFail {
 		t.Fatalf("run=%d %s %v", g.Shadow.RunWindows, g.Result, g.Blockers)
 	}
 	// without the gap, 200 consecutive windows pass
-	ws2 := append(append([]Window(nil), ws[:60]...), Window{Format: WindowFormat, Hour: start.Add(60 * time.Hour), State: StateComplete, Evaluated: map[string]uint64{"egress": 5}})
+	ws2 := append(append([]Window(nil), ws[:60]...), Window{Format: WindowFormat, Hour: start.Add(60 * time.Hour), State: StateComplete, Evaluated: map[string]uint64{"egress": 5}, EgressCovered: allCovered()})
 	ws2 = append(ws2, ws[60:]...)
 	g = ComputeReport(ReportInput{Unit: tUnit, SHA: tSHA, Policy: p, Record: rec, Windows: ws2, Machine: tMachine, Now: start.Add(200 * time.Hour)})
 	if g.Result != cagepolicy.GatePass || g.Shadow.RunWindows != 200 {
@@ -111,4 +111,13 @@ func TestComputeReportStaleRunFails(t *testing.T) {
 	if g.Result != cagepolicy.GateFail || !hasBlocker(g, "ended more than") {
 		t.Fatalf("%v", g.Blockers)
 	}
+}
+
+// allCovered is an EgressCovered map exercising every egress tuple of testPolicy.
+func allCovered() map[string]uint64 {
+	m := map[string]uint64{}
+	for _, e := range allEntries {
+		m[e] = 1
+	}
+	return m
 }

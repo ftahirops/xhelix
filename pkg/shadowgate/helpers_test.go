@@ -134,6 +134,13 @@ func connectEv(at time.Time, ip string, port int, src bool) model.Event {
 	return ev
 }
 
+// connectProtoEv is a connect record that carries its protocol.
+func connectProtoEv(at time.Time, ip string, port int, proto string) model.Event {
+	ev := connectEv(at, ip, port, false)
+	ev.Tags["protocol"] = proto
+	return ev
+}
+
 func execEv(at time.Time, path string) model.Event {
 	return model.Event{Sensor: "ebpf.spawn", PID: 10, Time: at, Image: path, Tags: map[string]string{"kind": "proc_spawn"}}
 }
@@ -221,6 +228,11 @@ func (h *harness) run(total time.Duration, perTick func(now time.Time)) {
 // goodTraffic sends allowed traffic of the unit.
 func (h *harness) goodTraffic(now time.Time) {
 	h.svc.ObserveUnitEvent(connectEv(now, "10.0.0.5", 5432, true), sysObs(tSHA))
+	// the gate requires every egress tuple of the policy to be exercised
+	// with a known protocol (review finding 1)
+	h.svc.ObserveUnitEvent(connectEv(now, "192.0.2.10", 443, true), sysObs(tSHA))
+	h.svc.ObserveUnitEvent(connectEv(now, "2001:db8::1", 443, true), sysObs(tSHA))
+	h.svc.ObserveUnitEvent(connectProtoEv(now, "198.51.100.7", 53, "udp"), sysObs(tSHA))
 	h.svc.ObserveUnitEvent(bindEv(now, 8080), sysObs(tSHA))
 	h.svc.ObserveUnitEvent(fileWriteEv(now, "/var/log/worker.log"), sysObs(tSHA))
 }

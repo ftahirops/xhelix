@@ -47,6 +47,10 @@ type GateReport struct {
 	// hash of an older-shaped report is unchanged).
 	MachineID string          `json:"machine_id,omitempty"`
 	Shadow    *ShadowEvidence `json:"shadow,omitempty"`
+	// GateSchema 2 (GateSchemaCoverage) adds the per-category Coverage
+	// section. Both are omitted by a legacy report, so its hash is unchanged.
+	GateSchema int           `json:"gate_schema,omitempty"`
+	Coverage   *GateCoverage `json:"coverage,omitempty"`
 	// Attest is the daemon's Ed25519 signature over Hash. It is EXCLUDED from
 	// Hash (a signature cannot cover itself).
 	Attest *GateAttest `json:"attest,omitempty"`
@@ -136,6 +140,10 @@ func gateShape(g GateReport, unit, sha string, version int, policyHash string, a
 	if len(g.Blockers) > 0 {
 		add("gate lists %d blocker(s)", len(g.Blockers))
 	}
+	// A schema-2 report is always checked in full (also offline); a legacy
+	// report (schema 0, an already-activated receipt) is not asked for
+	// coverage here: the live store requires it (CheckGate).
+	bad = append(bad, CoverageProblems(g, false)...)
 	window := g.ShadowEnd.Sub(g.ShadowStart)
 	if g.ShadowEnd.Before(g.ShadowStart) || window < MinShadowDays*24*time.Hour || g.Days < MinShadowDays {
 		add("shadow window shorter than %d days", MinShadowDays)
@@ -160,6 +168,12 @@ func gateShape(g GateReport, unit, sha string, version int, policyHash string, a
 // summary to equal the one the store computed.
 func CheckGate(g GateReport, p Policy, want DiffSummary, now time.Time) []string {
 	bad := gateShape(g, p.Unit, p.SHA256, p.PolicyVersion, p.Hash, now)
+	// Live activation requires the coverage schema. Only a hash-only TEST
+	// fixture (refused by the production store's GateAttest) is exempt; a
+	// daemon-attested report without coverage is rejected, not accepted.
+	if g.Attestation != AttestationHashOnly && g.GateSchema == 0 {
+		bad = append(bad, CoverageProblems(g, true)...)
+	}
 	if g.ShadowStart.Before(p.CreatedAt) {
 		bad = append(bad, "shadow window starts before the policy was compiled")
 	}

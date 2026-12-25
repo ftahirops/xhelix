@@ -94,25 +94,16 @@ func ComputeReport(in ReportInput) cagepolicy.GateReport {
 		}
 	}
 
-	// trailing run of consecutive complete windows
-	var run []Window
-	for i := len(in.Windows) - 1; i >= 0; i-- {
-		w := in.Windows[i]
-		if w.State != StateComplete {
-			break
-		}
-		if len(run) > 0 && !w.Hour.Add(time.Hour).Equal(run[0].Hour) {
-			break // a gap: windows are missing between these two
-		}
-		if w.Hour.Before(p.CreatedAt) {
-			break // observed before this policy existed: proves nothing about it
-		}
-		run = append([]Window{w}, run...)
-	}
+	// trailing run of consecutive complete windows (a sub-slice, no copy)
+	run := trailingRun(in.Windows, p.CreatedAt)
 	ev.RunWindows = len(run)
 	dayEvents := map[string]uint64{}
 	for _, w := range run {
-		dayEvents[w.Hour.UTC().Format("2006-01-02")] += w.Events()
+		// F2: ambiguous-protocol connects are recorded but are not liveness
+		// evidence (their transport is unknown).
+		if n, amb := w.Events(), w.AmbiguousProto; n > amb {
+			dayEvents[w.Hour.UTC().Format("2006-01-02")] += n - amb
+		}
 		ev.Loss.HighPriority += w.Loss.KernelHigh + w.Loss.ConsumerHigh + w.Loss.HighTotal
 		ev.Loss.Decode += w.Loss.Decode
 		ev.Loss.ForkRateLimited += w.Loss.ForkRateLimited
@@ -127,6 +118,7 @@ func ComputeReport(in ReportInput) cagepolicy.GateReport {
 		}
 	}
 
+	cov, covBad := computeCoverage(in.Policy, run)
 	// evidence over the WHOLE record
 	exp, unex := map[blockKey]*cagepolicy.ShadowBlock{}, map[blockKey]*cagepolicy.ShadowBlock{}
 	merge := func(dst map[blockKey]*cagepolicy.ShadowBlock, rows []cagepolicy.ShadowBlock) {
@@ -160,7 +152,7 @@ func ComputeReport(in ReportInput) cagepolicy.GateReport {
 		for k, v := range w.Evaluated {
 			ev.Evaluated[k] += v
 		}
-		ev.Allowed += w.Allowed + w.AmbiguousProto
+		ev.Allowed += w.Allowed // F2: ambiguous-protocol connects are NOT positive evidence
 		ev.AmbiguousProto += w.AmbiguousProto
 		ev.ExpectedBlocks += w.Expected
 		ev.UnexpectedBlocks += w.Unexpected
@@ -187,7 +179,8 @@ func ComputeReport(in ReportInput) cagepolicy.GateReport {
 	}
 
 	g := cagepolicy.GateReport{Format: cagepolicy.GateReportFormat, Unit: in.Unit, SHA256: in.SHA, PolicyVersion: p.PolicyVersion, PolicyHash: p.Hash,
-		CriticalCount: in.Critical, DiffVsActive: cagepolicy.DiffPolicies(in.Active, p).Summary(), MachineID: in.Machine, Shadow: ev}
+		CriticalCount: in.Critical, DiffVsActive: cagepolicy.DiffPolicies(in.Active, p).Summary(), MachineID: in.Machine, Shadow: ev,
+		GateSchema: cagepolicy.GateSchemaCoverage, Coverage: cov}
 	if len(run) > 0 {
 		g.ShadowStart, g.ShadowEnd = run[0].Hour, run[len(run)-1].Hour.Add(time.Hour)
 		g.Days = float64(len(run)) / 24
@@ -224,6 +217,11 @@ func ComputeReport(in ReportInput) cagepolicy.GateReport {
 		need := MinRunWindows - len(run)
 		add("soak is %d of %d required consecutive complete hourly windows; %d more hour(s) needed (earliest pass about %s if nothing is lost)",
 			len(run), MinRunWindows, need, in.Now.UTC().Add(time.Duration(need)*time.Hour).Format("2006-01-02 15:04Z"))
+	}
+	if len(run) > 0 {
+		for _, b := range covBad {
+			add("%s", b)
+		}
 	}
 	if len(run) > 0 && ev.ActiveDays < MinActiveDays {
 		add("only %d distinct day(s) with at least min_events_per_active_day=%d evaluated events in the soak; %d required (the unit is not provably alive: trivial traffic cannot pass)", ev.ActiveDays, MinEventsPerActiveDay, MinActiveDays)
@@ -264,6 +262,27 @@ func ComputeReport(in ReportInput) cagepolicy.GateReport {
 		g.Result = cagepolicy.GatePass
 	}
 	return g
+}
+
+// trailingRun is the longest suffix of ws that is consecutive complete hourly
+// windows, none observed before created. It returns a sub-slice of ws (F11:
+// the former repeated prepend was quadratic). ws is sorted by hour.
+func trailingRun(ws []Window, created time.Time) []Window {
+	start := len(ws)
+	for i := len(ws) - 1; i >= 0; i-- {
+		w := ws[i]
+		if w.State != StateComplete {
+			break
+		}
+		if start < len(ws) && !w.Hour.Add(time.Hour).Equal(ws[start].Hour) {
+			break // a gap: windows are missing between these two
+		}
+		if w.Hour.Before(created) {
+			break // observed before this policy existed: proves nothing about it
+		}
+		start = i
+	}
+	return ws[start:]
 }
 
 func cap50(in []string) []string {
