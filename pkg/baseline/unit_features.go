@@ -379,7 +379,9 @@ func (a *Aggregator) observeUnitNet(w *Window, e model.Event, obs UnitObservatio
 		if p := e.Tags["protocol"]; p != "" {
 			proto = p
 		}
-		if portOK {
+		// Port 0 is an ephemeral bind, not a listening service (shadowgate
+		// ignores it the same way): never learn it as a listener.
+		if portOK && port != 0 {
 			a.unitCount(w, &w.ListenPorts, proto+":"+strconv.Itoa(int(port)), "listen_ports", a.cfg.MaxKeysPerWindow, true)
 		}
 	}
