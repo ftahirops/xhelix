@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"log/slog"
+	"net/netip"
 	"sync/atomic"
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/cagearm"
 	"github.com/xhelix/xhelix/pkg/cagedns"
+	"github.com/xhelix/xhelix/pkg/egressguard"
 	"github.com/xhelix/xhelix/pkg/localapi"
 )
 
@@ -80,7 +82,76 @@ func allowedFromSource(src cagearm.PolicySource, workload string) (cagedns.Allow
 	if err != nil {
 		return cagedns.Allowed{}, err
 	}
-	return cagedns.Allowed{Static: eps, Names: names}, nil
+	return cagedns.Allowed{Static: eps, Names: names, PolicyHash: pol.Hash}, nil
+}
+
+// explainedEntry is one enforced tuple with the reasons that grant it.
+type explainedEntry struct {
+	cagearm.EffectiveEntry
+	Sources []string `json:"sources"`
+}
+
+// effectiveExplained is the cage.effective payload: the verified view (finding
+// 16) and, per enforced tuple, which static rule and which names produced it
+// (finding 8: an address stays allowed while ANY of them references it).
+type effectiveExplained struct {
+	cagearm.EffectiveView
+	Explained       []explainedEntry `json:"explained"`
+	ProvenanceError string           `json:"provenance_error,omitempty"`
+}
+
+const unattributed = "unattributed: not in the current signed static policy or any current name answer"
+
+// explainEffective attaches sources to the entries of a VERIFIED view; an
+// unverified view explains nothing.
+func explainEffective(v cagearm.EffectiveView, prov map[egressguard.Endpoint][]string) []explainedEntry {
+	out := []explainedEntry{}
+	if !v.Verified {
+		return out
+	}
+	for _, e := range v.Entries {
+		item := explainedEntry{EffectiveEntry: e, Sources: []string{}}
+		if ip, err := netip.ParseAddr(e.IP); err == nil {
+			var proto uint8
+			switch e.Proto {
+			case "tcp":
+				proto = 6
+			case "udp":
+				proto = 17
+			}
+			item.Sources = append(item.Sources, prov[egressguard.Endpoint{IP: ip, Protocol: proto, Port: e.Port}]...)
+		}
+		if len(item.Sources) == 0 {
+			item.Sources = append(item.Sources, unattributed)
+		}
+		out = append(out, item)
+	}
+	return out
+}
+
+func cageEffective(a *cagearm.Armer, workload string) effectiveExplained {
+	v := a.EffectiveAllows(workload)
+	out := effectiveExplained{EffectiveView: v, Explained: []explainedEntry{}}
+	if !v.Verified {
+		return out
+	}
+	var static []egressguard.Endpoint
+	if al, err := cageAllowed(workload); err != nil {
+		out.ProvenanceError = "static policy unreadable, sources are incomplete: " + err.Error()
+	} else {
+		static = al.Static
+	}
+	var prov map[egressguard.Endpoint][]string
+	if ref := cageDNSRefresher.Load(); ref != nil {
+		prov = ref.Provenance(workload, static)
+	} else {
+		prov = map[egressguard.Endpoint][]string{}
+		for _, e := range static {
+			prov[e] = append(prov[e], "static policy")
+		}
+	}
+	out.Explained = explainEffective(v, prov)
+	return out
 }
 
 // legacyDNSFiles reports (and logs) leftover unsigned declaration files.

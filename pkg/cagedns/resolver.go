@@ -49,7 +49,18 @@ type ResolverOptions struct {
 
 type cacheEntry struct {
 	addrs   []netip.Addr
+	looked  time.Time // when the lookup that produced these addresses ran
 	expires time.Time
+}
+
+// Answer is a validated answer with its freshness facts kept apart (review
+// finding 14): FromCache says no lookup ran for this call, LookedUpAt is when
+// the addresses were really obtained, Expires is the cache expiry.
+type Answer struct {
+	Addrs      []netip.Addr
+	LookedUpAt time.Time
+	Expires    time.Time
+	FromCache  bool
 }
 
 // Resolver resolves declared names into VALIDATED addresses.
@@ -139,40 +150,55 @@ type Explicit map[netip.Addr]struct{}
 // holds the validated answer for its (clamped) TTL; the restricted-range rule
 // is re-applied on every call because explicit is per name (address+port+protocol).
 func (r *Resolver) Resolve(ctx context.Context, host string, explicit Explicit) ([]netip.Addr, error) {
+	a, err := r.ResolveDetailed(ctx, host, explicit, 0)
+	return a.Addrs, err
+}
+
+// ResolveDetailed is Resolve with the answer's freshness facts. A cache entry
+// whose lookup is older than maxAge (0: no limit) is not used: a stale-budget
+// decision must be made on a real answer, not on a cache hit that merely
+// repeats an old one.
+func (r *Resolver) ResolveDetailed(ctx context.Context, host string, explicit Explicit, maxAge time.Duration) (Answer, error) {
 	if err := ValidateHost(host); err != nil {
-		return nil, err
+		return Answer{}, err
 	}
 	r.mu.Lock()
-	if e, ok := r.cache[host]; ok && r.o.Now().Before(e.expires) {
+	if e, ok := r.cache[host]; ok && r.o.Now().Before(e.expires) && (maxAge <= 0 || r.o.Now().Sub(e.looked) <= maxAge) {
 		raw := append([]netip.Addr(nil), e.addrs...)
 		r.mu.Unlock()
-		return r.Filter(host, raw, explicit)
+		addrs, err := r.Filter(host, raw, explicit)
+		if err != nil {
+			return Answer{}, err
+		}
+		return Answer{Addrs: addrs, LookedUpAt: e.looked, Expires: e.expires, FromCache: true}, nil
 	}
 	r.mu.Unlock()
 
 	if !r.takeToken() {
-		return nil, ErrRateLimited
+		return Answer{}, ErrRateLimited
 	}
 	select {
 	case r.sem <- struct{}{}:
 		defer func() { <-r.sem }()
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return Answer{}, ctx.Err()
 	}
 	lctx, cancel := context.WithTimeout(ctx, r.o.Timeout)
 	defer cancel()
 	raw, ttl, err := r.o.Lookup.LookupAddrs(lctx, host)
 	if err != nil {
-		return nil, fmt.Errorf("resolve %s: %w", host, err)
+		return Answer{}, fmt.Errorf("resolve %s: %w", host, err)
 	}
 	addrs, err := r.Filter(host, raw, explicit)
 	if err != nil {
-		return nil, err
+		return Answer{}, err
 	}
+	looked := r.o.Now()
+	expires := looked.Add(r.clampTTL(ttl))
 	r.mu.Lock()
-	r.cache[host] = cacheEntry{addrs: addrs, expires: r.o.Now().Add(r.clampTTL(ttl))}
+	r.cache[host] = cacheEntry{addrs: addrs, looked: looked, expires: expires}
 	r.mu.Unlock()
-	return append([]netip.Addr(nil), addrs...), nil
+	return Answer{Addrs: append([]netip.Addr(nil), addrs...), LookedUpAt: looked, Expires: expires}, nil
 }
 
 // Filter validates a raw answer.

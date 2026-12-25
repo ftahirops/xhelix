@@ -268,6 +268,20 @@ func (g *guard) ReplaceWorkloadAllows(receipt WorkloadPolicyReceipt, allowed []E
 	return next, nil
 }
 
+// ReadWorkloadAllows returns the egress tuples the kernel enforces for the
+// cage right now, read back from the maps after the receipt verified against
+// them. Sorted (address, protocol, port).
+func (g *guard) ReadWorkloadAllows(receipt WorkloadPolicyReceipt) ([]Endpoint, error) {
+	if g == nil || g.Mode() != ModeEnforce || !receipt.Verified() {
+		return nil, ErrEnforcementBackendUnavailable
+	}
+	reader, ok := g.backend.(AllowReadBackend)
+	if !ok {
+		return nil, ErrEnforcementBackendUnavailable
+	}
+	return reader.ReadWorkloadAllows(receipt)
+}
+
 // VerifyWorkloadPolicy rechecks active generation, tuple state and effective
 // hook ownership against the exact receipt. It is used for safe retries after
 // an earlier pre-arm response may have been lost.

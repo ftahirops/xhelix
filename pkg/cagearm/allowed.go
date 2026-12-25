@@ -16,6 +16,14 @@ type allowedEntry struct {
 	eps []egressguard.Endpoint
 }
 
+// EgressAllowed is ADVISORY. It answers from the signed policy's STATIC tuples,
+// cached for allowedTTL, and knows nothing of DNS-derived grants, a replaced
+// allow set or the kernel generation: it can say "listed" for a tuple the
+// kernel no longer allows and "not listed" for one it does. It exists for
+// pivot/beacon warnings, never for an operator explanation or an enforcement
+// claim; those use EffectiveAllows (effective.go), which reads the receipt and
+// the kernel back.
+//
 // EgressAllowed reports whether the ARMED policy of the workload lists this
 // destination. It is the pivot detections' question ("is this loopback
 // service one the workload is meant to use?"), so every doubt answers false:

@@ -181,6 +181,14 @@ type WorkloadPolicyVerificationBackend interface {
 	VerifyWorkloadPolicyReceipt(WorkloadPolicyReceipt) error
 }
 
+// AllowReadBackend reads the ACTIVE allow tuples of an armed cage back from the
+// kernel maps, after verifying the receipt against them (generation, count,
+// digest, hooks). It is the readback behind the operator's "what is enforced"
+// view.
+type AllowReadBackend interface {
+	ReadWorkloadAllows(WorkloadPolicyReceipt) ([]Endpoint, error)
+}
+
 // AllowReplaceBackend swaps the allow set of an armed cage atomically (see
 // ebpfBackend.ReplaceDefaultDenyAllows).
 type AllowReplaceBackend interface {
