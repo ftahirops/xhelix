@@ -101,3 +101,41 @@ func TestCageRepeatedDenialsRule(t *testing.T) {
 		t.Fatalf("fired %d times, want 1", fired)
 	}
 }
+
+// F14: UDP twin refusals alert only through their own kind, only from the
+// cage.deny sensor, and one workload cannot flood the bus (per_key workload).
+func TestCageTwinRefusalsRuleFiresAndIsRateLimitedPerWorkload(t *testing.T) {
+	core, err := LoadDir("../../ruleset/core")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fired := map[string]int{}
+	eng, err := NewEngine(func(a model.Alert) {
+		if a.RuleID == "workload_cage_twin_refusals" {
+			fired[a.Event.Tags["cage_workload"]]++
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.Load(core); err != nil {
+		t.Fatal(err)
+	}
+	send := func(sensor, kind, wl string) {
+		ev := model.NewEvent(sensor, model.SeverityWarn)
+		ev.Tags["kind"], ev.Tags["twin_probing"], ev.Tags["cage_workload"] = kind, "true", wl
+		eng.Eval(context.Background(), ev)
+	}
+	send("cage.deny", "cage_deny_summary", "a") // wrong kind
+	send("ebpf.net", "cage_twin_refusals", "a") // forged sensor
+	if len(fired) != 0 {
+		t.Fatalf("fired on harmless input: %v", fired)
+	}
+	for i := 0; i < 5; i++ {
+		send("cage.deny", "cage_twin_refusals", "a")
+	}
+	send("cage.deny", "cage_twin_refusals", "b")
+	if fired["a"] != 1 || fired["b"] != 1 {
+		t.Fatalf("per-workload rate limit: %v", fired)
+	}
+}

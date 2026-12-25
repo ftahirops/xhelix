@@ -12,6 +12,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/baseline"
 	"github.com/xhelix/xhelix/pkg/cagearm"
 	"github.com/xhelix/xhelix/pkg/cagedeny"
+	"github.com/xhelix/xhelix/pkg/config"
 	"github.com/xhelix/xhelix/pkg/egressguard"
 	"github.com/xhelix/xhelix/pkg/localapi"
 	"github.com/xhelix/xhelix/pkg/model"
@@ -42,7 +43,7 @@ func cageDenyJudge() baseline.DenyJudge {
 
 // startCageDeny starts the poller. guard may not be enforcing: then nothing
 // can be denied by the cage and no ledger runs (stated in the API reply).
-func startCageDeny(ctx context.Context, srv *localapi.Server, guard func() egressguard.Guard, armer *cagearm.Armer, events chan<- model.Event, host string, log *slog.Logger) {
+func startCageDeny(ctx context.Context, srv *localapi.Server, guard func() egressguard.Guard, armer *cagearm.Armer, events chan<- model.Event, host string, cc config.CageConfig, log *slog.Logger) {
 	srv.RegisterHandler("cage.denied", func(context.Context, json.RawMessage) (any, error) {
 		l := cageDenyLedger.Load()
 		if l == nil {
@@ -65,6 +66,9 @@ func startCageDeny(ctx context.Context, srv *localapi.Server, guard func() egres
 		Owners:    armer.SliceOwners,
 		StatePath: filepath.Join(cagearm.DefaultDir, "denyledger.state"),
 		BootID:    hostBootID,
+		// UDP twin refusal alert threshold (cage.twin_threshold / _window_seconds).
+		TwinThreshold: cc.TwinThreshold,
+		TwinWindow:    time.Duration(cc.TwinWindowSeconds) * time.Second,
 	})
 	cageDenyLedger.Store(l)
 	go func() {
@@ -107,7 +111,7 @@ func startCageDeny(ctx context.Context, srv *localapi.Server, guard func() egres
 // verdict and the operator would never see it. The ledger already rate limits
 // the event per workload and the rule has its own per-workload limit.
 func isCageDenyAlert(a model.Alert) bool {
-	return a.Event.Sensor == cagedeny.Sensor && a.RuleID == "workload_cage_repeated_denials"
+	return a.Event.Sensor == cagedeny.Sensor && (a.RuleID == "workload_cage_repeated_denials" || a.RuleID == "workload_cage_twin_refusals")
 }
 
 // addCageDenialHealth adds the per-workload denial counters to telemetry.health.

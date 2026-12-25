@@ -224,3 +224,28 @@ remediation: |
   a way out: look at its recent exec and file events. Denied destinations are
   never learned (denied_not_learned in the profile windows), so approving the
   workload's items does not approve this traffic.
+---
+id: workload_cage_twin_refusals
+category: weak_signal
+desc: A caged workload has many refused UDP connects to endpoints the cage allows over TCP (UDP probing, or a noisy resolver)
+severity: warn
+mitre: [T1046, T1095]
+match: |
+  event.sensor == "cage.deny" &&
+  ("kind" in event.tags && event.tags["kind"] == "cage_twin_refusals") &&
+  ("twin_probing" in event.tags && event.tags["twin_probing"] == "true")
+tags: [cage_denied, cage_twin]
+rate_limit:
+  per_minute: 1
+  per_key: workload
+remediation: |
+  The kernel refused these UDP connects. A UDP refusal to an ip:port whose TCP
+  twin the cage allowed is normally the harmless getaddrinfo address-sorting
+  probe (no packet is sent) and never alerts on its own; this fires only when a
+  workload exceeds cage.twin_threshold (default 200) of them within
+  cage.twin_window_seconds (default 300), far above the benign rate, which
+  suggests an application probing over UDP (QUIC, DNS tunnelling, custom
+  datagrams) to destinations it uses over TCP. src_workload names it;
+  `xhelixctl telemetry health` lists the exact twin counters and the most
+  refused destinations (twin_top). Nothing left the host through these
+  attempts. Twin refusals are never learned as normal behaviour.

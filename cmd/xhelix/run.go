@@ -4060,7 +4060,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	wireCageAllowUpdater(cageArmer)
 	registerCageDNS(ctx, apiSrv, cfg.Cage.DNSRefresh, log)
 	// Cage deny marker: kernel denial counters -> events, alerts, learning judge.
-	startCageDeny(ctx, apiSrv, func() egressguard.Guard { return foundation.EgressGuard }, cageArmer, events, hostname, log)
+	startCageDeny(ctx, apiSrv, func() egressguard.Guard { return foundation.EgressGuard }, cageArmer, events, hostname, cfg.Cage, log)
 	// Inherited / SCM_RIGHTS-donated sockets of armed workloads (pkg/cagepivot/fdscan.go).
 	startCageFDScan(ctx, cageArmer, events, hostname, cfg.Cage.DNSRefresh, log)
 	registerBehaviorBaselineAPI(apiSrv, baselineScorer, func() error {

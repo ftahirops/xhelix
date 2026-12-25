@@ -218,6 +218,23 @@ func newTelemetryCmd() *cobra.Command {
 					}
 					fmt.Fprintf(w, "%s\t%d\t%d\t%d\t%d\t%s\n", san(c.Workload), c.Denied, c.Tuples, c.Evicted, c.Suppressed, last)
 				}
+				// UDP twin refusals: counted apart from the denials above.
+				first := true
+				for _, n := range names {
+					c := cd.Workloads[n]
+					if c.Twin == 0 {
+						continue
+					}
+					if first {
+						fmt.Fprintf(w, "\nCAGE UDP TWIN REFUSALS (workload)\tREFUSED\tDESTINATIONS TRACKED\tIN OTHER BUCKET\tOTHER DESTINATIONS\tMOST REFUSED\n")
+						first = false
+					}
+					top := "-"
+					if len(c.TwinTop) > 0 {
+						top = fmt.Sprintf("%s:%d x%d", san(c.TwinTop[0].IP), c.TwinTop[0].Port, c.TwinTop[0].Denied)
+					}
+					fmt.Fprintf(w, "%s\t%d\t%d\t%d\t%d\t%s\n", san(c.Workload), c.Twin, c.TwinTracked, c.TwinOther, c.TwinOtherDests, top)
+				}
 				if cd.KernelLost > 0 || cd.PollErrors > 0 {
 					fmt.Fprintf(w, "kernel lost %d verdict records; %d failed counter reads\n", cd.KernelLost, cd.PollErrors)
 				}
