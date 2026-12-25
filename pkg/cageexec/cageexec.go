@@ -8,6 +8,16 @@
 //
 // The decision logic in this file has no kernel dependency and is unit tested.
 //
+// HAZARD (suspected, not yet proven or fixed): Runner must NOT share a process
+// with code that fork+execs. Go's vfork leaves the parent thread in a raw
+// syscall that keeps its P; the child's exec then waits for this package's
+// verdict, and a garbage-collection stop-the-world that cannot preempt that P
+// stalls the goroutine that would deliver it: every exec on the host hangs.
+// The first VM run of tests/vm/enfexec (guard and forking launcher in one
+// process, 2 CPUs) wedged the guest. Run the Runner in its own helper process
+// before wiring it into the daemon. It is therefore NOT wired (cage.exec_mode
+// was reverted).
+//
 // FAILURE MODES (stated, not hidden):
 //   - a caged exec whose binary cannot be hashed, or whose path cannot be
 //     resolved, is DENIED (fail closed);

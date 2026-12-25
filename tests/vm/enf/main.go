@@ -175,6 +175,12 @@ func autoListenChild() {
 	if err != nil {
 		os.Exit(4)
 	}
+	if bp := os.Getenv("ENF_BIND"); bp != "" {
+		// regression: bind() of an UNLISTED port must still be EPERM
+		n, _ := strconv.Atoi(bp)
+		fmt.Printf("BIND %v\n", unix.Bind(fd, &unix.SockaddrInet4{Port: n}))
+		os.Exit(0)
+	}
 	if err := unix.Listen(fd, 8); err != nil {
 		fmt.Println("listen error", err)
 		os.Exit(5)
@@ -328,6 +334,10 @@ func main() {
 	if autoPort == 0 {
 		fatal("autolisten port", errors.New(string(abuf[:an])))
 	}
+	bc := exec.Command(os.Args[0])
+	bc.Env = append(os.Environ(), "ENF_CHILD=autolisten", "ENF_ENTER="+unit, "ENF_BIND=7199")
+	bout, _ := bc.CombinedOutput()
+	check("enf_regress_bind_of_unlisted_port_is_EPERM", strings.Contains(string(bout), "operation not permitted"), strings.TrimSpace(string(bout)))
 	got := dial("127.0.0.1", "127.0.0.1", autoPort)
 	check("enf_f1_listen_without_bind_does_not_handshake", got == "timeout", fmt.Sprintf("port=%d got=%s", autoPort, got))
 	ac.Process.Kill()
