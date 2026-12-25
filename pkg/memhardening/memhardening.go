@@ -25,8 +25,13 @@ import (
 
 // Config is the operator-facing knob set.
 type Config struct {
-	// MemoryLimitMB is a Go soft memory limit (SetMemoryLimit). 0 = don't
-	// set (recommended default).
+	// MemoryLimitMB is a Go soft memory limit (SetMemoryLimit).
+	//   > 0  use as-is.
+	//   0    (unset) derive ~65% of min(host MemTotal, tightest cgroup
+	//        limit), floor 256 MB. If that cannot be read: NO limit + warning.
+	//   < 0  explicitly disabled (no limit).
+	// SOFT limit: near it the GC works harder (Go caps GC CPU ~50%); it does
+	// not prevent an OOM kill if the live heap itself exceeds the host.
 	//
 	// CRITICAL: it MUST sit comfortably ABOVE the live heap. With the geoip
 	// table loaded (~1.1M CIDR entries) the live heap is ~600MB+, so a limit
@@ -40,19 +45,31 @@ type Config struct {
 	// more frequent GC, less peak memory, MORE CPU. Do not set this low on a
 	// daemon with a large stable live heap (geoip) — prefer 100-200 or 0.
 	GCPercent int `yaml:"gc_percent"`
+	// Root is the filesystem root for /proc and /sys reads ("" = "/").
+	// Test seam only.
+	Root string `yaml:"-"`
 }
 
 // Apply installs the runtime memory knobs. Safe to call once at
 // daemon startup. Errors are logged but never fatal — these are
 // hardening knobs, not invariants.
 func Apply(cfg Config, log *slog.Logger) {
-	if cfg.MemoryLimitMB > 0 {
-		prev := debug.SetMemoryLimit(cfg.MemoryLimitMB * 1024 * 1024)
+	mb, source, err := EffectiveLimitMB(cfg.MemoryLimitMB, cfg.Root)
+	switch {
+	case err != nil:
+		if log != nil {
+			log.Warn("memhardening: cannot derive memory limit; NO limit set",
+				"err", err)
+		}
+	case mb > 0:
+		prev := debug.SetMemoryLimit(mb * 1024 * 1024)
 		if log != nil {
 			log.Info("memhardening: SetMemoryLimit applied",
-				"limit_mb", cfg.MemoryLimitMB,
+				"limit_mb", mb, "source", source,
 				"previous_bytes", prev)
 		}
+	case log != nil:
+		log.Info("memhardening: memory limit disabled", "source", source)
 	}
 	if cfg.GCPercent > 0 {
 		prev := debug.SetGCPercent(cfg.GCPercent)
