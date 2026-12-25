@@ -1699,6 +1699,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	if err != nil {
 		return fmt.Errorf("init rules engine: %w", err)
 	}
+	ruleEngineState.Store(ruleEngine) // telemetry health: rule evaluation errors (rule_health.go)
 
 	// Load bundled rules. Try the install path first (deb / rpm /
 	// tarball), fall back to cwd-relative for `go run` / dev.
@@ -3915,6 +3916,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		out := map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "metrics_listener": metricsListenerState.Load(), "sources": lossMonitor.Snapshot(), "sensor_coverage": sensorCoverage, "bpf_lsm": bpflsmStatus, "alerts": bus.Stats(), "alert_dedupe": dedupeHealth, "rate_detector": rateDetectorHealth(baselineRate), "baseline_scorer": scorerTelemetryHealth(baselineScorer), "process_tree": procTree.Stats(), "file_taint": fileTaintHealth, "beacon": beaconHealth, "egress_observer": egressHealth, "dns_collector": dnsCollector.Stats(), "dns_exfil": dnsExfilHealth, "resource_budget_health": resourceHealth, "resource_budgets": resources}
 		addWorkloadAdmissionHealth(out, foundation.ColdStore)
 		addCageDenialHealth(out)
+		addRuleEvalHealth(out)
 		return out, nil
 	})
 	for _, key := range []string{"telemetry_metrics.enabled", "telemetry_metrics.listen"} {
@@ -4940,6 +4942,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 						telemetryhealth.Counter{Name: "detector:beacon-destinations", Total: s.Observed + s.MalformedDestinations, Lost: s.MalformedDestinations},
 					)
 				}
+				counters = append(counters, ruleEvalCounters()...)
 				return counters
 			}, bus, func(ev model.Event) error {
 				if forensicsChain == nil {
