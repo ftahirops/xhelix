@@ -35,6 +35,7 @@ package selfseccomp
 import (
 	"fmt"
 	"log/slog"
+	"strings"
 )
 
 // Mode is the install policy.
@@ -59,15 +60,26 @@ func (m Mode) String() string {
 	return "unknown"
 }
 
-// ParseMode parses a string mode (case-insensitive).
+// ParseMode parses a string mode (case-insensitive, trimmed). An unknown value
+// maps to ModeOff; callers that load operator config must use ParseModeStrict so
+// a typo ("enfroce") is refused instead of silently disabling the filter.
 func ParseMode(s string) Mode {
-	switch s {
-	case "audit", "AUDIT":
-		return ModeAudit
-	case "enforce", "ENFORCE":
-		return ModeEnforce
+	m, _ := ParseModeStrict(s)
+	return m
+}
+
+// ParseModeStrict is ParseMode that reports an unknown value as an error. The
+// empty string and "off" are ModeOff.
+func ParseModeStrict(s string) (Mode, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "off":
+		return ModeOff, nil
+	case "audit":
+		return ModeAudit, nil
+	case "enforce":
+		return ModeEnforce, nil
 	}
-	return ModeOff
+	return ModeOff, fmt.Errorf("unknown seccomp mode %q (want off, audit or enforce)", s)
 }
 
 // instruction matches Linux struct sock_filter exactly. Defined

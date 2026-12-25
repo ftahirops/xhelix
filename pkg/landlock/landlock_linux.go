@@ -102,6 +102,11 @@ func rwAccessFS(abi int) uint64 {
 	return handledAccessFS(abi)
 }
 
+// noExecAccessFS is rwAccessFS without the right to execute.
+func noExecAccessFS(abi int) uint64 {
+	return rwAccessFS(abi) &^ uint64(unix.LANDLOCK_ACCESS_FS_EXECUTE)
+}
+
 func enforce(p Policy, abi int, log *slog.Logger) error {
 	// 1. Create ruleset.
 	attr := rulesetAttr{HandledAccessFS: handledAccessFS(abi)}
@@ -128,7 +133,7 @@ func enforce(p Policy, abi int, log *slog.Logger) error {
 		paths []string
 		mask  uint64
 		kind  string
-	}{{p.ReadOnly, roMask, "read-only"}, {p.ReadWrite, rwMask, "read-write"}} {
+	}{{p.ReadOnly, roMask, "read-only"}, {p.ReadWrite, rwMask, "read-write"}, {p.NoExec, noExecAccessFS(abi), "read-write-noexec"}} {
 		for _, path := range set.paths {
 			if err := addPathRule(int(rsFD), path, set.mask); err != nil {
 				if errors.Is(err, os.ErrNotExist) {

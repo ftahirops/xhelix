@@ -88,3 +88,16 @@ func loadHead(dir string, pub ed25519.PublicKey) (uint64, [32]byte, error) {
 	}
 	return rec.BatchID, hash, nil
 }
+
+// VerifyBatchSignature checks a batch signature from its header fields, for
+// off-host mirrors that only hold a manifest. It accepts the current (v2) and
+// the legacy (PrevHash||BodyHash) scheme; a receiver that only knows the legacy
+// scheme rejects v2 manifests, so upgrade receivers before agents.
+func VerifyBatchSignature(pub ed25519.PublicKey, batchID uint64, start, end time.Time, count uint32, prev, body [32]byte, keyID [16]byte, sig []byte) bool {
+	if len(sig) != ed25519.SignatureSize {
+		return false
+	}
+	h := Header{BatchID: batchID, StartTime: start, EndTime: end, EventCount: count, PrevHash: prev, BodyHash: body, HostKeyID: keyID}
+	copy(h.Signature[:], sig)
+	return verifyHeaderSig(pub, h)
+}
