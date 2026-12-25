@@ -5,6 +5,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,12 +40,29 @@ func (s vmPolicySource) ActivePolicy(key, _ string) (cagepolicy.Policy, error) {
 	return p, nil
 }
 
+// vmEnforceMarker is the visible runtime marker of a test build: it is logged
+// whenever the policy source is built and is part of the refusal text.
+const vmEnforceMarker = "xhelix-vm-test-build"
+
+type vmRefusedSource struct{}
+
+func (vmRefusedSource) ActivePolicy(string, string) (cagepolicy.Policy, error) {
+	return cagepolicy.Policy{}, fmt.Errorf("%s: this daemon was built with the xhelix_vm test tag and refuses to arm a cage unless XHELIX_VM_ALLOW_ENFORCE=1 is set in its environment (a test binary must never be enforcing by accident)", vmEnforceMarker)
+}
+
 // XHELIX_VM_REAL_POLICY=1 (xhelix_vm build only) takes the policies from the
 // REAL signed-activation store instead of the stand-in, so the VM can prove
 // the production chain (the accelerated clock, vclock_vm.go, drives its soak).
+// Without XHELIX_VM_ALLOW_ENFORCE=1 no policy is served at all.
 func cagePolicySource() cagearm.PolicySource {
+	if os.Getenv("XHELIX_VM_ALLOW_ENFORCE") != "1" {
+		slog.Error(vmEnforceMarker + ": xhelix_vm test build, cage arming REFUSED (set XHELIX_VM_ALLOW_ENFORCE=1 to allow it)")
+		return vmRefusedSource{}
+	}
 	if os.Getenv("XHELIX_VM_REAL_POLICY") == "1" {
+		slog.Error(vmEnforceMarker + ": xhelix_vm TEST BUILD is enforcing from the REAL policy store (accelerated-clock proof run)")
 		return storePolicySource{get: cagePolicyStore.Load}
 	}
+	slog.Error(vmEnforceMarker + ": xhelix_vm TEST BUILD is enforcing from the hand-sealed STAND-IN policies in " + vmPolicyDir)
 	return vmPolicySource{dir: vmPolicyDir}
 }

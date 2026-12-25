@@ -1,6 +1,7 @@
 package cagepolicy
 
 import (
+	"encoding/json"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -40,6 +41,14 @@ type Config struct {
 	// (production wires the daemon attestation check; a report without a
 	// valid attestation, e.g. a fixture-format one, is then refused).
 	GateAttest func(GateReport) error
+	// PinMirror, when set, is a SECOND pin file kept outside the policy
+	// directory (the daemon puts it in its state directory). The store writes
+	// both pins automatically after every append; verification fails closed
+	// when the log is behind the HIGHER of the two.
+	PinMirror string
+	// OnHead, when set, is called with every new log head (seq, hash) so the
+	// daemon can emit it externally (syslog/journal, chain).
+	OnHead func(seq uint64, hash string)
 }
 
 type prepared struct {
@@ -89,7 +98,7 @@ func Open(cfg Config) (*Store, error) {
 	if err := os.MkdirAll(cfg.Dir, 0o700); err != nil {
 		return nil, err
 	}
-	pin, err := LoadPin(filepath.Join(cfg.Dir, pinsDir, pinFile))
+	pin, err := loadPins(filepath.Join(cfg.Dir, pinsDir, pinFile), cfg.PinMirror)
 	if err != nil {
 		return nil, fmt.Errorf("activation-log pin: %w", err)
 	}
@@ -98,6 +107,11 @@ func Open(cfg Config) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{cfg: cfg, log: l, prepared: map[string]*prepared{}, cache: map[string]cachedActive{}}
+	// a store that already holds records but was never pinned (created before
+	// pins were automatic) is pinned now: from here a rollback is detected
+	if seq, h := l.headOf(); seq > 0 {
+		s.recordPin(seq, h)
+	}
 	if l.repaired > 0 {
 		s.note(fmt.Sprintf("torn activation-log tail (%d bytes) preserved in %s", l.repaired, filepath.Base(l.sidecar)))
 	}
@@ -122,6 +136,65 @@ const (
 	pinsDir = "pins"
 	pinFile = "head.pin"
 )
+
+// loadPins reads the primary pin and the optional mirror and returns the one
+// with the higher seq (a log must not be behind EITHER). A malformed pin is
+// an error: fail closed.
+func loadPins(primary, mirror string) (*LogPin, error) {
+	a, err := LoadPin(primary)
+	if err != nil {
+		return nil, err
+	}
+	if mirror == "" {
+		return a, nil
+	}
+	b, err := LoadPin(mirror)
+	if err != nil {
+		return nil, err
+	}
+	if a == nil || (b != nil && b.Seq > a.Seq) {
+		return b, nil
+	}
+	return a, nil
+}
+
+// writePinFile atomically records pin at path unless the file already holds a
+// pin at or beyond it (a pin only moves forward).
+func writePinFile(path string, p LogPin) error {
+	if cur, err := LoadPin(path); err == nil && cur != nil && cur.Seq >= p.Seq {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	raw, _ := json.Marshal(p)
+	tmp := path + ".tmp"
+	if err := writeSynced(tmp, append(raw, '\n')); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		return err
+	}
+	syncDir(filepath.Dir(path))
+	return nil
+}
+
+// recordPin pins the log head in both pin files and reports it through
+// OnHead. A pin write failure is a loud note, never a silent skip.
+func (s *Store) recordPin(seq uint64, hash string) {
+	p := LogPin{Seq: seq, Hash: hash}
+	for _, path := range []string{s.PinPath(), s.cfg.PinMirror} {
+		if path == "" {
+			continue
+		}
+		if err := writePinFile(path, p); err != nil {
+			s.note(fmt.Sprintf("activation-log pin %s NOT written: %v", filepath.Base(path), err))
+		}
+	}
+	if s.cfg.OnHead != nil {
+		s.cfg.OnHead(seq, hash)
+	}
+}
 
 // PinPath is where Open looks for a pin of the activation log.
 func (s *Store) PinPath() string { return filepath.Join(s.cfg.Dir, pinsDir, pinFile) }
@@ -712,7 +785,7 @@ func (s *Store) verifyLogLocked(keyFor func(string) ed25519.PublicKey) (LogRepor
 		err error
 	}
 	memo := map[string]memoT{}
-	pin, perr := LoadPin(s.PinPath())
+	pin, perr := loadPins(s.PinPath(), s.cfg.PinMirror)
 	if perr != nil {
 		return LogReport{Dir: s.LogDir(), Error: "activation-log pin: " + perr.Error()}, map[string]*ActiveState{}
 	}
@@ -869,7 +942,7 @@ func statSig(path string) string {
 	if err != nil {
 		return "-"
 	}
-	return fmt.Sprintf("%d/%d/%d/%o", fi.Size(), fi.ModTime().UnixNano(), inodeOf(fi), fi.Mode())
+	return fmt.Sprintf("%d/%d/%d/%o/%d", fi.Size(), fi.ModTime().UnixNano(), inodeOf(fi), fi.Mode(), ctimeOf(fi))
 }
 
 func dirSig(dir string) string {
@@ -899,7 +972,7 @@ func (s *Store) fingerprint(unit, sha string, trusted map[string]ed25519.PublicK
 	}
 	ld := s.LogDir()
 	fmt.Fprintf(h, "log %s head %s init %s pin %s gates %s;", statSig(filepath.Join(ld, logFile)), statSig(filepath.Join(ld, logHeadFile)),
-		statSig(filepath.Join(ld, sentinelFile)), statSig(s.PinPath()), dirSig(s.gatesDir()))
+		statSig(filepath.Join(ld, sentinelFile)), statSig(s.PinPath())+statSig(s.cfg.PinMirror), dirSig(s.gatesDir()))
 	if unit != "" && sha != "" {
 		if vd, err := s.VersionDir(unit, sha); err == nil {
 			fmt.Fprintf(h, "ver %s;", dirSig(vd))
@@ -1347,7 +1420,11 @@ func (s *Store) Commit(ctx context.Context, hash, signature, signer string, now 
 	if err := applyRec(probe, LogRec{Seq: rep.LastSeq + 1, Time: now.UTC(), Act: a}, VerifyCtx{KeyFor: keyFor, Machine: s.cfg.MachineID, GateDir: s.gatesDir(), GateAttest: s.cfg.GateAttest}); err != nil {
 		return Activation{}, ActiveState{}, err
 	}
-	if _, err := s.log.append(a, now); err != nil {
+	rec, err := s.log.append(a, now)
+	if err == nil || errors.Is(err, ErrHeadWriteFailed) {
+		s.recordPin(rec.Seq, rec.Hash) // the record IS in the log either way
+	}
+	if err != nil {
 		if errors.Is(err, ErrHeadWriteFailed) {
 			// the record IS in the log: hand it back so nothing reads this as
 			// "nothing happened" and retries

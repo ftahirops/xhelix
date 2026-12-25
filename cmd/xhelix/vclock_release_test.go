@@ -50,7 +50,7 @@ func TestReleaseBuildHasNoInjectedClock(t *testing.T) {
 		t.Fatal("control failed: the xhelix_vm binary does not contain the clock marker")
 	}
 	rel := build("")
-	for _, s := range []string{marker, "vm-policies", "XHELIX_VM_CLOCK_SCALE", "XHELIX_VM_REAL_POLICY"} {
+	for _, s := range []string{marker, "vm-policies", "XHELIX_VM_CLOCK_SCALE", "XHELIX_VM_REAL_POLICY", "XHELIX_VM_ALLOW_ENFORCE", "xhelix-vm-test-build"} {
 		if bytes.Contains(rel, []byte(s)) {
 			t.Fatalf("release binary contains the VM-only string %q", s)
 		}

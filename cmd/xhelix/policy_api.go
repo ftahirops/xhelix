@@ -134,14 +134,29 @@ func registerPolicyAPI(server *localapi.Server, u *unitLearning, acquire func(co
 			gate, attest = shadowGateFor(ssvc, signer, machine, nil)
 		}
 		var err error
-		st, err = cagepolicy.Open(cagepolicy.Config{
-			Dir:            filepath.Join(u.dir, policySubdir),
-			CandidatesRoot: filepath.Join(u.dir, reviewSubdir, "candidates"),
-			MachineID:      machine,
-			Trusted:        policyTrustedKeys,
-			Gate:           gate,
-			GateAttest:     attest,
-		})
+		if attest == nil {
+			// F16a: stored gate reports are only meaningful with the daemon
+			// attestation check. Without it VerifyLog would accept them by
+			// SHAPE alone, so the store is not opened at all (every policy.*
+			// call, and therefore every cage arm, fails closed).
+			err = fmt.Errorf("gate attestation key unavailable: the policy store is not opened without it (fail closed)")
+		}
+		if err == nil {
+			st, err = cagepolicy.Open(cagepolicy.Config{
+				// F7: the log head is pinned automatically in two places and
+				// emitted to the journal/syslog on every change.
+				PinMirror: filepath.Join(daemonStateDir, "policy-head.pin"),
+				OnHead: func(seq uint64, hash string) {
+					slog.Info("cage.policy.head", "seq", seq, "hash", hash)
+				},
+				Dir:            filepath.Join(u.dir, policySubdir),
+				CandidatesRoot: filepath.Join(u.dir, reviewSubdir, "candidates"),
+				MachineID:      machine,
+				Trusted:        policyTrustedKeys,
+				Gate:           gate,
+				GateAttest:     attest,
+			})
+		}
 		if err != nil {
 			openErr = err
 		} else {
