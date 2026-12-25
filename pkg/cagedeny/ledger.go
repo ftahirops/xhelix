@@ -91,6 +91,13 @@ type tupleKey struct {
 
 type seen struct{ denied, allowed uint64 }
 
+// probeTwin is an endpoint the cage allowed over TCP.
+type probeTwin struct {
+	owner uint64
+	port  uint16
+	ip    netip.Addr
+}
+
 type bucket struct {
 	tokens float64
 	last   time.Time
@@ -274,6 +281,17 @@ func (l *Ledger) Poll() ([]Event, error) {
 		novel bool
 	}
 	byOwner := map[uint64][]tupleDelta{}
+	// A UDP refusal to an ip:port whose TCP twin the cage allowed is the
+	// address-sorting probe of getaddrinfo (a UDP connect(), no packet sent),
+	// not probing: it stays in the exact totals but feeds no tuple event,
+	// summary or recent-denial time. See probeTwin.
+	twin := map[probeTwin]bool{}
+	for _, t := range snap.Tuples {
+		if t.Protocol == 6 && t.Kind == egressguard.StatKindEgress && t.Allowed > 0 {
+			twin[probeTwin{t.Owner, t.Port, t.IP.Unmap()}] = true
+		}
+	}
+	probeDelta := map[uint64]uint64{}
 	sumTuples := map[uint64]uint64{}
 	sumAllowed := map[uint64]uint64{}
 	var maxMono uint64
@@ -309,6 +327,10 @@ func (l *Ledger) Poll() ([]Event, error) {
 			// denied before the daemon last reported: not news
 		default:
 			d = t.Denied
+		}
+		if t.Protocol == 17 && t.Kind == egressguard.StatKindEgress && twin[probeTwin{t.Owner, t.Port, t.IP.Unmap()}] {
+			probeDelta[t.Owner] += d
+			continue
 		}
 		novel := t.Denied > 0 && !had && d > 0
 		if d > 0 || novel {
@@ -361,6 +383,11 @@ func (l *Ledger) Poll() ([]Event, error) {
 			delta = total
 		}
 		l.reported[owner] = total
+		if p := probeDelta[owner]; p >= delta {
+			delta = 0
+		} else {
+			delta -= p
+		}
 		if delta > 0 {
 			l.dirty = true
 			st.lastDenial = now
