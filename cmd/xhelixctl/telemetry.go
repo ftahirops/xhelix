@@ -46,6 +46,14 @@ func newTelemetryCmd() *cobra.Command {
 					MaxWaitNs   int64  `json:"max_wait_ns"`
 				} `json:"workload_admission"`
 				CageDenials *cagedeny.Status `json:"cage_denials"`
+				// Relay detector shed counters (pkg/cagepivot RelayStats).
+				CageRelay *struct {
+					Lookups        int `json:"lookups"`
+					DroppedLookups int `json:"dropped_lookups"`
+					DroppedWatches int `json:"dropped_watches"`
+					Deferred       int `json:"deferred"`
+					Sheds          int `json:"shed_findings"`
+				} `json:"cage_relay"`
 				ArchiveOwners []struct {
 					Owner        string `json:"owner"`
 					Bytes        int64  `json:"bytes"`
@@ -187,6 +195,9 @@ func newTelemetryCmd() *cobra.Command {
 					fmt.Fprintf(w, "%s\t%d\t%d\t%d\t%d\t%d\t%s\t%s\n", san(a.Workload), a.Admitted, a.Dispatched, a.Queued, a.MaxQueued, a.Throttled,
 						time.Duration(a.ThrottledNs).Round(time.Millisecond), time.Duration(a.MaxWaitNs).Round(time.Microsecond))
 				}
+			}
+			if cr := report.CageRelay; cr != nil {
+				fmt.Fprintf(w, "\nCAGE RELAY DETECTOR\tLOOKUPS\tDEFERRED\tDROPPED\tDROPPED WATCHES\tSHED FINDINGS\n\t%d\t%d\t%d\t%d\t%d\n", cr.Lookups, cr.Deferred, cr.DroppedLookups, cr.DroppedWatches, cr.Sheds)
 			}
 			if cd := report.CageDenials; cd != nil {
 				fmt.Fprintf(w, "\nCAGE DENIALS (workload)\tDENIED\tDESTINATIONS\tEVICTED\tEVENTS HELD BACK\tLAST DENIAL\n")
