@@ -61,6 +61,11 @@ type FDFinding struct {
 	Local    netip.AddrPort
 	Remote   netip.AddrPort
 	Inode    uint64
+	// LowConfidence: the socket matched only a WILDCARD listener's port. A
+	// port match under a wildcard listener is not provenance (an uncaged
+	// donor can connect OUT from a local port it bound first), so it is
+	// reported as a lower-confidence finding instead of being skipped.
+	LowConfidence bool
 }
 
 // FDStats describes one scan.
@@ -130,7 +135,7 @@ func (s *FDScanner) Scan() ([]FDFinding, FDStats) {
 			}
 		}
 		// One table read per network namespace per scan, not one per process.
-		cands := map[string]map[uint64]tcpRow{}
+		cands := map[string]map[uint64]fdCand{}
 		for _, pid := range pids {
 			st.PIDs++
 			ns, err := os.Readlink(filepath.Join(s.cfg.Proc, strconv.Itoa(pid), "ns", "net"))
@@ -146,17 +151,18 @@ func (s *FDScanner) Scan() ([]FDFinding, FDStats) {
 				continue
 			}
 			for ino := range socketInodes(s.cfg.Proc, pid) {
-				row, hit := c[ino]
+				cand, hit := c[ino]
 				if !hit {
 					continue
 				}
+				row := cand.row
 				k := fdKey{w.Name, pid, ino}
 				seen[k] = true
 				if s.reported[k] {
 					continue
 				}
 				out = append(out, FDFinding{Workload: w.Name, PID: pid, Comm: strings.TrimSpace(readFirstLine(filepath.Join(s.cfg.Proc, strconv.Itoa(pid), "comm"))),
-					Local: row.local, Remote: row.remote, Inode: ino})
+					Local: row.local, Remote: row.remote, Inode: ino, LowConfidence: cand.low})
 			}
 		}
 	}
@@ -169,7 +175,12 @@ func (s *FDScanner) Scan() ([]FDFinding, FDStats) {
 
 // candidates are the ESTABLISHED outbound sockets of pid's network namespace
 // that are public, not an accepted connection, and not allowed.
-func (s *FDScanner) candidates(pid int, workload string, allowed func(netip.AddrPort) bool) map[uint64]tcpRow {
+type fdCand struct {
+	row tcpRow
+	low bool
+}
+
+func (s *FDScanner) candidates(pid int, workload string, allowed func(netip.AddrPort) bool) map[uint64]fdCand {
 	var rows []tcpRow
 	for _, name := range []string{"net/tcp", "net/tcp6"} {
 		rows = append(rows, readTCP(filepath.Join(s.cfg.Proc, strconv.Itoa(pid), name), strings.HasSuffix(name, "6"))...)
@@ -194,18 +205,18 @@ func (s *FDScanner) candidates(pid int, workload string, allowed func(netip.Addr
 			listenExact[netip.AddrPortFrom(a, r.local.Port())] = true
 		}
 	}
-	accepted := func(l netip.AddrPort) bool {
-		return listenWild[l.Port()] || listenExact[netip.AddrPortFrom(l.Addr().Unmap(), l.Port())]
+	exactAccepted := func(l netip.AddrPort) bool {
+		return listenExact[netip.AddrPortFrom(l.Addr().Unmap(), l.Port())]
 	}
-	out := map[uint64]tcpRow{}
+	out := map[uint64]fdCand{}
 	for _, r := range rows {
-		if r.state != 0x01 || !r.remote.Addr().IsValid() || LocalKind(r.remote.Addr()) != "" || accepted(r.local) {
+		if r.state != 0x01 || !r.remote.Addr().IsValid() || LocalKind(r.remote.Addr()) != "" || exactAccepted(r.local) {
 			continue
 		}
 		if allowed(netip.AddrPortFrom(r.remote.Addr().Unmap(), r.remote.Port())) {
 			continue
 		}
-		out[r.inode] = r
+		out[r.inode] = fdCand{row: r, low: listenWild[r.local.Port()]}
 	}
 	return out
 }

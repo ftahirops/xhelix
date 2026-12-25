@@ -27,6 +27,10 @@ func cageFDScanEvent(f cagepivot.FDFinding, host string) model.Event {
 	ev.Host, ev.PID, ev.Comm = host, uint32(f.PID), f.Comm
 	t := ev.Tags
 	t["kind"] = "cage_fd_unallowed"
+	if f.LowConfidence {
+		// matched only a wildcard listener's port: no accept provenance
+		t["kind"] = "cage_fd_unallowed_wildcard"
+	}
 	t["src_workload"], t["cage_workload"] = f.Workload, f.Workload
 	t["fd_remote"], t["fd_local"] = f.Remote.String(), f.Local.String()
 	t["fd_remote_port"] = fmt.Sprint(f.Remote.Port())

@@ -131,7 +131,7 @@ func (p *Pipeline) enrichCageWorkload(ev *model.Event) {
 	isUnix := ev.Sensor == "ebpf.unix" && ev.Tags["unix_connect"] == "true"
 	if p != nil && p.CageWorkloads != nil {
 		// The sensor's "decoy flood" record carries only the slice id.
-		if ev.Sensor == "ebpf.unix" && ev.Tags["kind"] == "unix_over_budget" {
+		if ev.Sensor == "ebpf.unix" && (ev.Tags["kind"] == "unix_over_budget" || ev.Tags["kind"] == "unix_hi_over_budget") {
 			if p.CageWorkloads.BySliceID != nil {
 				if id, err := strconv.ParseUint(ev.Tags["src_slice_id"], 10, 64); err == nil && id != 0 {
 					if n, found := p.CageWorkloads.BySliceID(id); found {

@@ -26,15 +26,28 @@ func TestFDScanListenerExemptionIsNotByPortNumberAlone(t *testing.T) {
 	}
 }
 
-func TestFDScanWildcardListenerExemptsAcceptedOnly(t *testing.T) {
+// A socket that matches only a WILDCARD listener's port has no provenance: it
+// may have been connected OUT by a donor that bound that local port first. It
+// is reported, as a lower-confidence finding, not skipped.
+func TestFDScanWildcardListenerMatchIsLowConfidenceNotSilent(t *testing.T) {
 	h := newFakeHost(t)
-	h.proc1(100, "worker", 1, map[int]uint64{5: 112}, [][4]string{
+	h.proc1(100, "worker", 1, map[int]uint64{5: 112, 6: 113}, [][4]string{
 		{hexV4("0.0.0.0", 8080), hexV4("0.0.0.0", 0), "0A", "299"},
-		{hexV4("10.0.0.5", 8080), hexV4("203.0.113.50", 51000), estab, "112"},
+		{hexV4("10.0.0.5", 8080), hexV4("203.0.113.50", 51000), estab, "112"}, // wildcard-listener port only
+		{hexV4("10.0.0.5", 40000), hexV4("203.0.113.9", 443), estab, "113"},   // no listener at all
 	})
 	h.slice("xhelix.slice/xhelix-app1.slice", 100)
-	if f, _ := scanner(h, func(netip.AddrPort) bool { return false }).Scan(); len(f) != 0 {
-		t.Fatalf("accepted connection of a wildcard listener reported: %+v", f)
+	f, _ := scanner(h, func(netip.AddrPort) bool { return false }).Scan()
+	if len(f) != 2 {
+		t.Fatalf("findings=%+v", f)
+	}
+	for _, x := range f {
+		if x.Inode == 112 && !x.LowConfidence {
+			t.Fatalf("wildcard-only match not marked low confidence: %+v", x)
+		}
+		if x.Inode == 113 && x.LowConfidence {
+			t.Fatalf("a socket with no listener marked low confidence: %+v", x)
+		}
 	}
 }
 

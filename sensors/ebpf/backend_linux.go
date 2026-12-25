@@ -64,6 +64,7 @@ type linuxBackend struct {
 	unixIDs          *UnixIDSet     // P2b-F listener-identity allow set (nil = not armed)
 	deferredUnix     []deferredProg // unix probes not attached yet (guarded by mu)
 	unixOverSeen     map[uint64]uint64 // refused unix-connect reports already alerted per slice (scope refresh goroutine only)
+	unixHiOverSeen   map[uint64]uint64 // same for refused host-authority look-alike reports
 	unixProbes       string         // "eager", "lazy_pending", "lazy_attached" (guarded by mu)
 	fc               *fcState       // P2b-G file-chain loader state (guarded by mu)
 	dnsCapture       atomic.Bool    // xh_dnscap_cfg_map enabled the capture

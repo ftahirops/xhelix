@@ -119,6 +119,26 @@ remediation: |
   close it, and treat the workload as compromised unless this destination
   should be in its policy.
 ---
+id: workload_socket_wildcard_port_match
+category: weak_signal
+desc: A caged workload holds an established connection to a destination its policy does not allow, which shares its local port with a wildcard listener (lower confidence, an accepted connection or a donated one that bound that port)
+severity: warn
+mitre: [T1041, T1090]
+match: |
+  event.sensor == "cage.fdscan" &&
+  event.tags["kind"] == "cage_fd_unallowed_wildcard"
+tags: [cage_escape, fd_donation]
+rate_limit:
+  per_minute: 2
+  per_key: rule
+remediation: |
+  The scan cannot tell a connection a wildcard listener accepted from one that
+  an uncaged donor connected OUT from a local port it bound first (the kernel
+  gives no accept provenance in /proc). This is the lower-confidence form of
+  workload_socket_not_in_policy: a server workload will see it for ordinary
+  clients, so use fd_remote and cage_workload to judge whether the peer is an
+  expected client.
+---
 id: workload_fdscan_truncated
 category: hard_deny
 desc: A caged workload has more processes than one inherited-socket scan covers; coverage of its fds is spread over several scans
@@ -158,6 +178,24 @@ remediation: |
   lost-event total). Real services rarely touch dozens of socket names; this is
   what a decoy flood or a socket scan looks like. Check the workload's recent
   connect events and what else it did in that window.
+---
+id: workload_unix_highrisk_suppressed
+category: hard_deny
+desc: A caged workload connected to so many docker.sock-, containerd-, system-bus-like socket names that reports of them were refused (an attempt to hide a connect to the real host-authority socket)
+severity: critical
+mitre: [T1611, T1559]
+match: |
+  event.sensor == "ebpf.unix" &&
+  event.tags["kind"] == "unix_hi_over_budget" &&
+  event.tags["cage_workload"] != ""
+tags: [defense_evasion, cage_escape, unix_socket_pivot]
+remediation: |
+  The sensor reports the real host-authority sockets (docker, containerd, the
+  system bus, systemd private...) by exact path with no budget, but look-alike
+  names that a workload can bind itself have a small capped budget. Connects past
+  it were not individually reported (unix_refused counts them). A workload that
+  binds and connects to dozens of look-alike names is trying to blind the
+  detection: treat it as compromised and look at which names it used.
 ---
 id: workload_cage_repeated_denials
 category: weak_signal
