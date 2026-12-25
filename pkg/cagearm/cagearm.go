@@ -122,6 +122,9 @@ type Armer struct {
 	// or arm racing disarm, could otherwise interleave load, install and save
 	// and leave a kernel cage with no receipt.
 	mu       sync.Mutex
+	// allowMu guards allowCache (EgressAllowed's short-lived answers).
+	allowMu    sync.Mutex
+	allowCache map[string]allowedEntry
 	Dir      string
 	CgroupFS string // cgroup-v2 mount, "/sys/fs/cgroup"
 	Registry func() *cageworkload.Registry

@@ -1835,7 +1835,8 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 	// their dst_ip is the remote peer).
 	if p.BeaconDet != nil && ((ev.Sensor == "ebpf.net" && p.flowOutbound(ev)) || ev.Sensor == "ebpf.tcp_connect") {
 		p.guardConsumer(ev, connstate.ConsumerBeacon)
-		if dst := ev.Tags["dst_ip"]; dst != "" {
+		// Local plumbing (resolver stub, a service the armed cage policy lists) is not a callback.
+		if dst := ev.Tags["dst_ip"]; dst != "" && !p.beaconExemptEvent(ev) {
 			port := uint16(0)
 			if pp := ev.Tags["dst_port"]; pp != "" {
 				var n int

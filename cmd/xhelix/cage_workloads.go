@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"log/slog"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -116,6 +117,28 @@ func cagePipelineResolver(log *slog.Logger) *pipeline.CageWorkloadResolver {
 			return sliceWorkloadByID(reg, cgroupFSRoot, id)
 		},
 	}
+}
+
+// cagePipelineResolverArmed is cagePipelineResolver plus the two answers the
+// pivot/beacon detections need: whether the workload's ARMED policy lists a
+// destination (cagearm.Armer.EgressAllowed) and the sole registered workload.
+// cageEgressAllowed is the armer's EgressAllowed (set once at start).
+var cageEgressAllowed func(workload string, ip netip.Addr, port uint16, proto string) bool
+
+func cagePipelineResolverArmed(log *slog.Logger) *pipeline.CageWorkloadResolver {
+	r := cagePipelineResolver(log)
+	r.DestAllowed = func(w string, ip netip.Addr, port uint16, proto string) bool {
+		f := cageEgressAllowed // set by wireCageAllowUpdater at start; nil: nothing is allowed
+		return f != nil && f(w, ip, port, proto)
+	}
+	reg := cageWorkloadRegistry(log)
+	r.SoleWorkload = func() (string, bool) {
+		if all := reg.All(); len(all) == 1 {
+			return all[0].Name, true
+		}
+		return "", false
+	}
+	return r
 }
 
 func sliceWorkloadByID(reg *cageworkload.Registry, root string, id uint64) (string, bool) {
