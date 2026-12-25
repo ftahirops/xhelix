@@ -134,6 +134,19 @@ type Window struct {
 	UnattributedJudgeable uint64   `json:"unattributed_judgeable,omitempty"`
 	UnattributedKeys      []string `json:"unattributed_keys,omitempty"`
 
+	// EgressCovered counts, per exact policy egress tuple ("ip|port|proto"),
+	// the allowed KNOWN-protocol connects of the window (F1). Ambiguous
+	// connects never appear here. Omitted when empty so a legacy window
+	// keeps its hash.
+	EgressCovered map[string]uint64 `json:"egress_covered,omitempty"`
+	// UDPBytes counts outbound UDP byte events by destination "ip|port"
+	// (F4): evidence that UDP traffic existed, which the connect-based
+	// shadow decision may not have judged (datagrams to unconnected
+	// sockets). Bounded: UDPBytesOverflow counts events of destinations
+	// beyond maxUDPBytesKeys.
+	UDPBytes         map[string]uint64 `json:"udp_bytes,omitempty"`
+	UDPBytesOverflow uint64            `json:"udp_bytes_overflow,omitempty"`
+
 	ExpectedRows       []cagepolicy.ShadowBlock `json:"expected_rows,omitempty"`
 	UnexpectedRows     []cagepolicy.ShadowBlock `json:"unexpected_rows,omitempty"`
 	UnexpectedOverflow uint64                   `json:"unexpected_row_overflow,omitempty"` // events whose row did not fit
@@ -188,6 +201,14 @@ type acc struct {
 	childExecs     atomic.Uint64
 	unattrJudge    atomic.Uint64
 
+	// per-egress-entry coverage counters, indexed like Evaluator.EgressEntries
+	entryKeys []string
+	covered   []atomic.Uint64
+
+	udpMu       sync.Mutex
+	udpBytes    map[string]uint64
+	udpOverflow uint64
+
 	mu       sync.Mutex
 	expRows  map[blockKey]*cagepolicy.ShadowBlock
 	unexRows map[blockKey]*cagepolicy.ShadowBlock
@@ -196,8 +217,17 @@ type acc struct {
 	reasons  []string // incomplete reasons raised while open
 }
 
-func newAcc(hour, start time.Time) *acc {
-	return &acc{hour: hour, start: start, expRows: map[blockKey]*cagepolicy.ShadowBlock{}, unexRows: map[blockKey]*cagepolicy.ShadowBlock{}, unKeys: map[string]uint64{}}
+// maxUDPBytesKeys bounds the distinct UDP destinations remembered per window.
+const maxUDPBytesKeys = 64
+
+func newAcc(hour, start time.Time, ev *Evaluator) *acc {
+	var keys []string
+	if ev != nil {
+		for _, e := range ev.EgressEntries() {
+			keys = append(keys, e.Key())
+		}
+	}
+	return &acc{hour: hour, start: start, entryKeys: keys, covered: make([]atomic.Uint64, len(keys)), udpBytes: map[string]uint64{}, expRows: map[blockKey]*cagepolicy.ShadowBlock{}, unexRows: map[blockKey]*cagepolicy.ShadowBlock{}, unKeys: map[string]uint64{}}
 }
 
 func kindIndex(k Kind) int {
@@ -236,6 +266,17 @@ func (a *acc) unattributedJudgeable(desc string) {
 		a.unKeys[desc]++
 	}
 	a.mu.Unlock()
+}
+
+// noteUDPBytes records one outbound UDP byte event to dst ("ip|port").
+func (a *acc) noteUDPBytes(dst string) {
+	a.udpMu.Lock()
+	if _, ok := a.udpBytes[dst]; ok || len(a.udpBytes) < maxUDPBytesKeys {
+		a.udpBytes[dst]++
+	} else {
+		a.udpOverflow++
+	}
+	a.udpMu.Unlock()
 }
 
 func (a *acc) block(v Verdict, k Kind, at time.Time) {
@@ -301,6 +342,23 @@ func (a *acc) snapshot() Window {
 	w.Expected, w.Unexpected = a.expected.Load(), a.unexpected.Load()
 	w.Unattributed, w.ChildExecs = a.unattributed.Load(), a.childExecs.Load()
 	w.UnattributedJudgeable = a.unattrJudge.Load()
+	for i := range a.covered {
+		if n := a.covered[i].Load(); n > 0 {
+			if w.EgressCovered == nil {
+				w.EgressCovered = map[string]uint64{}
+			}
+			w.EgressCovered[a.entryKeys[i]] = n
+		}
+	}
+	a.udpMu.Lock()
+	if len(a.udpBytes) > 0 {
+		w.UDPBytes = make(map[string]uint64, len(a.udpBytes))
+		for k, v := range a.udpBytes {
+			w.UDPBytes[k] = v
+		}
+	}
+	w.UDPBytesOverflow = a.udpOverflow
+	a.udpMu.Unlock()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for k := range a.unKeys {

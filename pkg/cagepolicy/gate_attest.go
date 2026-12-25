@@ -72,7 +72,7 @@ type ShadowEvidence struct {
 
 	Evaluated        map[string]uint64 `json:"evaluated"` // events evaluated by kind
 	Allowed          uint64            `json:"allowed"`
-	AmbiguousProto   uint64            `json:"ambiguous_proto_allowed"` // included in Allowed
+	AmbiguousProto   uint64            `json:"ambiguous_proto_allowed"` // NOT included in Allowed since gate schema 2 (legacy reports included it)
 	ExpectedBlocks   uint64            `json:"expected_blocks"`         // matched an explicit_deny item
 	UnexpectedBlocks uint64            `json:"unexpected_blocks"`       // anything else not allowed (default deny)
 	Unattributed     uint64            `json:"unattributed"`            // never counted as allowed or blocked

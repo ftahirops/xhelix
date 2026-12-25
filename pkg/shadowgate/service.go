@@ -472,6 +472,8 @@ func (s *Service) ObserveUnitEvent(ev model.Event, obs baseline.UnitObservation)
 		}
 		if judged {
 			i.observe(o, ev.Time, sha != i.rec.SHA)
+		} else if dst, ok := udpBytesDest(&ev, &obs); ok {
+			i.observeUDPBytes(dst) // F4: evidence the connect-based shadow cannot judge
 		}
 	}
 }
@@ -536,7 +538,7 @@ func (i *instance) snapshotRecord() Record {
 // openWindow starts the accumulator for the hour containing now (used at
 // start and resume, when no window is open).
 func (i *instance) openWindow(now time.Time, mono time.Duration, startReason string) {
-	a := newAcc(now.UTC().Truncate(time.Hour), now)
+	a := newAcc(now.UTC().Truncate(time.Hour), now, i.eval)
 	i.beginWindow(now, mono, startReason)
 	i.mu.Lock()
 	i.cur = a
@@ -578,6 +580,9 @@ func (i *instance) observe(o Observation, at time.Time, child bool) {
 	case Allowed:
 		a.evaluated[ki].Add(1)
 		a.allowed.Add(1)
+		if v.Entry > 0 && v.Entry <= len(a.covered) {
+			a.covered[v.Entry-1].Add(1)
+		}
 	case AllowedAmbiguousProto:
 		a.evaluated[ki].Add(1)
 		a.ambiguousProto.Add(1)
@@ -724,7 +729,7 @@ func (i *instance) tick(now time.Time, mono time.Duration, loss Loss, lerr error
 	}
 	hour := now.UTC().Truncate(time.Hour)
 	if hour.After(i.cur.hour) {
-		i.closeWindow(now, loss, lerr, "", newAcc(hour, now))
+		i.closeWindow(now, loss, lerr, "", newAcc(hour, now, i.eval))
 		i.beginWindow(now, mono, "partial_hour")
 	}
 	return false
