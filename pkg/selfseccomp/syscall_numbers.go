@@ -76,6 +76,7 @@ var amd64Numbers = map[string]uint32{
 	"madvise":            28,
 	"msync":              26,
 	"alarm":              37,
+	"restart_syscall":    219,
 	"dup":                32,
 	"dup2":               33,
 	"pause":              34,

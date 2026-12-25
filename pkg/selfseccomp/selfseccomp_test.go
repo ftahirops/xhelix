@@ -174,3 +174,20 @@ func TestBaselineAllowsAllThreadsSoakFindings(t *testing.T) {
 		}
 	}
 }
+
+// restart_syscall: the kernel re-enters a nanosleep/futex/poll interrupted by
+// a signal through it, and seccomp checks that re-entry. A VM run (E2E-C,
+// 2026-12-25, enforce mode) logged type=1326 syscall=219 for the daemon; with
+// an ERRNO default the interrupted sleep returns early with no error.
+func TestBaselineAllowsRestartSyscall(t *testing.T) {
+	allowed := map[string]bool{}
+	for _, n := range BaselineAllowList().Names {
+		allowed[n] = true
+	}
+	if !allowed["restart_syscall"] {
+		t.Error("baseline allowlist lacks restart_syscall")
+	}
+	if amd64Numbers["restart_syscall"] != 219 {
+		t.Errorf("amd64 restart_syscall = %d, want 219", amd64Numbers["restart_syscall"])
+	}
+}
