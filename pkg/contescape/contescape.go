@@ -17,6 +17,7 @@
 package contescape
 
 import (
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -205,8 +206,13 @@ func isKnownRuntime(name string) bool {
 	if strings.HasPrefix(name, "containerd-shim") {
 		return true
 	}
-	return false
+	return runcInitComm.MatchString(name)
 }
+
+// runc re-execs itself as "runc:[2:INIT]" / "runc:[1:CHILD]" / "runc:[0:PARENT]"
+// to set up every container. Like the other names above, comm is the
+// process's own claim, so this is no weaker than trusting "runc".
+var runcInitComm = regexp.MustCompile(`^runc:\[[0-9]+:[A-Z]+\]$`)
 
 func isAnyAncestorRuntime(anc []string) bool {
 	for _, a := range anc {
