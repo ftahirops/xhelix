@@ -93,10 +93,11 @@ type dnsSample struct {
 }
 
 type wlState struct {
-	samples []dnsSample
-	benign  int // largest unique count seen without an encoding signal
-	alerted map[string]time.Time
-	last    time.Time
+	samples  []dnsSample
+	benign   int // largest unique count seen without an encoding signal (capped, decays)
+	benignAt time.Time
+	alerted  map[string]time.Time
+	last     time.Time
 }
 
 // Tunnel is the detector. It is single-goroutine by use (the pipeline), but
@@ -187,12 +188,24 @@ func (t *Tunnel) Observe(q DNSQuery) *TunnelFinding {
 	if nonAddrFrac >= t.cfg.TxtFraction && n >= t.cfg.MinUnique {
 		enc = append(enc, "txt_heavy")
 	}
-	if len(enc) == 0 && u > w.benign {
-		w.benign = u // a plain sweep: the workload's own normal
+	// The workload's own normal sweep raises the bar, but only within bounds
+	// the workload cannot push past: the learned count is capped at
+	// MinUnique (so need <= 3*MinUnique, reachable within MaxSamples) and
+	// forgotten after 10 windows, so a priming burst of plain names cannot
+	// switch the detector off, only delay it.
+	if w.benign > 0 && q.At.Sub(w.benignAt) > 10*t.cfg.Window {
+		w.benign = 0
 	}
-	need := t.cfg.MinUnique
-	if 2*w.benign > need {
-		need = 2 * w.benign
+	if len(enc) == 0 && u > w.benign {
+		w.benign = u
+		if w.benign > t.cfg.MinUnique {
+			w.benign = t.cfg.MinUnique
+		}
+		w.benignAt = q.At
+	}
+	need := t.cfg.MinUnique + w.benign
+	if max := t.cfg.MaxSamples / 2; need > max {
+		need = max
 	}
 	if u < need || len(enc) == 0 {
 		return nil
