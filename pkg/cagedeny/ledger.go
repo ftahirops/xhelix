@@ -73,10 +73,11 @@ const (
 	stateSaveEvery      = 10 * time.Second
 	maxJudgeTuples      = 65536
 
-	// DefaultTwinThreshold is far above the measured benign rate (see
-	// docs of the F14 change: a benign DNS+TCP workload produced a few
-	// twin refusals per connect, not hundreds per 5 minutes).
-	DefaultTwinThreshold = 200
+	// DefaultTwinThreshold per TwinWindow (5 min). VM 153 measurement: a
+	// benign workload that resolves a 4-address name and connects every 5 s
+	// (deliberately chattier than real apps) produced 505 twin refusals in
+	// 20.9 min, about 121 per 5 min. The default is 8x that.
+	DefaultTwinThreshold = 1000
 	defaultTwinWindow    = 5 * time.Minute
 	defaultTwinTopMax    = 64
 	twinWindowSetMax     = 1024

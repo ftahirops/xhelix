@@ -868,7 +868,7 @@ type CageConfig struct {
 	// (workload_cage_twin_refusals) when more than TwinThreshold UDP "twin"
 	// connects (refused where the cage allows the same ip:port over TCP, the
 	// getaddrinfo sort probe) are refused within one window. 0 = defaults
-	// (200 per 300 s). The refusals are always counted, whatever the value.
+	// (1000 per 300 s). The refusals are always counted, whatever the value.
 	TwinThreshold     int `yaml:"twin_threshold"`
 	TwinWindowSeconds int `yaml:"twin_window_seconds"`
 }

@@ -242,7 +242,7 @@ remediation: |
   The kernel refused these UDP connects. A UDP refusal to an ip:port whose TCP
   twin the cage allowed is normally the harmless getaddrinfo address-sorting
   probe (no packet is sent) and never alerts on its own; this fires only when a
-  workload exceeds cage.twin_threshold (default 200) of them within
+  workload exceeds cage.twin_threshold (default 1000) of them within
   cage.twin_window_seconds (default 300), far above the benign rate, which
   suggests an application probing over UDP (QUIC, DNS tunnelling, custom
   datagrams) to destinations it uses over TCP. src_workload names it;
