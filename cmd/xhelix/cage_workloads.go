@@ -3,6 +3,8 @@ package main
 import (
 	"fmt"
 	"log/slog"
+	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -119,6 +121,85 @@ func cagePipelineResolver(log *slog.Logger) *pipeline.CageWorkloadResolver {
 		// without a workload_unix_connect_unlisted alert.
 		UnixAllowed: reg.UnixAllowed,
 	}
+}
+
+// cageEgressAllowed is the armer's EgressAllowed (set once at start by
+// wireCageAllowUpdater); nil means nothing is allowed.
+var cageEgressAllowed func(workload string, ip netip.Addr, port uint16, proto string) bool
+
+// cagePipelineResolverArmed is cagePipelineResolver plus what the pivot and
+// beacon detections need: whether the workload's ARMED policy lists a
+// destination, the sole registered workload, and a workload by the cgroup id
+// the kernel stamped on the event (for a process already gone).
+func cagePipelineResolverArmed(log *slog.Logger) *pipeline.CageWorkloadResolver {
+	r := cagePipelineResolver(log)
+	r.DestAllowed = func(w string, ip netip.Addr, port uint16, proto string) bool {
+		f := cageEgressAllowed
+		return f != nil && f(w, ip, port, proto)
+	}
+	reg := cageWorkloadRegistry(log)
+	r.SoleWorkload = func() (string, bool) {
+		if all := reg.All(); len(all) == 1 {
+			return all[0].Name, true
+		}
+		return "", false
+	}
+	var mu sync.Mutex
+	known := map[uint64]string{}
+	r.ByCgroupID = func(id uint64) (string, bool) {
+		mu.Lock()
+		n, ok := known[id]
+		mu.Unlock()
+		if ok {
+			return n, true
+		}
+		n, ok = workloadByCgroupID(reg, cgroupFSRoot, id)
+		if ok {
+			mu.Lock()
+			if len(known) >= 512 {
+				known = map[uint64]string{}
+			}
+			known[id] = n
+			mu.Unlock()
+		}
+		return n, ok
+	}
+	return r
+}
+
+// workloadByCgroupID finds the registered workload whose cage slice, or a
+// cgroup at most three levels below it (the service, a sub-cgroup), has this
+// cgroup id. Only cgroup directories are read; a miss costs a few stats.
+func workloadByCgroupID(reg *cageworkload.Registry, root string, id uint64) (string, bool) {
+	if id == 0 {
+		return "", false
+	}
+	var walk func(dir string, depth int) bool
+	walk = func(dir string, depth int) bool {
+		var st syscall.Stat_t
+		if syscall.Stat(dir, &st) == nil && st.Ino == id {
+			return true
+		}
+		if depth == 0 {
+			return false
+		}
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			return false
+		}
+		for _, e := range ents {
+			if e.IsDir() && walk(dir+"/"+e.Name(), depth-1) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, w := range reg.All() {
+		if walk(root+w.SlicePath(), 3) {
+			return w.Name, true
+		}
+	}
+	return "", false
 }
 
 func sliceWorkloadByID(reg *cageworkload.Registry, root string, id uint64) (string, bool) {

@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -18,6 +19,14 @@ type CageWorkloadResolver struct {
 	// UnixAllowed: the workload may connect to this unix socket path without a
 	// report (its learned set). nil: only the built-in system sockets are allowed.
 	UnixAllowed func(workload, path string) bool
+	// DestAllowed: the workload's ARMED policy lists this destination (proto
+	// "tcp"/"udp"). nil, or any doubt: false, so the pivot signals still fire.
+	DestAllowed func(workload string, ip netip.Addr, port uint16, proto string) bool
+	// SoleWorkload: the name of the only registered workload, when there is
+	// exactly one. Names a scoped event whose process is already gone.
+	SoleWorkload func() (name string, ok bool)
+	// ByCgroupID: the workload owning the cgroup (slice or below) with this id.
+	ByCgroupID func(cgroupID uint64) (name string, ok bool)
 }
 
 // procCgroupPath reads the cgroup-v2 path of a live process. A variable so

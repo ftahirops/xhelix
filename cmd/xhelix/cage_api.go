@@ -124,6 +124,7 @@ func newCageArmer(guard func() egressguard.Guard, log *slog.Logger) *cagearm.Arm
 func wireCageAllowUpdater(a *cagearm.Armer) {
 	cageAllowUpdater = cagearm.NewAllowUpdater(a)
 	cageArmedWorkloads = a.ReceiptWorkloads
+	cageEgressAllowed = a.EgressAllowed // pivot/beacon detections (cage_workloads.go)
 }
 
 // registerCageHandlers wires cage.* and re-arms caged workloads. It must run

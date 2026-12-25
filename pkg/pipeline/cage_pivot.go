@@ -51,6 +51,7 @@ type CagePivot struct {
 	// connEv remembers the caged connect event of a relay watch so the
 	// asynchronous finding carries its identity.
 	connEv map[uint16]model.Event
+	pidWL  map[uint32]string // recently seen pid -> workload (remember/recall)
 }
 
 type wlKey struct {
@@ -70,7 +71,7 @@ func (c *CagePivot) bind(p *Pipeline) {
 	c.once.Do(func() {
 		c.emit = p.Emit
 		if c.Relay == nil && p.CageWorkloads != nil && p.CageWorkloads.ByCgroupPath != nil {
-			c.Relay = cagepivot.NewRelay(cagepivot.RelayConfig{}, p.CageWorkloads.ByCgroupPath, func(f cagepivot.RelayFinding) { c.relayFinding(f) })
+			c.Relay = cagepivot.NewRelay(cagepivot.RelayConfig{Allowed: p.relayAllowed()}, p.CageWorkloads.ByCgroupPath, func(f cagepivot.RelayFinding) { c.relayFinding(f) })
 		}
 	})
 }
@@ -96,6 +97,42 @@ func (c *CagePivot) relayFinding(f cagepivot.RelayFinding) {
 	c.emit(model.Alert{Event: ae, RuleID: "cage.loopback_relay", Mode: model.ModeDetect,
 		Reason: fmt.Sprintf("caged workload %s connected to 127.0.0.1:%d; its uncaged listener %s (pid %d) then opened %s, which the cage does not allow",
 			f.Workload, f.LocalPort, f.ListenerComm, f.ListenerPID, f.Remote)})
+}
+
+// remember/recall keep the workload of recently seen pids (bounded), so a
+// short-lived child or its already-gone parent can still be named.
+func (c *CagePivot) remember(pid uint32, workload string) {
+	if c == nil || pid == 0 || workload == "" {
+		return
+	}
+	c.mu.Lock()
+	if len(c.pidWL) >= 1024 {
+		c.pidWL = nil
+	}
+	if c.pidWL == nil {
+		c.pidWL = map[uint32]string{}
+	}
+	c.pidWL[pid] = workload
+	c.mu.Unlock()
+}
+
+func (c *CagePivot) recall(pid uint32) string {
+	if c == nil || pid == 0 {
+		return ""
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pidWL[pid]
+}
+
+// relayAllowed is the relay detector's "the workload's policy allows this
+// destination" hook (nil when no resolver can answer: nothing is allowed).
+func (p *Pipeline) relayAllowed() func(string, cagepivot.Dest) bool {
+	if p == nil || p.CageWorkloads == nil || p.CageWorkloads.DestAllowed == nil {
+		return nil
+	}
+	allowed := p.CageWorkloads.DestAllowed
+	return func(w string, d cagepivot.Dest) bool { return allowed(w, d.IP, d.Port, d.Proto) }
 }
 
 func pivotCloneTags(t map[string]string) map[string]string {
@@ -163,8 +200,15 @@ func (p *Pipeline) enrichCagePivot(ev *model.Event) {
 	keep.Tags = pivotCloneTags(ev.Tags)
 	cp.connEv[uint16(port)] = keep
 	cp.mu.Unlock()
+	cp.remember(ev.PID, name)
 	l := cp.Relay.CagedConnect(name, int(ev.PID), dst, uint16(port), ev.Time)
 	if l == nil {
+		return
+	}
+	// A loopback service the workload's armed policy lists is the workload's
+	// own database/resolver, not a pivot: no weak signal. The relay watch above
+	// still ran, so a listener it may reach that forwards elsewhere still alerts.
+	if d := p.CageWorkloads.DestAllowed; d != nil && d(name, dst, uint16(port), "tcp") {
 		return
 	}
 	if ev.Tags == nil {
@@ -294,7 +338,27 @@ func (p *Pipeline) enrichCagePersistence(ev *model.Event) {
 		}
 	}
 	if name == "" && p.AttributionBlind {
-		name = "(scoped)"
+		// Scoped collection: this IS a workload process whose cgroup is gone.
+		// Name it from a pid already seen in a workload, else the only
+		// registered workload; "(scoped)" only when neither is known.
+		if p.CageWorkloads.ByCgroupID != nil && ev.CGroupID != 0 {
+			name, _ = p.CageWorkloads.ByCgroupID(ev.CGroupID)
+		}
+		if name == "" {
+			name = p.CagePivot.recall(ev.PID)
+		}
+		if name == "" {
+			name = p.CagePivot.recall(ev.ParentPID)
+		}
+		if name == "" && p.CageWorkloads.SoleWorkload != nil {
+			name, _ = p.CageWorkloads.SoleWorkload()
+		}
+		if name == "" {
+			name = "(scoped)"
+		}
+	}
+	if name != "" && name != "(scoped)" {
+		p.CagePivot.remember(ev.PID, name)
 	}
 	if name == "" {
 		return
