@@ -134,15 +134,28 @@ func vclockEventTime() func(time.Time) time.Time {
 	}
 }
 
-type vclockShadow struct{}
-
-func (vclockShadow) Wall() time.Time { return vclockNow() }
-func (vclockShadow) Mono() time.Duration {
-	c := vclockGet()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.advance()
-	return c.vLast.Sub(c.vStart)
+// vclockShadow reports Mono as the virtual time of the most recent Wall()
+// sample, so a tick that reads Wall then Mono sees them agree exactly: at a
+// 360x scale a few ms of scheduling jitter between two separate reads would
+// otherwise look like a >5s clock jump and falsely mark windows incomplete.
+// (shadowgate always reads Wall first, then Mono, in the same tick.)
+type vclockShadow struct {
+	mu   sync.Mutex
+	last time.Time
 }
 
-func vclockShadowClock() shadowgate.Clock { return vclockShadow{} }
+func (s *vclockShadow) Wall() time.Time {
+	w := vclockNow()
+	s.mu.Lock()
+	s.last = w
+	s.mu.Unlock()
+	return w
+}
+
+func (s *vclockShadow) Mono() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.last.Sub(vclockGet().vStart)
+}
+
+func vclockShadowClock() shadowgate.Clock { return &vclockShadow{} }
