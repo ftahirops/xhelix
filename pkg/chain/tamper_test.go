@@ -126,21 +126,22 @@ func TestCT02_TruncateLastBatch_KnownGap(t *testing.T) {
 	if err := os.Remove(last); err != nil {
 		t.Fatal(err)
 	}
-	// Verify says "OK 4 batches" — the truncation is invisible
-	// without an off-host reference. This is exactly the gap
-	// P-CJ.10 (off-host mirror) is designed to close.
+	// The signed head record left behind names batch 4: truncation is detected.
+	if _, err := Verify(dir, pub); err == nil || !strings.Contains(err.Error(), "truncated") {
+		t.Fatalf("tail truncation with head.json left behind not detected: %v", err)
+	}
+	// Delete the head record too: now only an external anchor can tell.
+	if err := os.Remove(filepath.Join(dir, HeadFile)); err != nil {
+		t.Fatal(err)
+	}
 	n, err := Verify(dir, pub)
-	if err != nil {
-		t.Fatalf("verify err = %v; expected OK (the GAP is that 4 != 5 isn't flagged)", err)
+	if err != nil || n != 4 {
+		t.Fatalf("n=%d err=%v; without head.json the truncation is only detectable externally", n, err)
 	}
-	if n != 4 {
-		t.Errorf("verified %d batches, expected 4 after truncation", n)
+	if _, err := VerifyWith(dir, pub, VerifyOptions{ExpectMinBatches: 5}); err == nil {
+		t.Fatal("ExpectMinBatches=5 did not catch the truncated tail")
 	}
-	// To MAKE this a hard fail in production, the operator must
-	// keep an off-host record of the expected tail seq and call
-	// Verify with that assertion. The off-host pusher is shipped
-	// in pkg/chainmirror (P-PS.30).
-	t.Log("KNOWN GAP CT-02: tail truncation undetectable without off-host mirror (P-CJ.10)")
+	t.Log("KNOWN GAP CT-02: tail truncation + head.json deletion is detectable only against an external anchor (--expect-min-batches/--expect-head)")
 }
 
 // ─── CT-03 swap two batches (rename) ─────────────────────────
@@ -206,14 +207,17 @@ func TestCT05_WipeAndOldRestore_KnownGap(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if _, err := Verify(dir, pub); err == nil {
+		t.Fatal("wipe+restore with head.json left behind not detected")
+	}
+	if err := os.Remove(filepath.Join(dir, HeadFile)); err != nil {
+		t.Fatal(err)
+	}
 	n, err := Verify(dir, pub)
-	if err != nil {
-		t.Fatalf("verify err = %v; expected OK (KNOWN GAP)", err)
+	if err != nil || n != 3 {
+		t.Fatalf("n=%d err=%v", n, err)
 	}
-	if n != 3 {
-		t.Errorf("verified %d batches, expected 3", n)
-	}
-	t.Log("KNOWN GAP CT-05: wipe+restore detection requires off-host mirror (P-CJ.10)")
+	t.Log("KNOWN GAP CT-05: wipe+restore with head.json removed needs an external anchor")
 }
 
 // ─── CT-06 rewrite manifest post-hoc ─────────────────────────
@@ -291,6 +295,9 @@ func TestCT07_ClockRewindBatch_MidChain_Detected(t *testing.T) {
 	if err := writeBatch(path, hdr, body); err != nil {
 		t.Fatal(err)
 	}
+	// head.json names the original tail hash, so a re-sign alone is caught; the
+	// attacker holding the key also rewrites/removes it (modelled by removal).
+	os.Remove(filepath.Join(dir, HeadFile))
 	mustVerifyFail(t, dir, pub, "prev_hash mismatch")
 }
 
@@ -315,6 +322,9 @@ func TestCT07b_ClockRewindBatch_TailOnly_KnownGap(t *testing.T) {
 	if err := writeBatch(path, hdr, body); err != nil {
 		t.Fatal(err)
 	}
+	// head.json names the original tail hash, so a re-sign alone is caught; the
+	// attacker holding the key also rewrites/removes it (modelled by removal).
+	os.Remove(filepath.Join(dir, HeadFile))
 	n, err := Verify(dir, pub)
 	if err != nil {
 		t.Fatalf("verify err=%v; expected OK (KNOWN GAP — tail rewind)", err)
@@ -402,6 +412,9 @@ func TestCT10_FutureDatedBatch_KnownGap(t *testing.T) {
 	if err := writeBatch(path, hdr, body); err != nil {
 		t.Fatal(err)
 	}
+	// head.json names the original tail hash, so a re-sign alone is caught; the
+	// attacker holding the key also rewrites/removes it (modelled by removal).
+	os.Remove(filepath.Join(dir, HeadFile))
 	n, err := Verify(dir, pub)
 	if err != nil {
 		t.Fatalf("verify err=%v; expected OK (KNOWN GAP)", err)

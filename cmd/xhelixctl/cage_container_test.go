@@ -39,7 +39,7 @@ func TestCageRunContainer(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "no-daemon.sock")
 	run := func(args ...string) error {
 		execed = nil
-		_, err := runCageCmd(append([]string{"run-container", "--dir", dir, "--sock", missing, "--receipts", t.TempDir()}, args...)...)
+		_, err := runCageCmd(append([]string{"run-container", "--dir", dir, "--sock", missing, "--receipts", receiptDir(t)}, args...)...)
 		return err
 	}
 
@@ -120,7 +120,7 @@ func TestCageRunContainer(t *testing.T) {
 	}
 	cageRunStat = func(string) (os.FileInfo, error) { return nil, nil }
 	// caged (receipt exists) but the daemon cannot confirm: same gate as the unit
-	rec := t.TempDir()
+	rec := receiptDir(t)
 	if err := os.WriteFile(filepath.Join(rec, "web.json"), []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}

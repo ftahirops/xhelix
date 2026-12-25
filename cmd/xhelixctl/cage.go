@@ -319,9 +319,17 @@ func newCageRemoveCmd() *cobra.Command {
 // ExecCondition) and `cage run` (the launcher). nil means "may start": the
 // workload was never caged, or its cage is armed and the daemon verified it.
 // It fails CLOSED: a receipt that cannot be checked keeps the workload down.
-func cageGate(name, sock, receiptsDir string) error {
+func cageGate(name, sock, receiptsDir string) error { return cageGateMode(name, sock, receiptsDir, false) }
+
+// cageGateMode is cageGate; requireCaged is for the unit drop-in that is rendered
+// only for an ARMED workload: its presence means the workload MUST be caged, so
+// no receipt, an unreachable daemon or an Unarmed answer all refuse.
+func cageGateMode(name, sock, receiptsDir string, requireCaged bool) error {
 	if name == "" || filepath.Base(name) != name || name == "." || name == ".." {
 		return fmt.Errorf("invalid workload name")
+	}
+	if derr := cagearm.CheckReceiptDir(receiptsDir); derr != nil && !errors.Is(derr, os.ErrNotExist) {
+		return fmt.Errorf("cage gate: %v; refusing to start", derr)
 	}
 	receipt := filepath.Join(receiptsDir, name+".json")
 	_, statErr := os.Lstat(receipt)
@@ -329,17 +337,20 @@ func cageGate(name, sock, receiptsDir string) error {
 	if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 		return fmt.Errorf("cage gate: cannot inspect the receipt of %s: %v", san(name), statErr)
 	}
+	if requireCaged && !hasReceipt {
+		return fmt.Errorf("cage gate: %s is gated as caged but there is no receipt in %s (deleted, or never armed); refusing to start", san(name), san(receiptsDir))
+	}
 	var st cagearm.Status
 	if err := cageCall(sock, "cage.verify", map[string]any{"workload": name}, &st); err != nil {
-		if !hasReceipt {
+		if !hasReceipt && !requireCaged {
 			return nil // never caged: nothing to wait for
 		}
 		return fmt.Errorf("cage gate: %s is caged but the xhelix daemon cannot confirm it (%v); refusing to start", san(name), err)
 	}
 	switch st.State {
 	case cagearm.StateUnarmed:
-		if hasReceipt {
-			return fmt.Errorf("cage gate: %s has a receipt but the daemon reports it unarmed; refusing to start", san(name))
+		if hasReceipt || requireCaged {
+			return fmt.Errorf("cage gate: %s is gated as caged but the daemon reports it unarmed; refusing to start", san(name))
 		}
 		return nil
 	case cagearm.StateArmed:
@@ -357,8 +368,10 @@ func cageGate(name, sock, receiptsDir string) error {
 //	1  anything else, including "cannot ask the daemon while a receipt exists"
 func newCageVerifyCmd() *cobra.Command {
 	var sock, dir string
-	cmd := &cobra.Command{Use: "verify <workload>", Short: "Start gate: succeed only if the workload is not caged or its cage is verified", Args: cobra.ExactArgs(1), SilenceUsage: true,
-		RunE: func(cmd *cobra.Command, args []string) error { return cageGate(args[0], sock, dir) }}
+	var require bool
+	cmd := &cobra.Command{Use: "verify <workload>", Short: "Start gate: succeed only if the workload is not caged or its cage is verified (--require-caged: it MUST be caged)", Args: cobra.ExactArgs(1), SilenceUsage: true,
+		RunE: func(cmd *cobra.Command, args []string) error { return cageGateMode(args[0], sock, dir, require) }}
+	cmd.Flags().BoolVar(&require, "require-caged", false, "fail closed when there is no receipt or the workload is unarmed (rendered into the gated drop-in)")
 	cmd.Flags().StringVar(&sock, "sock", defaultSock, "root-only daemon socket")
 	cmd.Flags().StringVar(&dir, "receipts", cagearm.DefaultDir, "cage receipt directory")
 	return cmd

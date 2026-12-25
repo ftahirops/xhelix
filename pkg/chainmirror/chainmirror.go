@@ -38,6 +38,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/xhelix/xhelix/pkg/chain"
 )
 
 // Manifest is the wire-format tuple pushed per batch.
@@ -605,8 +607,13 @@ func validManifest(m Manifest) bool {
 	}
 	prev, _ := hex.DecodeString(m.PrevHashHex)
 	bodyHash, _ := hex.DecodeString(m.BodyHashHex)
-	signed := append(append([]byte(nil), prev...), bodyHash...)
-	return ed25519.Verify(ed25519.PublicKey(pub), signed, sig)
+	var p32, b32 [32]byte
+	var k16 [16]byte
+	copy(p32[:], prev)
+	copy(b32[:], bodyHash)
+	copy(k16[:], keyID)
+	// v2 signatures also cover batch id, times, count and key id; legacy ones do not.
+	return chain.VerifyBatchSignature(ed25519.PublicKey(pub), m.BatchID, m.StartTime, m.EndTime, m.EventCount, p32, b32, k16, sig)
 }
 
 // Stats exposes counters for the dashboard / Witness'd config.

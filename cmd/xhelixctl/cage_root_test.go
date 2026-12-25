@@ -12,7 +12,7 @@ import (
 // "non-root" unless a test overrides it.
 func init() {
 	cageIdentity = func(cageworkload.Workload) (cagearm.UnitIdentity, error) {
-		return cagearm.UnitIdentity{User: "1001"}, nil
+		return cagearm.UnitIdentity{User: "1001", Props: cagearm.SafeSandbox()}, nil
 	}
 }
 

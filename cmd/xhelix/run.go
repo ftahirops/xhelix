@@ -367,11 +367,17 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// start — keeps the kernel's seccomp_data.arch check meaningful
 	// and avoids racing the eBPF sensor's startup syscalls.
 	{
-		mode := selfseccomp.ParseMode(cfg.Hardening.Seccomp.Mode)
+		mode, merr := selfseccomp.ParseModeStrict(cfg.Hardening.Seccomp.Mode)
+		if merr != nil {
+			return fmt.Errorf("hardening.seccomp.mode: %w", merr) // a typo must not silently disable the filter
+		}
 		if mode != selfseccomp.ModeOff {
 			a := selfseccomp.BaselineAllowList()
 			a.Mode = mode
 			if err := selfseccomp.Apply(a, log); err != nil {
+				if cfg.Hardening.FailClosed {
+					return fmt.Errorf("hardening.fail_closed: selfseccomp (%s) did not install: %w", mode.String(), err)
+				}
 				log.Error("selfseccomp: install failed; continuing without filter",
 					"mode", mode.String(), "err", err)
 			}
@@ -388,12 +394,18 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// self-DoS risk as G.2 seccomp enforce. Use dry-run first to
 	// preview the allowlist.
 	{
-		mode := landlock.ParseMode(cfg.Hardening.Landlock.Mode)
+		mode, merr := landlock.ParseModeStrict(cfg.Hardening.Landlock.Mode)
+		if merr != nil {
+			return fmt.Errorf("hardening.landlock.mode: %w", merr)
+		}
 		if mode != landlock.ModeOff {
 			p := landlock.DefaultPolicy()
 			p.ReadOnly = append(p.ReadOnly, cfg.Hardening.Landlock.ExtraReadOnly...)
 			p.ReadWrite = append(p.ReadWrite, cfg.Hardening.Landlock.ExtraReadWrite...)
 			if err := landlock.Apply(p, mode, log); err != nil {
+				if cfg.Hardening.FailClosed {
+					return fmt.Errorf("hardening.fail_closed: landlock (%s) did not install: %w", mode.String(), err)
+				}
 				log.Error("landlock: install failed; continuing without restriction",
 					"mode", mode.String(), "err", err)
 			}
@@ -3314,7 +3326,19 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				// Byte cap (default 1 GiB): the batch-count cap alone is
 				// several GB on a busy host.
 				forensicsChain.MaxBytes = cfg.Chain.MaxBytes
-				forensicsChain.AdoptUnanchoredPrefix = cfg.Chain.AdoptUnanchoredPrefix
+				if cfg.Chain.AdoptUnanchoredPrefix {
+					log.Warn("chain.adopt_unanchored_prefix is deprecated and ignored; use `xhelix-verify adopt` offline, once")
+				}
+				if every := cfg.Chain.AnchorEvery; every >= 0 {
+					if every == 0 {
+						every = 60
+					}
+					if anchor, aerr := chain.SyslogAnchor("xhelix-chain"); aerr != nil {
+						log.Warn("chain head anchor (syslog) unavailable", "err", aerr)
+					} else {
+						forensicsChain.AnchorEvery, forensicsChain.Anchor = uint64(every), anchor
+					}
+				}
 				if forensicsChain.MaxBytes <= 0 {
 					forensicsChain.MaxBytes = 1 << 30
 				}
