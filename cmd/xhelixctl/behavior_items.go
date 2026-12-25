@@ -269,7 +269,13 @@ func dossierItems(p *baseline.ProfileDossier) []*baseline.TieredItem {
 		}
 	}
 	for _, o := range p.Outbound {
-		add(tier.KindEgress, fmt.Sprintf("egress:%s|%d", o.IP, o.Port), o.Tier, o.TierReasons)
+		// Same key as the tier items: transport-keyed records carry their
+		// transport, legacy records keep egress:<ip>|<port>.
+		key := fmt.Sprintf("egress:%s|%d", o.IP, o.Port)
+		if o.Transport != "" && o.Transport != baseline.TransportLegacy {
+			key += "|" + o.Transport
+		}
+		add(tier.KindEgress, key, o.Tier, o.TierReasons)
 	}
 	for _, in := range p.Inbound {
 		add(tier.KindInbound, fmt.Sprintf("inbound:%s:%d|%s|%s", in.Proto, in.LocalPort, in.PeerClass, in.Bucket), in.Tier, in.TierReasons)

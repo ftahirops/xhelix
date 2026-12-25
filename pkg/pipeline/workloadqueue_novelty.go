@@ -116,12 +116,16 @@ func deniedID(key string) string {
 	switch {
 	case strings.HasPrefix(key, "egress:") && !strings.HasPrefix(key, "egress:name:"):
 		rest := strings.TrimPrefix(key, "egress:")
-		if i := strings.LastIndex(rest, "|"); i >= 0 {
-			port := rest[i+1:]
+		// ip|port (legacy) or ip|port|transport; an IP literal has no '|'.
+		if parts := strings.Split(rest, "|"); len(parts) == 2 || len(parts) == 3 {
+			port, tr := parts[1], ""
 			if n, err := strconv.Atoi(port); err == nil {
 				port = strconv.Itoa(n)
 			}
-			return "egress|" + rest[:i] + "|" + port
+			if len(parts) == 3 {
+				tr = parts[2]
+			}
+			return "egress|" + parts[0] + "|" + port + "|" + tr
 		}
 	case strings.HasPrefix(key, "exec:"):
 		rest := strings.TrimPrefix(key, "exec:")
@@ -159,7 +163,10 @@ func (f *NoveltyFilter) SetPolicy(workload string, pol cagepolicy.Policy) error 
 		if err != nil || ip.String() != e.IP || e.Port == 0 || (e.Proto != "tcp" && e.Proto != "udp") {
 			continue // not an exact tuple: never matches
 		}
-		if denied["egress|"+e.IP+"|"+strconv.Itoa(int(e.Port))] {
+		// A legacy or "unknown" denial covers every transport of the
+		// ip:port; a concrete tcp/udp denial only its own.
+		base := "egress|" + e.IP + "|" + strconv.Itoa(int(e.Port)) + "|"
+		if denied[base+e.Proto] || denied[base] || denied[base+"unknown"] {
 			continue
 		}
 		set.entries[egressKey(e.IP, e.Port, e.Proto)] = &noveltyEntry{}

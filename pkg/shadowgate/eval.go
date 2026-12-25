@@ -122,8 +122,9 @@ type listenKey struct {
 }
 
 type denyRef struct {
-	marker string
-	peer   string
+	marker    string
+	peer      string
+	transport string // egress key transport; "" legacy
 }
 
 // Evaluator is the immutable lookup structure built once from one policy
@@ -165,9 +166,12 @@ func NewEvaluator(p cagepolicy.Policy) (*Evaluator, error) {
 	for _, d := range p.DeferredNotAllowed {
 		e.addDeny(d.Key, cagepolicy.MarkerLearnBlock)
 	}
-	denied := func(key string) bool {
+	denied := func(key, proto string) bool {
 		c, id, peer := cagepolicy.BehaviourOf(key)
 		for _, r := range e.deny[denyKey(c, id)] {
+			if c == "egress" && !cagepolicy.DenialCoversTransport(r.transport, proto) {
+				continue
+			}
 			if c != "listen" || peer == "" || r.peer == "" || peer == r.peer {
 				return true
 			}
@@ -179,7 +183,7 @@ func NewEvaluator(p cagepolicy.Policy) (*Evaluator, error) {
 		if err != nil {
 			return nil, err
 		}
-		if denied("egress:" + a.IP + "|" + strconv.Itoa(int(a.Port))) {
+		if denied("egress:" + a.IP + "|" + strconv.Itoa(int(a.Port)), a.Proto) {
 			continue
 		}
 		var pr uint8
@@ -198,13 +202,13 @@ func NewEvaluator(p cagepolicy.Policy) (*Evaluator, error) {
 		}
 	}
 	for _, a := range p.Exec {
-		if !denied("exec:" + a.SHA256 + "|" + a.Path) {
+		if !denied("exec:" + a.SHA256 + "|" + a.Path, "") {
 			e.exec[execKey{a.SHA256, a.Path}] = struct{}{}
 		}
 	}
 	enforceable, _ := p.ListenEndpoints()
 	for _, a := range enforceable {
-		if denied("listen:" + a.Proto + ":" + strconv.Itoa(int(a.Port))) {
+		if denied("listen:" + a.Proto + ":" + strconv.Itoa(int(a.Port)), "") {
 			continue
 		}
 		switch a.Proto {
@@ -219,10 +223,10 @@ func NewEvaluator(p cagepolicy.Policy) (*Evaluator, error) {
 			continue
 		}
 		if f.Class != "" {
-			if !denied("file_class:write:" + f.Class) {
+			if !denied("file_class:write:" + f.Class, "") {
 				e.fileC[f.Class] = struct{}{}
 			}
-		} else if f.Path != "" && !denied("file:"+f.Path) {
+		} else if f.Path != "" && !denied("file:"+f.Path, "") {
 			e.fileP[f.Path] = struct{}{}
 		}
 	}
@@ -307,7 +311,7 @@ func countCritical(p cagepolicy.Policy) int {
 func (e *Evaluator) addDeny(key, marker string) {
 	c, id, peer := cagepolicy.BehaviourOf(key)
 	k := denyKey(c, id)
-	e.deny[k] = append(e.deny[k], denyRef{marker: marker, peer: peer})
+	e.deny[k] = append(e.deny[k], denyRef{marker: marker, peer: peer, transport: cagepolicy.BehaviourTransport(key)})
 }
 
 // EgressEntries returns the policy's exact outbound tuples (the required
@@ -392,6 +396,9 @@ func (e *Evaluator) block(kind Kind, key, proto, peer string) Verdict {
 	c, id, _ := cagepolicy.BehaviourOf(key)
 	deferred := false
 	for _, r := range e.deny[denyKey(c, id)] {
+		if c == "egress" && !cagepolicy.DenialCoversTransport(r.transport, proto) {
+			continue // a concrete tcp/udp rejection explains only that transport
+		}
 		if c == "listen" && r.peer != "" && r.peer != peer {
 			continue // a peer-scoped rejection explains only that peer class
 		}

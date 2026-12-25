@@ -343,9 +343,21 @@ func (p *ProfileDossier) tierItems(unit string) {
 	p.baseSig, p.baseSet = base, true
 	p.Items = nil
 	p.Readiness.TierCounts = map[string]int{}
-	add := func(kind tier.Kind, key string, it tier.Item, sig tier.Signals, first, last time.Time, ev map[string]string) tier.Result {
+	add := func(kind tier.Kind, key string, it tier.Item, sig tier.Signals, first, last time.Time, ev map[string]string, siblings ...tier.Result) tier.Result {
 		it.Kind, it.Key = kind, key
 		res := tier.Evaluate(it, sig)
+		// Evidence of an unknown-transport sibling record of the same
+		// ip:port is never discarded: this item is at least as severe as
+		// the sibling would have been tiered alone.
+		for _, sb := range siblings {
+			if sb.Tier > res.Tier {
+				res.Tier = sb.Tier
+				for _, r := range sb.Reasons {
+					r.Signal = "unknown_transport_sibling:" + r.Signal
+					res.Reasons = append(res.Reasons, r)
+				}
+			}
+		}
 		if env.Sticky != nil {
 			if seq, ok := env.Sticky(unit, sha, key); ok && res.Tier != tier.Critical {
 				res.Tier = tier.Critical
@@ -366,10 +378,9 @@ func (p *ProfileDossier) tierItems(unit string) {
 			known[d.IP+"|"+strconv.Itoa(int(d.Port))] = true
 		}
 	}
-	for _, d := range p.Outbound {
-		if d.Transport == TransportUnknown && known[d.IP+"|"+strconv.Itoa(int(d.Port))] {
-			continue
-		}
+	// The skipped unknown record's evidence is tiered on its own and folded
+	// into every known-transport item of that ip:port (add's siblings).
+	destInput := func(d *DestSummary) (tier.Item, tier.Signals) {
 		sig := base
 		d.src.signals(&sig)
 		v := p.classify(d.IP, d.Port, d.SNIs, d.Names)
@@ -397,6 +408,24 @@ func (p *ProfileDossier) tierItems(unit string) {
 			sig.IMDS = env.IsMetadata(d.IP)
 		}
 		sig.ComboSensitiveUnknownDest, sig.ComboSensitiveUnknownDestWeak, sig.ComboDetail = comboSignals(d.combo)
+		return tier.Item{Kind: tier.KindEgress, IP: d.IP, Port: d.Port, Proto: d.Proto, Names: d.Names, SNIs: d.SNIs, Flags: d.Signals}, sig
+	}
+	for _, d := range p.Outbound {
+		dk := d.IP + "|" + strconv.Itoa(int(d.Port))
+		if d.Transport == TransportUnknown && known[dk] {
+			continue
+		}
+		it, sig := destInput(d)
+		var siblings []tier.Result
+		if d.Transport == TransportTCP || d.Transport == TransportUDP {
+			for _, u := range p.Outbound {
+				if u.Transport == TransportUnknown && u.IP+"|"+strconv.Itoa(int(u.Port)) == dk {
+					uit, usig := destInput(u)
+					uit.Kind, uit.Key = tier.KindEgress, "egress:"+netOutKeyT(u.IP, u.Port, u.Transport)
+					siblings = append(siblings, tier.Evaluate(uit, usig))
+				}
+			}
+		}
 		// Legacy records keep the legacy item key (egress:<ip>|<port>) so
 		// earlier reviews of them still resolve; every transport-keyed record
 		// gets egress:<ip>|<port>|<tcp|udp|unknown>.
@@ -406,7 +435,7 @@ func (p *ProfileDossier) tierItems(unit string) {
 		}
 		ev := map[string]string{"dest": d.IP + ":" + strconv.Itoa(int(d.Port)), "proto": d.Proto, "transport": d.Transport,"names": strings.Join(d.Names, ","), "snis": strings.Join(d.SNIs, ","), "name_match": d.NameMatch, "direct_to_ip": d.DirectToIP,
 			"connects": u64(d.Connects + d.ConnectSyscalls), "bytes_out": u64(d.BytesOut), "bytes_in": u64(d.BytesIn), "windows": strconv.Itoa(d.Windows), "active_days": strconv.Itoa(d.ActiveDays), "signals": countsString(d.Signals)}
-		res := add(tier.KindEgress, key, tier.Item{IP: d.IP, Port: d.Port, Proto: d.Proto, Names: d.Names, SNIs: d.SNIs, Flags: d.Signals}, sig, d.FirstSeen, d.LastSeen, ev)
+		res := add(tier.KindEgress, key, it, sig, d.FirstSeen, d.LastSeen, ev, siblings...)
 		setReasons(&d.Tier, &d.TierReasons, res)
 	}
 	for _, in := range p.Inbound {
