@@ -42,5 +42,7 @@ func TestSecretBytes_WipeIdempotent(t *testing.T) {
 
 func TestApply_ZeroConfigIsNoop(t *testing.T) {
 	// Just verify Apply doesn't panic on zero-value config.
-	Apply(Config{}, nil)
+	// Zero MemoryLimitMB now derives a limit from the host; use a bare root
+	// so the test process never installs a real limit.
+	Apply(Config{Root: t.TempDir()}, nil)
 }

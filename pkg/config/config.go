@@ -1074,6 +1074,11 @@ type HardeningConfig struct {
 
 // MemHardeningConfig — Go-runtime memory caps. See pkg/memhardening.
 type MemHardeningConfig struct {
+	// MemoryLimitMB: >0 explicit Go soft memory limit; 0 (default) derives
+	// ~65% of min(host RAM, tightest cgroup limit), floor 256 MB; <0
+	// (e.g. -1) disables the limit. SOFT limit: it makes the GC work harder
+	// near the limit and does not prevent an OOM kill if the live heap
+	// exceeds the host.
 	MemoryLimitMB int64 `yaml:"memory_limit_mb"`
 	GCPercent     int   `yaml:"gc_percent"`
 }
