@@ -120,7 +120,7 @@ remediation: |
   should be in its policy.
 ---
 id: workload_fdscan_truncated
-category: weak_signal
+category: hard_deny
 desc: A caged workload has more processes than one inherited-socket scan covers; coverage of its fds is spread over several scans
 severity: warn
 mitre: [T1562]

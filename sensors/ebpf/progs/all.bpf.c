@@ -3840,7 +3840,11 @@ static __always_inline int xh_unix_report(struct sock *peer, __u32 flavor) {
     char path[128] = {};
     if (bpf_probe_read_kernel(path, n & 0x7f, (const char *)a->name + 2) != 0)
         return 0;
-    int high = xh_unix_high_risk(path, n);
+    /* a pathname socket's bound length includes its NUL: judge the name without it */
+    int hn = n;
+    if (hn > 0 && path[(hn - 1) & 0x7f] == 0)
+        hn--;
+    int high = xh_unix_high_risk(path, hn);
     __u64 h = 0xcbf29ce484222325ULL; /* FNV-1a 64 over the valid bytes */
     for (int i = 0; i < 108; i++) {
         if (i >= n)
