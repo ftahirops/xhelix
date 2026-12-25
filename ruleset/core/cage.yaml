@@ -60,12 +60,12 @@ remediation: |
   while a uid-0 process is in an armed slice.
 ---
 id: workload_unix_connect_high_risk
-category: incident
+category: hard_deny
 desc: A caged workload connected to a unix socket that grants host authority (docker, containerd, system bus, systemd, ssh agent)
 severity: critical
 mitre: [T1611, T1559]
 match: |
-  event.sensor == "ebpf.net" &&
+  event.sensor == "ebpf.unix" &&
   event.tags["unix_connect"] == "true" &&
   event.tags["unix_risk"] == "high"
 tags: [defense_evasion, cage_escape, unix_socket_pivot]
@@ -79,12 +79,12 @@ remediation: |
   is, that service belongs inside the cage policy, not beside it.
 ---
 id: workload_unix_connect_unlisted
-category: weak_signal
-desc: A caged workload connected to a unix socket that is not a known system socket or in its learned set
-severity: warn
+category: hard_deny
+desc: A caged workload connected to a unix socket that is not a known system socket and not in its registered unix_allow list
+severity: high
 mitre: [T1559]
 match: |
-  event.sensor == "ebpf.net" &&
+  event.sensor == "ebpf.unix" &&
   event.tags["unix_connect"] == "true" &&
   event.tags["unix_risk"] == "unlisted"
 tags: [cage_escape, unix_socket_pivot]
@@ -95,7 +95,7 @@ remediation: |
   A local service reached through a unix socket is not covered by the
   workload's egress cage; if that service has network access, the workload has
   it too. Confirm the workload is meant to use this socket (a database socket
-  of its own stack, for example) and add it to the workload's learned set.
+  of its own stack, for example) and add it to the workload's unix_allow list (xhelixctl cage workload add --unix-allow).
 ---
 id: workload_cage_repeated_denials
 category: weak_signal

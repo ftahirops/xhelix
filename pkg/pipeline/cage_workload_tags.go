@@ -18,11 +18,11 @@ import (
 //	                 or absent (allowlisted). Set on unix_connect events only.
 //	unix_risk_kind   what the high-risk socket is (docker, containerd, ...).
 //
-// The unix-connect event itself is a CONTRACT with a sensor that does not
-// exist yet: sensor "ebpf.net", tags unix_connect="true", unix_path=<sun_path
-// as passed to connect(2); abstract sockets start with "@">. No sensor in
-// sensors/ebpf reports AF_UNIX connects today (tp_sys_enter_connect drops
-// family != 2/10), so these tags are exercised only by tests.
+// The unix-connect event is produced by the kernel sensor (XH_EV_UNIX_CONNECT,
+// sensors/ebpf): sensor "ebpf.unix" (its own sensor: it has no IP tuple, so no
+// ebpf.net consumer should see it), tags unix_connect="true",
+// unix_path=<the peer's bound sun_path; abstract names start with "@">. Only
+// scoped mode reports it, and only connects of registered workloads.
 
 var derivedCageTags = []string{"cage_workload", "unix_risk", "unix_risk_kind"}
 
@@ -91,13 +91,16 @@ func ClassifyUnixSocket(p string) (kind string, high bool) {
 
 // defaultUnixAllow are system sockets every service legitimately uses.
 var defaultUnixAllow = map[string]bool{
-	"/dev/log":                                true,
-	"/run/systemd/notify":                     true,
-	"/run/systemd/journal/stdout":             true,
-	"/run/systemd/journal/socket":             true,
-	"/run/systemd/journal/dev-log":            true,
-	"/run/nscd/socket":                        true,
-	"/run/systemd/resolve/io.systemd.Resolve": true,
+	"/dev/log":                                         true,
+	"/run/systemd/notify":                              true,
+	"/run/systemd/journal/stdout":                      true,
+	"/run/systemd/journal/socket":                      true,
+	"/run/systemd/journal/dev-log":                     true,
+	"/run/nscd/socket":                                 true,
+	"/run/systemd/resolve/io.systemd.Resolve":          true,
+	"/run/systemd/userdb/io.systemd.Multiplexer":       true, // nss-systemd: getpwnam/getgrnam
+	"/run/systemd/userdb/io.systemd.DynamicUser":       true,
+	"/run/systemd/userdb/io.systemd.NameServiceSwitch": true,
 }
 
 // unixAllowed reports whether the workload may connect to this path without a
@@ -124,7 +127,7 @@ func (p *Pipeline) enrichCageWorkload(ev *model.Event) {
 	for _, k := range derivedCageTags {
 		delete(ev.Tags, k)
 	}
-	isUnix := ev.Sensor == "ebpf.net" && ev.Tags["unix_connect"] == "true"
+	isUnix := ev.Sensor == "ebpf.unix" && ev.Tags["unix_connect"] == "true"
 	if p == nil || p.CageWorkloads == nil || p.CageWorkloads.ByCgroupPath == nil || ev.PID == 0 {
 		return
 	}

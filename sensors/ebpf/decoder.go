@@ -204,6 +204,8 @@ func Decode(raw []byte) (model.Event, error) {
 			ev.Tags["target_pid"] = strconv.FormatUint(uint64(binary.LittleEndian.Uint32(payload[16:20])), 10)
 		}
 		ev.Severity = model.SeverityWarn
+	case KindUnixConnect:
+		decodeUnixConnectEvent(payload, &ev)
 	case KindPivotRoot:
 		ev.Tags["pivot_root"] = "true"
 		ev.Severity = model.SeverityWarn
@@ -1190,6 +1192,8 @@ func sensorForKind(k EventKind) string {
 		return "ebpf.ns"
 	case KindCgroupMove:
 		return "ebpf.cgroup"
+	case KindUnixConnect:
+		return "ebpf.unix"
 	case KindSSLRead:
 		return "ebpf.ssl"
 	case KindModLoad:
@@ -1287,5 +1291,42 @@ func decodeFCGIUnixEvent(ev *model.Event, b []byte) {
 	}
 	if p, err := strconv.ParseUint(r.ServerPort, 10, 16); err == nil && p != 0 {
 		ev.Tags["fcgi_server_port"] = strconv.FormatUint(p, 10)
+	}
+}
+
+// decodeUnixConnectEvent parses an XH_EV_UNIX_CONNECT payload:
+// len u32, flavor u32 (0 stream connect, 1 datagram), path[108] = the peer's
+// bound sun_path. A pathname socket is NUL-terminated; an abstract name starts
+// with a NUL byte and is reported as "@name". Nothing is read past len or the
+// buffer, and a record too short to hold a name sets no unix tags at all.
+func decodeUnixConnectEvent(payload []byte, ev *model.Event) {
+	if len(payload) < 9 {
+		return
+	}
+	n := int(binary.LittleEndian.Uint32(payload[0:4]))
+	flavor := binary.LittleEndian.Uint32(payload[4:8])
+	buf := payload[8:]
+	if len(buf) > 108 {
+		buf = buf[:108]
+	}
+	if n > len(buf) {
+		n = len(buf)
+	}
+	buf = buf[:n]
+	var path string
+	if len(buf) > 0 && buf[0] == 0 {
+		path = "@" + string(bytes.TrimRight(buf[1:], "\x00"))
+	} else {
+		if i := bytes.IndexByte(buf, 0); i >= 0 {
+			buf = buf[:i]
+		}
+		path = string(buf)
+	}
+	ev.Tags["unix_connect"] = "true"
+	ev.Tags["unix_path"] = path
+	if flavor == 1 {
+		ev.Tags["unix_flavor"] = "dgram"
+	} else {
+		ev.Tags["unix_flavor"] = "stream"
 	}
 }

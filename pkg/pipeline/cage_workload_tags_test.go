@@ -65,7 +65,7 @@ func TestEnrichCageWorkload(t *testing.T) {
 		UnixAllowed: func(w, sock string) bool { return w == "app1" && sock == "/run/app1/own.sock" },
 	}}
 	connect := func(pid uint32, uid uint32, sock string) model.Event {
-		ev := model.NewEvent("ebpf.net", model.SeverityInfo)
+		ev := model.NewEvent("ebpf.unix", model.SeverityInfo)
 		ev.PID, ev.UID = pid, uid
 		ev.Tags["unix_connect"], ev.Tags["unix_path"] = "true", sock
 		ev.Tags["unix_risk"], ev.Tags["cage_workload"] = "high", "forged" // must be discarded
@@ -122,7 +122,7 @@ func TestEnrichResolvesSymlinkedSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := &Pipeline{CageWorkloads: &CageWorkloadResolver{ByCgroupPath: func(string) (string, bool) { return "app1", true }}}
-	ev := model.NewEvent("ebpf.net", model.SeverityInfo)
+	ev := model.NewEvent("ebpf.unix", model.SeverityInfo)
 	ev.PID, ev.UID = 10, 1001
 	ev.Tags["unix_connect"], ev.Tags["unix_path"] = "true", link
 	p.enrichCageWorkload(&ev)
