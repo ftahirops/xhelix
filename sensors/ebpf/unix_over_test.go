@@ -4,13 +4,15 @@ package ebpf
 
 import (
 	"testing"
+
+	"github.com/xhelix/xhelix/pkg/model"
 	"unsafe"
 )
 
 // Mirrors struct xh_unix_budget_val {window_start, n, hi, over}.
 func TestUnixBudgetValLayout(t *testing.T) {
-	if unsafe.Sizeof(unixBudgetVal{}) != 32 {
-		t.Fatalf("unixBudgetVal is %d bytes, kernel struct is 32", unsafe.Sizeof(unixBudgetVal{}))
+	if unsafe.Sizeof(unixBudgetVal{}) != 40 {
+		t.Fatalf("unixBudgetVal is %d bytes, kernel struct is 40", unsafe.Sizeof(unixBudgetVal{}))
 	}
 }
 
@@ -43,6 +45,13 @@ func TestUnixOverDeltas(t *testing.T) {
 func TestUnixOverEvent(t *testing.T) {
 	ev := unixOverEvent(777, 12)
 	if ev.Sensor != "ebpf.unix" || ev.Tags["kind"] != "unix_over_budget" || ev.Tags["src_slice_id"] != "777" || ev.Tags["unix_refused"] != "12" {
+		t.Fatalf("%+v", ev)
+	}
+}
+
+func TestUnixHiOverEventIsCriticalAndDistinct(t *testing.T) {
+	ev := unixHiOverEvent(5, 3)
+	if ev.Sensor != "ebpf.unix" || ev.Tags["kind"] != "unix_hi_over_budget" || ev.Tags["src_slice_id"] != "5" || ev.Severity != model.SeverityCritical {
 		t.Fatalf("%+v", ev)
 	}
 }

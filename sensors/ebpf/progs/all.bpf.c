@@ -3749,10 +3749,12 @@ struct xh_unix_evt {
 };
 
 struct xh_uconn_key { __u64 slice; __u64 hash; };
-/* n = reports in the window for ordinary names, hi = for host-authority names
-   (reserved budget), over = ordinary reports refused (cumulative; userspace
-   reads it and alerts when it grows). */
-struct xh_unix_budget_val { __u64 window_start; __u64 n; __u64 hi; __u64 over; };
+/* n = reports in the window for ordinary names, hi = for LOOSE host-authority
+   look-alikes (their own capped budget), over = ordinary reports refused,
+   hi_over = loose look-alike reports refused (both cumulative; userspace
+   reads them and alerts when they grow). A connect to an EXACT host-authority
+   path (xh_unix_exact_hi) uses no budget at all. */
+struct xh_unix_budget_val { __u64 window_start; __u64 n; __u64 hi; __u64 over; __u64 hi_over; };
 
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
@@ -3782,7 +3784,7 @@ struct {
 /* Host-authority sockets (docker, containerd, the system bus, systemd private,
    ssh agent) have their OWN budget: decoy connects to many throwaway names
    exhaust the ordinary one and must not hide a later connect to docker.sock. */
-#define XH_UNIX_HI_BUDGET_MAX 256
+#define XH_UNIX_HI_BUDGET_MAX 64
 
 /* Compare the tail / head of the bound name with a literal. The name buffer is
    128 bytes and every index is masked, so the verifier sees a bounded access. */
@@ -3801,10 +3803,39 @@ struct {
         if (_ok && (P)[_i & 0x7f] != (LIT)[_i]) _ok = 0;                        \
     _ok; })
 
-/* A conservative kernel-side mirror of pipeline.ClassifyUnixSocket: it may
-   over-include (userspace classifies exactly) but must not miss a name the
-   userspace list calls high risk. */
+/* The real host-authority sockets, matched by EXACT full path (the same list
+   as pipeline.highRiskExact, /var/run spelled out). A workload cannot create
+   a socket at these paths, so a name that matches here is the real service and
+   needs no budget: the 5 s per-name repeat suppression bounds its volume. */
+#define XH_UNIX_EXACT(P, N, LIT) ({                                            \
+    int _l = (int)sizeof(LIT) - 1;                                              \
+    int _ok = (N) == _l;                                                        \
+    _Pragma("unroll")                                                           \
+    for (int _i = 0; _i < _l; _i++)                                             \
+        if (_ok && (P)[_i & 0x7f] != (LIT)[_i]) _ok = 0;                        \
+    _ok; })
+static __always_inline int xh_unix_exact_hi(const char *p, int n) {
+    return XH_UNIX_EXACT(p, n, "/run/docker.sock") || XH_UNIX_EXACT(p, n, "/var/run/docker.sock") ||
+           XH_UNIX_EXACT(p, n, "/run/podman/podman.sock") || XH_UNIX_EXACT(p, n, "/var/run/podman/podman.sock") ||
+           XH_UNIX_EXACT(p, n, "/run/containerd/containerd.sock") || XH_UNIX_EXACT(p, n, "/var/run/containerd/containerd.sock") ||
+           XH_UNIX_EXACT(p, n, "/run/crio/crio.sock") || XH_UNIX_EXACT(p, n, "/var/run/crio/crio.sock") ||
+           XH_UNIX_EXACT(p, n, "/run/cri-dockerd.sock") || XH_UNIX_EXACT(p, n, "/var/run/cri-dockerd.sock") ||
+           XH_UNIX_EXACT(p, n, "/run/dbus/system_bus_socket") || XH_UNIX_EXACT(p, n, "/var/run/dbus/system_bus_socket") ||
+           XH_UNIX_EXACT(p, n, "/run/systemd/private") || XH_UNIX_EXACT(p, n, "/var/run/systemd/private") ||
+           XH_UNIX_EXACT(p, n, "/run/snapd.socket") || XH_UNIX_EXACT(p, n, "/var/run/snapd.socket") ||
+           XH_UNIX_EXACT(p, n, "/run/lxd/unix.socket") || XH_UNIX_EXACT(p, n, "/var/lib/lxd/unix.socket") ||
+           XH_UNIX_EXACT(p, n, "/var/snap/lxd/common/lxd/unix.socket");
+}
+
+/* LOOSE look-alikes: a conservative mirror of pipeline.ClassifyUnixSocket's
+   pattern rules. A workload can bind a name like this itself, so it only gets
+   its own small capped budget (never the exact names' free pass). Path suffix
+   rules never apply to an abstract name (first byte NUL): only the abstract
+   prefixes below do. */
 static __always_inline int xh_unix_high_risk(const char *p, int n) {
+    if (n > 0 && p[0] == 0)
+        return XH_UNIX_PREFIX(p, n, "\0/org/freedesktop/systemd1") || XH_UNIX_PREFIX(p, n, "\0/org/freedesktop/dbus") ||
+               XH_UNIX_PREFIX(p, n, "\0dbus-");
     return XH_UNIX_SUFFIX(p, n, "docker.sock") || XH_UNIX_SUFFIX(p, n, "podman.sock") ||
            XH_UNIX_SUFFIX(p, n, "containerd.sock") || XH_UNIX_SUFFIX(p, n, "containerd-debug.sock") ||
            XH_UNIX_SUFFIX(p, n, "crio.sock") || XH_UNIX_SUFFIX(p, n, "cri-dockerd.sock") ||
@@ -3812,9 +3843,7 @@ static __always_inline int xh_unix_high_risk(const char *p, int n) {
            XH_UNIX_SUFFIX(p, n, "/snapd.socket") || XH_UNIX_SUFFIX(p, n, "/unix.socket") ||
            XH_UNIX_SUFFIX(p, n, "/keyring/ssh") || XH_UNIX_SUFFIX(p, n, "/openssh_agent") ||
            XH_UNIX_PREFIX(p, n, "/run/docker/") || XH_UNIX_PREFIX(p, n, "/var/run/docker/") ||
-           XH_UNIX_PREFIX(p, n, "/tmp/ssh-") || XH_UNIX_PREFIX(p, n, "/run/user/") ||
-           XH_UNIX_PREFIX(p, n, "\0/org/freedesktop/systemd1") || XH_UNIX_PREFIX(p, n, "\0/org/freedesktop/dbus") ||
-           XH_UNIX_PREFIX(p, n, "\0dbus-");
+           XH_UNIX_PREFIX(p, n, "/tmp/ssh-") || XH_UNIX_PREFIX(p, n, "/run/user/");
 }
 
 static __always_inline void xh_unix_stat(__u32 idx) {
@@ -3844,7 +3873,8 @@ static __always_inline int xh_unix_report(struct sock *peer, __u32 flavor) {
     int hn = n;
     if (hn > 0 && path[(hn - 1) & 0x7f] == 0)
         hn--;
-    int high = xh_unix_high_risk(path, hn);
+    int exact = xh_unix_exact_hi(path, hn);
+    int high = !exact && xh_unix_high_risk(path, hn);
     __u64 h = 0xcbf29ce484222325ULL; /* FNV-1a 64 over the valid bytes */
     for (int i = 0; i < 108; i++) {
         if (i >= n)
@@ -3872,9 +3902,14 @@ static __always_inline int xh_unix_report(struct sock *peer, __u32 flavor) {
         b->n = 0;
         b->hi = 0;
     }
-    if (high) {
+    if (exact) {
+        /* the real host-authority socket: no budget, the per-name repeat
+           suppression above bounds it */
+    } else if (high) {
         if (b->hi >= XH_UNIX_HI_BUDGET_MAX) {
-            b->over++;
+            /* a refused look-alike is its OWN counter (hi_over): userspace
+               raises a distinct critical alert, never "an ordinary flood" */
+            b->hi_over++;
             xh_unix_stat(1);
             xh_scope_account(slice, 1);
             return 0;
@@ -3893,7 +3928,7 @@ static __always_inline int xh_unix_report(struct sock *peer, __u32 flavor) {
     }
     bpf_map_update_elem(&xh_unix_seen, &k, &now, BPF_ANY);
     /* a host-authority connect is HIGH priority (never shed as LOW traffic) */
-    struct xh_unix_evt *e = xh_reserve_core(sizeof(*e), slice, high ? 0 : 1, 1);
+    struct xh_unix_evt *e = xh_reserve_core(sizeof(*e), slice, (exact || high) ? 0 : 1, 1);
     if (!e)
         return 0;
     xh_fill_hdr(&e->hdr, XH_EV_UNIX_CONNECT);

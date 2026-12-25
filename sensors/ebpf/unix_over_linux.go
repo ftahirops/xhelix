@@ -14,6 +14,7 @@ type unixBudgetVal struct {
 	N           uint64
 	Hi          uint64
 	Over        uint64
+	HiOver      uint64
 }
 
 // unixOverDeltas turns the kernel's cumulative per-slice "unix connect reports
@@ -50,6 +51,17 @@ func unixOverEvent(slice, refused uint64) model.Event {
 	return ev
 }
 
+// unixHiOverEvent is the record raised when reports of host-authority LOOK-ALIKE
+// names (docker.sock-like, system_bus_socket-like...) were refused: a workload
+// that binds many such names is trying to exhaust the reserved budget so that a
+// connect to the real service is missed. Distinct from the ordinary flood.
+func unixHiOverEvent(slice, refused uint64) model.Event {
+	ev := unixOverEvent(slice, refused)
+	ev.Severity = model.SeverityCritical
+	ev.Tags["kind"] = "unix_hi_over_budget"
+	return ev
+}
+
 // pollUnixOver reads xh_unix_budget and emits one event per slice whose
 // refused-report counter grew. Called from the scope refresh loop.
 func (b *linuxBackend) pollUnixOver() {
@@ -63,20 +75,30 @@ func (b *linuxBackend) pollUnixOver() {
 	if m == nil {
 		return
 	}
-	cur := map[uint64]uint64{}
+	cur, curHi := map[uint64]uint64{}, map[uint64]uint64{}
 	var k uint64
 	var v unixBudgetVal
 	for it := m.Iterate(); it.Next(&k, &v); {
-		cur[k] = v.Over
+		cur[k], curHi[k] = v.Over, v.HiOver
 	}
 	if b.unixOverSeen == nil {
 		b.unixOverSeen = map[uint64]uint64{}
+	}
+	if b.unixHiOverSeen == nil {
+		b.unixHiOverSeen = map[uint64]uint64{}
 	}
 	for id, n := range unixOverDeltas(b.unixOverSeen, cur) {
 		select {
 		case out <- unixOverEvent(id, n):
 		default: // the consumer is saturated: the kernel counter keeps the total, the next poll re-reports growth
 			b.unixOverSeen[id] -= n
+		}
+	}
+	for id, n := range unixOverDeltas(b.unixHiOverSeen, curHi) {
+		select {
+		case out <- unixHiOverEvent(id, n):
+		default:
+			b.unixHiOverSeen[id] -= n
 		}
 	}
 }
