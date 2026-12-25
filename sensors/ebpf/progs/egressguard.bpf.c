@@ -478,6 +478,29 @@ static __always_inline int egress_skb_endpoint(struct __sk_buff *skb,
 	return -1;
 }
 
+/* 1 when the local TCP port may accept inbound connections under the cage's
+ * bind policy, or when no bind policy governs the cage (legacy egress-only
+ * cage: behaviour unchanged). 0 for a closed policy or an unlisted port. */
+static __always_inline __attribute__((unused)) int inbound_port_listed(struct __sk_buff *skb, __u32 port)
+{
+	for (int level = 0; level < EGRESS_ANCESTOR_SCAN; level++) {
+		__u64 cgroup_id = bpf_skb_ancestor_cgroup_id(skb, level);
+		if (!cgroup_id)
+			return 1;
+		struct egress_policy_state *policy = bpf_map_lookup_elem(&xh_bind_policies, &cgroup_id);
+		if (!policy)
+			continue;
+		struct egress_policy_state snapshot = *policy;
+		if (snapshot.state != EGRESS_POLICY_ACTIVE || !snapshot.generation || snapshot.pad)
+			return 0;
+		struct egress_bind_key key = { .cgroup_id = cgroup_id, .protocol = 6, .port = port };
+		struct egress_allow_value *allow = bpf_map_lookup_elem(&xh_bind_ports, &key);
+		if (!allow || allow->generation != snapshot.generation)
+			return 0;
+	}
+	return 1;
+}
+
 /* A TCP packet is inbound-initiated when it comes from a LISTEN socket
  * (SYN-ACK/RST answering a peer SYN; on 6.8 the SYN-ACK is attributed to the
  * listener's full socket, see ERRORS.md 2026-11-29) or from a socket marked
@@ -494,6 +517,14 @@ static __always_inline int egress_skb_inbound(struct __sk_buff *skb,
 	struct bpf_sock *full = bpf_sk_fullsock(sk);
 	if (!full || full->protocol != 6)
 		return 0;
+	/* A listener on a port the policy never listed (listen() without bind()
+	 * autobinds an ephemeral port and runs no bind hook) must not get the
+	 * inbound exemption: its SYN-ACK then meets the allow-tuple check and is
+	 * dropped. Applies only to cages with an ACTIVE bind policy. */
+#ifndef XH_TEST_NO_PORT_CHECK /* failing-first proof only (tests/vm/enf): never defined in a shipped build */
+	if (!inbound_port_listed(skb, full->src_port))
+		return 0;
+#endif
 	if (full->state == BPF_TCP_LISTEN)
 		return 1;
 	__u32 *mark = bpf_sk_storage_get(&xh_egress_inbound, full, 0, 0);
@@ -794,6 +825,9 @@ static __always_inline int peer_decide(struct __sk_buff *skb, __u32 port, __u32 
 SEC("cgroup_skb/ingress")
 int xh_peer_ingress(struct __sk_buff *skb)
 {
+#ifdef XH_TEST_NO_PEER /* failing-first proof only (tests/vm/enf): never defined in a shipped build */
+	return 1;
+#endif
 	__u8 hdr[40] = {};
 	__u8 tcp[16] = {};
 	__u32 family, class, l4;

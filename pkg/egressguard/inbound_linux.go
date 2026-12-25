@@ -254,7 +254,9 @@ func bindKey(cgroupID uint64, p InboundPort) bindPortKey {
 // proves they are the effective (only) bind programs of the cgroup.
 func (e *ebpfBackend) inboundProgramIDsLocked(cgroupID uint64) ([3]uint32, error) {
 	var owned, observed [3]uint32
-	if len(e.inLinks[cgroupID]) != len(inboundHooks) {
+	// Custody written before peer filtering holds only the two bind hooks
+	// (legacy): it keeps its bind-only semantics until the cage is removed.
+	if n := len(e.inLinks[cgroupID]); n != len(inboundHooks) && n != len(inboundHooks)-1 {
 		return owned, errors.New("egressguard: inbound hooks are not owned for this cgroup")
 	}
 	for i, l := range e.inLinks[cgroupID] {
@@ -634,7 +636,10 @@ func (e *ebpfBackend) loadPinnedInboundLinksLocked(cgroupID uint64) error {
 		}
 		return nil
 	}
-	if len(present) != len(inboundHooks) {
+	// Complete (bind4, bind6, peer ingress) or legacy (bind4, bind6 only, written
+	// before peer filtering existed: kept, bind-only, until the cage is removed).
+	legacy := len(present) == len(inboundHooks)-1 && !slices.Contains(present, peerProgName)
+	if len(present) != len(inboundHooks) && !legacy {
 		return errors.New("egressguard: incomplete pinned inbound hook set; preserving pins and refusing admission")
 	}
 	fd, _, err := openUniqueCgroup(e.root, cgroupID)
@@ -644,6 +649,9 @@ func (e *ebpfBackend) loadPinnedInboundLinksLocked(cgroupID uint64) error {
 	defer unix.Close(fd)
 	loaded := make([]link.Link, 0, len(inboundHooks))
 	for _, hook := range inboundHooks {
+		if legacy && hook.name == peerProgName {
+			continue
+		}
 		owned, err := link.LoadPinnedLink(filepath.Join(dir, hook.name), nil)
 		if err != nil {
 			closeLinks(loaded)
