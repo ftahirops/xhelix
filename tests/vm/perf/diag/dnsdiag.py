@@ -1,0 +1,15 @@
+import sys, time
+sys.path.insert(0, "/opt/perf")
+import perf
+perf.sh("sudo mkpolicy /var/lib/xhelix/vm-policies perf1 2 127.0.0.1:9401/tcp name:example.com:443/tcp", check=True)
+perf.switch_mode("enforce")
+time.sleep(15)
+print(perf.sh("sudo xhelixctl cage dns status | head -8").stdout)
+print(perf.sh("getent ahosts example.com | awk '{print $1}' | sort -u").stdout)
+perf.holder(1, True)
+print(perf.run_json(perf.run_client(1, "-addr example.com:443 -mode connect -conns 1 -n 4 -label diag")))
+print(perf.sh("sudo xhelixctl cage status | head -12").stdout)
+print(perf.sh("sudo xhelixctl cage status --json | python3 -c 'import sys,json; print(json.dumps(json.load(sys.stdin), indent=0)[:1800])'").stdout)
+perf.holder(1, False)
+perf.switch_mode("baseline")
+perf.sh("sudo mkpolicy /var/lib/xhelix/vm-policies perf1 1 127.0.0.1:9401/tcp")

@@ -1,0 +1,42 @@
+{
+ "scenario": "S1_warm",
+ "mode": "unscoped",
+ "rep": 1,
+ "settle_s": 120,
+ "meta": {
+  "kernel": "6.8.0-155-generic",
+  "cpu": "AMD Ryzen 5 3600 6-Core Processor",
+  "vcpus": 2,
+  "mem_total_kb": 2014828,
+  "cgroup_fs": "cgroup2fs",
+  "cgroup_driver": "systemd (cgroup v2, transient units via systemd-run)",
+  "xhelix_version": "xhelix 0.0.11-dev (commit unknown)",
+  "daemon_exe_sha256": "7cd3ac72eb98724d",
+  "release_exe_sha256": "0ca86265ca674463",
+  "scope": "40:    scope: workloads",
+  "date": "2026-12-25 21:56:01"
+ },
+ "S1_idle_warm": {
+  "wall_s": 60.02,
+  "sys_cpu_busy_pct": 8.04,
+  "sys_cpu_busy_s": 9.7,
+  "result": null,
+  "daemon_cpu_s": 8.04,
+  "daemon_cpu_pct_of_one_cpu": 13.4,
+  "daemon_rss_kb_peak": 617976,
+  "daemon_rss_kb_end": 617976,
+  "loss_delta": {},
+  "mem_available_kb": 914032
+ },
+ "bpf": {
+  "map": {
+   "count": 55,
+   "bytes_memlock": 173055312
+  },
+  "prog": {
+   "count": 71,
+   "bytes_memlock": 806912,
+   "bytes_jited": 398584
+  }
+ }
+}
