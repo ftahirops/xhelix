@@ -97,12 +97,13 @@ func (t *Tailer) Health() sensors.Health {
 	dropped := t.dropped.Load()
 	health := sensors.Health{Healthy: t.running.Load(), DropCount: dropped}
 	if dropped > 0 {
-		health.Reason = "oversized LSM audit lines dropped"
+		health.Reason = "LSM audit lines dropped (oversized or consumer full)"
 	}
 	return health
 }
 
 func (t *Tailer) run(ctx context.Context) {
+	first := true
 	for ctx.Err() == nil {
 		f, err := os.Open(t.Path)
 		if err != nil {
@@ -113,7 +114,13 @@ func (t *Tailer) run(ctx context.Context) {
 			}
 			continue
 		}
-		_, _ = f.Seek(0, io.SeekEnd)
+		// History is skipped only for the file present at start. A file that
+		// appears after a rotation is read from its first byte so denials
+		// logged between the rotation and the reopen are not lost.
+		if first {
+			_, _ = f.Seek(0, io.SeekEnd)
+			first = false
+		}
 		t.tail(ctx, f)
 		_ = f.Close()
 	}
@@ -127,6 +134,11 @@ func (t *Tailer) tail(ctx context.Context, f *os.File) {
 			t.dropped.Add(1)
 		}
 		if errors.Is(err, io.EOF) {
+			// At EOF the buffer is drained: detect logrotate (new inode)
+			// and copytruncate (file shrank) instead of waiting forever.
+			if t.rotated(f, r) {
+				return
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -146,6 +158,38 @@ func (t *Tailer) tail(ctx context.Context, f *os.File) {
 		}
 		t.deliver(ctx, ToEvent(v, t.Host))
 	}
+}
+
+// sameFile reports whether Path still names the open file.
+func (t *Tailer) sameFile(f *os.File) bool {
+	cur, err := os.Stat(t.Path)
+	if err != nil {
+		return false
+	}
+	open, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return os.SameFile(cur, open)
+}
+
+// rotated handles truncation in place (rewinding the reader) and reports
+// whether the file was replaced (caller reopens) or truncated.
+func (t *Tailer) rotated(f *os.File, r *bufio.Reader) bool {
+	if !t.sameFile(f) {
+		return true
+	}
+	st, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	pos, err := f.Seek(0, io.SeekCurrent)
+	if err == nil && st.Size() < pos {
+		if _, err := f.Seek(0, io.SeekStart); err == nil {
+			r.Reset(f)
+		}
+	}
+	return false
 }
 
 // readAuditLine bounds retained line memory and drains oversized lines through
@@ -189,5 +233,7 @@ func (t *Tailer) deliver(ctx context.Context, ev model.Event) {
 	case out <- ev:
 	case <-ctx.Done():
 	default:
+		// Consumer is full: the denial is lost, but never silently.
+		t.dropped.Add(1)
 	}
 }
