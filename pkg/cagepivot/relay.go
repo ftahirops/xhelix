@@ -75,9 +75,13 @@ type RelayFinding struct {
 	At           time.Time
 }
 
+// relayKey names a lookup: the workload, the loopback port, and the network
+// namespace the connecting process was in (empty when it could not be read),
+// so a result for one namespace is never applied to another.
 type relayKey struct {
 	workload string
 	port     uint16
+	ns       string
 }
 
 type relayVal struct {
@@ -170,7 +174,7 @@ func (r *Relay) CagedConnect(workload string, cagedPID int, dst netip.Addr, port
 	if LocalKind(dst) != "loopback" || port == 0 {
 		return nil
 	}
-	k := relayKey{workload, port}
+	k := relayKey{workload, port, r.netnsOf(cagedPID)}
 	r.mu.Lock()
 	if v, ok := r.cache[k]; ok && at.Sub(v.at) < r.cfg.CacheTTL && at.After(v.at.Add(-r.cfg.CacheTTL)) {
 		r.mu.Unlock()
@@ -284,20 +288,40 @@ func (r *Relay) notePID(workload string, pid int) {
 	r.pids4[workload] = l
 }
 
-// tableFor finds a readable LISTEN table for the job: its own pid first, then
-// other recent live pids of the workload. Tables are cached per network
-// namespace for the batch. The job's pid is replaced by the one that worked.
-func (r *Relay) tableFor(j *relayJob, cache map[string]map[uint16]bool) (map[uint16]bool, bool) {
-	r.mu.Lock()
-	cands := []int{j.cagedPID}
-	for _, p := range r.pids4[j.k.workload] {
-		if p != j.cagedPID {
-			cands = append(cands, p)
-		}
+// netnsOf is the network namespace of a live process ("" if unreadable).
+func (r *Relay) netnsOf(pid int) string {
+	l, err := os.Readlink(filepath.Join(r.cfg.Root, strconv.Itoa(pid), "ns", "net"))
+	if err != nil {
+		return ""
 	}
-	r.mu.Unlock()
+	return l
+}
+
+// tableFor finds a readable LISTEN table for the job: its own pid first, then
+// other recent pids of the workload THAT ARE IN THE JOB'S NETWORK NAMESPACE
+// (a table from another namespace says nothing about this connect). A job
+// whose namespace was unreadable at connect time gets its own pid only. No
+// table means UNKNOWN. Tables are cached per namespace for the batch; the job's
+// pid is replaced by the one that worked.
+func (r *Relay) tableFor(j *relayJob, cache map[string]map[uint16]bool) (map[uint16]bool, bool) {
+	cands := []int{j.cagedPID}
+	if j.k.ns != "" {
+		r.mu.Lock()
+		for _, p := range r.pids4[j.k.workload] {
+			if p != j.cagedPID {
+				cands = append(cands, p)
+			}
+		}
+		r.mu.Unlock()
+	}
 	for _, pid := range cands {
-		key := r.netnsKey(pid)
+		key := "pid:" + strconv.Itoa(pid)
+		if j.k.ns != "" {
+			if r.netnsOf(pid) != j.k.ns {
+				continue // dead, or another namespace
+			}
+			key = j.k.ns
+		}
 		if t, ok := cache[key]; ok {
 			j.cagedPID = pid
 			return t, true

@@ -27,12 +27,16 @@ func heldRelay(t *testing.T, f *fakeProc) (*Relay, func()) {
 // UNKNOWN, not "nothing listens": the relay connect later in the same batch
 // must still be looked up (here via another live pid of the same workload).
 func TestRelayDeadFirstPidDoesNotFailOpen(t *testing.T) {
-	r, f, _ := relayEnv(t, nil)
+	_, f, _ := relayEnv(t, nil)
+	f.proc(999, "app", cagedCG, 1001) // alive when its connect is seen...
+	f.netns(999, 111)
+	f.netns(100, 111)
 	r2, run := heldRelay(t, f)
-	_ = r
-	r2.CagedConnect("app1", 999, lo, 9999, t0) // pid 999 never existed in /proc
-	r2.CagedConnect("app1", 100, lo, 5432, t0) // the real relay port
-	r2.notePID("app1", 100)
+	r2.CagedConnect("app1", 999, lo, 9999, t0)                         // first job
+	r2.CagedConnect("app1", 100, lo, 5432, t0)                         // the real relay port
+	if err := os.RemoveAll(filepath.Join(f.root, "999")); err != nil { // ...gone when the drain runs
+		t.Fatal(err)
+	}
 	run()
 	if l := r2.CagedConnect("app1", 100, lo, 5432, t0); l == nil || l.PID != 200 {
 		t.Fatalf("relay connect in the same batch was lost: %+v stats %+v", l, r2.Stats())
@@ -51,7 +55,7 @@ func TestRelayUnreadableTableIsDeferredNotFree(t *testing.T) {
 		t.Fatalf("an unreadable table must defer and count the job: %+v", st)
 	}
 	r2.mu.Lock()
-	_, cached := r2.cache[relayKey{"app1", 5432}]
+	_, cached := r2.cache[relayKey{"app1", 5432, ""}]
 	r2.mu.Unlock()
 	if cached {
 		t.Fatal("an unreadable table must not be cached as 'no listener'")
