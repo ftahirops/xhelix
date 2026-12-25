@@ -203,6 +203,9 @@ func main() {
 		fatal("registry", err)
 	}
 	pol := sealed(wl.LearningKey(), 1, []string{"198.51.100.99"}, nameA)
+	if out, err := run("systemctl", "start", slice); err != nil {
+		fatal("start slice: "+out, err)
+	}
 	backend, bname := egressguard.SelectBackendWithDedicatedRoot(egressguard.ModeEnforce, cgRoot+"/xhelix.slice")
 	if bname != "ebpf-cgroup-connect" {
 		fatal("backend", errors.New(bname))
@@ -222,9 +225,6 @@ func main() {
 		Policies: src{&pol}, Guard: inst, BootID: func() string { return "boot" },
 		StartSlice: func(unit string) error { _, err := run("systemctl", "start", "--", unit); return err },
 		Identity:   cagearm.SystemctlIdentity}
-	if out, err := run("systemctl", "start", slice); err != nil {
-		fatal("start slice: "+out, err)
-	}
 	defer func() { _ = armer.Disarm(wlName) }()
 	app := func(host string) string {
 		out, _ := run("systemd-run", "--quiet", "--wait", "--pipe", "--collect", "--slice="+slice, "-p", "User=nobody", os.Args[0], "probe", host, port)
@@ -240,8 +240,11 @@ func main() {
 	}
 	newRef := func(look cagedns.Lookup) *cagedns.Refresher {
 		ref, err := cagedns.NewRefresher(cagedns.RefresherOptions{
-			Resolver: cagedns.NewResolver(cagedns.ResolverOptions{Lookup: look, MinTTL: 2 * time.Second, MaxTTL: 4 * time.Second}),
-			Updater:  cagearm.NewAllowUpdater(armer), Policy: policy, Armed: armer.ReceiptWorkloads,
+			Resolver: cagedns.NewResolver(cagedns.ResolverOptions{Lookup: look, MinTTL: 2 * time.Second, MaxTTL: 4 * time.Second,
+				// the fixture's "remote" servers are addresses on lo, which the resolver
+				// would refuse as "an address of this host": switch that one rule off here
+				LocalAddrs: func() []netip.Addr { return nil }}),
+			Updater: cagearm.NewAllowUpdater(armer), Policy: policy, Armed: armer.ReceiptWorkloads,
 			MinUpdateInterval: time.Second,
 		})
 		if err != nil {
@@ -319,6 +322,7 @@ func main() {
 	pol = sealed(wl.LearningKey(), 3, []string{"198.51.100.99", "198.51.100.10"}, nameA, nameB)
 	arm()
 	setHosts("198.51.100.10 "+nameA, "198.51.100.11 "+nameA, "198.51.100.10 "+nameB)
+	time.Sleep(6 * time.Second) // Go's resolver re-reads /etc/hosts at most every 5 s
 	ref = newRef(hookLookup{})
 	ref.Refresh(ctx)
 	v = armer.EffectiveAllows(wlName)
@@ -328,14 +332,14 @@ func main() {
 	check("shared_address_names_every_reason", strings.Join(p10, ",") == "name a.dnsk.test,name b.dnsk.test,static policy", strings.Join(p10, ","))
 	// a rotates away from both .10 and .11 to .12; b stays on .10; .10 is also static
 	setHosts("198.51.100.12 "+nameA, "198.51.100.10 "+nameB)
-	time.Sleep(5 * time.Second)
+	time.Sleep(6 * time.Second)
 	ref.Refresh(ctx)
 	v = armer.EffectiveAllows(wlName)
 	check("rotation_keeps_shared_and_static_expires_only_unreferenced", v.Verified && entries(v) == "198.51.100.10:18443,198.51.100.12:18443,198.51.100.99:18443", entries(v))
 	check("unreferenced_address_denied_from_cage", app("198.51.100.11") == "denied" && strings.HasPrefix(app("198.51.100.10"), "ok "), app("198.51.100.11"))
 	// b rotates too: .10 is still static-listed, so it stays
 	setHosts("198.51.100.12 "+nameA, "198.51.100.13 "+nameB)
-	time.Sleep(5 * time.Second)
+	time.Sleep(6 * time.Second)
 	ref.Refresh(ctx)
 	v = armer.EffectiveAllows(wlName)
 	check("static_rule_keeps_its_address", v.Verified && entries(v) == "198.51.100.10:18443,198.51.100.12:18443,198.51.100.13:18443,198.51.100.99:18443", entries(v))
