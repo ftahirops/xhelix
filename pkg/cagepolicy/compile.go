@@ -393,6 +393,19 @@ func normPort(s string) string {
 	return s
 }
 
+// BehaviourTransport is the transport an egress item key names ("tcp",
+// "udp", "unknown"), or "" for a legacy key and for every non-egress key.
+// BehaviourOf's id stays protocol-less; this is the separate accessor.
+func BehaviourTransport(key string) string { return behaviourOf(key).transport }
+
+// DenialCoversTransport reports whether a denial whose key names denied
+// covers an allow/observation over proto ("tcp", "udp" or "" = not known).
+// Only a concrete denial against a different concrete proto is not covered;
+// legacy ("") and "unknown" denials cover every transport.
+func DenialCoversTransport(denied, proto string) bool {
+	return !(concreteTransport(denied) && concreteTransport(proto) && denied != proto)
+}
+
 // concreteTransport reports a key transport that names exactly tcp or udp.
 func concreteTransport(t string) bool { return t == "tcp" || t == "udp" }
 
