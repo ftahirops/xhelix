@@ -120,7 +120,7 @@ remediation: |
   should be in its policy.
 ---
 id: workload_socket_wildcard_port_match
-category: weak_signal
+category: hard_deny
 desc: A caged workload holds an established connection to a destination its policy does not allow, which shares its local port with a wildcard listener (lower confidence, an accepted connection or a donated one that bound that port)
 severity: warn
 mitre: [T1041, T1090]
@@ -135,8 +135,9 @@ remediation: |
   The scan cannot tell a connection a wildcard listener accepted from one that
   an uncaged donor connected OUT from a local port it bound first (the kernel
   gives no accept provenance in /proc). This is the lower-confidence form of
-  workload_socket_not_in_policy: a server workload will see it for ordinary
-  clients, so use fd_remote and cage_workload to judge whether the peer is an
+  workload_socket_not_in_policy. It is hard_deny only so the default visibility
+  mode emits it at all (a weak signal there raises no alert); the rate limit
+  keeps it quiet. A server workload will see it for ordinary clients, so use fd_remote and cage_workload to judge whether the peer is an
   expected client.
 ---
 id: workload_fdscan_truncated
