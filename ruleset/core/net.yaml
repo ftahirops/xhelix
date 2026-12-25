@@ -7,8 +7,8 @@ severity: critical
 mitre: [T1071, T1090]
 match: |
   event.sensor == "ebpf.net" &&
-  event.tags["outbound"] == "true" &&
-  event.tags["bad_ip_match"] == "true"
+  ("outbound" in event.tags && event.tags["outbound"] == "true") &&
+  ("bad_ip_match" in event.tags && event.tags["bad_ip_match"] == "true")
 tags: [c2]
 remediation: Investigate; isolate; correlate with process spawn events.
 test_id: N-01
@@ -20,8 +20,8 @@ severity: high
 mitre: [T1552.005]
 match: |
   event.sensor == "ebpf.net" &&
-  event.tags["outbound"] == "true" &&
-  event.tags["dst_ip"] == "169.254.169.254" &&
+  ("outbound" in event.tags && event.tags["outbound"] == "true") &&
+  ("dst_ip" in event.tags && event.tags["dst_ip"] == "169.254.169.254") &&
   !(event.comm in ["cloud-init", "amazon-ssm-agent", "google_metadata", "waagent"])
 tags: [credential_access, cloud]
 remediation: Possible cloud-cred theft. Identify originating workload.
@@ -34,8 +34,8 @@ severity: high
 mitre: [T1090.003]
 match: |
   event.sensor == "ebpf.net" &&
-  event.tags["outbound"] == "true" &&
-  event.tags["tor_node"] == "true"
+  ("outbound" in event.tags && event.tags["outbound"] == "true") &&
+  ("tor_node" in event.tags && event.tags["tor_node"] == "true")
 tags: [c2]
 remediation: Investigate. Tor is sometimes legitimate; align with policy.
 ---
@@ -46,8 +46,8 @@ severity: warn
 mitre: [T1571]
 match: |
   event.sensor == "ebpf.net" &&
-  event.tags["listen"] == "true" &&
-  event.tags["baseline_match"] != "true"
+  ("listen" in event.tags && event.tags["listen"] == "true") &&
+  ("baseline_match" in event.tags && event.tags["baseline_match"] != "true")
 tags: [persistence]
 remediation: Compare to baseline; new listeners are suspicious on a stable host.
 test_id: N-03
@@ -59,9 +59,9 @@ severity: critical
 mitre: [T1041]
 match: |
   event.sensor == "ebpf.net" &&
-  event.tags["outbound"] == "true" &&
+  ("outbound" in event.tags && event.tags["outbound"] == "true") &&
   event.comm in ["mysqld", "postgres", "mariadbd", "mongod", "redis-server"] &&
-  event.tags["dst_is_private"] != "true"
+  ("dst_is_private" in event.tags && event.tags["dst_is_private"] != "true")
 tags: [exfiltration]
 remediation: Databases should not phone the public internet. Investigate.
 ---
@@ -72,8 +72,8 @@ severity: warn
 mitre: [T1071.001, T1102]
 match: |
   event.sensor == "ebpf.net" &&
-  event.tags["outbound"] == "true" &&
-  event.tags["asset_class"] == "messaging_platform"
+  ("outbound" in event.tags && event.tags["outbound"] == "true") &&
+  ("asset_class" in event.tags && event.tags["asset_class"] == "messaging_platform")
 tags: [c2_fallback, command_and_control]
 remediation: |
   Servers should not reach Telegram bot API, Discord gateway, or
@@ -89,8 +89,8 @@ severity: warn
 mitre: [T1090.004, T1071.001]
 match: |
   event.sensor == "ebpf.net" &&
-  event.tags["kind"] == "net_connect" &&
-  event.tags["cdn_cloaking_reason"] == "bare_ip_tls_to_cdn"
+  ("kind" in event.tags && event.tags["kind"] == "net_connect") &&
+  ("cdn_cloaking_reason" in event.tags && event.tags["cdn_cloaking_reason"] == "bare_ip_tls_to_cdn")
 tags: [cdn_cloaking, command_and_control]
 remediation: |
   A process initiated TLS to a CDN IP without SNI. This is rare in
@@ -107,8 +107,8 @@ severity: high
 mitre: [T1090.004, T1071.001]
 match: |
   event.sensor == "ebpf.net" &&
-  event.tags["kind"] == "net_connect" &&
-  event.tags["cdn_cloaking_reason"] == "sni_dns_mismatch"
+  ("kind" in event.tags && event.tags["kind"] == "net_connect") &&
+  ("cdn_cloaking_reason" in event.tags && event.tags["cdn_cloaking_reason"] == "sni_dns_mismatch")
 tags: [cdn_cloaking, domain_fronting, command_and_control]
 remediation: |
   The process resolved one set of names but sent TLS SNI for a
@@ -124,7 +124,7 @@ severity: high
 mitre: [T1041, T1567]
 match: |
   event.sensor == "ebpf.net" &&
-  event.tags["kind"] == "net_connect" &&
+  ("kind" in event.tags && event.tags["kind"] == "net_connect") &&
   has(event.tags.flow_out_bytes_window) &&
   int(string(event.tags["flow_out_bytes_window"])) > 52428800
 tags: [exfiltration, volume_breach]
@@ -143,7 +143,7 @@ desc: Domain contacted or resolved is on a curated threat/phishing list or block
 severity: high
 mitre: [T1071, T1566, T1568]
 match: |
-  event.tags["domain_rep_strength"] == "strong"
+  ("domain_rep_strength" in event.tags && event.tags["domain_rep_strength"] == "strong")
 tags: [c2, phishing, reputation]
 remediation: |
   `xhelixctl reputation check <domain_rep_name>` shows which lists and
@@ -157,7 +157,7 @@ desc: Domain is blocked by one filtering resolver, on a DGA list, or random-look
 severity: warn
 mitre: [T1568.002]
 match: |
-  event.tags["domain_rep_strength"] == "moderate"
+  ("domain_rep_strength" in event.tags && event.tags["domain_rep_strength"] == "moderate")
 tags: [dga, reputation]
 remediation: |
   Single-source evidence. Check domain_rep_reasons; lexical DGA scores
@@ -170,7 +170,7 @@ desc: TLS client fingerprint (JA3) is on the abuse.ch SSLBL malware list
 severity: high
 mitre: [T1071.001, T1573]
 match: |
-  event.tags["ja3_bad"] == "true"
+  ("ja3_bad" in event.tags && event.tags["ja3_bad"] == "true")
 tags: [c2, tls, reputation]
 remediation: |
   SSLBL JA3 data is old (last update 2021) and common TLS stacks can
@@ -183,7 +183,7 @@ desc: TLS server certificate SHA-1 is on the abuse.ch SSLBL botnet C2 list
 severity: critical
 mitre: [T1071.001, T1573]
 match: |
-  event.tags["tls_cert_bad"] == "true"
+  ("tls_cert_bad" in event.tags && event.tags["tls_cert_bad"] == "true")
 tags: [c2, tls, reputation]
 remediation: Certificate is attributed to a known C&C. Isolate the client process.
 test_id: NET-L2-4
@@ -194,8 +194,8 @@ desc: Destination ASN is on Spamhaus ASN-DROP
 severity: warn
 mitre: [T1071]
 match: |
-  event.tags["outbound"] == "true" &&
-  event.tags["asn_bad"] == "true"
+  ("outbound" in event.tags && event.tags["outbound"] == "true") &&
+  ("asn_bad" in event.tags && event.tags["asn_bad"] == "true")
 tags: [c2, reputation]
 remediation: ASN-DROP lists hijacked/criminal networks; correlate with process and destination.
 test_id: NET-L2-5

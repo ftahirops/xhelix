@@ -44,7 +44,7 @@ severity: critical
 mitre: [T1546.004, T1098.004, T1074.001]
 match: |
   (event.sensor == "fim" || event.sensor == "fim.drift") &&
-  (event.tags["create"] == "true" || event.tags["write"] == "true") &&
+  (("create" in event.tags && event.tags["create"] == "true") || ("write" in event.tags && event.tags["write"] == "true")) &&
   path.startsWith("/root/") &&
   path != "/root/.ssh/authorized_keys"
 tags: [redzone, persistence, credential_access]
@@ -65,7 +65,7 @@ severity: critical
 mitre: [T1574.006, T1574.007]
 match: |
   (event.sensor == "fim" || event.sensor == "fim.drift") &&
-  (event.tags["create"] == "true" || event.tags["write"] == "true") &&
+  (("create" in event.tags && event.tags["create"] == "true") || ("write" in event.tags && event.tags["write"] == "true")) &&
   (path.startsWith("/lib/") ||
    path.startsWith("/lib64/") ||
    path.startsWith("/usr/lib/") ||

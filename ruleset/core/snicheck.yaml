@@ -16,7 +16,7 @@ severity: warn
 mitre: [T1071.001, T1573]
 match: |
   event.sensor == "snicheck" &&
-  event.tags["kind"] == "tls_no_sni"
+  ("kind" in event.tags && event.tags["kind"] == "tls_no_sni")
 tags: [c2, exfiltration, network]
 remediation: |
   Bare-IP / no-SNI TLS is the canonical hardcoded-IP C2 pattern.
@@ -40,7 +40,7 @@ severity: high
 mitre: [T1071.001, T1190]
 match: |
   event.sensor == "snicheck" &&
-  event.tags["kind"] == "tls_no_sni" &&
+  ("kind" in event.tags && event.tags["kind"] == "tls_no_sni") &&
   event.comm in ["php-fpm", "nginx", "apache2", "httpd", "caddy", "haproxy", "lighttpd"]
 tags: [c2, post_exploitation, web]
 remediation: |
@@ -56,7 +56,7 @@ severity: critical
 mitre: [T1071.001, T1059]
 match: |
   event.sensor == "snicheck" &&
-  event.tags["kind"] == "tls_no_sni" &&
+  ("kind" in event.tags && event.tags["kind"] == "tls_no_sni") &&
   (event.image.startsWith("/tmp/") ||
    event.image.startsWith("/var/tmp/") ||
    event.image.startsWith("/dev/shm/"))

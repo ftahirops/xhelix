@@ -9,8 +9,8 @@ mitre: [T1068, T1548.001]
 match: |
   event.sensor == "ebpf.proc" &&
   (
-    (event.tags["unprivileged_userns"] == "true" && event.tags["modprobe_path_write"] == "true") ||
-    (event.tags["ptrace_attach"] == "true" && event.tags["ptrace_target"] == "init")
+    (("unprivileged_userns" in event.tags && event.tags["unprivileged_userns"] == "true") && ("modprobe_path_write" in event.tags && event.tags["modprobe_path_write"] == "true")) ||
+    (("ptrace_attach" in event.tags && event.tags["ptrace_attach"] == "true") && ("ptrace_target" in event.tags && event.tags["ptrace_target"] == "init"))
   )
 tags: [privilege_escalation, kernel]
 remediation: |
@@ -27,8 +27,8 @@ match: |
   event.sensor == "ebpf.proc" &&
   event.container != "" &&
   (
-    event.tags["cap_sys_admin"] == "true" &&
-    (event.tags["mount_host_fs"] == "true" || event.tags["chroot_host"] == "true")
+    ("cap_sys_admin" in event.tags && event.tags["cap_sys_admin"] == "true") &&
+    (("mount_host_fs" in event.tags && event.tags["mount_host_fs"] == "true") || ("chroot_host" in event.tags && event.tags["chroot_host"] == "true"))
   )
 tags: [container, escape]
 remediation: |
@@ -44,7 +44,7 @@ mitre: [T1552.005]
 match: |
   event.sensor == "ebpf.net" &&
   event.container != "" &&
-  event.tags["dst_ip"] == "169.254.169.254"
+  ("dst_ip" in event.tags && event.tags["dst_ip"] == "169.254.169.254")
 tags: [credential_access, cloud, container]
 remediation: |
   Containers should not reach the metadata service.
@@ -58,9 +58,9 @@ severity: high
 mitre: [T1562.001]
 match: |
   event.sensor == "ebpf.self" &&
-  (event.tags["bpf_prog_load"] == "true" ||
-   event.tags["bpf_prog_attach"] == "true" ||
-   event.tags["bpf_link_create"] == "true") &&
+  (("bpf_prog_load" in event.tags && event.tags["bpf_prog_load"] == "true") ||
+   ("bpf_prog_attach" in event.tags && event.tags["bpf_prog_attach"] == "true") ||
+   ("bpf_link_create" in event.tags && event.tags["bpf_link_create"] == "true")) &&
   !(event.comm in [
     "xhelix", "systemd", "systemd-udevd", "systemd-journal",
     "dockerd", "containerd", "containerd-shim", "runc", "sshd",
@@ -86,7 +86,7 @@ severity: high
 mitre: [T1610]
 match: |
   event.sensor == "ebpf.net" &&
-  event.tags["unix_socket"] == "/var/run/docker.sock" &&
+  ("unix_socket" in event.tags && event.tags["unix_socket"] == "/var/run/docker.sock") &&
   !(event.comm in ["docker", "dockerd", "containerd", "buildkitd"])
 tags: [container, lateral_movement]
 remediation: |
@@ -101,7 +101,7 @@ severity: critical
 mitre: [T1548.001]
 match: |
   event.sensor == "fim" &&
-  event.tags["suid_set"] == "true" &&
+  ("suid_set" in event.tags && event.tags["suid_set"] == "true") &&
   (!("package_managed" in event.tags) || event.tags["package_managed"] != "true")
 tags: [persistence, privilege_escalation]
 remediation: |
@@ -116,8 +116,8 @@ severity: high
 mitre: [T1055]
 match: |
   event.sensor == "ebpf.proc" &&
-  event.tags["pid_reuse"] == "true" &&
-  event.tags["image_changed"] == "true"
+  ("pid_reuse" in event.tags && event.tags["pid_reuse"] == "true") &&
+  ("image_changed" in event.tags && event.tags["image_changed"] == "true")
 tags: [defense_evasion, process_injection]
 remediation: |
   A PID was reused but the executable image changed without a
@@ -131,10 +131,10 @@ severity: critical
 mitre: [T1195.001]
 match: |
   event.sensor == "sbom.drift" &&
-  event.tags["type"] == "modified_binary" &&
+  ("type" in event.tags && event.tags["type"] == "modified_binary") &&
   (
-    event.tags["path"] == "/usr/lib/x86_64-linux-gnu/liblzma.so.5" ||
-    event.tags["path"] == "/lib/x86_64-linux-gnu/liblzma.so.5"
+    ("path" in event.tags && event.tags["path"] == "/usr/lib/x86_64-linux-gnu/liblzma.so.5") ||
+    ("path" in event.tags && event.tags["path"] == "/lib/x86_64-linux-gnu/liblzma.so.5")
   )
 tags: [supply_chain, backdoor]
 remediation: |
@@ -149,9 +149,9 @@ severity: high
 mitre: [T1059, T1071]
 match: |
   event.sensor == "ebpf.net" &&
-  event.tags["outbound"] == "true" &&
+  ("outbound" in event.tags && event.tags["outbound"] == "true") &&
   event.comm in ["python", "python3", "perl", "ruby", "php"] &&
-  event.tags["dst_is_private"] != "true"
+  ("dst_is_private" in event.tags && event.tags["dst_is_private"] != "true")
 tags: [c2, scripting]
 remediation: |
   Scripting interpreters making outbound connections are a common
@@ -165,7 +165,7 @@ severity: high
 mitre: [T1547.006]
 match: |
   event.sensor == "ebpf.module" &&
-  event.tags["mod_load"] == "true"
+  ("mod_load" in event.tags && event.tags["mod_load"] == "true")
 tags: [persistence, kernel]
 remediation: |
   A kernel module was loaded. xhelix does NOT currently verify the

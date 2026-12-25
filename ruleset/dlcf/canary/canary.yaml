@@ -22,7 +22,7 @@ match: |
     path.startsWith("/var/lib/xhelix/canary/") ||
     path.startsWith("/srv/backups/canary-") ||
     path.startsWith("/etc/xhelix/canary/") ||
-    event.tags["data_classes"].contains("canary")
+    ("data_classes" in event.tags && event.tags["data_classes"].contains("canary"))
   )
 tags: [dlcf, canary, credential_access]
 remediation: |
@@ -40,7 +40,7 @@ match: |
   (event.sensor == "fim" || event.sensor == "fim.drift") &&
   (
     path.matches("^/srv/backups/canary-.*\\.(tar\\.gz|sql\\.gz|zip)$") ||
-    event.tags["data_classes"].contains("canary")
+    ("data_classes" in event.tags && event.tags["data_classes"].contains("canary"))
   )
 tags: [dlcf, canary, collection]
 remediation: |
@@ -58,7 +58,7 @@ match: |
   (
     path.matches("^/root/\\.ssh/canary_.*$") ||
     path.matches("^/home/[^/]+/\\.ssh/canary_.*$") ||
-    event.tags["data_classes"].contains("canary")
+    ("data_classes" in event.tags && event.tags["data_classes"].contains("canary"))
   )
 tags: [dlcf, canary, credential_access]
 remediation: |
@@ -73,9 +73,9 @@ desc: A canary AWS access key string appeared in an event
 severity: critical
 mitre: [T1552.001, T1078.004]
 match: |
-  event.tags["argv"].matches("AKIA[0-9A-Z]{16}CANARY|xc-canary-[A-Za-z0-9]+") ||
-  event.tags["env"].matches("AKIA[0-9A-Z]{16}CANARY|xc-canary-[A-Za-z0-9]+") ||
-  event.tags["data_classes"].contains("canary")
+  ("argv" in event.tags && event.tags["argv"].matches("AKIA[0-9A-Z]{16}CANARY|xc-canary-[A-Za-z0-9]+")) ||
+  ("env" in event.tags && event.tags["env"].matches("AKIA[0-9A-Z]{16}CANARY|xc-canary-[A-Za-z0-9]+")) ||
+  ("data_classes" in event.tags && event.tags["data_classes"].contains("canary"))
 tags: [dlcf, canary, credential_access]
 remediation: |
   Canary AWS keys are never used by legitimate workloads. If a real
@@ -90,7 +90,7 @@ severity: critical
 mitre: [T1059]
 match: |
   (event.sensor == "ebpf.proc" || event.sensor == "ebpf.proc.cred") &&
-  event.tags["argv"].matches("xc-canary-[A-Za-z0-9]{4,}")
+  ("argv" in event.tags && event.tags["argv"].matches("xc-canary-[A-Za-z0-9]{4,}"))
 tags: [dlcf, canary, exfiltration]
 remediation: |
   The canary marker on the command line means an attacker is
@@ -105,12 +105,12 @@ severity: critical
 mitre: [T1070.004]
 match: |
   (event.sensor == "fim" || event.sensor == "fim.drift") &&
-  event.tags["op"] == "unlink" &&
+  ("op" in event.tags && event.tags["op"] == "unlink") &&
   (
     path.startsWith("/var/lib/xhelix/canary/") ||
     path.startsWith("/srv/backups/canary-") ||
     path.startsWith("/etc/xhelix/canary/") ||
-    event.tags["data_classes"].contains("canary")
+    ("data_classes" in event.tags && event.tags["data_classes"].contains("canary"))
   )
 tags: [dlcf, canary, defense_evasion]
 remediation: |
@@ -126,7 +126,7 @@ severity: high
 mitre: [T1070.004]
 match: |
   (event.sensor == "fim" || event.sensor == "fim.drift") &&
-  event.tags["op"] == "rename" &&
+  ("op" in event.tags && event.tags["op"] == "rename") &&
   (
     path.startsWith("/var/lib/xhelix/canary/") ||
     path.startsWith("/srv/backups/canary-") ||
@@ -147,7 +147,7 @@ severity: high
 mitre: [T1083]
 match: |
   (event.sensor == "fim" || event.sensor == "lsm.audit") &&
-  event.tags["op"] == "readdir" &&
+  ("op" in event.tags && event.tags["op"] == "readdir") &&
   (
     path == "/var/lib/xhelix/canary" ||
     path == "/srv/backups" ||
@@ -167,8 +167,8 @@ severity: critical
 mitre: [T1041]
 match: |
   event.sensor == "ebpf.net" &&
-  event.tags["outbound"] == "true" &&
-  event.tags["lineage_tainted_with"].contains("canary")
+  ("outbound" in event.tags && event.tags["outbound"] == "true") &&
+  ("lineage_tainted_with" in event.tags && event.tags["lineage_tainted_with"].contains("canary"))
 tags: [dlcf, canary, exfiltration]
 remediation: |
   Tainted lineage made an outbound call after a canary touch.
@@ -182,7 +182,7 @@ desc: Generic forward-compatible canary detector via data_classes tag
 severity: critical
 mitre: [T1005]
 match: |
-  event.tags["data_classes"].contains("canary")
+  ("data_classes" in event.tags && event.tags["data_classes"].contains("canary"))
 tags: [dlcf, canary]
 remediation: |
   Any event tagged by the enrichment pipeline as touching a canary

@@ -19,9 +19,9 @@ desc: npm lifecycle script made a raw-IP outbound connection (no SNI) — likely
 severity: critical
 mitre: [T1195.001, T1071.001, T1573]
 match: |
-  event.tags["install_script"] == "true" &&
+  ("install_script" in event.tags && event.tags["install_script"] == "true") &&
   event.sensor == "snicheck" &&
-  event.tags["kind"] == "tls_no_sni"
+  ("kind" in event.tags && event.tags["kind"] == "tls_no_sni")
 tags: [supply_chain, npm, c2, exfiltration]
 remediation: |
   An npm lifecycle script connected to a raw IP over TLS with no SNI extension.
@@ -39,10 +39,10 @@ desc: npm lifecycle script contacted a messaging platform — credential or key 
 severity: high
 mitre: [T1195.001, T1071.001, T1567]
 match: |
-  event.tags["install_script"] == "true" &&
+  ("install_script" in event.tags && event.tags["install_script"] == "true") &&
   event.sensor == "ebpf.net" &&
-  event.tags["outbound"] == "true" &&
-  event.tags["asset_class"] == "messaging_platform"
+  ("outbound" in event.tags && event.tags["outbound"] == "true") &&
+  ("asset_class" in event.tags && event.tags["asset_class"] == "messaging_platform")
 tags: [supply_chain, npm, exfiltration, webhook]
 remediation: |
   npm lifecycle script sent traffic to a messaging platform (Telegram, ntfy.sh,
@@ -61,11 +61,11 @@ desc: npm lifecycle script read a plaintext credential file
 severity: high
 mitre: [T1195.001, T1552.001, T1552.004]
 match: |
-  event.tags["install_script"] == "true" &&
+  ("install_script" in event.tags && event.tags["install_script"] == "true") &&
   event.sensor == "ebpf.file" &&
   (
-    event.tags["secret_class"] != "" ||
-    event.tags["credential_read"] == "true"
+    ("secret_class" in event.tags && event.tags["secret_class"] != "") ||
+    ("credential_read" in event.tags && event.tags["credential_read"] == "true")
   )
 tags: [supply_chain, npm, credential_theft]
 remediation: |
@@ -83,7 +83,7 @@ desc: npm lifecycle script invoked a cloud CLI tool (aws, gcloud, kubectl, az)
 severity: high
 mitre: [T1195.001, T1078.004, T1552.001]
 match: |
-  event.tags["install_script"] == "true" &&
+  ("install_script" in event.tags && event.tags["install_script"] == "true") &&
   event.sensor == "ebpf.spawn" &&
   (
     event.comm == "aws" ||
@@ -111,9 +111,9 @@ desc: npm lifecycle script created a user-level systemd service (persistence)
 severity: critical
 mitre: [T1195.001, T1543.002]
 match: |
-  event.tags["install_script"] == "true" &&
+  ("install_script" in event.tags && event.tags["install_script"] == "true") &&
   (event.sensor == "fim" || event.sensor == "fim.drift") &&
-  event.tags["create"] == "true" &&
+  ("create" in event.tags && event.tags["create"] == "true") &&
   path.contains(".config/systemd/user/") &&
   path.endsWith(".service")
 tags: [supply_chain, npm, persistence, systemd]
@@ -134,7 +134,7 @@ severity: high
 mitre: [T1543.002]
 match: |
   (event.sensor == "fim" || event.sensor == "fim.drift") &&
-  event.tags["create"] == "true" &&
+  ("create" in event.tags && event.tags["create"] == "true") &&
   path.contains(".config/systemd/user/") &&
   path.endsWith(".service")
 tags: [persistence, systemd, lateral_movement]

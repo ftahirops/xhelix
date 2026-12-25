@@ -17,8 +17,8 @@ severity: critical
 mitre: [T1562, T1611]
 match: |
   event.sensor == "ebpf.cgroup" &&
-  event.tags["kind"] == "cgroup_move" &&
-  event.tags["left_cage"] == "true"
+  ("kind" in event.tags && event.tags["kind"] == "cgroup_move") &&
+  ("left_cage" in event.tags && event.tags["left_cage"] == "true")
 tags: [defense_evasion, cage_escape]
 remediation: |
   The moved task is no longer observed by the scoped sensor and, if the
@@ -33,8 +33,8 @@ severity: warn
 mitre: [T1562]
 match: |
   event.sensor == "ebpf.cgroup" &&
-  event.tags["kind"] == "cgroup_move" &&
-  event.tags["left_cage"] == "unknown"
+  ("kind" in event.tags && event.tags["kind"] == "cgroup_move") &&
+  ("left_cage" in event.tags && event.tags["left_cage"] == "unknown")
 tags: [defense_evasion, cage_escape]
 remediation: |
   The moved task exited, or its slice is no longer registered, before its new
@@ -47,7 +47,7 @@ severity: warn
 mitre: [T1611, T1548]
 match: |
   event.uid == 0 &&
-  event.tags["cage_workload"] != ""
+  ("cage_workload" in event.tags && event.tags["cage_workload"] != "")
 tags: [defense_evasion, cage_escape]
 rate_limit:
   per_minute: 1
@@ -66,8 +66,8 @@ severity: critical
 mitre: [T1611, T1559]
 match: |
   event.sensor == "ebpf.net" &&
-  event.tags["unix_connect"] == "true" &&
-  event.tags["unix_risk"] == "high"
+  ("unix_connect" in event.tags && event.tags["unix_connect"] == "true") &&
+  ("unix_risk" in event.tags && event.tags["unix_risk"] == "high")
 tags: [defense_evasion, cage_escape, unix_socket_pivot]
 remediation: |
   The cage restricts the workload's own network egress, not what a local
@@ -85,8 +85,8 @@ severity: warn
 mitre: [T1559]
 match: |
   event.sensor == "ebpf.net" &&
-  event.tags["unix_connect"] == "true" &&
-  event.tags["unix_risk"] == "unlisted"
+  ("unix_connect" in event.tags && event.tags["unix_connect"] == "true") &&
+  ("unix_risk" in event.tags && event.tags["unix_risk"] == "unlisted")
 tags: [cage_escape, unix_socket_pivot]
 rate_limit:
   per_minute: 6
@@ -104,8 +104,8 @@ severity: warn
 mitre: [T1041, T1046]
 match: |
   event.sensor == "cage.deny" &&
-  event.tags["kind"] == "cage_deny_summary" &&
-  event.tags["probing"] == "true"
+  ("kind" in event.tags && event.tags["kind"] == "cage_deny_summary") &&
+  ("probing" in event.tags && event.tags["probing"] == "true")
 tags: [cage_escape, cage_denied, exfiltration]
 rate_limit:
   per_minute: 2
