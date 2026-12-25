@@ -13,6 +13,9 @@ func TestCageDenyAlertBypassesVerdictScoring(t *testing.T) {
 	if !isCageDenyAlert(model.Alert{Event: ev, RuleID: "workload_cage_repeated_denials"}) {
 		t.Fatal("the repeated-denials alert must bypass lineage scoring")
 	}
+	if !isCageDenyAlert(model.Alert{Event: ev, RuleID: "workload_cage_twin_refusals"}) {
+		t.Fatal("the twin-refusals alert must bypass lineage scoring")
+	}
 	other := model.NewEvent("ebpf.net", model.SeverityWarn)
 	if isCageDenyAlert(model.Alert{Event: other, RuleID: "workload_cage_repeated_denials"}) {
 		t.Fatal("a forged alert from another sensor bypassed scoring")

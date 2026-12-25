@@ -26,7 +26,7 @@ const (
 // must never be mistaken for one by egress or learning consumers.
 func ToModel(e Event, host string) model.Event {
 	sev := model.SeverityInfo
-	if e.Kind == "summary" {
+	if e.Kind == "summary" || e.Kind == "twin_summary" {
 		sev = model.SeverityWarn
 	}
 	ev := model.NewEvent(Sensor, sev)
@@ -50,6 +50,14 @@ func ToModel(e Event, host string) model.Event {
 			t["denied_op"] = "inbound" // peer refused by the inbound peer rules
 		}
 		t["denied"] = strconv.FormatUint(e.Denied, 10)
+	case "twin_summary":
+		// UDP twin refusals over the configured threshold in the window. A
+		// separate kind and a separate boolean tag: never "probing", never a
+		// denied_* destination (not a flow, not learnable).
+		t["kind"] = "cage_twin_refusals"
+		t["twin_denied"] = strconv.FormatUint(e.Denied, 10)
+		t["twin_tuples"] = strconv.Itoa(e.Tuples)
+		t["twin_probing"] = "true"
 	default:
 		t["kind"] = "cage_deny_summary"
 		t["denied"] = strconv.FormatUint(e.Denied, 10)

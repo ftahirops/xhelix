@@ -53,6 +53,16 @@ type Config struct {
 	NovelEvery   time.Duration
 	SummaryBurst int
 	SummaryEvery time.Duration
+
+	// Twin refusals (UDP refused where the cage allowed the TCP endpoint,
+	// the getaddrinfo sort probe) never feed the probing summary, but they are
+	// counted, and one twin_summary event is emitted per TwinWindow once a
+	// workload has more than TwinThreshold of them in that window.
+	// TwinTopMax bounds the per-destination table per workload; destinations
+	// beyond it go to a single "other" bucket (itself counted).
+	TwinThreshold int
+	TwinWindow    time.Duration
+	TwinTopMax    int
 }
 
 const (
@@ -62,6 +72,15 @@ const (
 	defaultSummaryEvery = 10 * time.Second
 	stateSaveEvery      = 10 * time.Second
 	maxJudgeTuples      = 65536
+
+	// DefaultTwinThreshold per TwinWindow (5 min). VM 153 measurement: a
+	// benign workload that resolves a 4-address name and connects every 5 s
+	// (deliberately chattier than real apps) produced 505 twin refusals in
+	// 20.9 min, about 121 per 5 min. The default is 8x that.
+	DefaultTwinThreshold = 1000
+	defaultTwinWindow    = 5 * time.Minute
+	defaultTwinTopMax    = 64
+	twinWindowSetMax     = 1024
 )
 
 // Event is one thing the ledger wants reported.
@@ -79,6 +98,25 @@ type Event struct {
 	Suppressed uint64 // tuple events dropped by the budget since the previous summary
 	Evicted    uint64 // denials whose tuple the kernel LRU no longer holds (cumulative)
 	Total      uint64 // exact denials of this workload since the counters began
+}
+
+// twinKey is one UDP twin destination.
+type twinKey struct {
+	port uint16
+	ip   netip.Addr
+}
+
+// twinState is one workload's twin-refusal accounting. Memory is bounded:
+// tracked holds at most TwinTopMax destinations, win at most twinWindowSetMax.
+type twinState struct {
+	total      uint64
+	tracked    map[twinKey]uint64
+	other      uint64 // refusals to destinations beyond the table cap
+	otherDests uint64 // destinations in the other bucket in the latest poll (gauge)
+	winStart   time.Time
+	winCount   uint64
+	win        map[twinKey]struct{}
+	alerted    bool
 }
 
 type tupleKey struct {
@@ -161,6 +199,8 @@ type Ledger struct {
 	lastSave  time.Time
 	dirty     bool
 
+	twin map[uint64]*twinState
+
 	judgeMu sync.RWMutex
 	judge   map[judgeKey]seen
 	strict  map[string]bool // workloads whose denials the kernel map no longer fully holds
@@ -182,10 +222,19 @@ func New(cfg Config) *Ledger {
 	if cfg.SummaryEvery <= 0 {
 		cfg.SummaryEvery = defaultSummaryEvery
 	}
+	if cfg.TwinThreshold <= 0 {
+		cfg.TwinThreshold = DefaultTwinThreshold
+	}
+	if cfg.TwinWindow <= 0 {
+		cfg.TwinWindow = defaultTwinWindow
+	}
+	if cfg.TwinTopMax <= 0 {
+		cfg.TwinTopMax = defaultTwinTopMax
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Ledger{cfg: cfg, last: map[tupleKey]seen{}, state: map[uint64]*workloadState{}, reported: map[uint64]uint64{}, judge: map[judgeKey]seen{}}
+	return &Ledger{cfg: cfg, twin: map[uint64]*twinState{}, last: map[tupleKey]seen{}, state: map[uint64]*workloadState{}, reported: map[uint64]uint64{}, judge: map[judgeKey]seen{}}
 }
 
 func (l *Ledger) loadState() {
@@ -292,6 +341,9 @@ func (l *Ledger) Poll() ([]Event, error) {
 		}
 	}
 	probeDelta := map[uint64]uint64{}
+	for _, ts := range l.twin {
+		ts.otherDests = 0 // gauge, recounted from this snapshot
+	}
 	sumTuples := map[uint64]uint64{}
 	sumAllowed := map[uint64]uint64{}
 	var maxMono uint64
@@ -330,6 +382,9 @@ func (l *Ledger) Poll() ([]Event, error) {
 		}
 		if t.Protocol == 17 && t.Kind == egressguard.StatKindEgress && twin[probeTwin{t.Owner, t.Port, t.IP.Unmap()}] {
 			probeDelta[t.Owner] += d
+			if names[t.Owner] != "" {
+				l.noteTwin(t.Owner, twinKey{t.Port, t.IP.Unmap()}, d, now)
+			}
 			continue
 		}
 		novel := t.Denied > 0 && !had && d > 0
@@ -394,6 +449,10 @@ func (l *Ledger) Poll() ([]Event, error) {
 			st.carry += delta
 		}
 		st.lastTotal = total
+		if ts := l.twin[owner]; ts != nil && ts.winCount > uint64(l.cfg.TwinThreshold) && !ts.alerted {
+			ts.alerted = true
+			out = append(out, Event{Workload: name, Kind: "twin_summary", Denied: ts.winCount, Tuples: len(ts.win), Total: ts.total})
+		}
 		// Tuple events: only destinations denied for the first time, within
 		// the per-workload budget. Everything else is covered by the summary.
 		tds := byOwner[owner]
@@ -422,6 +481,21 @@ func (l *Ledger) Poll() ([]Event, error) {
 			st.carryTuples = map[tupleKey]struct{}{}
 		}
 		w := &WorkloadStatus{Workload: name, Denied: total, Tuples: 0, Allowed: sumAllowed[owner], Evicted: evicted, LastDenial: st.lastDenial, Pending: st.carry, Suppressed: st.suppressed}
+		if ts := l.twin[owner]; ts != nil {
+			w.Twin, w.TwinTracked, w.TwinOther, w.TwinOtherDests = ts.total, len(ts.tracked), ts.other, ts.otherDests
+			for k, n := range ts.tracked {
+				w.TwinTop = append(w.TwinTop, TupleView{Op: "connect", IP: ipString(k.ip), Port: k.port, Proto: "udp", Denied: n})
+			}
+			sort.Slice(w.TwinTop, func(i, j int) bool {
+				if w.TwinTop[i].Denied != w.TwinTop[j].Denied {
+					return w.TwinTop[i].Denied > w.TwinTop[j].Denied
+				}
+				return w.TwinTop[i].IP < w.TwinTop[j].IP
+			})
+			if len(w.TwinTop) > maxTopTuples {
+				w.TwinTop = w.TwinTop[:maxTopTuples]
+			}
+		}
 		ws[name] = w
 	}
 	for k, s := range cur {
@@ -494,6 +568,17 @@ type WorkloadStatus struct {
 	Suppressed uint64    `json:"suppressed"` // tuple events dropped by the budget
 	// Top is the most-denied destinations still held by the kernel (at most 10).
 	Top []TupleView `json:"top,omitempty"`
+
+	// Twin refusals: UDP connects refused where the cage allowed the same
+	// ip:port over TCP (the getaddrinfo sort probe, or an app probing over
+	// UDP). They are in Denied but feed no probing summary, no recent-denial
+	// time and no learning. Twin is exact since the daemon started, for
+	// tuples the kernel still held when polled.
+	Twin           uint64      `json:"twin"`
+	TwinTracked    int         `json:"twin_tracked"`       // destinations in the bounded table
+	TwinOther      uint64      `json:"twin_other"`         // refusals beyond the table cap
+	TwinOtherDests uint64      `json:"twin_other_dests"`   // destinations in the other bucket now (gauge)
+	TwinTop        []TupleView `json:"twin_top,omitempty"` // at most 10
 }
 
 // TupleView is one denied destination as shown to the operator.
@@ -554,7 +639,35 @@ func (l *Ledger) Status() Status {
 	for k, v := range l.status.Workloads {
 		c := *v
 		c.Top = append([]TupleView(nil), v.Top...)
+		c.TwinTop = append([]TupleView(nil), v.TwinTop...)
 		s.Workloads[k] = &c
 	}
 	return s
+}
+
+// noteTwin accounts one twin destination's new refusals (d, may be 0).
+func (l *Ledger) noteTwin(owner uint64, k twinKey, d uint64, now time.Time) {
+	ts := l.twin[owner]
+	if ts == nil {
+		ts = &twinState{tracked: map[twinKey]uint64{}, win: map[twinKey]struct{}{}}
+		l.twin[owner] = ts
+	}
+	ts.total += d
+	if _, ok := ts.tracked[k]; ok || len(ts.tracked) < l.cfg.TwinTopMax {
+		ts.tracked[k] += d
+	} else {
+		ts.other += d
+		ts.otherDests++
+	}
+	if d == 0 {
+		return
+	}
+	if ts.winStart.IsZero() || now.Sub(ts.winStart) >= l.cfg.TwinWindow {
+		ts.winStart, ts.winCount, ts.alerted = now, 0, false
+		ts.win = map[twinKey]struct{}{}
+	}
+	ts.winCount += d
+	if len(ts.win) < twinWindowSetMax {
+		ts.win[k] = struct{}{}
+	}
 }
