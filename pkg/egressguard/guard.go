@@ -199,14 +199,35 @@ func (g *guard) RemoveWorkloadPolicy(receipt WorkloadPolicyReceipt) error {
 // bound, anything else returns EPERM. The returned receipt supersedes the
 // egress one and records the inbound entries; Verify and Remove cover both.
 func (g *guard) InstallWorkloadInbound(receipt WorkloadPolicyReceipt, ports []InboundPort) (WorkloadPolicyReceipt, error) {
+	return g.installWorkloadInbound(receipt, ports, nil, false)
+}
+
+// InstallWorkloadInboundPeers is InstallWorkloadInbound plus explicit TCP peer
+// rules: a connection to a caged listener is accepted only from a peer class
+// listed for its local port; a port with no rule accepts nobody.
+func (g *guard) InstallWorkloadInboundPeers(receipt WorkloadPolicyReceipt, ports []InboundPort, peers []InboundPeerRule) (WorkloadPolicyReceipt, error) {
+	return g.installWorkloadInbound(receipt, ports, peers, true)
+}
+
+func (g *guard) installWorkloadInbound(receipt WorkloadPolicyReceipt, ports []InboundPort, peers []InboundPeerRule, explicit bool) (WorkloadPolicyReceipt, error) {
 	if g == nil || g.Mode() != ModeEnforce || !receipt.Verified() {
 		return WorkloadPolicyReceipt{}, ErrEnforcementBackendUnavailable
 	}
-	installer, ok := g.backend.(InboundPolicyBackend)
-	if !ok {
-		return WorkloadPolicyReceipt{}, ErrEnforcementBackendUnavailable
+	var in InboundReceipt
+	var err error
+	if explicit {
+		installer, ok := g.backend.(InboundPeerPolicyBackend)
+		if !ok {
+			return WorkloadPolicyReceipt{}, ErrEnforcementBackendUnavailable
+		}
+		in, err = installer.InstallInboundPolicyPeers(receipt, ports, peers)
+	} else {
+		installer, ok := g.backend.(InboundPolicyBackend)
+		if !ok {
+			return WorkloadPolicyReceipt{}, ErrEnforcementBackendUnavailable
+		}
+		in, err = installer.InstallInboundPolicy(receipt, ports)
 	}
-	in, err := installer.InstallInboundPolicy(receipt, ports)
 	if err != nil {
 		return WorkloadPolicyReceipt{}, err
 	}

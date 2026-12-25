@@ -74,6 +74,7 @@ _Static_assert(sizeof(struct egress_allow_value) == 8, "egress allow value ABI m
  * bytes), IPv6 fills ip[0..3]. kind 1 = connect/sendmsg, 2 = bind (ip zero). */
 #define EGRESS_STAT_EGRESS 1
 #define EGRESS_STAT_BIND 2
+#define EGRESS_STAT_PEER 3 /* inbound TCP connection refused by peer rules; ip = peer, port = local port */
 
 struct egress_stat_key {
 	__u64 owner;
@@ -477,6 +478,29 @@ static __always_inline int egress_skb_endpoint(struct __sk_buff *skb,
 	return -1;
 }
 
+/* 1 when the local TCP port may accept inbound connections under the cage's
+ * bind policy, or when no bind policy governs the cage (legacy egress-only
+ * cage: behaviour unchanged). 0 for a closed policy or an unlisted port. */
+static __always_inline __attribute__((unused)) int inbound_port_listed(struct __sk_buff *skb, __u32 port)
+{
+	for (int level = 0; level < EGRESS_ANCESTOR_SCAN; level++) {
+		__u64 cgroup_id = bpf_skb_ancestor_cgroup_id(skb, level);
+		if (!cgroup_id)
+			return 1;
+		struct egress_policy_state *policy = bpf_map_lookup_elem(&xh_bind_policies, &cgroup_id);
+		if (!policy)
+			continue;
+		struct egress_policy_state snapshot = *policy;
+		if (snapshot.state != EGRESS_POLICY_ACTIVE || !snapshot.generation || snapshot.pad)
+			return 0;
+		struct egress_bind_key key = { .cgroup_id = cgroup_id, .protocol = 6, .port = port };
+		struct egress_allow_value *allow = bpf_map_lookup_elem(&xh_bind_ports, &key);
+		if (!allow || allow->generation != snapshot.generation)
+			return 0;
+	}
+	return 1;
+}
+
 /* A TCP packet is inbound-initiated when it comes from a LISTEN socket
  * (SYN-ACK/RST answering a peer SYN; on 6.8 the SYN-ACK is attributed to the
  * listener's full socket, see ERRORS.md 2026-11-29) or from a socket marked
@@ -493,6 +517,14 @@ static __always_inline int egress_skb_inbound(struct __sk_buff *skb,
 	struct bpf_sock *full = bpf_sk_fullsock(sk);
 	if (!full || full->protocol != 6)
 		return 0;
+	/* A listener on a port the policy never listed (listen() without bind()
+	 * autobinds an ephemeral port and runs no bind hook) must not get the
+	 * inbound exemption: its SYN-ACK then meets the allow-tuple check and is
+	 * dropped. Applies only to cages with an ACTIVE bind policy. */
+#ifndef XH_TEST_NO_PORT_CHECK /* failing-first proof only (tests/vm/enf): never defined in a shipped build */
+	if (!inbound_port_listed(skb, full->src_port))
+		return 0;
+#endif
 	if (full->state == BPF_TCP_LISTEN)
 		return 1;
 	__u32 *mark = bpf_sk_storage_get(&xh_egress_inbound, full, 0, 0);
@@ -673,6 +705,194 @@ SEC("cgroup/bind6")
 int xh_egress_bind6(struct bpf_sock_addr *ctx)
 {
 	return bind_allowed(ctx);
+}
+
+/* Inbound PEER filtering. A cage with an ACTIVE row in xh_bind_policies may
+ * accept a new TCP connection (a SYN without ACK arriving at one of its
+ * sockets) only when xh_peer_rules holds a row for (local port, peer class) or
+ * (local port, ANY) of the ACTIVE generation. A missing row drops the SYN
+ * (fail closed) and is counted as EGRESS_STAT_PEER so the denial is attributed
+ * and never learned. Only SYNs are judged: replies to the cage's own outbound
+ * connections and packets of established connections are not inbound-initiated.
+ * UDP and other protocols are NOT filtered. Classes mirror
+ * pkg/baseline.PeerBucket: loopback, link_local, private (RFC1918, CGNAT,
+ * ULA), public (everything else). */
+#define PEER_ANY 0
+#define PEER_LOOPBACK 1
+#define PEER_LINK_LOCAL 2
+#define PEER_PRIVATE 3
+#define PEER_PUBLIC 4
+#define PEER_UNKNOWN 5
+
+struct egress_peer_key {
+	__u64 cgroup_id;
+	__u32 port;
+	__u32 class;
+};
+
+_Static_assert(sizeof(struct egress_peer_key) == 16, "egress peer key ABI must be 16 bytes");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct egress_peer_key);
+	__type(value, struct egress_allow_value);
+} xh_peer_rules SEC(".maps");
+
+static __always_inline __u32 peer_class4(const __u8 *a)
+{
+	if (a[0] == 127)
+		return PEER_LOOPBACK;
+	if (a[0] == 169 && a[1] == 254)
+		return PEER_LINK_LOCAL;
+	if (a[0] == 0)
+		return PEER_UNKNOWN;
+	if (a[0] == 10 || (a[0] == 172 && (a[1] & 0xf0) == 16) || (a[0] == 192 && a[1] == 168) ||
+	    (a[0] == 100 && (a[1] & 0xc0) == 64))
+		return PEER_PRIVATE;
+	return PEER_PUBLIC;
+}
+
+static __always_inline __u32 peer_class6(const __u8 *a)
+{
+	int zero10 = 1;
+#pragma unroll
+	for (int i = 0; i < 10; i++)
+		if (a[i])
+			zero10 = 0;
+	if (zero10 && a[10] == 0xff && a[11] == 0xff)
+		return peer_class4(a + 12);
+	int zero15 = 1;
+#pragma unroll
+	for (int i = 0; i < 15; i++)
+		if (a[i])
+			zero15 = 0;
+	if (zero15 && a[15] == 1)
+		return PEER_LOOPBACK;
+	if (zero15 && a[15] == 0)
+		return PEER_UNKNOWN;
+	if (a[0] == 0xfe && (a[1] & 0xc0) == 0x80)
+		return PEER_LINK_LOCAL;
+	if ((a[0] & 0xfe) == 0xfc)
+		return PEER_PRIVATE;
+	return PEER_PUBLIC;
+}
+
+static __always_inline int peer_rule_ok(__u64 cgroup_id, __u32 port, __u32 class, __u64 gen)
+{
+	struct egress_peer_key k = { .cgroup_id = cgroup_id, .port = port, .class = PEER_ANY };
+	struct egress_allow_value *v = bpf_map_lookup_elem(&xh_peer_rules, &k);
+	if (v && v->generation == gen)
+		return 1;
+	k.class = class;
+	v = bpf_map_lookup_elem(&xh_peer_rules, &k);
+	return v && v->generation == gen;
+}
+
+/* 1 = accept, 0 = drop. *owner = the cgroup whose policy decided (0: none). */
+static __always_inline int peer_decide(struct __sk_buff *skb, __u32 port, __u32 class, __u64 *owner)
+{
+	__u64 allow_owner = 0;
+	for (int level = 0; level < EGRESS_ANCESTOR_SCAN; level++) {
+		__u64 cgroup_id = bpf_skb_ancestor_cgroup_id(skb, level);
+		if (!cgroup_id) {
+			*owner = allow_owner;
+			return 1;
+		}
+		struct egress_policy_state *policy = bpf_map_lookup_elem(&xh_bind_policies, &cgroup_id);
+		if (!policy)
+			continue;
+		struct egress_policy_state snapshot = *policy;
+		*owner = cgroup_id;
+		if (snapshot.state != EGRESS_POLICY_ACTIVE || !snapshot.generation || snapshot.pad)
+			return 0;
+		if (!peer_rule_ok(cgroup_id, port, class, snapshot.generation))
+			return 0;
+		struct egress_policy_state *confirm = bpf_map_lookup_elem(&xh_bind_policies, &cgroup_id);
+		if (!confirm || confirm->state != snapshot.state || confirm->generation != snapshot.generation || confirm->pad)
+			return 0;
+		if (!allow_owner)
+			allow_owner = cgroup_id;
+	}
+	if (bpf_skb_ancestor_cgroup_id(skb, EGRESS_ANCESTOR_SCAN)) {
+		*owner = bpf_skb_cgroup_id(skb);
+		return 0;
+	}
+	*owner = allow_owner;
+	return 1;
+}
+
+SEC("cgroup_skb/ingress")
+int xh_peer_ingress(struct __sk_buff *skb)
+{
+#ifdef XH_TEST_NO_PEER /* failing-first proof only (tests/vm/enf): never defined in a shipped build */
+	return 1;
+#endif
+	__u8 hdr[40] = {};
+	__u8 tcp[16] = {};
+	__u32 family, class, l4;
+	__u8 peer[16] = {};
+	if (bpf_skb_load_bytes_relative(skb, 0, hdr, 1, BPF_HDR_START_NET))
+		goto fail;
+	__u8 version = hdr[0] >> 4;
+	if (version == 4) {
+		if (bpf_skb_load_bytes_relative(skb, 0, hdr, 20, BPF_HDR_START_NET))
+			goto fail;
+		if (hdr[9] != 6)
+			return 1;
+		__u32 ihl = (__u32)(hdr[0] & 0x0f) * 4;
+		if (ihl < 20 || ihl > 60)
+			goto fail;
+		family = AF_INET;
+		__builtin_memcpy(peer, &hdr[12], 4);
+		class = peer_class4(peer);
+		l4 = ihl;
+	} else if (version == 6) {
+		if (bpf_skb_load_bytes_relative(skb, 0, hdr, 40, BPF_HDR_START_NET))
+			goto fail;
+		if (hdr[6] == 17 || hdr[6] == 58)
+			return 1;
+		if (hdr[6] != 6)
+			goto fail; /* extension header chain: cannot locate TCP, fail closed */
+		family = AF_INET6;
+		__builtin_memcpy(peer, &hdr[8], 16);
+		class = peer_class6(peer);
+		l4 = 40;
+	} else {
+		goto fail;
+	}
+	if (bpf_skb_load_bytes_relative(skb, l4, tcp, 14, BPF_HDR_START_NET))
+		goto fail;
+	/* Only a new connection attempt (SYN, no ACK) is judged. */
+	if (!(tcp[13] & 0x02) || (tcp[13] & 0x10))
+		return 1;
+	__u32 port = ((__u32)tcp[2] << 8) | tcp[3];
+	__u64 owner = 0;
+	int ok = peer_decide(skb, port, class, &owner);
+	if (owner) {
+		struct egress_stat_key sk = {
+			.owner = owner,
+			.family = family,
+			.protocol = 6,
+			.port = port,
+			.kind = EGRESS_STAT_PEER,
+		};
+		if (family == AF_INET) {
+			__builtin_memcpy(&sk.ip[0], peer, 4);
+		} else {
+			__builtin_memcpy(&sk.ip[0], peer, 16);
+		}
+#ifndef XH_NO_STATS
+		stat_account(&sk, ok);
+#endif
+	}
+	return ok;
+fail:
+	/* Unparseable packet: refuse it only inside a policed cage. */
+	{
+		__u64 owner = 0;
+		return peer_decide(skb, 0, PEER_UNKNOWN, &owner) || !owner ? 1 : 0;
+	}
 }
 
 char LICENSE[] SEC("license") = "GPL";

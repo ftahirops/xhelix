@@ -46,6 +46,14 @@ type Installer interface {
 	RemoveWorkloadPolicy(egressguard.WorkloadPolicyReceipt) error
 }
 
+// InboundPeerInstaller is the optional peer-filtering side of the inbound
+// policy: TCP connections to a caged listener are accepted only from the peer
+// classes the policy lists for the port. A guard without it keeps the
+// bind-only behaviour and peer-scoped listen entries stay NOT enforced.
+type InboundPeerInstaller interface {
+	InstallWorkloadInboundPeers(egressguard.WorkloadPolicyReceipt, []egressguard.InboundPort, []egressguard.InboundPeerRule) (egressguard.WorkloadPolicyReceipt, error)
+}
+
 // InboundInstaller is the optional kernel inbound (bind) side. egressguard's
 // guard implements it; a fake installer without it arms egress only and the
 // record then carries no inbound entries.
@@ -240,7 +248,23 @@ func (a *Armer) arm(name, sha string, replacing bool) (Record, error) {
 	// Inbound: the policy's peer-less listen entries become the kernel bind()
 	// allow set; any other bind is refused with EPERM (default-deny listen).
 	listen, peerScoped := pol.ListenEndpoints()
-	if inbound, ok := a.Guard.(InboundInstaller); ok {
+	peerInbound, hasPeer := a.Guard.(InboundPeerInstaller)
+	if hasPeer {
+		// Peer-scoped TCP entries are enforced by the ingress filter; only
+		// classes the kernel cannot judge stay not enforced (and unbound).
+		var ports []egressguard.InboundPort
+		var rules []egressguard.InboundPeerRule
+		ports, rules, peerScoped = inboundPeerPlan(pol.Listen)
+		withInbound, perr := peerInbound.InstallWorkloadInboundPeers(receipt, ports, rules)
+		if perr == nil {
+			receipt = withInbound
+		} else {
+			if rerr := a.Guard.RemoveWorkloadPolicy(receipt); rerr != nil {
+				return Record{}, fmt.Errorf("arm %s: inbound policy failed (%v) and the egress cage could not be rolled back (%v): the slice is caged without a receipt", w.SlicePath(), perr, rerr)
+			}
+			return Record{}, fmt.Errorf("arm %s: inbound policy: %w", w.SlicePath(), perr)
+		}
+	} else if inbound, ok := a.Guard.(InboundInstaller); ok {
 		ports, perr := inboundPorts(listen)
 		if perr == nil {
 			var withInbound egressguard.WorkloadPolicyReceipt
@@ -596,6 +620,45 @@ func inboundPorts(listen []cagepolicy.ListenAllow) ([]egressguard.InboundPort, e
 		}
 	}
 	return out, nil
+}
+
+// inboundPeerPlan turns the policy's listen entries into the kernel bind set
+// and the TCP peer rules. A TCP entry with an enforceable peer class (or none:
+// any peer) becomes a bind port plus a rule; a UDP entry with a peer class and
+// any entry whose class the kernel cannot judge is counted as not enforced and
+// opens nothing. The result is de-duplicated.
+func inboundPeerPlan(listen []cagepolicy.ListenAllow) (ports []egressguard.InboundPort, rules []egressguard.InboundPeerRule, notEnforced int) {
+	seenP := map[egressguard.InboundPort]bool{}
+	seenR := map[egressguard.InboundPeerRule]bool{}
+	for _, l := range listen {
+		var proto uint8
+		switch l.Proto {
+		case "tcp":
+			proto = 6
+		case "udp":
+			proto = 17
+		default:
+			notEnforced++
+			continue
+		}
+		if _, ok := egressguard.PeerClassID(l.PeerClass); !ok || (proto == 17 && l.PeerClass != "") || l.Port == 0 {
+			notEnforced++
+			continue
+		}
+		p := egressguard.InboundPort{Protocol: proto, Port: l.Port}
+		if !seenP[p] {
+			seenP[p] = true
+			ports = append(ports, p)
+		}
+		if proto == 6 {
+			r := egressguard.InboundPeerRule{Port: l.Port, Class: l.PeerClass}
+			if !seenR[r] {
+				seenR[r] = true
+				rules = append(rules, r)
+			}
+		}
+	}
+	return ports, rules, notEnforced
 }
 
 // localPivotWarnings turns the allowed tuples that name a local service into

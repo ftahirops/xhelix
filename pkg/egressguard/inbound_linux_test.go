@@ -14,10 +14,12 @@ func goodSpec() *ebpf.CollectionSpec {
 		Maps: map[string]*ebpf.MapSpec{
 			bindPoliciesName: {Type: ebpf.Hash, KeySize: 8, ValueSize: 16, MaxEntries: bindPolicyLimit},
 			bindPortsName:    {Type: ebpf.Hash, KeySize: 16, ValueSize: 8, MaxEntries: bindPortLimit},
+			peerRulesName:    {Type: ebpf.Hash, KeySize: 16, ValueSize: 8, MaxEntries: peerRuleLimit},
 		},
 		Programs: map[string]*ebpf.ProgramSpec{
 			bindProg4Name: {Type: ebpf.CGroupSockAddr, AttachType: ebpf.AttachCGroupInet4Bind},
 			bindProg6Name: {Type: ebpf.CGroupSockAddr, AttachType: ebpf.AttachCGroupInet6Bind},
+			peerProgName:  {Type: ebpf.CGroupSKB, AttachType: ebpf.AttachCGroupInetIngress},
 		},
 	}
 }
@@ -35,6 +37,10 @@ func TestValidateInboundABIRejectsStaleObjects(t *testing.T) {
 		"wrong value size": func(s *ebpf.CollectionSpec) { s.Maps[bindPoliciesName].ValueSize = 8 },
 		"wrong capacity":   func(s *ebpf.CollectionSpec) { s.Maps[bindPortsName].MaxEntries = 1 },
 		"wrong map type":   func(s *ebpf.CollectionSpec) { s.Maps[bindPortsName].Type = ebpf.Array },
+		"no peer map":      func(s *ebpf.CollectionSpec) { delete(s.Maps, peerRulesName) },
+		"peer key size":    func(s *ebpf.CollectionSpec) { s.Maps[peerRulesName].KeySize = 8 },
+		"no peer ingress":  func(s *ebpf.CollectionSpec) { delete(s.Programs, peerProgName) },
+		"peer wrong hook":  func(s *ebpf.CollectionSpec) { s.Programs[peerProgName].AttachType = ebpf.AttachCGroupInetEgress },
 		"no bind4":         func(s *ebpf.CollectionSpec) { delete(s.Programs, bindProg4Name) },
 		"no bind6":         func(s *ebpf.CollectionSpec) { delete(s.Programs, bindProg6Name) },
 		"bind4 wrong hook": func(s *ebpf.CollectionSpec) { s.Programs[bindProg4Name].AttachType = ebpf.AttachCGroupInet4Connect },

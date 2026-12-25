@@ -309,7 +309,7 @@ func (l *Ledger) Poll() ([]Event, error) {
 				capHit = true
 				continue
 			}
-			jk := judgeKey{workload: name, bind: t.Kind == egressguard.StatKindBind, ip: t.IP.Unmap(), port: t.Port}
+			jk := judgeKey{workload: name, bind: t.Kind != egressguard.StatKindEgress, ip: t.IP.Unmap(), port: t.Port}
 			s := judge[jk]
 			s.denied += t.Denied
 			s.allowed += t.Allowed
@@ -509,6 +509,9 @@ type TupleView struct {
 const maxTopTuples = 10
 
 func opName(kind uint32) string {
+	if kind == egressguard.StatKindPeer {
+		return "inbound" // a peer refused by the inbound peer rules (ip = peer, port = local port)
+	}
 	if kind == egressguard.StatKindBind {
 		return "bind"
 	}
