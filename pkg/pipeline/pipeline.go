@@ -161,6 +161,10 @@ type Pipeline struct {
 	// UnitShadow receives every attributed unit event for the Phase P5
 	// userspace shadow evaluation (observation only; nil disables).
 	UnitShadow UnitShadowSink
+	// UnitEventTime, when set, maps an event timestamp before unit learning
+	// and the shadow gate see it. nil (every release build) keeps the
+	// event's own time; only the xhelix_vm test build sets it.
+	UnitEventTime func(time.Time) time.Time
 	// CageWorkloads resolves cage slices to registered workloads for the
 	// cgroup-move report (cgroup_move.go). nil leaves those events untagged.
 	CageWorkloads    *CageWorkloadResolver

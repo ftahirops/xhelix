@@ -144,6 +144,9 @@ func (p *Pipeline) observeUnitBaselineWithSignals(ev model.Event, sig baseline.U
 	}
 	obs := p.unitObservation(ev)
 	obs.Signals |= sig
+	if p.UnitEventTime != nil {
+		ev.Time = p.UnitEventTime(ev.Time)
+	}
 	if p.UnitBaselineAgg != nil {
 		p.UnitBaselineAgg.ObserveUnit(ev, obs)
 	}

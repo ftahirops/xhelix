@@ -5510,6 +5510,7 @@ func dispatch(
 		CagePivot:                       pipeline.NewCagePivot(), // loopback relay + DNS-tunnel detections (pkg/pipeline/cage_pivot.go)
 		AttributionBlind:                attributionBlind.Load(),
 		UnitShadow:                      unitShadowSink(), // Phase P5 shadow gate (nil until the policy API registers it)
+		UnitEventTime:                   vclockEventTime(), // nil in every release build (vclock_release.go)
 		CGroupClassifier:                cgroupClassifier,
 		ConnTable:                       connTable,
 		DNSCollector:                    dnsCollector,

@@ -146,7 +146,7 @@ func registerPolicyAPI(server *localapi.Server, u *unitLearning, acquire func(co
 			openErr = err
 		} else {
 			cagePolicyStore.Store(st)
-			svc = &policyService{store: st, acquire: acquire, now: func() time.Time { return time.Now().UTC() }}
+			svc = &policyService{store: st, acquire: acquire, now: vclockNow}
 			if ssvc != nil {
 				ssvc.Resume()
 				unitShadowSvc.Store(ssvc)

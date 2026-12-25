@@ -39,4 +39,12 @@ func (s vmPolicySource) ActivePolicy(key, _ string) (cagepolicy.Policy, error) {
 	return p, nil
 }
 
-func cagePolicySource() cagearm.PolicySource { return vmPolicySource{dir: vmPolicyDir} }
+// XHELIX_VM_REAL_POLICY=1 (xhelix_vm build only) takes the policies from the
+// REAL signed-activation store instead of the stand-in, so the VM can prove
+// the production chain (the accelerated clock, vclock_vm.go, drives its soak).
+func cagePolicySource() cagearm.PolicySource {
+	if os.Getenv("XHELIX_VM_REAL_POLICY") == "1" {
+		return storePolicySource{get: cagePolicyStore.Load}
+	}
+	return vmPolicySource{dir: vmPolicyDir}
+}

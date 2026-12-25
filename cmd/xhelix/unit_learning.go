@@ -167,9 +167,9 @@ func (u *unitLearning) run(ctx context.Context, sample func(time.Time) baseline.
 	if u == nil {
 		return
 	}
-	u.agg.RecordLossSample(sample(time.Now().UTC()))
-	lossT := time.NewTicker(unitLossSampleInterval)
-	flushT := time.NewTicker(unitFlushInterval)
+	u.agg.RecordLossSample(sample(vclockNow()))
+	lossT := time.NewTicker(vclockInterval(unitLossSampleInterval))
+	flushT := time.NewTicker(vclockInterval(unitFlushInterval))
 	pruneT := time.NewTicker(time.Hour)
 	defer lossT.Stop()
 	defer flushT.Stop()
@@ -178,10 +178,10 @@ func (u *unitLearning) run(ctx context.Context, sample func(time.Time) baseline.
 		select {
 		case <-ctx.Done():
 			return
-		case at := <-lossT.C:
-			u.agg.RecordLossSample(sample(at.UTC()))
-		case at := <-flushT.C:
-			now := at.UTC()
+		case <-lossT.C:
+			u.agg.RecordLossSample(sample(vclockNow()))
+		case <-flushT.C:
+			now := vclockNow()
 			u.agg.RecordLossSample(sample(now))
 			if ready := u.agg.FlushReady(now); len(ready) > 0 {
 				u.store.Push(ready)
@@ -200,7 +200,7 @@ func (u *unitLearning) shutdown(sample func(time.Time) baseline.LossSample) {
 	if u == nil {
 		return
 	}
-	u.agg.RecordLossSample(sample(time.Now().UTC()))
+	u.agg.RecordLossSample(sample(vclockNow()))
 	u.store.WriteSync(u.agg.FlushAll())
 	u.store.Stop()
 }
@@ -269,7 +269,7 @@ func registerUnitLearningAPI(server *localapi.Server, u *unitLearning, incidents
 				return nil, err
 			}
 		}
-		report, err := baseline.BuildUnitsReport(baseline.DossierOptions{Dir: u.dir, Days: clampDays(req.Days, u.retention), Incidents: lookup})
+		report, err := baseline.BuildUnitsReport(baseline.DossierOptions{Dir: u.dir, Days: clampDays(req.Days, u.retention), Incidents: lookup, Now: vclockNow()})
 		if err != nil {
 			return nil, err
 		}
@@ -312,7 +312,7 @@ func registerUnitLearningAPI(server *localapi.Server, u *unitLearning, incidents
 		if rep != nil {
 			svc = rep()
 		}
-		d, err := baseline.BuildUnitDossier(baseline.DossierOptions{Dir: u.dir, Unit: req.Unit, SHA256: req.SHA, Days: clampDays(req.Days, u.retention), Incidents: lookup, Reputation: reputationNotes(svc), Tier: currentTierEnv()})
+		d, err := baseline.BuildUnitDossier(baseline.DossierOptions{Dir: u.dir, Unit: req.Unit, SHA256: req.SHA, Days: clampDays(req.Days, u.retention), Incidents: lookup, Reputation: reputationNotes(svc), Tier: currentTierEnv(), Now: vclockNow()})
 		if err != nil {
 			return nil, err
 		}

@@ -352,7 +352,7 @@ func registerUnitTierAPI(server *localapi.Server, u *unitLearning, lookup baseli
 				return nil, err
 			}
 		}
-		d, err := baseline.BuildUnitDossier(baseline.DossierOptions{Dir: u.dir, Unit: unit, SHA256: req.SHA, Days: clampDays(req.Days, u.retention), Incidents: lookup, Tier: currentTierEnv()})
+		d, err := baseline.BuildUnitDossier(baseline.DossierOptions{Dir: u.dir, Unit: unit, SHA256: req.SHA, Days: clampDays(req.Days, u.retention), Incidents: lookup, Tier: currentTierEnv(), Now: vclockNow()})
 		if err != nil {
 			return nil, err
 		}
