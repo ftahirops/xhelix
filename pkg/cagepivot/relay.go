@@ -110,6 +110,8 @@ type Relay struct {
 	retry       []relayJob
 	lastShed    map[string]time.Time
 	sheds       int
+	unknown     int
+	pids4       map[string][]int
 	budget      map[string]relayBudget
 }
 
@@ -140,7 +142,7 @@ func NewRelay(cfg RelayConfig, inCage func(string) (string, bool), emit func(Rel
 	if cfg.WorkloadBudget <= 0 {
 		cfg.WorkloadBudget = 30
 	}
-	return &Relay{cfg: cfg, inCage: inCage, emit: emit, cache: map[relayKey]relayVal{}, pending: map[relayKey]bool{}, budget: map[string]relayBudget{}, lastShed: map[string]time.Time{}, Now: time.Now,
+	return &Relay{cfg: cfg, inCage: inCage, emit: emit, cache: map[relayKey]relayVal{}, pending: map[relayKey]bool{}, budget: map[string]relayBudget{}, lastShed: map[string]time.Time{}, pids4: map[string][]int{}, Now: time.Now,
 		Go: func(f func()) { go f() }, Sleep: time.Sleep}
 }
 
@@ -183,6 +185,9 @@ func (r *Relay) CagedConnect(workload string, cagedPID int, dst netip.Addr, port
 		r.mu.Unlock()
 		return nil
 	}
+	r.mu.Unlock()
+	r.notePID(workload, cagedPID)
+	r.mu.Lock()
 	r.queue = append(r.queue, relayJob{k: k, cagedPID: cagedPID, at: at})
 	r.pending[k] = true
 	spawn := !r.draining
@@ -219,17 +224,91 @@ const (
 )
 
 // listenPorts reads the LISTEN table of the caged process's network
-// namespace once: the loopback/any-address ports something listens on.
-func (r *Relay) listenPorts(cagedPID int) map[uint16]bool {
+// namespace: the loopback/any-address ports something listens on. ok is false
+// when the table could not be read (the process exited, EACCES): that is
+// UNKNOWN, never "nothing listens". net/tcp6 may be absent (IPv6 disabled).
+func (r *Relay) listenPorts(pid int) (ports map[uint16]bool, ok bool) {
 	out := map[uint16]bool{}
 	for _, name := range []string{"net/tcp", "net/tcp6"} {
-		for _, s := range readTCP(filepath.Join(r.cfg.Root, strconv.Itoa(cagedPID), name), strings.HasSuffix(name, "6")) {
+		rows, err := readTCPErr(filepath.Join(r.cfg.Root, strconv.Itoa(pid), name), strings.HasSuffix(name, "6"))
+		if err != nil {
+			if name == "net/tcp6" && os.IsNotExist(err) && pidAlive(r.cfg.Root, pid) {
+				continue
+			}
+			return nil, false
+		}
+		for _, s := range rows {
 			if s.state == 0x0A && (s.local.Addr().IsLoopback() || s.local.Addr().IsUnspecified()) {
 				out[s.local.Port()] = true
 			}
 		}
 	}
-	return out
+	return out, true
+}
+
+func pidAlive(root string, pid int) bool {
+	_, err := os.Stat(filepath.Join(root, strconv.Itoa(pid)))
+	return err == nil
+}
+
+// netnsKey names the network namespace of a process (the inode in
+// /proc/<pid>/ns/net), falling back to the pid when it cannot be read.
+func (r *Relay) netnsKey(pid int) string {
+	if l, err := os.Readlink(filepath.Join(r.cfg.Root, strconv.Itoa(pid), "ns", "net")); err == nil && l != "" {
+		return l
+	}
+	return "pid:" + strconv.Itoa(pid)
+}
+
+// notePID remembers recent caged pids of a workload (bounded), to read a
+// table through another live pid when one has exited.
+func (r *Relay) notePID(workload string, pid int) {
+	if pid <= 0 {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	l := r.pids4[workload]
+	for _, p := range l {
+		if p == pid {
+			return
+		}
+	}
+	if len(r.pids4) >= 256 {
+		r.pids4 = map[string][]int{}
+	}
+	l = append(l, pid)
+	if len(l) > 4 {
+		l = l[len(l)-4:]
+	}
+	r.pids4[workload] = l
+}
+
+// tableFor finds a readable LISTEN table for the job: its own pid first, then
+// other recent live pids of the workload. Tables are cached per network
+// namespace for the batch. The job's pid is replaced by the one that worked.
+func (r *Relay) tableFor(j *relayJob, cache map[string]map[uint16]bool) (map[uint16]bool, bool) {
+	r.mu.Lock()
+	cands := []int{j.cagedPID}
+	for _, p := range r.pids4[j.k.workload] {
+		if p != j.cagedPID {
+			cands = append(cands, p)
+		}
+	}
+	r.mu.Unlock()
+	for _, pid := range cands {
+		key := r.netnsKey(pid)
+		if t, ok := cache[key]; ok {
+			j.cagedPID = pid
+			return t, true
+		}
+		if t, ok := r.listenPorts(pid); ok {
+			cache[key] = t
+			j.cagedPID = pid
+			return t, true
+		}
+	}
+	return nil, false
 }
 
 // charge spends one lookup of the workload's budget and the batch's rate.
@@ -268,14 +347,30 @@ func (r *Relay) drain() {
 		}
 		r.mu.Unlock()
 
-		listen := r.listenPorts(jobs[0].cagedPID)
+		tables := map[string]map[uint16]bool{}
 		now := r.Now()
 		var rest []relayJob
 		over := map[string]int{}
 		n := 0
 		for _, j := range jobs {
+			listen, known := r.tableFor(&j, tables)
+			if !known {
+				// UNKNOWN is never "no listener": retry, and count it.
+				r.mu.Lock()
+				r.unknown++
+				r.mu.Unlock()
+				if j.tries++; j.tries > maxRetries {
+					r.mu.Lock()
+					delete(r.pending, j.k)
+					r.dropLookups++
+					r.mu.Unlock()
+					continue
+				}
+				rest = append(rest, j)
+				continue
+			}
 			if !listen[j.k.port] {
-				r.finish(j, nil, nil) // nothing listens: free
+				r.finish(j, nil, nil) // a table that was read says nothing listens: free
 				continue
 			}
 			if !r.charge(j.k.workload, now, n) {
@@ -354,13 +449,14 @@ type RelayStats struct {
 	DroppedWatches int `json:"dropped_watches"` // watches not started because MaxWatch were running
 	Deferred       int `json:"deferred"`        // lookups waiting for budget or rate
 	Sheds          int `json:"shed_findings"`   // shed findings raised
+	Unknown        int `json:"unknown_tables"`  // lookups deferred because no LISTEN table could be read
 }
 
 // Stats is the metric for shed work.
 func (r *Relay) Stats() RelayStats {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return RelayStats{Lookups: r.lookups, DroppedLookups: r.dropLookups, DroppedWatches: r.dropped, Deferred: len(r.retry), Sheds: r.sheds}
+	return RelayStats{Lookups: r.lookups, DroppedLookups: r.dropLookups, DroppedWatches: r.dropped, Deferred: len(r.retry), Sheds: r.sheds, Unknown: r.unknown}
 }
 
 // findListener returns the first uncaged process holding the LISTEN socket of
@@ -541,9 +637,15 @@ type tcpRow struct {
 const maxTCPRows = 200000
 
 func readTCP(path string, v6 bool) []tcpRow {
+	rows, _ := readTCPErr(path, v6)
+	return rows
+}
+
+// readTCPErr is readTCP that reports a table it could not open.
+func readTCPErr(path string, v6 bool) ([]tcpRow, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer f.Close()
 	var out []tcpRow
@@ -564,7 +666,7 @@ func readTCP(path string, v6 bool) []tcpRow {
 		}
 		out = append(out, tcpRow{local: l, remote: rm, state: uint8(st), inode: ino})
 	}
-	return out
+	return out, nil
 }
 
 // parseAddr reads "0100007F:1538" (v4) or the 32-hex-digit v6 form: each
