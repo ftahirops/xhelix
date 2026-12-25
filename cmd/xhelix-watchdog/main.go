@@ -64,6 +64,7 @@ func main() {
 		webhook      = flag.String("webhook", "", "optional webhook URL for alarms")
 		staleAlertS  = flag.Int("stale-alert-secs", 600, "fail if alerts.jsonl hasn't grown for N seconds")
 		verifyBin    = flag.String("verify-bin", "/usr/local/bin/xhelix-verify", "xhelix-verify binary")
+		noChain      = flag.Bool("no-chain-check", false, "explicitly disable the chain verification check")
 		once         = flag.Bool("once", false, "run all checks once + exit (for systemd OnCalendar)")
 		interval     = flag.Duration("interval", 5*time.Minute, "loop interval (when not --once)")
 	)
@@ -92,6 +93,7 @@ func main() {
 		webhook:     *webhook,
 		staleSecs:   *staleAlertS,
 		verifyBin:   *verifyBin,
+		noChainCheck: *noChain,
 	}
 
 	if *once {
@@ -107,6 +109,7 @@ type watchdog struct {
 	chainDir, pubHex, alertsPath, pidPath, sockPath, alarmLog, webhook string
 	staleSecs                                                          int
 	verifyBin                                                          string
+	noChainCheck                                                       bool
 }
 
 // alarm records the watchdog's verdict to the alarm log and (if
@@ -199,12 +202,16 @@ func (w *watchdog) checkAlertsFlowing() (int, string) {
 }
 
 func (w *watchdog) checkChainVerifies() (int, string) {
+	if w.noChainCheck {
+		return 0, "" // operator explicitly opted out (--no-chain-check)
+	}
+	// Fail closed: silently skipping the chain check gives false
+	// assurance, so a missing key or verifier is itself an alarm.
 	if w.pubHex == "" {
-		// no pubkey → skip verify (operator hasn't wired it yet)
-		return 0, ""
+		return 3, "chain check not configured: no --pub/--pub-file (use --no-chain-check to opt out)"
 	}
 	if _, err := os.Stat(w.verifyBin); err != nil {
-		return 0, "" // not installed; skip
+		return 3, fmt.Sprintf("chain check impossible: verifier %s not usable: %v", w.verifyBin, err)
 	}
 	if _, err := os.Stat(w.chainDir); err != nil {
 		return 3, fmt.Sprintf("chain dir %s missing: %v", w.chainDir, err)

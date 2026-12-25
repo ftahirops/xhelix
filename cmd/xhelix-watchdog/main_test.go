@@ -166,12 +166,17 @@ func TestRunOnceReportsFirstFailingCheckWithItsExitCode(t *testing.T) {
 func TestChainCheckSkipsAreExplicit(t *testing.T) {
 	// No pubkey configured, or verifier not installed: documented skip (0).
 	w := &watchdog{chainDir: t.TempDir(), verifyBin: "/nonexistent/xhelix-verify"}
-	if c, _ := w.checkChainVerifies(); c != 0 {
-		t.Errorf("no pub: %d", c)
+	if c, _ := w.checkChainVerifies(); c != 3 {
+		t.Errorf("no pub must fail closed: %d", c)
 	}
-	w.pubHex = "00"
+	w.noChainCheck = true
 	if c, _ := w.checkChainVerifies(); c != 0 {
-		t.Errorf("no verifier: %d", c)
+		t.Errorf("explicit opt-out: %d", c)
+	}
+	w.noChainCheck = false
+	w.pubHex = "00"
+	if c, _ := w.checkChainVerifies(); c != 3 {
+		t.Errorf("no verifier must fail closed: %d", c)
 	}
 	// verifier present but chain dir missing is a failure
 	fake := filepath.Join(t.TempDir(), "v")
