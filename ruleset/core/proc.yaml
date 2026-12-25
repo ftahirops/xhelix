@@ -7,7 +7,7 @@ severity: high
 mitre: [T1059.004, T1190]
 match: |
   event.sensor == "ebpf.proc" &&
-  event.tags["parent_comm"] in ["nginx", "apache2", "httpd", "php-fpm", "caddy", "haproxy", "lighttpd"] &&
+  ("parent_comm" in event.tags && event.tags["parent_comm"] in ["nginx", "apache2", "httpd", "php-fpm", "caddy", "haproxy", "lighttpd"]) &&
   event.comm in ["bash", "sh", "dash", "zsh", "ash", "ksh"]
 tags: [post_exploitation, web]
 remediation: |
@@ -42,8 +42,8 @@ severity: critical
 mitre: [T1068, T1548.001]
 match: |
   event.sensor == "ebpf.proc.cred" &&
-  event.tags["new_uid"] == "0" &&
-  event.tags["old_uid"] != "0" &&
+  ("new_uid" in event.tags && event.tags["new_uid"] == "0") &&
+  ("old_uid" in event.tags && event.tags["old_uid"] != "0") &&
   !("setuid_binary" in event.tags) &&
   !("legitimate_su" in event.tags)
 tags: [privilege_escalation]
@@ -59,8 +59,8 @@ severity: critical
 mitre: [T1055.008, T1003]
 match: |
   event.sensor == "ebpf.proc" &&
-  event.tags["ptrace_attach"] == "true" &&
-  event.tags["ptrace_target"] in ["sshd", "systemd", "init", "xhelix"]
+  ("ptrace_attach" in event.tags && event.tags["ptrace_attach"] == "true") &&
+  ("ptrace_target" in event.tags && event.tags["ptrace_target"] in ["sshd", "systemd", "init", "xhelix"])
 tags: [credential_access, defense_evasion]
 remediation: Investigate immediately. Possible memory injection or credential dump.
 test_id: K-05
@@ -73,7 +73,7 @@ mitre: [T1055.009, T1620]
 match: |
   event.sensor == "ebpf.proc" &&
   (event.image.startsWith("/proc/self/fd/") ||
-   event.tags["from_memfd"] == "true") &&
+   ("from_memfd" in event.tags && event.tags["from_memfd"] == "true")) &&
   !(("argv" in event.tags) && (
     event.tags["argv"].startsWith("/usr/lib/systemd/systemd-executor") ||
     event.tags["argv"].startsWith("runc")
@@ -96,8 +96,8 @@ mitre: [T1059, T1041]
 match: |
   event.sensor == "ebpf.proc" &&
   event.comm in ["bash", "sh", "dash"] &&
-  (event.tags["stdin_is_socket"] == "true" ||
-   event.tags["stdout_is_socket"] == "true")
+  (("stdin_is_socket" in event.tags && event.tags["stdin_is_socket"] == "true") ||
+   ("stdout_is_socket" in event.tags && event.tags["stdout_is_socket"] == "true"))
 tags: [post_exploitation, c2]
 remediation: Reverse shell pattern. Identify peer; isolate host; snapshot.
 test_id: S-01
@@ -109,7 +109,7 @@ severity: warn
 mitre: [T1547.006]
 match: |
   event.sensor == "ebpf.module" &&
-  event.tags["mod_load"] == "true"
+  ("mod_load" in event.tags && event.tags["mod_load"] == "true")
 tags: [persistence, defense_evasion]
 remediation: Module loads on stable systems are rare. Verify expected baseline.
 ---
@@ -120,7 +120,7 @@ severity: high
 mitre: [T1562]
 match: |
   event.sensor == "ebpf.self" &&
-  event.tags["bpf_syscall"] == "true"
+  ("bpf_syscall" in event.tags && event.tags["bpf_syscall"] == "true")
 tags: [defense_evasion]
 remediation: Possible attempt to detach or load BPF programs. Investigate.
 test_id: SD-02
@@ -133,7 +133,7 @@ mitre: [T1611]
 match: |
   event.sensor == "ebpf.proc" &&
   event.container != "" &&
-  event.tags["mount_target"].startsWith("/proc/1/root")
+  ("mount_target" in event.tags && event.tags["mount_target"].startsWith("/proc/1/root"))
 tags: [container, escape]
 remediation: Container escape attempt. Stop the container; capture image.
 test_id: S-05
@@ -145,7 +145,7 @@ severity: high
 mitre: [T1105, T1059]
 match: |
   event.sensor == "ebpf.proc" &&
-  event.tags["first_seen_image"] == "true" &&
+  ("first_seen_image" in event.tags && event.tags["first_seen_image"] == "true") &&
   size(tree) > 1 &&
   tree.exists(p, p.comm in ["curl", "wget", "fetch"])
 tags: [post_exploitation, dropper]
@@ -163,9 +163,9 @@ severity: warn
 mitre: [T1105, T1059]
 match: |
   event.sensor == "ebpf.proc" &&
-  event.tags["kind"] == "proc_spawn" &&
+  ("kind" in event.tags && event.tags["kind"] == "proc_spawn") &&
   "dropped_by_pid" in event.tags &&
-  event.tags["dropped_inherited"] == "false" &&
+  ("dropped_inherited" in event.tags && event.tags["dropped_inherited"] == "false") &&
   !("dropped_benign_writer" in event.tags)
 tags: [dropper, file_chain]
 remediation: |
@@ -182,11 +182,11 @@ severity: high
 mitre: [T1105, T1190, T1059]
 match: |
   event.sensor == "ebpf.proc" &&
-  event.tags["kind"] == "proc_spawn" &&
+  ("kind" in event.tags && event.tags["kind"] == "proc_spawn") &&
   ("dropped_by_request_id" in event.tags || "dropped_origin_request_id" in event.tags) &&
   (("dropped_writer_net" in event.tags && event.tags["dropped_writer_net"] == "true") ||
    ("dropped_origin_net" in event.tags && event.tags["dropped_origin_net"] == "true")) &&
-  event.tags["dropped_inherited"] == "false" &&
+  ("dropped_inherited" in event.tags && event.tags["dropped_inherited"] == "false") &&
   !("dropped_benign_writer" in event.tags)
 tags: [dropper, file_chain, web]
 remediation: |
@@ -204,7 +204,7 @@ severity: warn
 mitre: [T1070, T1105]
 match: |
   event.sensor == "ebpf.filechain" &&
-  event.tags["kind"] == "file_write" &&
+  ("kind" in event.tags && event.tags["kind"] == "file_write") &&
   "filechain_write_flood" in event.tags &&
   !("filechain_write_flood_benign_writer" in event.tags)
 tags: [file_chain, evasion]
@@ -223,7 +223,7 @@ severity: high
 mitre: [T1572, T1090.001]
 match: |
   event.sensor == "ebpf.proc" &&
-  event.tags["kind"] == "proc_spawn" &&
+  ("kind" in event.tags && event.tags["kind"] == "proc_spawn") &&
   event.comm in ["ssh", "sshd", "autossh"] &&
   size(event.argv) > 1 &&
   event.argv.exists(a, a.startsWith("-R") || a.startsWith("-L") || a.startsWith("-D"))
@@ -244,9 +244,9 @@ severity: high
 mitre: [T1059, T1505]
 match: |
   event.sensor == "ebpf.proc" &&
-  event.tags["kind"] == "proc_spawn" &&
+  ("kind" in event.tags && event.tags["kind"] == "proc_spawn") &&
   event.comm in ["mysql", "mysqldump", "psql", "mongo", "mongodump", "redis-cli"] &&
-  event.tags["parent_comm"] in ["nginx", "apache2", "httpd", "php-fpm", "caddy", "lighttpd"]
+  ("parent_comm" in event.tags && event.tags["parent_comm"] in ["nginx", "apache2", "httpd", "php-fpm", "caddy", "lighttpd"])
 tags: [post_exploitation, credential_access, web]
 remediation: |
   A web worker spawning a DB client almost always means RCE via
@@ -262,13 +262,13 @@ severity: warn
 mitre: [T1552.001]
 match: |
   event.sensor == "ebpf.proc" &&
-  event.tags["kind"] == "file_open" &&
-  event.tags["parent_comm"] in ["nginx", "apache2", "httpd", "php-fpm"] &&
-  (event.tags["path"].endsWith("/.env") ||
-   event.tags["path"].endsWith("/wp-config.php") ||
-   event.tags["path"].endsWith("/configuration.php") ||
-   event.tags["path"].endsWith("/config.inc.php") ||
-   event.tags["path"].endsWith("/settings.php"))
+  ("kind" in event.tags && event.tags["kind"] == "file_open") &&
+  ("parent_comm" in event.tags && event.tags["parent_comm"] in ["nginx", "apache2", "httpd", "php-fpm"]) &&
+  (("path" in event.tags && event.tags["path"].endsWith("/.env")) ||
+   ("path" in event.tags && event.tags["path"].endsWith("/wp-config.php")) ||
+   ("path" in event.tags && event.tags["path"].endsWith("/configuration.php")) ||
+   ("path" in event.tags && event.tags["path"].endsWith("/config.inc.php")) ||
+   ("path" in event.tags && event.tags["path"].endsWith("/settings.php")))
 tags: [credential_access, web]
 remediation: |
   Legitimate workers DO read these files at startup. The signal is
@@ -285,7 +285,7 @@ severity: critical
 mitre: [T1070.004, T1620]
 match: |
   event.sensor == "procmem" &&
-  event.tags["kind"] == "deleted_exe"
+  ("kind" in event.tags && event.tags["kind"] == "deleted_exe")
 tags: [post_exploitation, dropper, fileless]
 remediation: |
   Classic dropper pattern: the binary was unlinked while the
@@ -305,7 +305,7 @@ severity: critical
 mitre: [T1055, T1620]
 match: |
   event.sensor == "procmem" &&
-  event.tags["kind"] == "thread_outside_module"
+  ("kind" in event.tags && event.tags["kind"] == "thread_outside_module")
 tags: [post_exploitation, injection, fileless]
 remediation: |
   The thread's current PC is inside an anonymous executable

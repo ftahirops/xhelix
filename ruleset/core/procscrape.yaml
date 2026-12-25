@@ -18,7 +18,7 @@ severity: warn
 mitre: [T1003.007, T1552.001]
 match: |
   event.sensor == "ebpf.procscrape" &&
-  event.tags["cred_proc_scrape"] == "true"
+  ("cred_proc_scrape" in event.tags && event.tags["cred_proc_scrape"] == "true")
 tags: [credential_access, procfs, detect_only]
 remediation: |
   Triage the reader. Legitimate cases (admin tooling, monitoring
@@ -41,8 +41,8 @@ severity: high
 mitre: [T1003.007, T1552.001]
 match: |
   event.sensor == "ebpf.procscrape" &&
-  event.tags["cred_proc_scrape"] == "true" &&
-  event.tags["scrape_kind"] == "environ"
+  ("cred_proc_scrape" in event.tags && event.tags["cred_proc_scrape"] == "true") &&
+  ("scrape_kind" in event.tags && event.tags["scrape_kind"] == "environ")
 tags: [credential_access, procfs, harvesting]
 remediation: |
   This shape (single PID iterating /proc) is the credential-

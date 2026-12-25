@@ -7,7 +7,7 @@ severity: critical
 mitre: [T1055.009, T1620, T1027]
 match: |
   event.sensor == "ebpf.memory" &&
-  event.tags["mprotect_rwx"] == "true" &&
+  ("mprotect_rwx" in event.tags && event.tags["mprotect_rwx"] == "true") &&
   (!("jit_allowlisted" in event.tags) || event.tags["jit_allowlisted"] != "true")
 tags: [post_exploitation, memory_corruption]
 remediation: |
@@ -22,10 +22,10 @@ severity: critical
 mitre: [T1068]
 match: |
   event.sensor == "memory.dmesg" &&
-  (event.tags["class"] == "gpf" ||
-   event.tags["class"] == "bug" ||
-   event.tags["class"] == "kasan" ||
-   event.tags["class"] == "oops")
+  (("class" in event.tags && event.tags["class"] == "gpf") ||
+   ("class" in event.tags && event.tags["class"] == "bug") ||
+   ("class" in event.tags && event.tags["class"] == "kasan") ||
+   ("class" in event.tags && event.tags["class"] == "oops"))
 tags: [kernel_exploit_attempt]
 remediation: |
   Kernel-level corruption indicator. Could be a successful or
@@ -38,7 +38,7 @@ severity: critical
 mitre: [T1014, T1068]
 match: |
   event.sensor == "memory.dmesg" &&
-  event.tags["class"].startsWith("lkrg_")
+  ("class" in event.tags && event.tags["class"].startsWith("lkrg_"))
 tags: [kernel_exploit, rootkit]
 remediation: |
   LKRG denied an attempt to subvert the running kernel. Snapshot

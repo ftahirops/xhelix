@@ -13,8 +13,8 @@ severity: critical
 mitre: [T1562, T1068]
 match: |
   event.sensor == "lsm.audit" &&
-  event.tags["lsm"] == "apparmor" &&
-  event.tags["action"] == "DENIED"
+  ("lsm" in event.tags && event.tags["lsm"] == "apparmor") &&
+  ("action" in event.tags && event.tags["action"] == "DENIED")
 tags: [defense_evasion, privilege_escalation, lsm]
 remediation: |
   AppArmor denied an action: profile=tags.profile path=tags.path
@@ -29,8 +29,8 @@ severity: critical
 mitre: [T1562, T1068]
 match: |
   event.sensor == "lsm.audit" &&
-  event.tags["lsm"] == "selinux" &&
-  event.tags["action"] == "denied"
+  ("lsm" in event.tags && event.tags["lsm"] == "selinux") &&
+  ("action" in event.tags && event.tags["action"] == "denied")
 tags: [defense_evasion, privilege_escalation, lsm]
 remediation: |
   SELinux denied an action: scontext=tags.scontext tcontext=tags.tcontext
@@ -44,8 +44,8 @@ desc: AppArmor in complain/audit mode flagged an operation
 severity: warn
 match: |
   event.sensor == "lsm.audit" &&
-  event.tags["lsm"] == "apparmor" &&
-  event.tags["action"] == "AUDIT"
+  ("lsm" in event.tags && event.tags["lsm"] == "apparmor") &&
+  ("action" in event.tags && event.tags["action"] == "AUDIT")
 tags: [defense_evasion, lsm]
 remediation: |
   Profile is in complain/audit mode; the operation was permitted

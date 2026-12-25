@@ -19,7 +19,7 @@ severity: notice
 mitre: [T1090, T1572]
 match: |
   event.sensor == "ebpf.net" &&
-  event.tags["pivot_listener"] == "uncaged"
+  ("pivot_listener" in event.tags && event.tags["pivot_listener"] == "uncaged")
 tags: [cage_escape, loopback_pivot]
 rate_limit:
   per_minute: 2
@@ -39,8 +39,8 @@ severity: high
 mitre: [T1053.003, T1053.002, T1053.006]
 match: |
   event.sensor == "ebpf.proc" &&
-  event.tags["persist_via"] != "" &&
-  event.tags["cage_workload"] != ""
+  ("persist_via" in event.tags && event.tags["persist_via"] != "") &&
+  ("cage_workload" in event.tags && event.tags["cage_workload"] != "")
 tags: [persistence, cage_escape]
 remediation: |
   The cage is a property of the workload's cgroup slice. A scheduled job runs

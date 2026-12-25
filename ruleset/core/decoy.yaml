@@ -7,7 +7,7 @@ severity: critical
 mitre: [T1552.001]
 match: |
   event.sensor == "decoy" &&
-  event.tags["honey_file_open"] == "true"
+  ("honey_file_open" in event.tags && event.tags["honey_file_open"] == "true")
 tags: [decoy, credential_access]
 remediation: |
   Honey files are never legitimately opened. Treat the originating
@@ -21,7 +21,7 @@ severity: critical
 mitre: [T1046]
 match: |
   event.sensor == "decoy" &&
-  event.tags["honey_service_connect"] == "true"
+  ("honey_service_connect" in event.tags && event.tags["honey_service_connect"] == "true")
 tags: [decoy, lateral_movement]
 remediation: Capture src IP, JA3, payload. Correlate to lateral movement.
 test_id: D-02
@@ -33,7 +33,7 @@ severity: high
 mitre: [T1018]
 match: |
   event.sensor == "decoy" &&
-  event.tags["honey_dns_resolve"] == "true"
+  ("honey_dns_resolve" in event.tags && event.tags["honey_dns_resolve"] == "true")
 tags: [decoy, recon]
 remediation: Reconnaissance indicator. Identify resolver source.
 test_id: D-03
@@ -45,7 +45,7 @@ severity: critical
 mitre: [T1059, T1005]
 match: |
   event.sensor == "decoy.canary" &&
-  event.tags["token_used"] == "true"
+  ("token_used" in event.tags && event.tags["token_used"] == "true")
 tags: [decoy, exfiltration]
 remediation: |
   The token leaked. Track the use location and time; rotate any real
@@ -59,7 +59,7 @@ severity: critical
 mitre: [T1005]
 match: |
   event.sensor == "decoy.db" &&
-  event.tags["honey_row_read"] == "true"
+  ("honey_row_read" in event.tags && event.tags["honey_row_read"] == "true")
 tags: [decoy, collection]
 remediation: |
   The reading session should be considered compromised; rotate any

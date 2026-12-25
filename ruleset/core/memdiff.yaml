@@ -18,7 +18,7 @@ severity: high
 mitre: [T1055.002, T1620]
 match: |
   event.sensor == "memdiff" &&
-  event.tags["kind"] == "mem_new_rwx_mapping"
+  ("kind" in event.tags && event.tags["kind"] == "mem_new_rwx_mapping")
 tags: [in_memory, reflective_loader, post_exploitation]
 remediation: |
   Anonymous executable regions appearing in a non-JIT process is
@@ -41,7 +41,7 @@ severity: critical
 mitre: [T1055, T1190]
 match: |
   event.sensor == "memdiff" &&
-  event.tags["kind"] == "mem_new_rwx_mapping" &&
+  ("kind" in event.tags && event.tags["kind"] == "mem_new_rwx_mapping") &&
   event.comm in ["nginx", "apache2", "httpd", "php-fpm", "caddy", "haproxy", "lighttpd"]
 tags: [in_memory, post_exploitation, web]
 remediation: |
