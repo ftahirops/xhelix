@@ -584,13 +584,18 @@ func (t *Table) SnapshotByPID(pid uint32) []Conn {
 // dstIP:dstPort that has one, or "". It scans pid's connections in place
 // (no copy, no sort) — the per-event hot path used SnapshotByPID for this.
 func (t *Table) ALPNForDst(pid uint32, dstIP string, dstPort uint16) string {
+	dst, err := netip.ParseAddr(dstIP)
+	if err != nil {
+		return ""
+	}
+	dst = dst.Unmap()
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	var best string
 	var bestAt time.Time
 	found := false
 	for _, c := range t.byPID[pid] {
-		if c.ALPN == "" || c.Tuple.DstPort != dstPort || c.Tuple.DstAddr.String() != dstIP {
+		if c.ALPN == "" || c.Tuple.DstPort != dstPort || c.Tuple.DstAddr.Unmap() != dst {
 			continue
 		}
 		if !found || c.OpenedAt.After(bestAt) {
@@ -598,6 +603,58 @@ func (t *Table) ALPNForDst(pid uint32, dstIP string, dstPort uint16) string {
 		}
 	}
 	return best
+}
+
+// SNIForDst returns the SNI of pid's most recently opened connection to
+// dstIP:dstPort that has one, or "". In-place scan like ALPNForDst: the
+// per-event hot path used SnapshotByPID (copy + sort of every row of the
+// process) for this.
+func (t *Table) SNIForDst(pid uint32, dstIP string, dstPort uint16) string {
+	dst, err := netip.ParseAddr(dstIP)
+	if err != nil {
+		return ""
+	}
+	dst = dst.Unmap()
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	var best string
+	var bestAt time.Time
+	found := false
+	for _, c := range t.byPID[pid] {
+		if c.SNI == "" || c.Tuple.DstPort != dstPort || c.Tuple.DstAddr.Unmap() != dst {
+			continue
+		}
+		if !found || c.OpenedAt.After(bestAt) {
+			best, bestAt, found = c.SNI, c.OpenedAt, true
+		}
+	}
+	return best
+}
+
+// DstView is the part of a Conn row the deferred no-SNI check needs.
+type DstView struct {
+	SNI      string
+	BytesOut uint64
+}
+
+// NewestToDst returns the view of pid's most recently opened row to
+// dst:port (in place; no copy of the row, no sort).
+func (t *Table) NewestToDst(pid uint32, dst netip.Addr, dstPort uint16) (DstView, bool) {
+	dst = dst.Unmap()
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	var best DstView
+	var bestAt time.Time
+	found := false
+	for _, c := range t.byPID[pid] {
+		if c.Tuple.DstPort != dstPort || c.Tuple.DstAddr.Unmap() != dst {
+			continue
+		}
+		if !found || c.OpenedAt.After(bestAt) {
+			best, bestAt, found = DstView{SNI: c.SNI, BytesOut: c.BytesOut}, c.OpenedAt, true
+		}
+	}
+	return best, found
 }
 
 // SnapshotByClass returns Conns whose owning process is in the given
