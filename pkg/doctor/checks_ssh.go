@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 )
@@ -100,6 +101,9 @@ func sshChecks() []Check {
 				if v == "" {
 					return WarnResult("LoginGraceTime not set (sshd default = 120s)")
 				}
+				if !loginGraceOK(v) {
+					return FailResult("LoginGraceTime = " + v + " (want 1-60s)")
+				}
 				return PassResult("LoginGraceTime = " + v)
 			},
 		},
@@ -167,33 +171,63 @@ func sshConfigCheck(key, want, title string, sev Severity, descr, impact string)
 }
 
 // readSSHConfigKey reads /etc/ssh/sshd_config and returns the
-// effective value of key (last non-comment occurrence wins, matching
-// sshd's own behaviour for non-Match-block keys). Returns ("", false, nil)
-// if the key is absent.
+// effective value of key: sshd uses the FIRST value it obtains for a
+// keyword, so the first global occurrence wins. Returns ("", false, nil)
+// if the key is absent. Limitation: Include directives are not followed.
 func readSSHConfigKey(key string) (value string, present bool, err error) {
 	f, err := os.Open(sshdConfigPath)
 	if err != nil {
 		return "", false, err
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
+	return parseSSHConfigKey(f, key)
+}
+
+func parseSSHConfigKey(r io.Reader, key string) (value string, present bool, err error) {
+	sc := bufio.NewScanner(r)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		// Skip Match blocks — we only audit the global section.
-		if strings.HasPrefix(strings.ToLower(line), "match ") {
+		// keyword and argument may be separated by whitespace or '='.
+		fields := strings.Fields(strings.NewReplacer("=", " ").Replace(line))
+		if len(fields) == 0 {
+			continue
+		}
+		// Match blocks are conditional: only the global section is audited.
+		if strings.EqualFold(fields[0], "match") {
 			break
 		}
-		fields := strings.Fields(line)
 		if len(fields) < 2 {
 			continue
 		}
 		if strings.EqualFold(fields[0], key) {
-			value = fields[1]
-			present = true
+			return strings.Trim(fields[1], `"`), true, nil
 		}
 	}
-	return value, present, sc.Err()
+	return "", false, sc.Err()
+}
+
+// loginGraceOK reports whether an sshd LoginGraceTime value is within
+// 60 seconds (0 means unlimited in sshd and is not acceptable).
+func loginGraceOK(v string) bool {
+	if v == "" {
+		return false
+	}
+	mult := 1
+	switch {
+	case strings.HasSuffix(v, "m"):
+		mult, v = 60, strings.TrimSuffix(v, "m")
+	case strings.HasSuffix(v, "s"):
+		v = strings.TrimSuffix(v, "s")
+	}
+	n := 0
+	for _, c := range v {
+		if c < '0' || c > '9' || n > 100000 {
+			return false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return v != "" && n > 0 && n*mult <= 60
 }

@@ -281,6 +281,11 @@ func parseV4(pkt []byte) Packet {
 		return Packet{}
 	}
 	proto := pkt[9]
+	// A non-first fragment carries no L4 header: its payload bytes must
+	// not be read as ports. Report it unparseable instead.
+	if binary.BigEndian.Uint16(pkt[6:8])&0x1fff != 0 {
+		return Packet{}
+	}
 	srcIP, _ := netip.AddrFromSlice(pkt[12:16])
 	dstIP, _ := netip.AddrFromSlice(pkt[16:20])
 	return parseL4(pkt[ihl:], proto, srcIP, dstIP)
@@ -293,7 +298,30 @@ func parseV6(pkt []byte) Packet {
 	proto := pkt[6]
 	srcIP, _ := netip.AddrFromSlice(pkt[8:24])
 	dstIP, _ := netip.AddrFromSlice(pkt[24:40])
-	return parseL4(pkt[40:], proto, srcIP, dstIP)
+	body := pkt[40:]
+	// Walk extension headers (bounded) to the real L4 header instead of
+	// treating the first Next Header value as the protocol.
+	for i := 0; i < 8; i++ {
+		switch proto {
+		case 0, 43, 60: // hop-by-hop, routing, destination options
+			if len(body) < 8 {
+				return Packet{}
+			}
+			n := (int(body[1]) + 1) * 8
+			if len(body) < n {
+				return Packet{}
+			}
+			proto, body = body[0], body[n:]
+		case 44: // fragment: only the first fragment carries L4
+			if len(body) < 8 || binary.BigEndian.Uint16(body[2:4])&0xfff8 != 0 {
+				return Packet{}
+			}
+			proto, body = body[0], body[8:]
+		default:
+			return parseL4(body, proto, srcIP, dstIP)
+		}
+	}
+	return Packet{}
 }
 
 func parseL4(body []byte, proto uint8, src, dst netip.Addr) Packet {

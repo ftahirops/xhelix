@@ -50,7 +50,12 @@ func NewBaseline(path string) (*Baseline, error) {
 		binaries: map[string]Binary{},
 	}
 	if _, err := os.Stat(path); err == nil {
-		_ = b.load()
+		// Fail loudly: an unreadable/corrupt baseline must not be
+		// treated as empty (every package would look new, and a later
+		// Scan would overwrite the evidence).
+		if err := b.load(); err != nil {
+			return nil, fmt.Errorf("sbom: load baseline %s: %w", path, err)
+		}
 	}
 	return b, nil
 }
@@ -234,6 +239,12 @@ func (b *Baseline) load() error {
 	}
 	if err := json.Unmarshal(data, &v); err != nil {
 		return err
+	}
+	if v.Packages == nil {
+		v.Packages = map[string]Package{}
+	}
+	if v.Binaries == nil {
+		v.Binaries = map[string]Binary{}
 	}
 	b.packages = v.Packages
 	b.binaries = v.Binaries
