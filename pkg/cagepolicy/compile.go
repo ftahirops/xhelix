@@ -350,6 +350,12 @@ type behaviour struct {
 	class string
 	id    string
 	peer  string // inbound only; "" = any peer
+	// transport is the egress transport named by the key ("tcp", "udp",
+	// "unknown") or "" for a legacy transport-less key. It is deliberately
+	// NOT part of id: the exported BehaviourOf (used by the shadow gate to
+	// look up denied items by ip:port) keeps the protocol-less id, so a
+	// rejected item can only ever over-deny there, never under-deny.
+	transport string
 }
 
 func behaviourOf(key string) behaviour {
@@ -360,11 +366,7 @@ func behaviourOf(key string) behaviour {
 	case strings.HasPrefix(key, "egress:"):
 		ips, ps, tr := splitEgressKey(strings.TrimPrefix(key, "egress:"))
 		if ip, err := netip.ParseAddr(ips); err == nil {
-			id := ip.WithZone("").Unmap().String() + "|" + normPort(ps)
-			if tr != "" {
-				id += "|" + tr
-			}
-			return behaviour{class: "egress", id: id}
+			return behaviour{class: "egress", id: ip.WithZone("").Unmap().String() + "|" + normPort(ps), transport: tr}
 		}
 	case strings.HasPrefix(key, "exec:"):
 		sha, p := lastCutFirst(strings.TrimPrefix(key, "exec:"), "|")
@@ -391,7 +393,7 @@ func normPort(s string) string {
 	return s
 }
 
-type deniedRef struct{ id, key, marker, peer string }
+type deniedRef struct{ id, key, marker, peer, transport string }
 
 // denyIndex indexes rejected and deferred items by normalised behaviour.
 type denyIdx map[string][]deniedRef
@@ -402,7 +404,7 @@ func denyIndex(c review.Candidate) denyIdx {
 		for _, it := range l {
 			b := behaviourOf(it.Key)
 			k := b.class + "\x00" + b.id
-			idx[k] = append(idx[k], deniedRef{id: it.ID, key: it.Key, marker: marker, peer: b.peer})
+			idx[k] = append(idx[k], deniedRef{id: it.ID, key: it.Key, marker: marker, peer: b.peer, transport: b.transport})
 		}
 	}
 	add(c.Rejected, MarkerExplicitDeny)
@@ -415,28 +417,18 @@ func denyIndex(c review.Candidate) denyIdx {
 // class covers every peer, so any denied sibling conflicts; otherwise the
 // classes must match (or the denial must be peer-less).
 func (d denyIdx) conflict(a behaviour) (deniedRef, bool) {
-	for _, id := range a.conflictIDs() {
-		for _, r := range d[a.class+"\x00"+id] {
-			if a.class != "listen" || a.peer == "" || r.peer == "" || a.peer == r.peer {
-				return r, true
-			}
+	for _, r := range d[a.class+"\x00"+a.id] {
+		if a.class == "egress" && a.transport != "" && r.transport != "" && a.transport != r.transport {
+			// An egress key carries its transport: a denial of UDP never
+			// blocks the TCP tuple. A transport-less (legacy) key on either
+			// side covers every transport of its ip:port.
+			continue
+		}
+		if a.class != "listen" || a.peer == "" || r.peer == "" || a.peer == r.peer {
+			return r, true
 		}
 	}
 	return deniedRef{}, false
-}
-
-// conflictIDs are the denied identities an allowed behaviour overlaps. An
-// egress key carries its transport (ip|port|tcp), so a denial of UDP never
-// blocks the TCP tuple; a transport-less (legacy) key covers every transport
-// of its ip:port in both directions, so it conflicts with any of them.
-func (b behaviour) conflictIDs() []string {
-	if b.class != "egress" || strings.HasPrefix(b.id, "name:") {
-		return []string{b.id}
-	}
-	if i := strings.LastIndexByte(b.id, '|'); i >= 0 && strings.Count(b.id, "|") == 2 {
-		return []string{b.id, b.id[:i]} // transport-keyed: also the legacy form
-	}
-	return []string{b.id, b.id + "|tcp", b.id + "|udp", b.id + "|unknown"}
 }
 
 // Entry classes returned by mapItem ("" = the item is not mapped).
