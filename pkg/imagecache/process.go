@@ -195,10 +195,15 @@ func (c *Cache) ForgetProcessExecutable(id ProcessIdentity) error {
 const pruneIntervalNS = uint64(1_000_000_000)
 
 func (c *Cache) pruneProcessBindingsLocked(nowBootNS uint64) {
-	if nowBootNS >= c.lastPruneBootNS && nowBootNS-c.lastPruneBootNS < pruneIntervalNS && c.lastPruneBootNS != 0 {
+	// Sweep only when kernel time has moved a full interval FORWARD. Events of
+	// different workloads reach dispatch out of time order (a flooder's backlog
+	// is older than a neighbour's fresh events); an older event must neither
+	// trigger a sweep nor move the marker back, or every alternation sweeps.
+	if c.lastPruneBootNS != 0 && nowBootNS < c.lastPruneBootNS+pruneIntervalNS {
 		return
 	}
 	c.lastPruneBootNS = nowBootNS
+	c.pruneSweeps++
 	for id, history := range c.processImages {
 		if processBindingExpired(history, nowBootNS) {
 			delete(c.processImages, id)

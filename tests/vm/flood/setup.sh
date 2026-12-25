@@ -30,6 +30,10 @@ Description=flood benign $1
 After=network.target
 [Service]
 User=$1
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=yes
 ExecStart=/usr/bin/python3 /opt/e2e/benign.py $2 $3
 Restart=always
 RestartSec=1
@@ -48,15 +52,19 @@ sudo systemctl enable --now e2e-svc
 sudo systemctl start xhelix
 sleep 12
 for i in b1 b2 b3; do
-  sudo xhelixctl cage workload add --name $i --kind systemd --unit $i.service >/dev/null
+  sudo xhelixctl cage workload add --name $i --kind systemd --unit $i.service >/dev/null 2>&1 || true
   printf '# Installed for xhelix workload "%s". Do not stop or remove while the workload is caged.\n[Unit]\nDescription=xhelix cage slice for workload %s\nRefuseManualStop=yes\n' $i $i | sudo tee /etc/systemd/system/xhelix-$i.slice >/dev/null
   sudo mkdir -p /etc/systemd/system/$i.service.d
   printf '# Installed for xhelix workload "%s".\n[Service]\nSlice=xhelix-%s.slice\n' $i $i | sudo tee /etc/systemd/system/$i.service.d/10-xhelix-cage.conf >/dev/null
 done
-sudo xhelixctl cage workload add --name dn1 --kind launcher --user dn1 >/dev/null
+sudo xhelixctl cage workload add --name dn1 --kind launcher --user dn1 >/dev/null 2>&1 || true
+printf '[Unit]\nDescription=xhelix cage slice for workload dn1\nRefuseManualStop=yes\n' | sudo tee /etc/systemd/system/xhelix-dn1.slice >/dev/null
 sudo systemctl daemon-reload
 sudo systemctl restart xhelix   # the daemon reads the workload registry once, at start
 sleep 12
+for i in b1 b2 b3; do sudo xhelixctl cage add $i 2>&1 | head -2; done
+sudo systemctl daemon-reload; sudo systemctl start xhelix-dn1.slice
+sudo systemctl stop b1 b2 b3 2>/dev/null || true
 for i in b1 b2 b3; do sudo xhelixctl cage add $i 2>&1 | head -2; done
 sudo xhelixctl cage add dn1 2>&1 | head -2
 for i in b1 b2 b3; do sudo systemctl start xhelix-$i.slice; sudo systemctl enable --now $i.service; done

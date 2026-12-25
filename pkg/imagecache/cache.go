@@ -51,6 +51,7 @@ type Cache struct {
 	processJournal         bool
 	processJournalFailed   bool
 	lastPruneBootNS        uint64
+	pruneSweeps            uint64 // full idle-binding sweeps run (tests, health)
 	processJournalMaxRows  int
 	processJournalMaxBytes int
 	resourceInventory      *budget.Inventory

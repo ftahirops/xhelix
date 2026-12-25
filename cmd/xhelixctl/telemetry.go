@@ -33,6 +33,10 @@ func newTelemetryCmd() *cobra.Command {
 				MetricsListener string                     `json:"metrics_listener"`
 				Sources         []telemetryhealth.Health   `json:"sources"`
 				Alerts          json.RawMessage            `json:"alerts"`
+				// Flood/fairness accounting, passed through unchanged.
+				Beacon                   json.RawMessage `json:"beacon,omitempty"`
+				BaselineDroppedByProfile json.RawMessage `json:"baseline_dropped_by_profile,omitempty"`
+				RuleEval                 json.RawMessage `json:"rule_eval,omitempty"`
 				RateDetector    baseline.RateDetectorStats `json:"rate_detector"`
 				// Per-workload resource bounds (scoped mode).
 				WorkloadAdmission []struct {
