@@ -15,6 +15,7 @@ import (
 	"github.com/xhelix/xhelix/pkg/egressguard"
 	"github.com/xhelix/xhelix/pkg/localapi"
 	"github.com/xhelix/xhelix/pkg/model"
+	"github.com/xhelix/xhelix/pkg/pipeline"
 )
 
 // The cage deny marker's userspace half (pkg/cagedeny): the daemon polls the
@@ -113,5 +114,22 @@ func isCageDenyAlert(a model.Alert) bool {
 func addCageDenialHealth(out map[string]any) {
 	if l := cageDenyLedger.Load(); l != nil {
 		out["cage_denials"] = l.Status()
+	}
+}
+
+// cagePivotForHealth is the pipeline's pivot detector, for telemetry.health.
+var cagePivotForHealth atomic.Pointer[pipeline.CagePivot]
+
+// newWiredCagePivot builds the pivot detectors and remembers them for health.
+func newWiredCagePivot() *pipeline.CagePivot {
+	cp := pipeline.NewCagePivot()
+	cagePivotForHealth.Store(cp)
+	return cp
+}
+
+// addCagePivotHealth adds the relay detector's shed counters.
+func addCagePivotHealth(out map[string]any) {
+	if st, ok := cagePivotForHealth.Load().RelayStats(); ok {
+		out["cage_relay"] = st
 	}
 }

@@ -71,7 +71,7 @@ func (c *CagePivot) bind(p *Pipeline) {
 	c.once.Do(func() {
 		c.emit = p.Emit
 		if c.Relay == nil && p.CageWorkloads != nil && p.CageWorkloads.ByCgroupPath != nil {
-			c.Relay = cagepivot.NewRelay(cagepivot.RelayConfig{Allowed: p.relayAllowed()}, p.CageWorkloads.ByCgroupPath, func(f cagepivot.RelayFinding) { c.relayFinding(f) })
+			c.Relay = cagepivot.NewRelay(cagepivot.RelayConfig{Allowed: p.relayAllowed(), OnShed: c.relayShed}, p.CageWorkloads.ByCgroupPath, func(f cagepivot.RelayFinding) { c.relayFinding(f) })
 		}
 	})
 }
@@ -133,6 +133,32 @@ func (p *Pipeline) relayAllowed() func(string, cagepivot.Dest) bool {
 	}
 	allowed := p.CageWorkloads.DestAllowed
 	return func(w string, d cagepivot.Dest) bool { return allowed(w, d.IP, d.Port, d.Proto) }
+}
+
+// relayShed raises ONE finding per workload per window when its loopback
+// listener lookups had to be deferred: sweeping loopback ports is how a
+// workload would try to exhaust the relay detector, and it is worth a look
+// on its own.
+func (c *CagePivot) relayShed(workload string, deferred int) {
+	if c.emit == nil {
+		return
+	}
+	ev := model.NewEvent("ebpf.net", model.SeverityHigh)
+	ev.Tags["cage_workload"] = workload
+	ev.Tags["relay_lookups_deferred"] = strconv.Itoa(deferred)
+	c.emit(model.Alert{Event: ev, RuleID: "cage.relay_lookup_shed", Mode: model.ModeDetect,
+		Reason: fmt.Sprintf("caged workload %s connected to more loopback listeners than the relay detector may look up (%d deferred): a possible loopback port sweep to evade it; the lookups are retried, none is dropped unless the backlog overflows", workload, deferred)})
+}
+
+// RelayStats is the relay detector's shed counters ("telemetry health").
+func (c *CagePivot) RelayStats() (cagepivot.RelayStats, bool) {
+	if c == nil {
+		return cagepivot.RelayStats{}, false
+	}
+	if r, ok := c.Relay.(*cagepivot.Relay); ok && r != nil {
+		return r.Stats(), true
+	}
+	return cagepivot.RelayStats{}, false
 }
 
 func pivotCloneTags(t map[string]string) map[string]string {

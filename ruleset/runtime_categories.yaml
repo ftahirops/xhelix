@@ -84,3 +84,4 @@ categories:
   # enforced): without it a single such finding scores 50 and never reaches the stream.
   cage.loopback_relay: hard_deny
   cage.dns_tunnel: hard_deny
+  cage.relay_lookup_shed: hard_deny

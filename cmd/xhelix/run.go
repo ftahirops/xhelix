@@ -3939,6 +3939,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		out := map[string]any{"enabled": cfg.TelemetryHealth.Enabled, "metrics_listener": metricsListenerState.Load(), "sources": lossMonitor.Snapshot(), "sensor_coverage": sensorCoverage, "bpf_lsm": bpflsmStatus, "alerts": bus.Stats(), "alert_dedupe": dedupeHealth, "rate_detector": rateDetectorHealth(baselineRate), "baseline_scorer": scorerTelemetryHealth(baselineScorer), "process_tree": procTree.Stats(), "file_taint": fileTaintHealth, "beacon": beaconHealth, "egress_observer": egressHealth, "dns_collector": dnsCollector.Stats(), "dns_exfil": dnsExfilHealth, "resource_budget_health": resourceHealth, "resource_budgets": resources}
 		addWorkloadAdmissionHealth(out, foundation.ColdStore)
 		addCageDenialHealth(out)
+		addCagePivotHealth(out)
 		return out, nil
 	})
 	for _, key := range []string{"telemetry_metrics.enabled", "telemetry_metrics.listen"} {
@@ -5533,7 +5534,7 @@ func dispatch(
 		BaselineAgg:                     baselineAgg,
 		UnitBaselineAgg:                 unitLearningAgg.Load(),
 		CageWorkloads:                   cagePipelineResolverArmed(log), // + armed-policy lookups for pivot/beacon
-		CagePivot:                       pipeline.NewCagePivot(), // loopback relay + DNS-tunnel detections (pkg/pipeline/cage_pivot.go)
+		CagePivot:                       newWiredCagePivot(), // loopback relay + DNS-tunnel detections (pkg/pipeline/cage_pivot.go)
 		AttributionBlind:                attributionBlind.Load(),
 		UnitShadow:                      unitShadowSink(), // Phase P5 shadow gate (nil until the policy API registers it)
 		CGroupClassifier:                cgroupClassifier,
