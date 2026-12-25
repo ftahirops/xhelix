@@ -25,6 +25,9 @@ type UnitIdentity struct {
 	User        string // "" = no User= (systemd then runs a system service as root)
 	UID         string // "" or "[not set]" until the unit has started
 	DynamicUser bool
+	// Props holds the sandbox properties (SandboxProps) as systemctl printed
+	// them; a key is present only if systemctl reported it. nil = not asked.
+	Props map[string]string
 }
 
 // ParseSystemctlShow parses `systemctl show -p User -p UID -p DynamicUser`
@@ -36,6 +39,13 @@ func ParseSystemctlShow(out string) (UnitIdentity, error) {
 	for _, line := range strings.Split(out, "\n") {
 		k, v, ok := strings.Cut(strings.TrimRight(line, "\r"), "=")
 		if !ok {
+			continue
+		}
+		if isSandboxProp(k) {
+			if id.Props == nil {
+				id.Props = map[string]string{}
+			}
+			id.Props[k] = strings.TrimSpace(v)
 			continue
 		}
 		switch k {
@@ -161,4 +171,13 @@ func DecideRoot(id UnitIdentity, resolve UIDResolver) RootVerdict {
 		return root("User=%s resolves to uid 0", id.User)
 	}
 	return RootVerdict{}
+}
+
+func isSandboxProp(k string) bool {
+	for _, p := range SandboxProps {
+		if p == k {
+			return true
+		}
+	}
+	return false
 }

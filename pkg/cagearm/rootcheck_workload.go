@@ -25,7 +25,15 @@ func CheckWorkloadRoot(w cageworkload.Workload, identity IdentityFunc, resolve U
 	if err != nil {
 		return RootVerdict{Refuse: true, Reason: fmt.Sprintf("cannot show the workload runs as non-root: %v", err)}
 	}
-	return DecideRoot(id, resolve)
+	if v := DecideRoot(id, resolve); v.Refuse {
+		return v
+	}
+	if w.Kind == cageworkload.KindSystemd {
+		// A launcher/container workload has no unit to read these from; its
+		// hardening is the launch recipe (LaunchArgs / run-container).
+		return sandboxVerdict(id.Props)
+	}
+	return RootVerdict{}
 }
 
 // SystemctlIdentity asks systemd for a systemd workload's effective account
@@ -51,9 +59,10 @@ func SystemctlIdentity(w cageworkload.Workload) (UnitIdentity, error) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "systemctl", "show", "-p", "User", "-p", "UID", "-p", "DynamicUser", "--", w.Unit)
+	cmd := exec.CommandContext(ctx, "systemctl", "show", "-p", "User", "-p", "UID", "-p", "DynamicUser",
+		"-p", "NoNewPrivileges", "-p", "RestrictSUIDSGID", "-p", "CapabilityBoundingSet", "-p", "AmbientCapabilities", "-p", "Delegate", "-p", "RestrictAddressFamilies", "--", w.Unit)
 	var out, errb bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &limitWriter{b: &out, max: 4096}, &errb
+	cmd.Stdout, cmd.Stderr = &limitWriter{b: &out, max: 16384}, &errb
 	if err := cmd.Run(); err != nil {
 		return UnitIdentity{}, fmt.Errorf("systemctl show %s: %v", w.Unit, err)
 	}

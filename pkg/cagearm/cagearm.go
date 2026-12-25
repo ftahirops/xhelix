@@ -490,6 +490,9 @@ func (a *Armer) load(name string) (Record, error) {
 	if name == "" || filepath.Base(name) != name {
 		return Record{}, fmt.Errorf("invalid workload name %q", name)
 	}
+	if err := CheckReceiptDir(a.Dir); err != nil {
+		return Record{}, err // not-exist stays ErrNotExist (never armed)
+	}
 	f, err := os.OpenFile(a.path(name), os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return Record{}, err
@@ -528,6 +531,9 @@ func (a *Armer) load(name string) (Record, error) {
 
 func (a *Armer) save(rec Record) error {
 	if err := os.MkdirAll(a.Dir, 0o700); err != nil {
+		return err
+	}
+	if err := CheckReceiptDir(a.Dir); err != nil {
 		return err
 	}
 	raw, err := json.MarshalIndent(rec, "", "  ")

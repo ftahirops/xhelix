@@ -46,6 +46,9 @@ func runCageCmd(args ...string) (string, error) {
 
 func receiptDir(t *testing.T, names ...string) string {
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil { // the gate requires a 0700 receipt dir
+		t.Fatal(err)
+	}
 	for _, n := range names {
 		if err := os.WriteFile(filepath.Join(dir, n+".json"), []byte("{}"), 0o600); err != nil {
 			t.Fatal(err)
@@ -137,7 +140,7 @@ func TestCageAddPrintsGatedDropIn(t *testing.T) {
 		t.Fatalf("the daemon was asked %v", asked)
 	}
 	for _, want := range []string{"policy version 4", "3 allowed egress entries", "After=xhelix.service", "Slice=xhelix-project1.slice",
-		"ExecCondition=+/usr/local/bin/xhelixctl cage verify project1", "/etc/systemd/system/php-fpm@project1.service.d/10-xhelix-cage.conf", "Nothing is installed"} {
+		"ExecCondition=+/usr/local/bin/xhelixctl cage verify --require-caged project1", "NoNewPrivileges=yes", "RestrictSUIDSGID=yes", "CapabilityBoundingSet=\n", "Delegate=no", "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX", "/etc/systemd/system/php-fpm@project1.service.d/10-xhelix-cage.conf", "Nothing is installed"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output lacks %q:\n%s", want, out)
 		}
@@ -213,7 +216,7 @@ func TestCageRun(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "no-daemon.sock")
 	run := func(args ...string) error {
 		execed = nil
-		_, err := runCageCmd(append([]string{"run"}, append(args, "--dir", dir, "--sock", missing, "--receipts", t.TempDir())...)...)
+		_, err := runCageCmd(append([]string{"run"}, append(args, "--dir", dir, "--sock", missing, "--receipts", receiptDir(t))...)...)
 		return err
 	}
 
@@ -248,7 +251,7 @@ func TestCageRun(t *testing.T) {
 	}
 	cageRunStat = func(string) (os.FileInfo, error) { return nil, nil }
 	// caged (receipt exists) but the daemon cannot confirm: the launcher refuses like the unit gate
-	rec := t.TempDir()
+	rec := receiptDir(t)
 	if err := os.WriteFile(filepath.Join(rec, "app2.json"), []byte("{}"), 0o600); err != nil {
 		t.Fatal(err)
 	}

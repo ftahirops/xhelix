@@ -23,8 +23,23 @@ RefuseManualStop=yes
 `, w.Name, w.Name)
 }
 
-// GateCommand is the start gate: it exits 0 when the workload is not caged
-// (no receipt) or its cage is armed and verified, and non-zero otherwise.
+// HardeningLines are the unit properties a caged workload must have (checked by
+// pkg/cagearm in Arm and Verify from `systemctl show`): a non-root process that
+// can regain privilege (setuid, file capabilities), keep capabilities, delegate
+// its cgroup or open raw/netlink/packet sockets can leave or bypass its cage.
+// Empty assignments reset the list to the EMPTY set (systemd.exec).
+const HardeningLines = `NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+Delegate=no
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+`
+
+// GateCommand is the start gate binary. The gated drop-in exists only for an
+// armed workload, so it calls `cage verify --require-caged`: no receipt or an
+// unarmed answer refuses (a plain `cage verify` still lets a never-caged
+// workload start).
 const GateCommand = "/usr/local/bin/xhelixctl"
 
 // RenderGatedDropIn is the drop-in for an ARMED workload. On top of Slice= it
@@ -42,8 +57,8 @@ After=xhelix.service
 
 [Service]
 Slice=%s
-ExecCondition=+%s cage verify %s
-`, w.Name, w.SliceUnit(), GateCommand, w.Name), nil
+ExecCondition=+%s cage verify --require-caged %s
+%s`, w.Name, w.SliceUnit(), GateCommand, w.Name, HardeningLines), nil
 }
 
 // RenderDropIn is the enrollment drop-in for a systemd workload: it only
@@ -58,5 +73,5 @@ func RenderDropIn(w Workload) (string, error) {
 	return fmt.Sprintf(`# Installed for xhelix workload %q.
 [Service]
 Slice=%s
-`, w.Name, w.SliceUnit()), nil
+%s`, w.Name, w.SliceUnit(), HardeningLines), nil
 }
