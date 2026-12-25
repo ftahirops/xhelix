@@ -120,6 +120,10 @@ func baselineSyscallNames() []string {
 		// what these helpers do (audit run of each exec'd tool, 2026-12-24: only `who`
 		// needed anything beyond the daemon's own list). amd64-only; arm64 has no alarm.
 		"alarm",
+		// restart_syscall: how the kernel resumes a nanosleep/futex/poll that a
+		// signal interrupted; seccomp checks that re-entry too. Logged as
+		// type=1326 syscall=219 in enforce mode on a VM (2026-12-25).
+		"restart_syscall",
 
 		// File I/O
 		"read", "write", "pread64", "pwrite64", "readv", "writev",
