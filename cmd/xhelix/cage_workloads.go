@@ -115,6 +115,9 @@ func cagePipelineResolver(log *slog.Logger) *pipeline.CageWorkloadResolver {
 		BySliceID: func(id uint64) (string, bool) {
 			return sliceWorkloadByID(reg, cgroupFSRoot, id)
 		},
+		// The workload's registered unix_allow list: sockets it may connect to
+		// without a workload_unix_connect_unlisted alert.
+		UnixAllowed: reg.UnixAllowed,
 	}
 }
 

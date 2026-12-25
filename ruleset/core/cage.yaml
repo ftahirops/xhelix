@@ -60,12 +60,12 @@ remediation: |
   while a uid-0 process is in an armed slice.
 ---
 id: workload_unix_connect_high_risk
-category: incident
+category: hard_deny
 desc: A caged workload connected to a unix socket that grants host authority (docker, containerd, system bus, systemd, ssh agent)
 severity: critical
 mitre: [T1611, T1559]
 match: |
-  event.sensor == "ebpf.net" &&
+  event.sensor == "ebpf.unix" &&
   event.tags["unix_connect"] == "true" &&
   event.tags["unix_risk"] == "high"
 tags: [defense_evasion, cage_escape, unix_socket_pivot]
@@ -79,12 +79,12 @@ remediation: |
   is, that service belongs inside the cage policy, not beside it.
 ---
 id: workload_unix_connect_unlisted
-category: weak_signal
-desc: A caged workload connected to a unix socket that is not a known system socket or in its learned set
-severity: warn
+category: hard_deny
+desc: A caged workload connected to a unix socket that is not a known system socket and not in its registered unix_allow list
+severity: high
 mitre: [T1559]
 match: |
-  event.sensor == "ebpf.net" &&
+  event.sensor == "ebpf.unix" &&
   event.tags["unix_connect"] == "true" &&
   event.tags["unix_risk"] == "unlisted"
 tags: [cage_escape, unix_socket_pivot]
@@ -95,7 +95,29 @@ remediation: |
   A local service reached through a unix socket is not covered by the
   workload's egress cage; if that service has network access, the workload has
   it too. Confirm the workload is meant to use this socket (a database socket
-  of its own stack, for example) and add it to the workload's learned set.
+  of its own stack, for example) and add it to the workload's unix_allow list (xhelixctl cage workload add --unix-allow).
+---
+id: workload_socket_not_in_policy
+category: hard_deny
+desc: A process in a caged workload holds an established connection to a destination the workload's policy does not allow (an inherited or donated socket)
+severity: critical
+mitre: [T1041, T1090]
+match: |
+  event.sensor == "cage.fdscan" &&
+  event.tags["kind"] == "cage_fd_unallowed"
+tags: [cage_escape, fd_donation]
+rate_limit:
+  per_minute: 6
+  per_key: rule
+remediation: |
+  The cage is enforced at connect(2), sendmsg(2) and bind(2) of the caged
+  process, so a socket it did not open itself (passed with SCM_RIGHTS by an
+  uncaged parent or a local service, or inherited at exec) is already connected
+  and uses the network with no check. cage_workload, pid, fd_remote and
+  fd_local say which process holds which connection. Find who opened it
+  (the process that last connected to this destination, or that sent the fd),
+  close it, and treat the workload as compromised unless this destination
+  should be in its policy.
 ---
 id: workload_cage_repeated_denials
 category: weak_signal

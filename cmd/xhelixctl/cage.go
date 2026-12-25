@@ -141,6 +141,7 @@ func newCageWorkloadAddCmd(dir *string) *cobra.Command {
 	cmd.Flags().StringVar(&w.Kind, "kind", "", "systemd | launcher | container")
 	cmd.Flags().StringVar(&w.Unit, "unit", "", "systemd service unit (kind systemd), e.g. php-fpm@project1.service")
 	cmd.Flags().StringVar(&w.User, "user", "", "non-root account to run as (kind launcher), or numeric uid:gid (kind container)")
+	cmd.Flags().StringSliceVar(&w.UnixAllow, "unix-allow", nil, "unix socket the workload may connect to without an alert (absolute path or @abstract; repeatable)")
 	_ = cmd.MarkFlagRequired("name")
 	_ = cmd.MarkFlagRequired("kind")
 	return cmd

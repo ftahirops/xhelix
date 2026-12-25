@@ -60,17 +60,17 @@ func TestUnixConnectRules(t *testing.T) {
 		}
 		eng.Eval(context.Background(), ev)
 	}
-	send("ebpf.net", "true", "")       // allowlisted: no risk tag
-	send("ebpf.net", "false", "high")  // not a unix connect
+	send("ebpf.unix", "true", "")       // allowlisted: no risk tag
+	send("ebpf.unix", "false", "high")  // not a unix connect
 	send("ebpf.spawn", "true", "high") // wrong sensor
 	if len(fired) != 0 {
 		t.Fatalf("fired on harmless events: %v", fired)
 	}
-	send("ebpf.net", "true", "unlisted")
+	send("ebpf.unix", "true", "unlisted")
 	if fired["workload_unix_connect_unlisted"] != 1 || fired["workload_unix_connect_high_risk"] != 0 {
 		t.Fatalf("after an unlisted socket: %v", fired)
 	}
-	send("ebpf.net", "true", "high")
+	send("ebpf.unix", "true", "high")
 	if fired["workload_unix_connect_high_risk"] != 1 || fired["workload_unix_connect_unlisted"] != 1 {
 		t.Fatalf("after a high-risk socket: %v", fired)
 	}

@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -81,6 +82,73 @@ type Workload struct {
 	// User is the non-root account the launcher runs the workload as
 	// (kind: launcher).
 	User string `yaml:"user,omitempty" json:"user,omitempty"`
+	// UnixAllow lists the unix sockets the workload may connect to without a
+	// report (its own stack's database or FastCGI socket): absolute clean
+	// paths, or abstract names written "@name". Anything else a caged
+	// workload connects to raises workload_unix_connect_unlisted, because a
+	// local service is not covered by the egress cage. Detection only: the
+	// kernel does not refuse the connect. Sockets that hand out host
+	// authority (docker, containerd, the system bus) alert regardless.
+	UnixAllow []string `yaml:"unix_allow,omitempty" json:"unix_allow,omitempty"`
+}
+
+// MaxUnixAllow bounds a workload's unix_allow list.
+const MaxUnixAllow = 64
+
+// maxUnixPath is sizeof(sockaddr_un.sun_path): the longest name the kernel
+// sensor reports.
+const maxUnixPath = 108
+
+func validateUnixAllow(name string, list []string) error {
+	if len(list) > MaxUnixAllow {
+		return fmt.Errorf("workload %q: unix_allow has %d entries, limit is %d", name, len(list), MaxUnixAllow)
+	}
+	seen := map[string]bool{}
+	for _, p := range list {
+		if p == "" || len(p) > maxUnixPath {
+			return fmt.Errorf("workload %q: unix_allow entry %q: need 1-%d bytes", name, p, maxUnixPath)
+		}
+		for _, c := range []byte(p) {
+			if c < 0x20 || c == 0x7f {
+				return fmt.Errorf("workload %q: unix_allow entry %q holds a control character", name, p)
+			}
+		}
+		if strings.HasPrefix(p, "@") {
+			if len(p) < 2 {
+				return fmt.Errorf("workload %q: unix_allow entry %q: an abstract name needs characters after '@'", name, p)
+			}
+		} else if !strings.HasPrefix(p, "/") || path.Clean(p) != p {
+			return fmt.Errorf("workload %q: unix_allow entry %q: want an absolute clean path (no '..', no '//') or @abstract-name", name, p)
+		}
+		if seen[p] {
+			return fmt.Errorf("workload %q: unix_allow entry %q is listed twice", name, p)
+		}
+		seen[p] = true
+	}
+	return nil
+}
+
+// UnixAllowed reports whether the workload's unix_allow list names this socket
+// (a /var/run path is compared as /run). False for an unknown workload.
+func (r *Registry) UnixAllowed(workload, sock string) bool {
+	w, ok := r.byName[workload]
+	if !ok {
+		return false
+	}
+	sock = foldVarRun(sock)
+	for _, p := range w.UnixAllow {
+		if foldVarRun(p) == sock {
+			return true
+		}
+	}
+	return false
+}
+
+func foldVarRun(p string) string {
+	if strings.HasPrefix(p, "/var/run/") {
+		return "/run/" + strings.TrimPrefix(p, "/var/run/")
+	}
+	return p
 }
 
 type file struct {
@@ -91,6 +159,9 @@ type file struct {
 func (w Workload) Validate() error {
 	if !namePattern.MatchString(w.Name) {
 		return fmt.Errorf("workload name %q: need 1-%d chars of [a-z0-9_], starting with a letter or digit (no '-': systemd nests slices on dashes)", w.Name, maxNameBytes)
+	}
+	if err := validateUnixAllow(w.Name, w.UnixAllow); err != nil {
+		return err
 	}
 	switch w.Kind {
 	case KindSystemd:
