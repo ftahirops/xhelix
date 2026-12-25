@@ -97,6 +97,28 @@ remediation: |
   it too. Confirm the workload is meant to use this socket (a database socket
   of its own stack, for example) and add it to the workload's unix_allow list (xhelixctl cage workload add --unix-allow).
 ---
+id: workload_socket_not_in_policy
+category: hard_deny
+desc: A process in a caged workload holds an established connection to a destination the workload's policy does not allow (an inherited or donated socket)
+severity: critical
+mitre: [T1041, T1090]
+match: |
+  event.sensor == "cage.fdscan" &&
+  event.tags["kind"] == "cage_fd_unallowed"
+tags: [cage_escape, fd_donation]
+rate_limit:
+  per_minute: 6
+  per_key: rule
+remediation: |
+  The cage is enforced at connect(2), sendmsg(2) and bind(2) of the caged
+  process, so a socket it did not open itself (passed with SCM_RIGHTS by an
+  uncaged parent or a local service, or inherited at exec) is already connected
+  and uses the network with no check. cage_workload, pid, fd_remote and
+  fd_local say which process holds which connection. Find who opened it
+  (the process that last connected to this destination, or that sent the fd),
+  close it, and treat the workload as compromised unless this destination
+  should be in its policy.
+---
 id: workload_cage_repeated_denials
 category: weak_signal
 desc: A caged workload keeps attempting connections its cage denies (probing or an exfiltration attempt)
