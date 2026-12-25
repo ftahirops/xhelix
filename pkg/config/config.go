@@ -1002,12 +1002,16 @@ type ChainConfig struct {
 	// MaxBytes caps the total bytes of *.bin batch files under Dir (oldest
 	// pruned first, same as MaxBatches). 0 = use default (1 GiB).
 	MaxBytes int64 `yaml:"max_bytes"`
-	// AdoptUnanchoredPrefix lets pruning certify a chain that was pruned by a
-	// build that wrote no checkpoints (its first batch is not the genesis and no
-	// checkpoint file exists). Default false: the same state is what deleting the
-	// prefix and the checkpoint looks like, so adopting it is an explicit, logged
-	// operator decision, needed once, then removed from the config.
+	// AdoptUnanchoredPrefix is DEPRECATED and ignored (the daemon logs a warning
+	// if it is set): a standing flag also laundered an attacker's deletion of the
+	// prefix and checkpoint.json for as long as it stayed on. Adopt a chain pruned
+	// by a build without checkpoints offline, once, with the daemon stopped:
+	// `xhelix-verify adopt --chain DIR --key KEYFILE`.
 	AdoptUnanchoredPrefix bool `yaml:"adopt_unanchored_prefix"`
+	// AnchorEvery writes the head (batch id + hash) to syslog every N batches so
+	// deleting the newest batches is detectable offline against an off-host copy
+	// of the log (xhelix-verify --expect-head). 0 = default 60; negative = off.
+	AnchorEvery int `yaml:"anchor_every"`
 }
 
 // ChainMirrorConfig opts into best-effort off-host chain mirroring. A URL

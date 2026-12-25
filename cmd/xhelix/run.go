@@ -3314,7 +3314,19 @@ func runDaemon(parent context.Context, cfgPath string) error {
 				// Byte cap (default 1 GiB): the batch-count cap alone is
 				// several GB on a busy host.
 				forensicsChain.MaxBytes = cfg.Chain.MaxBytes
-				forensicsChain.AdoptUnanchoredPrefix = cfg.Chain.AdoptUnanchoredPrefix
+				if cfg.Chain.AdoptUnanchoredPrefix {
+					log.Warn("chain.adopt_unanchored_prefix is deprecated and ignored; use `xhelix-verify adopt` offline, once")
+				}
+				if every := cfg.Chain.AnchorEvery; every >= 0 {
+					if every == 0 {
+						every = 60
+					}
+					if anchor, aerr := chain.SyslogAnchor("xhelix-chain"); aerr != nil {
+						log.Warn("chain head anchor (syslog) unavailable", "err", aerr)
+					} else {
+						forensicsChain.AnchorEvery, forensicsChain.Anchor = uint64(every), anchor
+					}
+				}
 				if forensicsChain.MaxBytes <= 0 {
 					forensicsChain.MaxBytes = 1 << 30
 				}

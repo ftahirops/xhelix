@@ -70,24 +70,46 @@ func TestPruneRefusesToCertifyATamperedBatch(t *testing.T) {
 }
 
 // A chain pruned by an older build has no checkpoint: that can be legacy OR a
-// deletion plus a deleted checkpoint, which no code can tell apart. So adopting it
-// is an explicit operator opt-in, off by default, never silent.
-func TestLegacyPrunedChainIsAdoptedOnlyWhenAsked(t *testing.T) {
-	dir, pub, _, c := prunedChain(t, 8, 0)
+// deletion plus a deleted checkpoint, which no code can tell apart. So the daemon
+// NEVER adopts it (there is no standing flag any more); the operator runs the
+// offline Adopt once.
+func TestLegacyPrunedChainIsAdoptedOnlyOffline(t *testing.T) {
+	dir, pub, priv, c := prunedChain(t, 8, 0)
 	files, _ := batchFiles(dir)
 	for _, f := range files[:3] { // what an old build's pruning left behind
 		os.Remove(f)
 	}
 	c.MaxBatches = 3
 	if err := c.rotateLocked(); err == nil {
-		t.Fatal("a chain with an unanchored prefix was certified without the operator asking")
+		t.Fatal("the daemon certified a chain with an unanchored prefix")
 	}
-	c.AdoptUnanchoredPrefix = true
+	if err := Adopt(dir, priv); err != nil {
+		t.Fatalf("offline adoption failed: %v", err)
+	}
 	if err := c.rotateLocked(); err != nil {
-		t.Fatalf("explicit adoption failed: %v", err)
+		t.Fatalf("prune after adoption: %v", err)
 	}
 	if n, err := Verify(dir, pub); err != nil || n != 3 {
 		t.Fatalf("after adoption: n=%d err=%v", n, err)
+	}
+	if err := Adopt(dir, priv); err == nil {
+		t.Fatal("a second adopt must find nothing to adopt")
+	}
+}
+
+// F8: an attacker who deletes the prefix AND checkpoint.json is not laundered by
+// the daemon's next prune, whatever config the daemon runs with.
+func TestDeletedPrefixAndCheckpointIsNotLaundered(t *testing.T) {
+	dir, pub, _, c := prunedChain(t, 10, 4)
+	files, _ := batchFiles(dir)
+	os.Remove(files[0])
+	os.Remove(filepath.Join(dir, CheckpointFile))
+	addN(t, c, 6) // triggers prunes
+	if _, err := Verify(dir, pub); err == nil {
+		t.Fatal("deletion of prefix + checkpoint was laundered into a verifying chain")
+	}
+	if _, err := os.Stat(filepath.Join(dir, CheckpointFile)); err == nil {
+		t.Fatal("daemon signed a new checkpoint over an unauthenticated prefix")
 	}
 }
 
