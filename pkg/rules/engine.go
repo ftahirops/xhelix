@@ -12,7 +12,9 @@ package rules
 import (
 	"context"
 	"fmt"
+	"sort"
 	"sync"
+	"sync/atomic"
 
 	"github.com/google/cel-go/cel"
 	"github.com/google/cel-go/common/types"
@@ -36,6 +38,11 @@ type Engine struct {
 	limiter  *Limiter
 	emit     EmitFunc
 	treeFn   TreeFunc
+
+	evals   atomic.Uint64
+	errs    atomic.Uint64
+	failMu  sync.Mutex
+	failing map[string]*RuleError
 }
 
 // EmitFunc is invoked when a rule fires.
@@ -110,8 +117,10 @@ func (e *Engine) Eval(ctx context.Context, ev model.Event) {
 	}
 	vars := buildVars(ev, treeFn)
 	for _, c := range rules {
+		e.evals.Add(1)
 		out, _, err := c.program.Eval(vars)
 		if err != nil {
+			e.noteEvalError(c.rule.ID, err)
 			continue
 		}
 		b, ok := out.(types.Bool)
@@ -129,6 +138,66 @@ func (e *Engine) Eval(ctx context.Context, ev model.Event) {
 			Class:  c.rule.NormalizeClass(),
 		})
 	}
+}
+
+// maxFailingRules bounds the per-rule error table (the rule set is loaded and
+// bounded, this only guards against a pathological set).
+const maxFailingRules = 256
+
+// RuleError is one rule that failed at match time.
+type RuleError struct {
+	Rule       string `json:"rule"`
+	Errors     uint64 `json:"errors"`
+	FirstError string `json:"first_error"`
+}
+
+// Health is the engine's evaluation health: how many rule evaluations ran and
+// which rules errored while matching (such a rule is loaded but can never fire
+// for the events it errors on).
+type Health struct {
+	Rules       int         `json:"rules"`
+	Evaluations uint64      `json:"evaluations"`
+	Errors      uint64      `json:"errors"`
+	Failing     []RuleError `json:"failing,omitempty"`
+}
+
+func (e *Engine) noteEvalError(id string, err error) {
+	e.errs.Add(1)
+	e.failMu.Lock()
+	defer e.failMu.Unlock()
+	if e.failing == nil {
+		e.failing = map[string]*RuleError{}
+	}
+	r := e.failing[id]
+	if r == nil {
+		if len(e.failing) >= maxFailingRules {
+			return
+		}
+		msg := err.Error()
+		if len(msg) > 200 {
+			msg = msg[:200]
+		}
+		r = &RuleError{Rule: id, FirstError: msg}
+		e.failing[id] = r
+	}
+	r.Errors++
+}
+
+// Health returns the evaluation counters and the failing rules, worst first.
+func (e *Engine) Health() Health {
+	h := Health{Rules: e.Count(), Evaluations: e.evals.Load(), Errors: e.errs.Load()}
+	e.failMu.Lock()
+	for _, r := range e.failing {
+		h.Failing = append(h.Failing, *r)
+	}
+	e.failMu.Unlock()
+	sort.Slice(h.Failing, func(i, j int) bool {
+		if h.Failing[i].Errors != h.Failing[j].Errors {
+			return h.Failing[i].Errors > h.Failing[j].Errors
+		}
+		return h.Failing[i].Rule < h.Failing[j].Rule
+	})
+	return h
 }
 
 // Count returns how many rules are currently loaded.

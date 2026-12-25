@@ -1711,6 +1711,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	if err != nil {
 		return fmt.Errorf("init rules engine: %w", err)
 	}
+	ruleEngineState.Store(ruleEngine) // telemetry health: rule evaluation errors (rule_health.go)
 
 	// Load bundled rules. Try the install path first (deb / rpm /
 	// tarball), fall back to cwd-relative for `go run` / dev.
@@ -3940,6 +3941,12 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		addWorkloadAdmissionHealth(out, foundation.ColdStore)
 		addCageDenialHealth(out)
 		addCagePivotHealth(out)
+		addRuleEvalHealth(out)
+		if baselineAgg != nil {
+			if by := baselineAgg.Stats().DroppedByProfile; len(by) > 0 {
+				out["baseline_dropped_by_profile"] = by // who lost the baseline:features loss
+			}
+		}
 		return out, nil
 	})
 	for _, key := range []string{"telemetry_metrics.enabled", "telemetry_metrics.listen"} {
@@ -4967,6 +4974,7 @@ func runDaemon(parent context.Context, cfgPath string) error {
 						telemetryhealth.Counter{Name: "detector:beacon-destinations", Total: s.Observed + s.MalformedDestinations, Lost: s.MalformedDestinations},
 					)
 				}
+				counters = append(counters, ruleEvalCounters()...)
 				return counters
 			}, bus, func(ev model.Event) error {
 				if forensicsChain == nil {
@@ -5530,13 +5538,14 @@ func dispatch(
 		ImageCache:                      imgCache,
 		SessionTracker:                  sessionTracker,
 		BeaconDet:                       beaconDet,
+		WorkloadKey:                     currentWorkloadKey, // fair per-workload beacon track admission
 		DNSExfilDet:                     dnsexfilDet,
 		BaselineAgg:                     baselineAgg,
 		UnitBaselineAgg:                 unitLearningAgg.Load(),
 		CageWorkloads:                   cagePipelineResolverArmed(log), // + armed-policy lookups for pivot/beacon
-		CagePivot:                       newWiredCagePivot(), // loopback relay + DNS-tunnel detections (pkg/pipeline/cage_pivot.go)
+		CagePivot:                       newWiredCagePivot(),            // loopback relay + DNS-tunnel detections (pkg/pipeline/cage_pivot.go)
 		AttributionBlind:                attributionBlind.Load(),
-		UnitShadow:                      unitShadowSink(), // Phase P5 shadow gate (nil until the policy API registers it)
+		UnitShadow:                      unitShadowSink(),  // Phase P5 shadow gate (nil until the policy API registers it)
 		UnitEventTime:                   vclockEventTime(), // nil in every release build (vclock_release.go)
 		CGroupClassifier:                cgroupClassifier,
 		ConnTable:                       connTable,

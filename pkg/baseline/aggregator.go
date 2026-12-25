@@ -146,6 +146,7 @@ type Aggregator struct {
 	memoryBytes            uint64
 	droppedEvents          uint64
 	droppedFeatures        uint64
+	droppedByProfile       map[string]uint64 // lost features by profile (bounded, see noteFeatureDrop)
 	sourceLearningExcluded uint64
 	attributionExcluded    uint64
 	observedEvents         uint64
@@ -522,6 +523,10 @@ type Stats struct {
 	ObservedFeatures       uint64
 	DroppedEvents          uint64
 	DroppedFeatures        uint64
+	// DroppedByProfile attributes DroppedFeatures to the profile (binary)
+	// that lost them, so a flooder's own loss is distinguishable from loss
+	// of a benign neighbour.
+	DroppedByProfile map[string]uint64 `json:",omitempty"`
 
 	OpenWindows int
 	QueuedFlush int
@@ -564,6 +569,12 @@ func (a *Aggregator) Stats() Stats {
 		OpenWindows: len(a.tracks),
 		QueuedFlush: len(a.flushQ),
 		Binaries:    len(bins),
+	}
+	if len(a.droppedByProfile) > 0 {
+		st.DroppedByProfile = make(map[string]uint64, len(a.droppedByProfile))
+		for k, v := range a.droppedByProfile {
+			st.DroppedByProfile[k] = v
+		}
 	}
 	a.unitStatsLocked(&st)
 	return st

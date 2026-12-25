@@ -21,15 +21,7 @@ func lookupSNIFromConnstate(tab *connstate.Table, pid uint32, dstIP string, dstP
 	if tab == nil || pid == 0 {
 		return ""
 	}
-	for _, c := range tab.SnapshotByPID(pid) {
-		if c.SNI == "" {
-			continue
-		}
-		if c.Tuple.DstAddr.String() == dstIP && c.Tuple.DstPort == dstPort {
-			return c.SNI
-		}
-	}
-	return ""
+	return tab.SNIForDst(pid, dstIP, dstPort)
 }
 
 // lookupALPNFromConnstate returns the client-offered ALPN hint recorded

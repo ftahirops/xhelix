@@ -31,6 +31,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"sort"
 	"strconv"
 	"sync"
@@ -53,6 +54,9 @@ type Detector struct {
 
 	mu      sync.Mutex
 	pending []pendingEntry
+	// perPID counts pending entries by process so one flooding process
+	// cannot take every slot (see maxPendingPerPID).
+	perPID map[uint32]int
 
 	running atomic.Bool
 	lifeMu  sync.Mutex
@@ -63,8 +67,24 @@ type Detector struct {
 		seen    atomic.Uint64
 		flagged atomic.Uint64
 		skipped atomic.Uint64
+		// overflow counts connects not queued because the process (or the
+		// whole queue) was at its bound. Visible in Stats; never silent.
+		overflow atomic.Uint64
 	}
 }
+
+// Pending-queue bounds. A TLS-port connect waits evalDelay (800 ms) and the
+// ticker drains every 250 ms, so a legitimate process has at most a few
+// hundred connects pending; 1024 per process is ~10x a busy proxy's rate. A
+// process past it is flooding (a denied-connect storm produced 50 000 in under
+// a second): its excess is counted in Overflow and not checked. The flooding
+// process's first 1024 entries are still evaluated, and a no-SNI channel needs
+// a connect that carried bytes, which a refused connect never does.
+// maxPending bounds the whole queue (16 floods' worth, about 2 MB).
+const (
+	maxPendingPerPID = 1024
+	maxPending       = 16384
+)
 
 type pendingEntry struct {
 	at    time.Time
@@ -166,6 +186,15 @@ func (d *Detector) Note(pid uint32, comm, image string, uid uint32, dstIP net.IP
 		d.mu.Unlock()
 		return
 	}
+	if d.perPID == nil {
+		d.perPID = map[uint32]int{}
+	}
+	if d.perPID[pid] >= maxPendingPerPID || len(d.pending) >= maxPending {
+		d.mu.Unlock()
+		d.stats.overflow.Add(1)
+		return
+	}
+	d.perPID[pid]++
 	d.pending = append(d.pending, pendingEntry{
 		at:    time.Now(),
 		pid:   pid,
@@ -274,6 +303,11 @@ func (d *Detector) drainOlderThan(now time.Time) {
 	for _, e := range d.pending {
 		if e.at.Before(cutoff) {
 			ready = append(ready, e)
+			if n := d.perPID[e.pid]; n <= 1 {
+				delete(d.perPID, e.pid)
+			} else {
+				d.perPID[e.pid] = n - 1
+			}
 		} else {
 			keep = append(keep, e)
 		}
@@ -294,17 +328,15 @@ func (d *Detector) drainOlderThan(now time.Time) {
 // exact Tuple lookup. Instead we snapshot the PID's connections and
 // find the one matching (dst_ip, dst_port).
 func (d *Detector) evaluate(e pendingEntry) {
-	conns := d.conn.SnapshotByPID(e.pid)
-	var matched *connstate.Conn
-	dstStr := e.dst.String()
-	for i := range conns {
-		c := &conns[i]
-		if c.Tuple.DstAddr.String() == dstStr && c.Tuple.DstPort == e.port {
-			matched = c
-			break
-		}
+	dst, ok := netip.AddrFromSlice(e.dst)
+	if !ok {
+		return
 	}
-	if matched == nil {
+	// In-place scan for the newest matching row: no copy, sort or string
+	// formatting of the process's rows (that made this the daemon's top CPU
+	// consumer under a connect flood).
+	matched, found := d.conn.NewestToDst(e.pid, dst, e.port)
+	if !found {
 		// Connect didn't land or was already swept — can't conclude
 		// anything. Skip silently.
 		return
@@ -349,22 +381,26 @@ func (d *Detector) emit(e pendingEntry) {
 // Stats returns snapshot counters for status reporting.
 func (d *Detector) Stats() Stats {
 	return Stats{
-		Seen:    d.stats.seen.Load(),
-		Flagged: d.stats.flagged.Load(),
-		Skipped: d.stats.skipped.Load(),
-		Pending: d.pendingLen(),
+		Seen:     d.stats.seen.Load(),
+		Flagged:  d.stats.flagged.Load(),
+		Skipped:  d.stats.skipped.Load(),
+		Pending:  d.pendingLen(),
+		Overflow: d.stats.overflow.Load(),
 	}
 }
 
 // Stats is a snapshot for /xhelixctl status / health surfaces.
 type Stats struct {
 	Seen, Flagged, Skipped, Pending uint64
+	// Overflow: connects not queued for the check because the process or the
+	// queue was at its bound (flood).
+	Overflow uint64
 }
 
 // String returns a human one-liner.
 func (s Stats) String() string {
-	return fmt.Sprintf("seen=%d flagged=%d skipped=%d pending=%d",
-		s.Seen, s.Flagged, s.Skipped, s.Pending)
+	return fmt.Sprintf("seen=%d flagged=%d skipped=%d pending=%d overflow=%d",
+		s.Seen, s.Flagged, s.Skipped, s.Pending, s.Overflow)
 }
 
 func (d *Detector) pendingLen() uint64 {

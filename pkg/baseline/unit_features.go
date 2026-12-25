@@ -155,7 +155,7 @@ func (a *Aggregator) unitDrop(w *Window, feature string, critical bool) {
 	}
 	w.DroppedFeatures[feature]++
 	w.DroppedKeys++
-	a.droppedFeatures++
+	a.noteFeatureDrop(w)
 	if critical {
 		w.Incomplete = true
 		addReason(w, "overflow:"+feature)

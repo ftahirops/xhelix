@@ -143,7 +143,11 @@ type Pipeline struct {
 	ImageCache     *imagecache.Cache
 	SessionTracker *session.Tracker
 	BeaconDet      *beacon.Detector
-	DNSExfilDet    *dnsexfil.Detector
+	// WorkloadKey names the registered workload an event belongs to ("" =
+	// none). Used for fair per-workload admission into bounded detectors
+	// (beacon tracks); optional.
+	WorkloadKey func(model.Event) string
+	DNSExfilDet *dnsexfil.Detector
 	FreezeLearning func(model.Event) (string, error)
 	LearningGate   func(model.Event) error
 	// DatabaseVolumeOperation scores authenticated terminal adapter reports
@@ -1847,7 +1851,12 @@ func (p *Pipeline) Handle(ctx context.Context, ev model.Event) {
 				_, _ = fmt.Sscanf(pp, "%d", &n)
 				port = uint16(n)
 			}
+			bgroup := ""
+			if p.WorkloadKey != nil {
+				bgroup = p.WorkloadKey(ev)
+			}
 			if v := p.BeaconDet.Observe(beacon.Event{
+				Group:   bgroup,
 				PID:     ev.PID,
 				Comm:    ev.Comm,
 				DstIP:   dst,

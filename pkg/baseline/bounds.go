@@ -44,7 +44,25 @@ func (a *Aggregator) lookupOrCreateWindow(binary string, subject *Subject, hour 
 func (a *Aggregator) lostFeature(w *Window) {
 	w.Incomplete = true
 	w.DroppedKeys++
+	a.noteFeatureDrop(w)
+}
+
+// maxDropProfiles bounds the per-profile loss map; further profiles share
+// "(other)".
+const maxDropProfiles = 256
+
+// noteFeatureDrop counts one lost feature globally and against the window's
+// profile (caller holds a.mu).
+func (a *Aggregator) noteFeatureDrop(w *Window) {
 	a.droppedFeatures++
+	if a.droppedByProfile == nil {
+		a.droppedByProfile = map[string]uint64{}
+	}
+	id := w.Binary
+	if _, ok := a.droppedByProfile[id]; !ok && len(a.droppedByProfile) >= maxDropProfiles {
+		id = "(other)"
+	}
+	a.droppedByProfile[id]++
 }
 
 func (a *Aggregator) increment(w *Window, values map[string]uint64, value string) {

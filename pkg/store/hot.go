@@ -373,6 +373,13 @@ func incrementalVacuum(ctx context.Context, db *sql.DB) error {
 	return rows.Close()
 }
 
+// sizePruneBatch is the rows deleted per transaction by the size prune;
+// sizePruneHook runs after each batch (tests only).
+var (
+	sizePruneBatch = 20000
+	sizePruneHook  func()
+)
+
 // maxSizePrunePasses bounds one PruneBySize call: 0.75^16 leaves 1% of rows.
 const maxSizePrunePasses = 16
 
@@ -401,11 +408,25 @@ func (h *HotStore) pruneOldestQuarter(ctx context.Context, maxBytes int64) (dele
 		return 0, true, fmt.Errorf("size prune scan: %w", err)
 	}
 	// "<=" so a table whose rows share one timestamp still shrinks.
-	res, err := h.db.ExecContext(ctx, `DELETE FROM events WHERE ts <= ?`, cutoff)
-	if err != nil {
-		return 0, true, fmt.Errorf("size prune delete: %w", err)
+	// Delete in bounded batches, each its own transaction: one statement over
+	// a quarter of a multi-GB table outlived its context, was rolled back, and
+	// restarted every minute without ever freeing space.
+	var n int64
+	for {
+		res, err := h.db.ExecContext(ctx, `DELETE FROM events WHERE rowid IN (SELECT rowid FROM events WHERE ts <= ? LIMIT ?)`, cutoff, sizePruneBatch)
+		if err != nil {
+			// Batches already committed stay deleted; report them with the error.
+			return n, true, fmt.Errorf("size prune delete (after %d rows): %w", n, err)
+		}
+		k, _ := res.RowsAffected()
+		n += k
+		if sizePruneHook != nil {
+			sizePruneHook()
+		}
+		if k < int64(sizePruneBatch) {
+			break
+		}
 	}
-	n, _ := res.RowsAffected()
 	// Reclaim the pages the DELETE just freed. With auto_vacuum=
 	// INCREMENTAL these sit on a freelist; incremental_vacuum moves them
 	// to the end and truncates the file IN PLACE — no full rewrite, so

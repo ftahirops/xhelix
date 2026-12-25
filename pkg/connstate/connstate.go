@@ -24,6 +24,7 @@ import (
 	"net/netip"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/cgroupclass"
@@ -222,6 +223,13 @@ type Table struct {
 	// the whole table. Values are aliases to the same *Conn.
 	byPID map[uint32]map[Tuple]*Conn
 
+	// tlsPID: per pid, which TLS hints (tlsSNI|tlsALPN) any of its rows carries.
+	// A pid with none (a connect flood's refused connects never get one) skips
+	// the per-event row scan in SNIForDst/ALPNForDst. Cleared with the pid's index.
+	tlsPID map[uint32]uint8
+	// scanned counts rows visited by those scans (tests).
+	scanned atomic.Uint64
+
 	// Per (pid, dst_ip) DNS hints from RecordDNS; consumed on
 	// next OnConnect to enrich Conn.DNSName.
 	dnsHints map[dnsHintKey]dnsHintEntry
@@ -258,10 +266,11 @@ func New(cap int) *Table {
 		cap = 100_000
 	}
 	return &Table{
-		conns: make(map[Tuple]*Conn, 1024),
-		byPID: make(map[uint32]map[Tuple]*Conn, 256),
-		cap:   cap,
-		now:   time.Now,
+		conns:  make(map[Tuple]*Conn, 1024),
+		byPID:  make(map[uint32]map[Tuple]*Conn, 256),
+		tlsPID: make(map[uint32]uint8),
+		cap:    cap,
+		now:    time.Now,
 
 		lru:     [3]*list.List{list.New(), list.New(), list.New()},
 		procLRU: make(map[uint32]*list.List, 256),
@@ -336,6 +345,17 @@ func (t *Table) AttachDNS(tup Tuple, qname string) {
 	}
 }
 
+const (
+	tlsSNI  uint8 = 1
+	tlsALPN uint8 = 2
+)
+
+func (t *Table) markTLSLocked(pid uint32, bit uint8) {
+	if pid != 0 {
+		t.tlsPID[pid] |= bit
+	}
+}
+
 // AttachSNI stamps the TLS ClientHello SNI onto an existing flow.
 // Lookup is on the full tuple first; if SrcPort is unknown to the
 // caller (sniffer can't always associate src-port reliably), it falls
@@ -350,6 +370,7 @@ func (t *Table) AttachSNI(tup Tuple, sni string) {
 	if c, ok := t.conns[tup]; ok {
 		if c.SNI == "" {
 			c.SNI = sni
+			t.markTLSLocked(c.PID, tlsSNI)
 		}
 		return
 	}
@@ -358,6 +379,7 @@ func (t *Table) AttachSNI(tup Tuple, sni string) {
 		if k.Proto == tup.Proto && k.DstAddr == tup.DstAddr && k.DstPort == tup.DstPort {
 			if c.SNI == "" {
 				c.SNI = sni
+				t.markTLSLocked(c.PID, tlsSNI)
 			}
 			return
 		}
@@ -377,6 +399,7 @@ func (t *Table) AttachALPN(tup Tuple, alpn string) {
 	if c, ok := t.conns[tup]; ok {
 		if c.ALPN == "" {
 			c.ALPN = alpn
+			t.markTLSLocked(c.PID, tlsALPN)
 		}
 		return
 	}
@@ -385,6 +408,7 @@ func (t *Table) AttachALPN(tup Tuple, alpn string) {
 		if k.Proto == tup.Proto && k.DstAddr == tup.DstAddr && k.DstPort == tup.DstPort {
 			if c.ALPN == "" {
 				c.ALPN = alpn
+				t.markTLSLocked(c.PID, tlsALPN)
 			}
 			return
 		}
@@ -584,13 +608,22 @@ func (t *Table) SnapshotByPID(pid uint32) []Conn {
 // dstIP:dstPort that has one, or "". It scans pid's connections in place
 // (no copy, no sort) — the per-event hot path used SnapshotByPID for this.
 func (t *Table) ALPNForDst(pid uint32, dstIP string, dstPort uint16) string {
+	dst, err := netip.ParseAddr(dstIP)
+	if err != nil {
+		return ""
+	}
+	dst = dst.Unmap()
 	t.mu.RLock()
 	defer t.mu.RUnlock()
+	if t.tlsPID[pid]&tlsALPN == 0 {
+		return ""
+	}
 	var best string
 	var bestAt time.Time
 	found := false
 	for _, c := range t.byPID[pid] {
-		if c.ALPN == "" || c.Tuple.DstPort != dstPort || c.Tuple.DstAddr.String() != dstIP {
+		t.scanned.Add(1)
+		if c.ALPN == "" || c.Tuple.DstPort != dstPort || c.Tuple.DstAddr.Unmap() != dst {
 			continue
 		}
 		if !found || c.OpenedAt.After(bestAt) {
@@ -598,6 +631,62 @@ func (t *Table) ALPNForDst(pid uint32, dstIP string, dstPort uint16) string {
 		}
 	}
 	return best
+}
+
+// SNIForDst returns the SNI of pid's most recently opened connection to
+// dstIP:dstPort that has one, or "". In-place scan like ALPNForDst: the
+// per-event hot path used SnapshotByPID (copy + sort of every row of the
+// process) for this.
+func (t *Table) SNIForDst(pid uint32, dstIP string, dstPort uint16) string {
+	dst, err := netip.ParseAddr(dstIP)
+	if err != nil {
+		return ""
+	}
+	dst = dst.Unmap()
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.tlsPID[pid]&tlsSNI == 0 {
+		return ""
+	}
+	var best string
+	var bestAt time.Time
+	found := false
+	for _, c := range t.byPID[pid] {
+		t.scanned.Add(1)
+		if c.SNI == "" || c.Tuple.DstPort != dstPort || c.Tuple.DstAddr.Unmap() != dst {
+			continue
+		}
+		if !found || c.OpenedAt.After(bestAt) {
+			best, bestAt, found = c.SNI, c.OpenedAt, true
+		}
+	}
+	return best
+}
+
+// DstView is the part of a Conn row the deferred no-SNI check needs.
+type DstView struct {
+	SNI      string
+	BytesOut uint64
+}
+
+// NewestToDst returns the view of pid's most recently opened row to
+// dst:port (in place; no copy of the row, no sort).
+func (t *Table) NewestToDst(pid uint32, dst netip.Addr, dstPort uint16) (DstView, bool) {
+	dst = dst.Unmap()
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	var best DstView
+	var bestAt time.Time
+	found := false
+	for _, c := range t.byPID[pid] {
+		if c.Tuple.DstPort != dstPort || c.Tuple.DstAddr.Unmap() != dst {
+			continue
+		}
+		if !found || c.OpenedAt.After(bestAt) {
+			best, bestAt, found = DstView{SNI: c.SNI, BytesOut: c.BytesOut}, c.OpenedAt, true
+		}
+	}
+	return best, found
 }
 
 // SnapshotByClass returns Conns whose owning process is in the given
@@ -713,6 +802,12 @@ func (t *Table) indexInsertLocked(c *Conn) {
 		t.byPID[c.PID] = m
 	}
 	m[c.Tuple] = c
+	if c.SNI != "" {
+		t.tlsPID[c.PID] |= tlsSNI
+	}
+	if c.ALPN != "" {
+		t.tlsPID[c.PID] |= tlsALPN
+	}
 	t.procListInsertLocked(c)
 	if c.Tuple.SrcPort == 0 {
 		t.unbound[unboundKey{c.PID, c.Tuple.DstAddr, c.Tuple.DstPort}] = c
@@ -737,6 +832,7 @@ func (t *Table) indexRemoveLocked(pid uint32, tup Tuple) {
 	delete(m, tup)
 	if len(m) == 0 {
 		delete(t.byPID, pid)
+		delete(t.tlsPID, pid)
 	}
 }
 
