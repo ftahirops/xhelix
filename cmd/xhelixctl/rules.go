@@ -19,7 +19,7 @@ func newRulesCmd() *cobra.Command {
 		Use:   "rules",
 		Short: "Manage detection rules",
 	}
-	var verbose, strict bool
+	var verbose, strict, evaluate bool
 	lint := &cobra.Command{
 		Use:   "lint [path]",
 		Short: "Validate rule YAML files (parses + compiles CEL)",
@@ -37,11 +37,18 @@ so CI catches bad CEL before deploy.`,
 			if len(args) > 0 {
 				path = args[0]
 			}
-			return lintRules(path, verbose, strict)
+			if err := lintRules(path, verbose, strict); err != nil {
+				return err
+			}
+			if evaluate {
+				return evaluateRules(path, os.Stdout)
+			}
+			return nil
 		},
 	}
 	lint.Flags().BoolVarP(&verbose, "verbose", "v", false, "print per-rule status")
 	lint.Flags().BoolVar(&strict, "strict", false, "fail on any rule that compiles but warns")
+	lint.Flags().BoolVar(&evaluate, "evaluate", false, "also evaluate every rule against synthetic events and fail on rules that error at match time (dead rules)")
 	cmd.AddCommand(lint)
 	cmd.AddCommand(newRulesSoakCmd())
 	cmd.AddCommand(newRulesFPCmd())
