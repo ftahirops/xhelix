@@ -130,3 +130,34 @@ func TestEnrichResolvesSymlinkedSocket(t *testing.T) {
 		t.Errorf("symlink to docker.sock: %v", ev.Tags)
 	}
 }
+
+// A short-lived client connects and exits before the daemon reads /proc: the
+// kernel record carries the cage slice id, so the workload is still known.
+func TestEnrichCageWorkloadUnixResolvesBySliceWhenProcessGone(t *testing.T) {
+	old := procCgroupPath
+	defer func() { procCgroupPath = old }()
+	procCgroupPath = func(uint64) (string, bool) { return "", false }
+	p := &Pipeline{CageWorkloads: &CageWorkloadResolver{
+		ByCgroupPath: func(string) (string, bool) { return "", false },
+		BySliceID: func(id uint64) (string, bool) {
+			if id == 777 {
+				return "app1", true
+			}
+			return "", false
+		},
+	}}
+	ev := model.NewEvent("ebpf.unix", model.SeverityInfo)
+	ev.PID, ev.UID = 99, 1001
+	ev.Tags["unix_connect"], ev.Tags["unix_path"], ev.Tags["src_slice_id"] = "true", "/run/relay/relay.sock", "777"
+	p.enrichCageWorkload(&ev)
+	if ev.Tags["cage_workload"] != "app1" || ev.Tags["unix_risk"] != "unlisted" {
+		t.Fatalf("tags=%v", ev.Tags)
+	}
+	ev2 := model.NewEvent("ebpf.unix", model.SeverityInfo)
+	ev2.PID = 99
+	ev2.Tags["unix_connect"], ev2.Tags["unix_path"], ev2.Tags["src_slice_id"] = "true", "/run/relay/relay.sock", "778"
+	p.enrichCageWorkload(&ev2)
+	if ev2.Tags["cage_workload"] != "" {
+		t.Fatalf("unknown slice tagged: %v", ev2.Tags)
+	}
+}

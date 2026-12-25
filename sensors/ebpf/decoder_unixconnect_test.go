@@ -10,10 +10,11 @@ import (
 // unixConnPayload builds an XH_EV_UNIX_CONNECT payload: len u32, flavor u32,
 // path[108] (sun_path as the peer bound it).
 func unixConnPayload(n uint32, flavor uint32, path []byte) []byte {
-	b := make([]byte, 8+108)
-	binary.LittleEndian.PutUint32(b[0:], n)
-	binary.LittleEndian.PutUint32(b[4:], flavor)
-	copy(b[8:], path)
+	b := make([]byte, 16+108)
+	binary.LittleEndian.PutUint64(b[0:], 4242)
+	binary.LittleEndian.PutUint32(b[8:], n)
+	binary.LittleEndian.PutUint32(b[12:], flavor)
+	copy(b[16:], path)
 	return b
 }
 
@@ -34,7 +35,7 @@ func TestUnixConnectKindIsOwnSensor(t *testing.T) {
 func TestDecodeUnixConnectPath(t *testing.T) {
 	p := "/run/relay/relay.sock"
 	ev := decodeUnixConn(unixConnPayload(uint32(len(p)+1), 0, append([]byte(p), 0)))
-	if ev.Tags["unix_connect"] != "true" || ev.Tags["unix_path"] != p || ev.Tags["unix_flavor"] != "stream" {
+	if ev.Tags["src_slice_id"] != "4242" || ev.Tags["unix_connect"] != "true" || ev.Tags["unix_path"] != p || ev.Tags["unix_flavor"] != "stream" {
 		t.Fatalf("tags=%v", ev.Tags)
 	}
 }

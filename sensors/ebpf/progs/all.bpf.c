@@ -492,11 +492,20 @@ struct {
    tracepoint below uses it to put a slice into xh_scope AT CREATION TIME, so
    a process started in a brand-new (or recreated) slice is in scope from its
    first instruction instead of after the next userspace refresh. */
+#define XH_SLICE_PATH_MAX 96
+/* The value carries the FULL registered path: the 64-bit FNV key is only an
+   index, and the hook compares the path bytes, so a cgroup crafted to collide
+   with a registered slice's hash is NOT put in scope under its identity. */
+struct xh_scope_name {
+    __u32 idx;
+    __u32 len; /* path length without the NUL */
+    char  path[XH_SLICE_PATH_MAX];
+};
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 1024);
     __type(key, __u64);
-    __type(value, __u32);
+    __type(value, struct xh_scope_name);
 } xh_scope_names SEC(".maps");
 
 struct {
@@ -1673,9 +1682,31 @@ struct {
     __type(value, struct xh_fork_rl);
 } xh_fork_rl_map SEC(".maps");
 
-static __always_inline int xh_fork_admit(void) {
+/* Scoped mode: the limiter is PER WORKLOAD SLICE (a per-CPU hash keyed by the
+   slice id), and only in-scope forks consume it, so a fork storm in one
+   workload or any out-of-scope process cannot exhaust another workload's
+   budget. A refused fork is charged to the slice (xh_scope_account). Host
+   mode (slice 0) keeps the single per-CPU window. */
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+    __uint(max_entries, 1024);
+    __type(key, __u64);
+    __type(value, struct xh_fork_rl);
+} xh_fork_rl_slice SEC(".maps");
+
+static __always_inline int xh_fork_admit(__u64 slice) {
     __u32 zero = 0;
-    struct xh_fork_rl *rl = bpf_map_lookup_elem(&xh_fork_rl_map, &zero);
+    struct xh_fork_rl *rl;
+    if (slice) {
+        rl = bpf_map_lookup_elem(&xh_fork_rl_slice, &slice);
+        if (!rl) {
+            struct xh_fork_rl fresh = { .window_start_ns = bpf_ktime_get_ns(), .count = 0 };
+            bpf_map_update_elem(&xh_fork_rl_slice, &slice, &fresh, BPF_NOEXIST);
+            rl = bpf_map_lookup_elem(&xh_fork_rl_slice, &slice);
+        }
+    } else {
+        rl = bpf_map_lookup_elem(&xh_fork_rl_map, &zero);
+    }
     if (!rl) return 1;
     __u64 now = bpf_ktime_get_ns();
     if (now - rl->window_start_ns >= XH_FORK_WINDOW_NS) {
@@ -1688,6 +1719,7 @@ static __always_inline int xh_fork_admit(void) {
         __u32 idx = XH_STAT_FORK_RATE_LIMITED;
         __u64 *c = bpf_map_lookup_elem(&xh_reserve_stats, &idx);
         if (c) __sync_fetch_and_add(c, 1);
+        xh_scope_account(slice, 1);
         return 0;
     }
     rl->count++;
@@ -1702,8 +1734,11 @@ int raw_tp_proc_fork(struct bpf_raw_tracepoint_args *ctx) {
     __u32 child_pid = BPF_CORE_READ(child, pid);
     __u32 child_tgid = BPF_CORE_READ(child, tgid);
     if (child_pid == 0 || child_pid != child_tgid) return 0; /* thread, not a process */
-    if (!xh_fork_admit()) return 0;
-    struct xh_proc_fork_evt *e = xh_reserve(sizeof(*e));
+    /* Scope first: an out-of-scope fork neither consumes a budget nor is it counted. */
+    __u64 slice = 0;
+    if (!xh_in_scope(&slice)) return 0;
+    if (!xh_fork_admit(slice)) return 0;
+    struct xh_proc_fork_evt *e = xh_reserve_core(sizeof(*e), slice, 0, 1);
     if (!e) return 0;
     xh_fill_hdr(&e->hdr, XH_EV_PROC_FORK);
     e->child_pid = child_tgid;
@@ -1918,12 +1953,17 @@ struct {
 SEC("uprobe/SSL_read")
 int up_ssl_read_entry(struct pt_regs *ctx) {
     if (xh_is_self()) return 0;
+    /* Scope first: an out-of-scope process must not occupy the shared map; an
+       insert failure is charged to the workload it belongs to. */
+    __u64 slice = 0;
+    if (!xh_scope_lookup(&slice)) return 0;
     __u64 tid = bpf_get_current_pid_tgid();
     struct xh_ssl_ctx c = {
         .buf_addr = (__u64)PT_REGS_PARM2(ctx),
         .num      = (__u64)PT_REGS_PARM3(ctx),
     };
-    bpf_map_update_elem(&xh_ssl_ctx_map, &tid, &c, BPF_ANY);
+    if (bpf_map_update_elem(&xh_ssl_ctx_map, &tid, &c, BPF_ANY) != 0)
+        xh_scope_account(slice, 1);
     return 0;
 }
 
@@ -2217,12 +2257,17 @@ static __always_inline void xh_save_netbytes_ctx(struct sock *sk,
                                                   __u8 protocol,
                                                   struct msghdr *msg) {
     if (xh_is_self() || !sk) return;
+    /* Scope first: only a workload's own calls occupy the shared map, and an
+       insert failure is charged to that workload (not just the global counter). */
+    __u64 slice = 0;
+    if (!xh_scope_lookup(&slice)) return;
     __u64 key = bpf_get_current_pid_tgid();
     struct xh_netbytes_ctx c = {
         .sk = (__u64)sk, .dir = dir, .quic = quic, .protocol = protocol,
         .msg = (__u64)msg,
     };
     if (bpf_map_update_elem(&xh_netbytes_ctx_map, &key, &c, BPF_ANY) != 0) {
+        xh_scope_account(slice, 1);
         __u32 dropped = 1;
         __u64 *count = bpf_map_lookup_elem(&xh_reserve_stats, &dropped);
         if (count) __sync_fetch_and_add(count, 1);
@@ -2563,6 +2608,8 @@ static __always_inline int xh_emit_net_bytes_now(struct sock *sk,
     return 1;
 }
 
+static __always_inline int xh_iter_segs(struct msghdr *msg, __u64 *b0, __u64 *l0,
+                                        __u64 *b1, __u64 *l1);
 /* xh_maybe_capture_db — capture the leading bytes of an outbound write to a
    backing-store port so userspace can derive a coarse (verb, object). Uses the
    ITER_UBUF single-buffer case (msg_iter.__ubuf_iovec.iov_base) — the common
@@ -2580,19 +2627,30 @@ static __always_inline void xh_maybe_capture_db(struct sock *sk,
     dport = bpf_ntohs(dport);
     if (dport != 3306 && dport != 5432 && dport != 6379) return;
 
-    void *base = (void *)BPF_CORE_READ(msg, msg_iter.__ubuf_iovec.iov_base);
-    if (!base) return;
+    /* The first segment of either iterator type (ITER_UBUF, or the first
+       iovec of ITER_IOVEC: writev / sendmsg with 2+ segments). The old code
+       read the ubuf union member for both, and for an iovec that member holds
+       the KERNEL pointer to the iovec array, so the user read failed and an
+       event with dlen=cap and zero bytes was emitted. */
+    __u64 base = 0, seglen = 0, b1 = 0, l1 = 0;
+    if (!xh_iter_segs(msg, &base, &seglen, &b1, &l1) || !base) return;
 
     __u32 cap = size;
+    if (seglen < cap) cap = (__u32)seglen;
     if (cap > XH_DB_BUF_MAX) cap = XH_DB_BUF_MAX;
+    if (cap == 0) return;
+
+    /* Read BEFORE reserving: a failed read emits nothing (no event of zeros). */
+    __u8 buf[XH_DB_BUF_MAX] = {};
+    if (bpf_probe_read_user(buf, cap & 0xff, (void *)base) != 0)
+        return;
 
     struct xh_dbquery_evt *e = xh_reserve(sizeof(*e));
     if (!e) return;
     xh_fill_hdr(&e->hdr, XH_EV_DB_QUERY);
     e->dport = dport;
     e->dlen = (__u16)cap;
-    __builtin_memset(e->data, 0, sizeof(e->data));
-    bpf_probe_read_user(e->data, cap, base);
+    __builtin_memcpy(e->data, buf, sizeof(buf));
     bpf_ringbuf_submit(e, 0);
 }
 
@@ -3346,6 +3404,8 @@ static __always_inline void xh_dns_stash_recv(struct sock *sk, struct msghdr *ms
     /* Capture disabled: nothing below may cost anything. */
     __u32 rate = 0;
     if (!xh_dnscap_rate(&rate)) return;
+    __u64 dslice = 0;
+    if (!xh_scope_lookup(&dslice)) return; /* scope first: out-of-scope tasks never occupy the map */
     /* A context still present for this thread means its kretprobe never ran
        (kretprobe maxactive exhausted / missed return). Drop it so the next
        return cannot consume a stale buffer, and count the loss. */
@@ -3368,8 +3428,10 @@ static __always_inline void xh_dns_stash_recv(struct sock *sk, struct msghdr *ms
     struct xh_dns_recv r = { .sk = (__u64)sk, .msg = (__u64)msg, .proto = proto };
     __u64 b1, l1;
     if (!xh_iter_segs(msg, &r.base, &r.len, &b1, &l1)) return;
-    if (bpf_map_update_elem(&xh_dns_recv_ctx, &tid, &r, BPF_ANY) != 0)
+    if (bpf_map_update_elem(&xh_dns_recv_ctx, &tid, &r, BPF_ANY) != 0) {
         xh_stat_inc(XH_STAT_DNS_ADMISSION);
+        xh_scope_account(dslice, 1);
+    }
 }
 
 /* Recv-path return: copy what was actually delivered (≤512 bytes). */
@@ -3596,7 +3658,6 @@ int tp_cgroup_attach_task(struct trace_event_raw_cgroup_migrate *ctx) {
    task can enter it. If the slice's path hashes to a registered workload name
    (xh_scope_names, filled by userspace) the new cgroup id goes straight into
    xh_scope, with its accounting entry. */
-#define XH_SLICE_PATH_MAX 96
 SEC("tp/cgroup/cgroup_mkdir")
 int tp_cgroup_mkdir(struct trace_event_raw_cgroup *ctx) {
     if (ctx->level != XH_SCOPE_LEVEL || !xh_scope_mode_on())
@@ -3614,9 +3675,18 @@ int tp_cgroup_mkdir(struct trace_event_raw_cgroup *ctx) {
         h ^= (__u8)path[i];
         h *= 0x100000001b3ULL;
     }
-    __u32 *idx = bpf_map_lookup_elem(&xh_scope_names, &h);
-    if (!idx)
+    struct xh_scope_name *nm = bpf_map_lookup_elem(&xh_scope_names, &h);
+    if (!nm)
         return 0;
+    if (nm->len != (__u32)(n - 1))
+        return 0;
+    for (int i = 0; i < XH_SLICE_PATH_MAX - 1; i++) {
+        if (i >= n - 1)
+            break;
+        if (path[i] != nm->path[i])
+            return 0; /* same hash, different path: not the registered slice */
+    }
+    __u32 *idx = &nm->idx;
     __u64 id = ctx->id;
     struct xh_scope_acct fresh = {};
     if (bpf_map_update_elem(&xh_scope_acct, &id, &fresh, BPF_NOEXIST) != 0 &&
@@ -3672,6 +3742,7 @@ int kp_cgroup_post_fork(struct pt_regs *ctx) {
    xh_unix_stats[1] and dropped (the first 64 distinct names already alert). */
 struct xh_unix_evt {
     struct xh_event_hdr hdr;
+    __u64 slice;  /* cage slice id of the connecting workload (resolved without /proc: the client may be gone) */
     __u32 len;    /* valid bytes of path (sun_path as bound; abstract names start with a NUL) */
     __u32 flavor; /* 0 = stream connect, 1 = datagram */
     char  path[108];
@@ -3765,6 +3836,7 @@ static __always_inline int xh_unix_report(struct sock *peer, __u32 flavor) {
     if (!e)
         return 0;
     xh_fill_hdr(&e->hdr, XH_EV_UNIX_CONNECT);
+    e->slice = slice;
     e->len = n;
     e->flavor = flavor;
     __builtin_memcpy(e->path, path, sizeof(path));

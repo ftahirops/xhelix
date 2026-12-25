@@ -3,6 +3,7 @@ package pipeline
 import (
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/xhelix/xhelix/pkg/model"
@@ -134,11 +135,23 @@ func (p *Pipeline) enrichCageWorkload(ev *model.Event) {
 	if ev.UID != 0 && !isUnix {
 		return
 	}
-	cg, ok := procCgroupPath(uint64(ev.PID))
-	if !ok {
-		return
+	var name string
+	var ok bool
+	// A unix connect carries the cage slice id from the kernel: resolve by it,
+	// because the client (a one-shot helper, a fetcher) is often gone before
+	// /proc can be read. /proc is the fallback for a record without one.
+	if isUnix && p.CageWorkloads.BySliceID != nil {
+		if id, err := strconv.ParseUint(ev.Tags["src_slice_id"], 10, 64); err == nil && id != 0 {
+			name, ok = p.CageWorkloads.BySliceID(id)
+		}
 	}
-	name, ok := p.CageWorkloads.ByCgroupPath(cg)
+	if !ok {
+		cg, found := procCgroupPath(uint64(ev.PID))
+		if !found {
+			return
+		}
+		name, ok = p.CageWorkloads.ByCgroupPath(cg)
+	}
 	if !ok {
 		return
 	}

@@ -1295,17 +1295,18 @@ func decodeFCGIUnixEvent(ev *model.Event, b []byte) {
 }
 
 // decodeUnixConnectEvent parses an XH_EV_UNIX_CONNECT payload:
-// len u32, flavor u32 (0 stream connect, 1 datagram), path[108] = the peer's
+// slice u64, len u32, flavor u32 (0 stream connect, 1 datagram), path[108] = the peer's
 // bound sun_path. A pathname socket is NUL-terminated; an abstract name starts
 // with a NUL byte and is reported as "@name". Nothing is read past len or the
 // buffer, and a record too short to hold a name sets no unix tags at all.
 func decodeUnixConnectEvent(payload []byte, ev *model.Event) {
-	if len(payload) < 9 {
+	if len(payload) < 17 {
 		return
 	}
-	n := int(binary.LittleEndian.Uint32(payload[0:4]))
-	flavor := binary.LittleEndian.Uint32(payload[4:8])
-	buf := payload[8:]
+	slice := binary.LittleEndian.Uint64(payload[0:8])
+	n := int(binary.LittleEndian.Uint32(payload[8:12]))
+	flavor := binary.LittleEndian.Uint32(payload[12:16])
+	buf := payload[16:]
 	if len(buf) > 108 {
 		buf = buf[:108]
 	}
@@ -1323,6 +1324,7 @@ func decodeUnixConnectEvent(payload []byte, ev *model.Event) {
 		path = string(buf)
 	}
 	ev.Tags["unix_connect"] = "true"
+	ev.Tags["src_slice_id"] = strconv.FormatUint(slice, 10)
 	ev.Tags["unix_path"] = path
 	if flavor == 1 {
 		ev.Tags["unix_flavor"] = "dgram"
