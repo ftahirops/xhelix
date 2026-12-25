@@ -37,7 +37,8 @@ type RefresherOptions struct {
 	// Policy returns the workload's ACTIVE SIGNED policy view: its static
 	// endpoints and its hostnames. It is the ONLY source of names. An error
 	// (no active policy, policy does not verify, store closed) skips the
-	// workload this cycle: nothing is changed, and nothing is ever added.
+	// workload's NAMES this cycle: nothing is ever added, and the allow set is
+	// narrowed at once to the last verified static set.
 	Policy func(workload string) (Allowed, error)
 	// Armed lists every workload that has an armed cage (usually the receipt
 	// directory). Each is reconciled on first sight even when its policy lists
@@ -68,9 +69,12 @@ type workState struct {
 	names       map[Name]*nameState
 	applied     map[egressguard.Endpoint]struct{}
 	haveApplied bool
-	lastUpdate  time.Time
-	updates     int
-	lastErr     string
+	// lastStatic is the static set of the last policy read that verified; a later
+	// unreadable policy narrows the kernel set to it.
+	lastStatic map[egressguard.Endpoint]struct{}
+	lastUpdate time.Time
+	updates    int
+	lastErr    string
 }
 
 // Refresher keeps each declared workload's allow set equal to
@@ -209,6 +213,21 @@ func (r *Refresher) refreshOne(ctx context.Context, workload string, now time.Ti
 	}
 	if perr != nil {
 		ws.lastErr = "active policy: " + perr.Error()
+		// Fail closed: the resolved addresses came from a policy we can no longer
+		// verify, so withdraw them now instead of leaving them allowed until it is
+		// readable again. Narrowing is not rate limited (it never widens).
+		for _, ns := range ws.names {
+			ns.addrs = nil
+		}
+		if ws.lastStatic != nil && (!ws.haveApplied || !sameSet(ws.lastStatic, ws.applied)) {
+			if err := r.o.Updater.ReplaceAllows(workload, sortedEndpoints(ws.lastStatic)); err != nil {
+				ws.lastErr += "; narrowing to the static set failed: " + err.Error()
+				r.lastErr = workload + ": " + ws.lastErr
+			} else {
+				ws.applied, ws.haveApplied, ws.lastUpdate = ws.lastStatic, true, now
+				ws.updates++
+			}
+		}
 		r.mu.Unlock()
 		return
 	}
@@ -216,6 +235,7 @@ func (r *Refresher) refreshOne(ctx context.Context, workload string, now time.Ti
 	for _, e := range allowed.Static {
 		staticSet[e] = struct{}{}
 	}
+	ws.lastStatic = staticSet
 	// A bad name list (too many, wildcard, IP literal, duplicate...) is
 	// refused WHOLE and the workload falls back to its static set: the policy
 	// is the owner's decision, so a half-applied reading of it is never used.

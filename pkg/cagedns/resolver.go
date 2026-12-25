@@ -40,7 +40,11 @@ type ResolverOptions struct {
 	RatePerSecond   float64       // sustained lookups/s, default 5
 	Burst           int           // default 10
 	MaxAddrsPerName int           // default 8
-	Now             func() time.Time
+	// LocalAddrs lists the host's own interface addresses (nil: read them from
+	// the interfaces on each answer). A name resolving to one of them is refused
+	// unless the signed static entries list that exact address.
+	LocalAddrs func() []netip.Addr
+	Now        func() time.Time
 }
 
 type cacheEntry struct {
@@ -89,6 +93,9 @@ func NewResolver(o ResolverOptions) *Resolver {
 	}
 	if o.Now == nil {
 		o.Now = time.Now
+	}
+	if o.LocalAddrs == nil {
+		o.LocalAddrs = interfaceAddrs
 	}
 	return &Resolver{o: o, sem: make(chan struct{}, o.MaxConcurrent), cache: map[string]cacheEntry{},
 		tokens: float64(o.Burst), last: o.Now()}
@@ -176,11 +183,15 @@ func (r *Resolver) Filter(host string, raw []netip.Addr, explicit Explicit) ([]n
 	if len(raw) > r.o.MaxAddrsPerName {
 		return nil, fmt.Errorf("%w: %s returned %d addresses (limit %d)", ErrRefused, host, len(raw), r.o.MaxAddrsPerName)
 	}
+	local := map[netip.Addr]struct{}{}
+	for _, a := range r.o.LocalAddrs() {
+		local[a.Unmap()] = struct{}{}
+	}
 	seen := map[netip.Addr]bool{}
 	var out []netip.Addr
 	for _, a := range raw {
 		a = a.Unmap()
-		if why := refuseReason(a, explicit); why != "" {
+		if why := refuseReason(a, explicit, local); why != "" {
 			return nil, fmt.Errorf("%w: %s resolved to %s (%s)", ErrRefused, host, a, why)
 		}
 		if !seen[a] {
@@ -196,13 +207,67 @@ var (
 	metadataV4 = netip.MustParseAddr("169.254.169.254")
 	metadataV6 = netip.MustParseAddr("fd00:ec2::254")
 	cgnat      = netip.MustParsePrefix("100.64.0.0/10")
+
+	// Special-use space that is never a public service (RFC 6890 and friends).
+	specialUse = []struct {
+		p   netip.Prefix
+		why string
+	}{
+		{netip.MustParsePrefix("0.0.0.0/8"), "this-network (0.0.0.0/8)"},
+		{netip.MustParsePrefix("192.0.0.0/24"), "IETF protocol assignments (192.0.0.0/24)"},
+		{netip.MustParsePrefix("198.18.0.0/15"), "benchmarking (198.18.0.0/15)"},
+		{netip.MustParsePrefix("240.0.0.0/4"), "reserved (240.0.0.0/4)"},
+		{netip.MustParsePrefix("::/96"), "IPv4-compatible IPv6 (::/96)"},
+		{netip.MustParsePrefix("100::/64"), "discard-only (100::/64)"},
+		{netip.MustParsePrefix("fec0::/10"), "deprecated site-local (fec0::/10)"},
+		{netip.MustParsePrefix("64:ff9b:1::/48"), "local-use NAT64 (64:ff9b:1::/48)"},
+		{netip.MustParsePrefix("2001::/32"), "Teredo (2001::/32)"},
+	}
+	nat64WellKnown = netip.MustParsePrefix("64:ff9b::/96")
+	sixToFour      = netip.MustParsePrefix("2002::/16")
 )
+
+// interfaceAddrs is every address configured on a local interface.
+func interfaceAddrs() []netip.Addr {
+	var out []netip.Addr
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	for _, a := range addrs {
+		if ipn, ok := a.(*net.IPNet); ok {
+			if ip, ok := netip.AddrFromSlice(ipn.IP); ok {
+				out = append(out, ip.Unmap())
+			}
+		}
+	}
+	return out
+}
+
+// embeddedV4 returns the IPv4 address a NAT64 (64:ff9b::/96) or 6to4 (2002::/16)
+// address embeds; such an address reaches that v4 through a gateway, so it is
+// judged as the v4 it carries.
+func embeddedV4(a netip.Addr) (netip.Addr, bool) {
+	if !a.Is6() {
+		return netip.Addr{}, false
+	}
+	b := a.As16()
+	switch {
+	case nat64WellKnown.Contains(a):
+		return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
+	case sixToFour.Contains(a):
+		return netip.AddrFrom4([4]byte{b[2], b[3], b[4], b[5]}), true
+	}
+	return netip.Addr{}, false
+}
 
 // refuseReason is why an answer address is unusable ("" = usable). Invalid,
 // unspecified and multicast addresses are never usable. Loopback, link-local,
-// the metadata addresses, private and CGNAT space are usable only when the
-// exact address is in explicit (the signed static policy already allows it).
-func refuseReason(a netip.Addr, explicit Explicit) string {
+// the metadata addresses, private, CGNAT and other special-use space, the host's
+// own addresses and anything embedding such a v4 (NAT64, 6to4) are usable only
+// when the exact address is in explicit (the signed static policy already
+// allows it).
+func refuseReason(a netip.Addr, explicit Explicit, local map[netip.Addr]struct{}) string {
 	switch {
 	case !a.IsValid() || a.Zone() != "":
 		return "invalid address"
@@ -221,6 +286,24 @@ func refuseReason(a netip.Addr, explicit Explicit) string {
 		why = "link-local"
 	case a.IsPrivate() || cgnat.Contains(a):
 		why = "private address space"
+	}
+	if _, ok := local[a]; why == "" && ok {
+		why = "an address of this host"
+	}
+	if why == "" {
+		for _, s := range specialUse {
+			if s.p.Contains(a) {
+				why = "special-use address " + s.why
+				break
+			}
+		}
+	}
+	if why == "" {
+		if v4, ok := embeddedV4(a); ok {
+			if inner := refuseReason(v4, nil, local); inner != "" {
+				why = "embeds a restricted IPv4 (" + v4.String() + ")"
+			}
+		}
 	}
 	if why == "" {
 		return ""
