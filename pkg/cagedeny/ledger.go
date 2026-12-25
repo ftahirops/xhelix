@@ -112,7 +112,7 @@ type twinState struct {
 	total      uint64
 	tracked    map[twinKey]uint64
 	other      uint64 // refusals to destinations beyond the table cap
-	otherDests uint64 // first sightings of destinations that did not fit
+	otherDests uint64 // destinations in the other bucket in the latest poll (gauge)
 	winStart   time.Time
 	winCount   uint64
 	win        map[twinKey]struct{}
@@ -341,6 +341,9 @@ func (l *Ledger) Poll() ([]Event, error) {
 		}
 	}
 	probeDelta := map[uint64]uint64{}
+	for _, ts := range l.twin {
+		ts.otherDests = 0 // gauge, recounted from this snapshot
+	}
 	sumTuples := map[uint64]uint64{}
 	sumAllowed := map[uint64]uint64{}
 	var maxMono uint64
@@ -380,7 +383,7 @@ func (l *Ledger) Poll() ([]Event, error) {
 		if t.Protocol == 17 && t.Kind == egressguard.StatKindEgress && twin[probeTwin{t.Owner, t.Port, t.IP.Unmap()}] {
 			probeDelta[t.Owner] += d
 			if names[t.Owner] != "" {
-				l.noteTwin(t.Owner, twinKey{t.Port, t.IP.Unmap()}, d, had, now)
+				l.noteTwin(t.Owner, twinKey{t.Port, t.IP.Unmap()}, d, now)
 			}
 			continue
 		}
@@ -574,7 +577,7 @@ type WorkloadStatus struct {
 	Twin           uint64      `json:"twin"`
 	TwinTracked    int         `json:"twin_tracked"`       // destinations in the bounded table
 	TwinOther      uint64      `json:"twin_other"`         // refusals beyond the table cap
-	TwinOtherDests uint64      `json:"twin_other_dests"`   // first sightings of destinations beyond the cap
+	TwinOtherDests uint64      `json:"twin_other_dests"`   // destinations in the other bucket now (gauge)
 	TwinTop        []TupleView `json:"twin_top,omitempty"` // at most 10
 }
 
@@ -643,10 +646,7 @@ func (l *Ledger) Status() Status {
 }
 
 // noteTwin accounts one twin destination's new refusals (d, may be 0).
-func (l *Ledger) noteTwin(owner uint64, k twinKey, d uint64, had bool, now time.Time) {
-	if d == 0 {
-		return
-	}
+func (l *Ledger) noteTwin(owner uint64, k twinKey, d uint64, now time.Time) {
 	ts := l.twin[owner]
 	if ts == nil {
 		ts = &twinState{tracked: map[twinKey]uint64{}, win: map[twinKey]struct{}{}}
@@ -657,9 +657,10 @@ func (l *Ledger) noteTwin(owner uint64, k twinKey, d uint64, had bool, now time.
 		ts.tracked[k] += d
 	} else {
 		ts.other += d
-		if !had {
-			ts.otherDests++
-		}
+		ts.otherDests++
+	}
+	if d == 0 {
+		return
 	}
 	if ts.winStart.IsZero() || now.Sub(ts.winStart) >= l.cfg.TwinWindow {
 		ts.winStart, ts.winCount, ts.alerted = now, 0, false
