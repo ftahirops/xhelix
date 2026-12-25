@@ -106,7 +106,7 @@ func registerShadowRuntime(background *lifecycle.Group, members []sensors.Sensor
 	}
 	shadowLossSource.Store(&src)
 	background.Go("shadow-gate", func(ctx context.Context) {
-		t := time.NewTicker(shadowTickEvery)
+		t := time.NewTicker(vclockTickInterval(shadowTickEvery))
 		defer t.Stop()
 		for {
 			select {
@@ -147,7 +147,7 @@ func newShadowService(u *unitLearning, machine string, signer cagepolicy.GateSig
 		}
 		return shadowgate.Loss{}, fmt.Errorf("sensor loss counters are not available yet")
 	}
-	return shadowgate.New(shadowgate.Config{Dir: filepath.Join(u.dir, shadowSubdir), MachineID: machine, Loss: loss, Signer: signer,
+	return shadowgate.New(shadowgate.Config{Dir: filepath.Join(u.dir, shadowSubdir), MachineID: machine, Clock: vclockShadowClock(), Loss: loss, Signer: signer,
 		Policy: policy, Active: active, WorkloadResolver: cageWorkloadResolver(slog.Default()), StrayWorkload: cageStrayResolver(slog.Default()),
 		WorkloadRegistered: cageWorkloadRegistered(slog.Default()), Log: slog.Default()})
 }

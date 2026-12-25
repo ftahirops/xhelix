@@ -367,6 +367,22 @@ func (a *Armer) verify(name string) Status {
 			return st
 		}
 	}
+	// The kernel still enforces what was armed, but the authority for it must
+	// still hold: the signed activation chain, the policy files and the gate
+	// report are re-verified by the policy store on every call. A store that no
+	// longer verifies (tampering) or that now names another active policy
+	// (superseded, rolled back, deactivated) must not vouch for the cage.
+	if a.Policies != nil {
+		pol, err := a.Policies.ActivePolicy(rec.Key, rec.SHA256)
+		if err != nil {
+			st.Reason = "the policy store no longer vouches for this cage: " + err.Error()
+			return st
+		}
+		if pol.Hash != rec.PolicyHash {
+			st.Reason = fmt.Sprintf("the active policy is v%d, the cage was armed with v%d: re-arm it", pol.PolicyVersion, rec.PolicyVersion)
+			return st
+		}
+	}
 	st.State = StateArmed
 	return st
 }

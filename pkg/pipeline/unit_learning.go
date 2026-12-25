@@ -134,6 +134,13 @@ func (p *Pipeline) observeUnitBaselineWithSignals(ev model.Event, sig baseline.U
 	if p.UnitBaselineAgg == nil && p.UnitShadow == nil {
 		return
 	}
+	if ev.Sensor == "snicheck" {
+		// Synthetic userspace detector event: no kernel identity, so no exe
+		// digest. It is not behaviour of the unit and would otherwise taint
+		// every window of an app that connects to TLS without SNI. The
+		// no-SNI signal itself is decided from connstate at flow close.
+		return
+	}
 	if isProcessExitEvent(ev) {
 		// An exit carries no behaviour and its pid's cgroup can no longer be
 		// read (and must not be re-cached); only retire fork attribution.
@@ -144,6 +151,9 @@ func (p *Pipeline) observeUnitBaselineWithSignals(ev model.Event, sig baseline.U
 	}
 	obs := p.unitObservation(ev)
 	obs.Signals |= sig
+	if p.UnitEventTime != nil {
+		ev.Time = p.UnitEventTime(ev.Time)
+	}
 	if p.UnitBaselineAgg != nil {
 		p.UnitBaselineAgg.ObserveUnit(ev, obs)
 	}

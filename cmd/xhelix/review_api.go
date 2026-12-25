@@ -144,7 +144,7 @@ func registerReviewAPI(server *localapi.Server, u *unitLearning, lookup baseline
 		if err != nil {
 			openErr = err
 		} else {
-			svc = &reviewService{store: st, u: u, lookup: lookup, acquire: acquire, machine: machine, now: func() time.Time { return time.Now().UTC() },
+			svc = &reviewService{store: st, u: u, lookup: lookup, acquire: acquire, machine: machine, now: vclockNow,
 				trusted: func() map[string]ed25519.PublicKey { return loadBRPTrustRoot(behaviorTrustDir) }}
 		}
 	}
