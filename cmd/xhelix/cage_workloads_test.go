@@ -263,3 +263,37 @@ func TestPickActiveSHA(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkloadByCgroupID(t *testing.T) {
+	reg, err := cageworkload.New([]cageworkload.Workload{{Name: "app7", Kind: cageworkload.KindSystemd, Unit: "app7.service"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	svc := root + "/xhelix.slice/xhelix-app7.slice/app7.service"
+	if err := os.MkdirAll(svc, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	other := root + "/system.slice/other.service"
+	if err := os.MkdirAll(other, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ino := func(p string) uint64 {
+		var st syscall.Stat_t
+		if err := syscall.Stat(p, &st); err != nil {
+			t.Fatal(err)
+		}
+		return st.Ino
+	}
+	for _, p := range []string{root + "/xhelix.slice/xhelix-app7.slice", svc} {
+		if n, ok := workloadByCgroupID(reg, root, ino(p)); !ok || n != "app7" {
+			t.Errorf("%s: %q %v", p, n, ok)
+		}
+	}
+	if n, ok := workloadByCgroupID(reg, root, ino(other)); ok {
+		t.Errorf("a cgroup outside every cage resolved to %q", n)
+	}
+	if _, ok := workloadByCgroupID(reg, root, 0); ok {
+		t.Error("id 0 must not resolve")
+	}
+}

@@ -108,3 +108,19 @@ func TestPersistenceNamesWorkloadInScopedMode(t *testing.T) {
 		t.Fatalf("unknown stays honest: %v", ev.Tags)
 	}
 }
+
+// The kernel stamps the event with the cgroup id of the process; that names
+// the workload even when /proc is already gone and several workloads exist.
+func TestPersistenceNamesWorkloadByCgroupID(t *testing.T) {
+	var alerts []model.Alert
+	p := pivotPipeline(t, &stubRelay{}, &alerts)
+	p.AttributionBlind = true
+	procCgroupPath = func(uint64) (string, bool) { return "", false }
+	p.CageWorkloads.ByCgroupID = func(id uint64) (string, bool) { return "app7", id == 4242 }
+	ev := spawnEv(700, 701, "/usr/bin/crontab")
+	ev.CGroupID = 4242
+	p.enrichCagePivot(&ev)
+	if ev.Tags["cage_workload"] != "app7" {
+		t.Fatalf("cgroup id must name the workload: %v", ev.Tags)
+	}
+}

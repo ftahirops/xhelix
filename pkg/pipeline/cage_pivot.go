@@ -341,7 +341,12 @@ func (p *Pipeline) enrichCagePersistence(ev *model.Event) {
 		// Scoped collection: this IS a workload process whose cgroup is gone.
 		// Name it from a pid already seen in a workload, else the only
 		// registered workload; "(scoped)" only when neither is known.
-		name = p.CagePivot.recall(ev.PID)
+		if p.CageWorkloads.ByCgroupID != nil && ev.CGroupID != 0 {
+			name, _ = p.CageWorkloads.ByCgroupID(ev.CGroupID)
+		}
+		if name == "" {
+			name = p.CagePivot.recall(ev.PID)
+		}
 		if name == "" {
 			name = p.CagePivot.recall(ev.ParentPID)
 		}

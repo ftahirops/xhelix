@@ -25,6 +25,8 @@ type CageWorkloadResolver struct {
 	// SoleWorkload: the name of the only registered workload, when there is
 	// exactly one. Names a scoped event whose process is already gone.
 	SoleWorkload func() (name string, ok bool)
+	// ByCgroupID: the workload owning the cgroup (slice or below) with this id.
+	ByCgroupID func(cgroupID uint64) (name string, ok bool)
 }
 
 // procCgroupPath reads the cgroup-v2 path of a live process. A variable so
