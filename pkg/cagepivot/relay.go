@@ -44,9 +44,12 @@ type RelayConfig struct {
 	MaxWatch int                                // concurrent watches; default 4
 	// Lookup shedding (pipeline protection): queue length, lookups per second
 	// over all workloads, lookups per workload per minute.
-	MaxQueue         int // default 16
-	MaxLookupsPerSec int // default 5
-	WorkloadBudget   int // default 30
+	MaxPending       int // distinct (workload, port) lookups waiting; default 512
+	MaxLookupsPerSec int // listener lookups per second; default 5
+	WorkloadBudget   int // listener lookups per workload per minute; default 30
+	// OnShed is called at most once per workload per minute when its lookups
+	// had to be deferred (a loopback port sweep, or just a very busy workload).
+	OnShed func(workload string, deferred int)
 }
 
 // Listener is the process that LISTENs on the loopback port a caged workload
@@ -92,6 +95,7 @@ type Relay struct {
 	// Go and Sleep are replaceable so tests run the watch synchronously.
 	Go    func(func())
 	Sleep func(time.Duration)
+	Now   func() time.Time
 
 	mu      sync.Mutex
 	cache   map[relayKey]relayVal
@@ -103,8 +107,9 @@ type Relay struct {
 	pending     map[relayKey]bool
 	draining    bool
 	dropLookups int
-	secStart    time.Time
-	secN        int
+	retry       []relayJob
+	lastShed    map[string]time.Time
+	sheds       int
 	budget      map[string]relayBudget
 }
 
@@ -126,8 +131,8 @@ func NewRelay(cfg RelayConfig, inCage func(string) (string, bool), emit func(Rel
 	if cfg.MaxWatch <= 0 {
 		cfg.MaxWatch = 4
 	}
-	if cfg.MaxQueue <= 0 {
-		cfg.MaxQueue = 16
+	if cfg.MaxPending <= 0 {
+		cfg.MaxPending = 512
 	}
 	if cfg.MaxLookupsPerSec <= 0 {
 		cfg.MaxLookupsPerSec = 5
@@ -135,7 +140,7 @@ func NewRelay(cfg RelayConfig, inCage func(string) (string, bool), emit func(Rel
 	if cfg.WorkloadBudget <= 0 {
 		cfg.WorkloadBudget = 30
 	}
-	return &Relay{cfg: cfg, inCage: inCage, emit: emit, cache: map[relayKey]relayVal{}, pending: map[relayKey]bool{}, budget: map[string]relayBudget{},
+	return &Relay{cfg: cfg, inCage: inCage, emit: emit, cache: map[relayKey]relayVal{}, pending: map[relayKey]bool{}, budget: map[string]relayBudget{}, lastShed: map[string]time.Time{}, Now: time.Now,
 		Go: func(f func()) { go f() }, Sleep: time.Sleep}
 }
 
@@ -151,10 +156,14 @@ func (r *Relay) Dropped() int { r.mu.Lock(); defer r.mu.Unlock(); return r.dropp
 // is therefore answered by the next connect: the relay watch still starts,
 // only the weak "uncaged listener" tag is one connect late.
 //
-// A workload looping connect() over many ports cannot stall the pipeline: a
-// lookup is dropped (and counted, see Stats) when the queue is full, the
-// global rate (MaxLookupsPerSec) is spent, or the workload's budget
-// (WorkloadBudget per minute) is.
+// Shedding never favours the sweeper: a connect to a port with no listener is
+// settled from one read of the LISTEN table per batch and costs nothing; only
+// ports that really have a listener spend the workload's budget
+// (WorkloadBudget per minute) and the global rate (MaxLookupsPerSec). A port
+// over either is deferred and retried in a later window, and the workload
+// gets ONE OnShed finding per window (a loopback port sweep is also what an
+// attacker does to exhaust the detector). Only an overflow of MaxPending
+// distinct pending ports is dropped, and counted.
 func (r *Relay) CagedConnect(workload string, cagedPID int, dst netip.Addr, port uint16, at time.Time) *Listener {
 	if LocalKind(dst) != "loopback" || port == 0 {
 		return nil
@@ -165,7 +174,12 @@ func (r *Relay) CagedConnect(workload string, cagedPID int, dst netip.Addr, port
 		r.mu.Unlock()
 		return v.l
 	}
-	if r.pending[k] || !r.admit(workload, at) {
+	if r.pending[k] {
+		r.mu.Unlock()
+		return nil
+	}
+	if len(r.pending) >= r.cfg.MaxPending {
+		r.dropLookups++
 		r.mu.Unlock()
 		return nil
 	}
@@ -190,38 +204,7 @@ type relayJob struct {
 	k        relayKey
 	cagedPID int
 	at       time.Time
-}
-
-// admit applies the queue bound, the global rate and the per-workload budget
-// (event time, so replay is deterministic). Caller holds r.mu.
-func (r *Relay) admit(workload string, at time.Time) bool {
-	if len(r.queue) >= r.cfg.MaxQueue {
-		r.dropLookups++
-		return false
-	}
-	if at.Sub(r.secStart) >= time.Second || at.Before(r.secStart) {
-		r.secStart, r.secN = at, 0
-	}
-	if r.secN >= r.cfg.MaxLookupsPerSec {
-		r.dropLookups++
-		return false
-	}
-	b := r.budget[workload]
-	if at.Sub(b.start) >= time.Minute || at.Before(b.start) {
-		b = relayBudget{start: at}
-	}
-	if b.n >= r.cfg.WorkloadBudget {
-		r.budget[workload] = b
-		r.dropLookups++
-		return false
-	}
-	b.n++
-	if len(r.budget) >= 256 {
-		r.budget = map[string]relayBudget{}
-	}
-	r.budget[workload] = b
-	r.secN++
-	return true
+	tries    int
 }
 
 type relayBudget struct {
@@ -229,57 +212,155 @@ type relayBudget struct {
 	n     int
 }
 
-// drain runs queued lookups off the pipeline goroutine, one at a time.
+// maxRetries x RetryEvery must cover one budget window (a minute).
+const (
+	retryEvery = time.Second
+	maxRetries = 75
+)
+
+// listenPorts reads the LISTEN table of the caged process's network
+// namespace once: the loopback/any-address ports something listens on.
+func (r *Relay) listenPorts(cagedPID int) map[uint16]bool {
+	out := map[uint16]bool{}
+	for _, name := range []string{"net/tcp", "net/tcp6"} {
+		for _, s := range readTCP(filepath.Join(r.cfg.Root, strconv.Itoa(cagedPID), name), strings.HasSuffix(name, "6")) {
+			if s.state == 0x0A && (s.local.Addr().IsLoopback() || s.local.Addr().IsUnspecified()) {
+				out[s.local.Port()] = true
+			}
+		}
+	}
+	return out
+}
+
+// charge spends one lookup of the workload's budget and the batch's rate.
+func (r *Relay) charge(workload string, now time.Time, batchN int) bool {
+	if batchN >= r.cfg.MaxLookupsPerSec {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	b := r.budget[workload]
+	if now.Sub(b.start) >= time.Minute || now.Before(b.start) {
+		b = relayBudget{start: now}
+	}
+	if b.n >= r.cfg.WorkloadBudget {
+		r.budget[workload] = b
+		return false
+	}
+	b.n++
+	if len(r.budget) >= 256 {
+		r.budget = map[string]relayBudget{}
+	}
+	r.budget[workload] = b
+	return true
+}
+
+// drain runs queued lookups off the pipeline goroutine.
 func (r *Relay) drain() {
 	for {
 		r.mu.Lock()
-		if len(r.queue) == 0 {
+		jobs := append(r.retry, r.queue...)
+		r.retry, r.queue = nil, nil
+		if len(jobs) == 0 {
 			r.draining = false
 			r.mu.Unlock()
 			return
 		}
-		j := r.queue[0]
-		r.queue = r.queue[1:]
-		r.lookups++
 		r.mu.Unlock()
 
-		l, pids := r.findListener(j.cagedPID, j.k.port)
+		listen := r.listenPorts(jobs[0].cagedPID)
+		now := r.Now()
+		var rest []relayJob
+		over := map[string]int{}
+		n := 0
+		for _, j := range jobs {
+			if !listen[j.k.port] {
+				r.finish(j, nil, nil) // nothing listens: free
+				continue
+			}
+			if !r.charge(j.k.workload, now, n) {
+				if j.tries++; j.tries > maxRetries {
+					r.mu.Lock()
+					delete(r.pending, j.k)
+					r.dropLookups++
+					r.mu.Unlock()
+					continue
+				}
+				rest = append(rest, j)
+				over[j.k.workload]++
+				continue
+			}
+			n++
+			l, pids := r.findListener(j.cagedPID, j.k.port)
+			r.finish(j, l, pids)
+		}
+		for w, c := range over {
+			r.mu.Lock()
+			last, seen := r.lastShed[w]
+			fire := !seen || now.Sub(last) >= time.Minute || now.Before(last)
+			if fire {
+				if len(r.lastShed) >= 256 {
+					r.lastShed = map[string]time.Time{}
+				}
+				r.lastShed[w] = now
+				r.sheds++
+			}
+			r.mu.Unlock()
+			if fire && r.cfg.OnShed != nil {
+				r.cfg.OnShed(w, c)
+			}
+		}
 		r.mu.Lock()
-		delete(r.pending, j.k)
-		if len(r.cache) >= 256 {
-			r.cache = map[relayKey]relayVal{}
-		}
-		r.cache[j.k] = relayVal{at: j.at, l: l}
-		start := l != nil && r.active < r.cfg.MaxWatch
-		if l != nil && !start {
-			r.dropped++
-		}
-		if start {
-			r.active++
-		}
+		r.retry = rest
 		r.mu.Unlock()
-		if start {
-			workload, cagedPID := j.k.workload, j.cagedPID
-			r.Go(func() {
-				defer func() { r.mu.Lock(); r.active--; r.mu.Unlock() }()
-				r.watch(workload, cagedPID, l, pids)
-			})
+		if len(rest) > 0 {
+			r.Sleep(retryEvery)
 		}
+	}
+}
+
+// finish records a lookup's result and starts the relay watch for a listener.
+func (r *Relay) finish(j relayJob, l *Listener, pids []int) {
+	r.mu.Lock()
+	delete(r.pending, j.k)
+	if len(r.cache) >= 256 {
+		r.cache = map[relayKey]relayVal{}
+	}
+	r.cache[j.k] = relayVal{at: j.at, l: l}
+	if l != nil {
+		r.lookups++
+	}
+	start := l != nil && r.active < r.cfg.MaxWatch
+	if l != nil && !start {
+		r.dropped++
+	}
+	if start {
+		r.active++
+	}
+	r.mu.Unlock()
+	if start {
+		workload, cagedPID := j.k.workload, j.cagedPID
+		r.Go(func() {
+			defer func() { r.mu.Lock(); r.active--; r.mu.Unlock() }()
+			r.watch(workload, cagedPID, l, pids)
+		})
 	}
 }
 
 // RelayStats counts what the detector did and shed.
 type RelayStats struct {
-	Lookups        int // /proc lookups performed
-	DroppedLookups int // lookups refused: queue full, global rate, or workload budget
-	DroppedWatches int // watches not started because MaxWatch were running
+	Lookups        int `json:"lookups"`         // listener lookups performed (a port with a listener)
+	DroppedLookups int `json:"dropped_lookups"` // pending set overflowed, or a deferred lookup never got budget
+	DroppedWatches int `json:"dropped_watches"` // watches not started because MaxWatch were running
+	Deferred       int `json:"deferred"`        // lookups waiting for budget or rate
+	Sheds          int `json:"shed_findings"`   // shed findings raised
 }
 
 // Stats is the metric for shed work.
 func (r *Relay) Stats() RelayStats {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return RelayStats{Lookups: r.lookups, DroppedLookups: r.dropLookups, DroppedWatches: r.dropped}
+	return RelayStats{Lookups: r.lookups, DroppedLookups: r.dropLookups, DroppedWatches: r.dropped, Deferred: len(r.retry), Sheds: r.sheds}
 }
 
 // findListener returns the first uncaged process holding the LISTEN socket of
