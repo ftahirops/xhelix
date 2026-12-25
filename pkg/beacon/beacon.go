@@ -42,8 +42,14 @@ import (
 )
 
 const (
-	maxTrackedKeys      = 8192
-	maxVerdictRecords   = 8192
+	maxTrackedKeys    = 8192
+	maxVerdictRecords = 8192
+	// maxTracksPerGroup: no one workload (or, ungrouped, process) may hold
+	// more than a quarter of the track table, so a flood of distinct
+	// destinations from one app cannot make every other app's new tracks be
+	// rejected. A quarter leaves room for three such floods and still 25%.
+	maxTracksPerGroup   = maxTrackedKeys / 4
+	maxGroupStats       = 512
 	maxSamplesPerTrack  = 256
 	maxDestinationBytes = 64
 	maxCommandBytes     = 128
@@ -62,6 +68,36 @@ type Event struct {
 	DstIP   string
 	DstPort uint16
 	At      time.Time
+	// Group is the workload the process belongs to ("" = none: the process
+	// is then its own group). Used only for fair track admission and loss
+	// accounting; it is not part of the track key.
+	Group string
+}
+
+type groupKey struct {
+	name string
+	pid  uint32 // only when name == ""
+}
+
+func (g groupKey) String() string {
+	if g.name != "" {
+		return g.name
+	}
+	return fmt.Sprintf("pid:%d", g.pid)
+}
+
+type groupCount struct {
+	tracks   int
+	attempts uint64
+	rejected uint64
+}
+
+// GroupStats is one group's admission accounting.
+type GroupStats struct {
+	Group    string `json:"group"`
+	Tracks   int    `json:"tracks"`
+	Attempts uint64 `json:"attempts"`
+	Rejected uint64 `json:"rejected"`
 }
 
 // Verdict is what the detector returns when it spots a beacon.
@@ -126,9 +162,11 @@ type Detector struct {
 	malformedDestinations    uint64
 	truncatedCommands        uint64
 	verdictAdmissionRejected uint64
+	groups                   map[groupKey]*groupCount
 }
 
 type track struct {
+	grp   groupKey
 	key   Key
 	gaps  []time.Duration
 	first time.Time
@@ -150,6 +188,9 @@ type Stats struct {
 	MalformedDestinations    uint64 `json:"malformed_destinations"`
 	TruncatedCommands        uint64 `json:"truncated_commands"`
 	VerdictAdmissionRejected uint64 `json:"verdict_admission_rejected"`
+	// Groups: per-workload (or per-process) admission accounting, busiest
+	// rejecters first, at most 16 entries.
+	Groups []GroupStats `json:"groups,omitempty"`
 }
 
 // New builds a detector with sane defaults filled in.
@@ -176,6 +217,7 @@ func New(cfg Config) *Detector {
 		cfg:       cfg,
 		tracks:    map[Key]*track{},
 		verdicts:  map[Key]time.Time{},
+		groups:    map[groupKey]*groupCount{},
 		maxTracks: maxTrackedKeys, maxVerdicts: maxVerdictRecords, maxSamples: cfg.MaxSamples,
 	}
 }
@@ -233,6 +275,18 @@ func (d *Detector) Stats() Stats {
 	for _, t := range d.tracks {
 		s.GapSamples += len(t.gaps)
 	}
+	for g, c := range d.groups {
+		s.Groups = append(s.Groups, GroupStats{Group: g.String(), Tracks: c.tracks, Attempts: c.attempts, Rejected: c.rejected})
+	}
+	sort.Slice(s.Groups, func(i, j int) bool {
+		if s.Groups[i].Rejected != s.Groups[j].Rejected {
+			return s.Groups[i].Rejected > s.Groups[j].Rejected
+		}
+		return s.Groups[i].Group < s.Groups[j].Group
+	})
+	if len(s.Groups) > 16 {
+		s.Groups = s.Groups[:16]
+	}
 	s.GapSampleCapacity = d.maxTracks * d.maxSamples
 	return s
 }
@@ -269,7 +323,14 @@ func (d *Detector) Observe(e Event) *Verdict {
 	t, ok := d.tracks[k]
 	if !ok {
 		d.trackAdmissionAttempts++
-		if len(d.tracks) >= d.maxTracks {
+		gk := groupKey{name: e.Group}
+		if gk.name == "" {
+			gk.pid = e.PID
+		}
+		gk, gc := d.groupLocked(gk)
+		gc.attempts++
+		if len(d.tracks) >= d.maxTracks || gc.tracks >= maxTracksPerGroup {
+			gc.rejected++
 			d.rejectTrackAdmissionLocked()
 			return nil
 		}
@@ -286,6 +347,8 @@ func (d *Detector) Observe(e Event) *Verdict {
 		k.DstIP = strings.Clone(e.DstIP)
 		e.Comm = strings.Clone(e.Comm)
 		t = &track{key: k, gaps: make([]time.Duration, 0, d.maxSamples), first: e.At, last: e.At, comm: e.Comm}
+		t.grp = gk
+		gc.tracks++
 		d.tracks[k] = t
 		return nil
 	}
@@ -367,6 +430,14 @@ func (d *Detector) Sweep(now time.Time) {
 		}
 	}
 	for _, k := range staleTracks {
+		if t := d.tracks[k]; t != nil {
+			if gc := d.groups[t.grp]; gc != nil {
+				gc.tracks--
+				if gc.tracks <= 0 && gc.rejected == 0 {
+					delete(d.groups, t.grp)
+				}
+			}
+		}
 		delete(d.tracks, k)
 	}
 	var expiredVerdicts uint64
@@ -385,6 +456,23 @@ func (d *Detector) Sweep(now time.Time) {
 	for _, k := range staleVerdicts {
 		delete(d.verdicts, k)
 	}
+}
+
+// groupLocked returns the group's counters; past maxGroupStats groups, new
+// ones share the "(other)" bucket so the map stays bounded.
+func (d *Detector) groupLocked(gk groupKey) (groupKey, *groupCount) {
+	if gc := d.groups[gk]; gc != nil {
+		return gk, gc
+	}
+	if len(d.groups) >= maxGroupStats {
+		gk = groupKey{name: "(other)"}
+		if gc := d.groups[gk]; gc != nil {
+			return gk, gc
+		}
+	}
+	gc := &groupCount{}
+	d.groups[gk] = gc
+	return gk, gc
 }
 
 func (d *Detector) rejectTrackAdmissionLocked() {

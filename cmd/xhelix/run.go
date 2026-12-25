@@ -5503,7 +5503,8 @@ func dispatch(
 		ImageCache:                      imgCache,
 		SessionTracker:                  sessionTracker,
 		BeaconDet:                       beaconDet,
-		DNSExfilDet:                     dnsexfilDet,
+		WorkloadKey:                     currentWorkloadKey, // fair per-workload beacon track admission
+		DNSExfilDet:                    dnsexfilDet,
 		BaselineAgg:                     baselineAgg,
 		UnitBaselineAgg:                 unitLearningAgg.Load(),
 		CageWorkloads:                   cagePipelineResolver(log),
