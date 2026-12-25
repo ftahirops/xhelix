@@ -226,7 +226,13 @@ func shadowHint(unit string, b cagepolicy.ShadowBlock) string {
 	}
 	switch b.Kind {
 	case "egress":
-		ip, port, ok := strings.Cut(strings.TrimPrefix(b.Key, "egress:"), "|")
+		// Key is ip|port or ip|port|transport (IP literals contain no '|').
+		kp := strings.Split(strings.TrimPrefix(b.Key, "egress:"), "|")
+		ok := len(kp) == 2 || (len(kp) == 3 && kp[2] == b.Proto)
+		var ip, port string
+		if ok {
+			ip, port = kp[0], kp[1]
+		}
 		if ok && strings.HasPrefix(b.Key, "egress:") && hintIP.MatchString(ip) && regexp.MustCompile(`^[0-9]{1,5}$`).MatchString(port) && (b.Proto == "tcp" || b.Proto == "udp") {
 			return fmt.Sprintf("xhelixctl review add-own egress %s %s %s %s --reason '<why>'", unit, ip, port, b.Proto)
 		}
