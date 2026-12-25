@@ -1,0 +1,90 @@
+{
+ "scenario": "S4",
+ "mode": "enforce",
+ "N": 50,
+ "rate_per_workload": 10,
+ "secs": 40,
+ "meta": {
+  "kernel": "6.8.0-163-generic",
+  "cpu": "AMD Ryzen 5 3600 6-Core Processor",
+  "vcpus": 2,
+  "mem_total_kb": 2014828,
+  "cgroup_fs": "cgroup2fs",
+  "cgroup_driver": "systemd (cgroup v2, transient units via systemd-run)",
+  "xhelix_version": "xhelix 0.0.11-dev (commit unknown)",
+  "daemon_exe_sha256": "7cd3ac72eb98724d",
+  "release_exe_sha256": "0ca86265ca674463",
+  "scope": "40:    scope: workloads",
+  "date": "2026-12-25 22:10:44"
+ },
+ "mem_available_start_kb": 985564,
+ "daemon_pid": 39041,
+ "daemon_rss_kb_after_start": 551368,
+ "bpf_before_arm": {
+  "map": {
+   "count": 55,
+   "bytes_memlock": 173055312
+  },
+  "prog": {
+   "count": 78,
+   "bytes_memlock": 839680,
+   "bytes_jited": 409532
+  }
+ },
+ "arm_s_total": 3.85,
+ "arm_s_max": 0.105,
+ "arm_failure": null,
+ "armed": 50,
+ "bpf_after_arm": {
+  "map": {
+   "count": 55,
+   "bytes_memlock": 173055312
+  },
+  "prog": {
+   "count": 78,
+   "bytes_memlock": 839680,
+   "bytes_jited": 409532
+  }
+ },
+ "daemon_rss_kb_after_arm": 536364,
+ "run": {
+  "wall_s": 43.03,
+  "sys_cpu_busy_pct": 73.91,
+  "sys_cpu_busy_s": 63.88,
+  "result": {
+   "launch_failures": [],
+   "mem_available_min_kb": 662740
+  },
+  "daemon_cpu_s": 45.53,
+  "daemon_cpu_pct_of_one_cpu": 105.81,
+  "daemon_rss_kb_peak": 818212,
+  "daemon_rss_kb_end": 818212,
+  "loss_delta": {
+   "sources[rules:eval].lost": 310675,
+   "sources[rules:eval].delta_lost": 113343,
+   "cage_relay.dropped_watches": 46
+  },
+  "mem_available_kb": 734812
+ },
+ "clients_reporting": 50,
+ "requests_ok": 20000,
+ "requests_fail": 0,
+ "error_kinds": {},
+ "client_p99_us_median": 5538,
+ "client_p99_us_max": 9787,
+ "bpf_end": {
+  "map": {
+   "count": 55,
+   "bytes_memlock": 173055312
+  },
+  "prog": {
+   "count": 78,
+   "bytes_memlock": 839680,
+   "bytes_jited": 409532
+  }
+ },
+ "daemon_rss_kb_end": 818340,
+ "daemon_alive": true,
+ "mem_available_end_kb": 734828,
+ "cage_status_text_head": "WORKLOAD  STATE             POLICY  ENTRIES  HOSTNAMES (signed policy)                            NOTE\nb1        armed_unverified  v1      2        -                                                    has a receipt but workload \"b1\" is not registered\nb2        armed_unverified  v1      2        -                                                    has a receipt but workload \"b2\" is not registered\n"
+}

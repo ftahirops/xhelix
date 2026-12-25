@@ -1,0 +1,187 @@
+{
+ "mode": "enforce",
+ "rep": 2,
+ "meta": {
+  "kernel": "6.8.0-155-generic",
+  "cpu": "AMD Ryzen 5 3600 6-Core Processor",
+  "vcpus": 2,
+  "mem_total_kb": 2014828,
+  "cgroup_fs": "cgroup2fs",
+  "cgroup_driver": "systemd (cgroup v2, transient units via systemd-run)",
+  "xhelix_version": "xhelix 0.0.11-dev (commit unknown)",
+  "daemon_exe_sha256": "7cd3ac72eb98724d",
+  "release_exe_sha256": "0ca86265ca674463",
+  "scope": "40:    scope: workloads",
+  "date": "2026-12-25 20:52:07"
+ },
+ "started": "2026-12-25 20:52:07",
+ "daemon_pid": 2568357,
+ "bpf_before": {
+  "map": {
+   "count": 55,
+   "bytes_memlock": 173055312
+  },
+  "prog": {
+   "count": 71,
+   "bytes_memlock": 806912,
+   "bytes_jited": 398584
+  }
+ },
+ "S1_idle_cold": {
+  "wall_s": 60.03,
+  "sys_cpu_busy_pct": 9.49,
+  "sys_cpu_busy_s": 11.49,
+  "result": null,
+  "daemon_cpu_s": 9.29,
+  "daemon_cpu_pct_of_one_cpu": 15.48,
+  "daemon_rss_kb_peak": 515280,
+  "daemon_rss_kb_end": 515280,
+  "loss_delta": {},
+  "mem_available_kb": 1013112
+ },
+ "S2_steady": {
+  "wall_s": 18.01,
+  "sys_cpu_busy_pct": 86.4,
+  "sys_cpu_busy_s": 30.56,
+  "result": {
+   "label": "S2",
+   "mode": "keepalive",
+   "addr": "127.0.0.1:9401",
+   "ok": 500000,
+   "fail": 0,
+   "secs": 17.903214173,
+   "rps": 27927.94607540665,
+   "p50_us": 112,
+   "p95_us": 325,
+   "p99_us": 669,
+   "max_us": 9202,
+   "connect_p50_us": 893,
+   "connect_p99_us": 1289
+  },
+  "daemon_cpu_s": 6.93,
+  "daemon_cpu_pct_of_one_cpu": 38.48,
+  "daemon_rss_kb_peak": 554440,
+  "daemon_rss_kb_end": 554440,
+  "loss_delta": {},
+  "mem_available_kb": 962528
+ },
+ "S3_churn": {
+  "wall_s": 61.03,
+  "sys_cpu_busy_pct": 93.72,
+  "sys_cpu_busy_s": 113.03,
+  "result": {
+   "label": "S3",
+   "mode": "churn",
+   "addr": "127.0.0.1:9401",
+   "ok": 317592,
+   "fail": 0,
+   "secs": 60.016286306,
+   "rps": 5291.763611975595,
+   "p50_us": 891,
+   "p95_us": 2628,
+   "p99_us": 4058,
+   "max_us": 24095,
+   "connect_p50_us": 212,
+   "connect_p99_us": 2488
+  },
+  "daemon_cpu_s": 46.87,
+  "daemon_cpu_pct_of_one_cpu": 76.8,
+  "daemon_rss_kb_peak": 945256,
+  "daemon_rss_kb_end": 945256,
+  "loss_delta": {
+   "sources[sensor:ebpf].lost": 1681565,
+   "sources[sensor:ebpf].delta_lost": 716157,
+   "workload_admission[perf1].throttled": 16440,
+   "workload_admission[perf1].throttled_wait_ns": 58357635279,
+   "sensor_coverage[ebpf].scope_workloads[0].Lost": 1994060,
+   "sensor_coverage[ebpf].scope_workloads[0].LostBytes": 88620544
+  },
+  "mem_available_kb": 571524
+ },
+ "control_denied_port": {
+  "label": "control",
+  "mode": "churn",
+  "addr": "127.0.0.1:9402",
+  "ok": 0,
+  "fail": 20,
+  "secs": 0.000371336,
+  "rps": 0,
+  "p50_us": 0,
+  "p95_us": 0,
+  "p99_us": 0,
+  "max_us": 0,
+  "first_error": "dial tcp 127.0.0.1:9402: connect: operation not permitted",
+  "error_kinds": {
+   "operation not permitted": 20
+  }
+ },
+ "bpf_after": {
+  "map": {
+   "count": 55,
+   "bytes_memlock": 173055312
+  },
+  "prog": {
+   "count": 71,
+   "bytes_memlock": 806912,
+   "bytes_jited": 398584
+  }
+ },
+ "cage_status": [
+  {
+   "workload": "perf1",
+   "state": "armed",
+   "record": {
+    "version": 2,
+    "workload": "perf1",
+    "key": "workload:perf1",
+    "sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    "policy_version": 1,
+    "policy_hash": "b3cedd164160405cf444dbc252f90439ef289ba36e4c63a97a5d154055496c46",
+    "slice_cgroup_id": 198575,
+    "boot_id": "5b7bbb51-90a8-4683-be40-60a1f88b2ad8",
+    "armed_at": "2026-12-25T20:52:16.395272444Z",
+    "allowed_entries": 1,
+    "local_pivot_warnings": [
+     "local pivot risk: egress to 127.0.0.1:9401/tcp (loopback) is allowed; whatever listens there is not caged, so it can relay the workload's traffic anywhere"
+    ],
+    "receipt": {
+     "binary": "workload:perf1",
+     "policy_sha256": "b3cedd164160405cf444dbc252f90439ef289ba36e4c63a97a5d154055496c46",
+     "floor_digest": "a836f48e33c0b783235e9091b83f13cb61cc22b12361e5489c8c47bd35686f1f",
+     "cgroup_id": 198575,
+     "generation": 95541785928263,
+     "allowed_entries": 1,
+     "allow_set_digest": "b8f4c9f518b53dfc1e6313c5ee913dc5694819830bbd662d56948311de6e934f",
+     "inbound": {
+      "generation": 95541789126741,
+      "ports": [],
+      "program_ids": [
+       4694,
+       4691
+      ],
+      "peer_program_id": 4695
+     },
+     "expected_program_ids": [
+      4693,
+      4697,
+      4698,
+      4696,
+      4692,
+      4690
+     ],
+     "observed_program_ids": [
+      4693,
+      4697,
+      4698,
+      4696,
+      4692,
+      4690
+     ]
+    }
+   },
+   "hostnames": []
+  }
+ ],
+ "cage_state_text": "WORKLOAD  STATE  POLICY  ENTRIES  HOSTNAMES (signed policy)  NOTE\nperf1     armed  v1      1        -                          \n\nWORKLOAD  ALLOWED  DENIED  DESTINATIONS  ALSO ALLOWED  EVICTED  LAST DENIAL           EVENTS HELD BACK\n",
+ "finished": "2026-12-25 20:55:05"
+}
