@@ -80,9 +80,11 @@ type Record struct {
 	BootID        string                            `json:"boot_id"`
 	ArmedAt       time.Time                         `json:"armed_at"`
 	Entries       int                               `json:"allowed_entries"`
-	// InboundPeerScopedNotEnforced counts listen entries that carry a peer
-	// class: the kernel enforces ports only, so they are NOT loaded (loading
-	// them as a port allow would widen them to every peer).
+	// InboundPeerScopedNotEnforced counts listen entries the kernel cannot
+	// enforce (a UDP peer scope, or a peer class other than loopback,
+	// link_local, private, public) or, with a guard that has no peer
+	// filtering, every peer-scoped entry. They are NOT loaded (loading them as
+	// a port allow would widen them to every peer).
 	InboundPeerScopedNotEnforced int                               `json:"inbound_peer_scoped_not_enforced,omitempty"`
 	// LocalPivotWarnings: allowed egress tuples that name a local service
 	// (loopback, link-local, docker bridge). What listens there is not caged.
