@@ -175,6 +175,9 @@ func registerCageHandlers(srv *localapi.Server, guard func() egressguard.Guard, 
 		return names, nil
 	})
 	handle("verify", func(r cageReq) (any, error) { return armer.Verify(r.Workload), nil })
+	// Verified effective allow set (receipt + generation + kernel readback) with
+	// the source of every entry (pkg/cagearm/effective.go, cage_dns_api.go).
+	handle("effective", func(r cageReq) (any, error) { return cageEffective(armer, r.Workload), nil })
 	handle("status", func(cageReq) (any, error) {
 		all := armer.StatusAll()
 		out := make([]cageStatusView, 0, len(all))

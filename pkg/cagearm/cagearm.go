@@ -133,6 +133,11 @@ type Armer struct {
 	// allowMu guards allowCache (EgressAllowed's short-lived answers).
 	allowMu    sync.Mutex
 	allowCache map[string]allowedEntry
+	// pending holds, per workload, a kernel allow-set switch whose receipt write
+	// failed (updater.go). Guarded by mu.
+	pending map[string]*pendingApply
+	// discards counts apply attempts rejected by the revision token. Guarded by mu.
+	discards int
 	Dir      string
 	CgroupFS string // cgroup-v2 mount, "/sys/fs/cgroup"
 	Registry func() *cageworkload.Registry
@@ -206,6 +211,7 @@ func (a *Armer) Arm(name, sha string) (Record, error) {
 // receipt left a workload with no receipt and no kernel cage, and the start gate
 // reads "no receipt" as "never caged" and lets it start uncaged.
 func (a *Armer) arm(name, sha string, replacing bool) (Record, error) {
+	delete(a.pending, name) // a fresh install supersedes any unrecorded switch of the old cage
 	if a.Guard == nil {
 		return Record{}, errors.New("cage enforcement is unavailable (egress guard is not in enforce mode); nothing was armed")
 	}
@@ -359,6 +365,9 @@ func (a *Armer) verify(name string) Status {
 	}
 	if err := a.Guard.VerifyWorkloadPolicy(rec.Receipt); err != nil {
 		st.Reason = "kernel state does not match the receipt: " + err.Error()
+		if p := a.pending[name]; p != nil {
+			st.Reason += fmt.Sprintf(" (an allow-set switch to generation %d is applied in the kernel but its receipt write failed: %s; it is reconciled from kernel readback at the next update)", p.receipt.Generation, p.saveErr)
+		}
 		return st
 	}
 	if a.Identity != nil {
@@ -391,6 +400,7 @@ func (a *Armer) verify(name string) Status {
 func (a *Armer) Disarm(name string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	delete(a.pending, name)
 	rec, err := a.load(name)
 	if errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("workload %q is not armed", name)
