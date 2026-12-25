@@ -3917,6 +3917,11 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		addWorkloadAdmissionHealth(out, foundation.ColdStore)
 		addCageDenialHealth(out)
 		addRuleEvalHealth(out)
+		if baselineAgg != nil {
+			if by := baselineAgg.Stats().DroppedByProfile; len(by) > 0 {
+				out["baseline_dropped_by_profile"] = by // who lost the baseline:features loss
+			}
+		}
 		return out, nil
 	})
 	for _, key := range []string{"telemetry_metrics.enabled", "telemetry_metrics.listen"} {
