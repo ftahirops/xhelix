@@ -90,7 +90,7 @@ match: |
 tags: [cage_escape, unix_socket_pivot]
 rate_limit:
   per_minute: 6
-  per_key: rule
+  per_key: workload_target
 remediation: |
   A local service reached through a unix socket is not covered by the
   workload's egress cage; if that service has network access, the workload has
@@ -108,7 +108,7 @@ match: |
 tags: [cage_escape, fd_donation]
 rate_limit:
   per_minute: 6
-  per_key: rule
+  per_key: workload_target
 remediation: |
   The cage is enforced at connect(2), sendmsg(2) and bind(2) of the caged
   process, so a socket it did not open itself (passed with SCM_RIGHTS by an
@@ -130,7 +130,7 @@ match: |
 tags: [cage_escape, fd_donation]
 rate_limit:
   per_minute: 2
-  per_key: rule
+  per_key: workload_target
 remediation: |
   The scan cannot tell a connection a wildcard listener accepted from one that
   an uncaged donor connected OUT from a local port it bound first (the kernel
@@ -151,7 +151,7 @@ match: |
 tags: [cage_escape, fd_donation]
 rate_limit:
   per_minute: 1
-  per_key: rule
+  per_key: workload
 remediation: |
   The scan reads at most a fixed number of processes per pass and rotates the
   window, so a donated socket in a workload with this many processes may be
@@ -170,7 +170,7 @@ match: |
 tags: [cage_escape, unix_socket_pivot]
 rate_limit:
   per_minute: 2
-  per_key: rule
+  per_key: workload
 remediation: |
   The sensor reports at most 64 distinct unix socket names per workload per 10
   seconds (host-authority sockets such as docker.sock have a separate reserved

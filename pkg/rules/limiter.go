@@ -99,6 +99,13 @@ func limiterKey(perKey string, ev model.Event) string {
 		return ev.Comm
 	case "host":
 		return ev.Host
+	case "workload":
+		// the registered caged workload the event belongs to (derived tag)
+		return "w:" + ev.Tags["cage_workload"]
+	case "workload_target":
+		// workload plus what it reached: the remote of an fd finding or the
+		// unix socket path, so one noisy peer cannot silence another
+		return "w:" + ev.Tags["cage_workload"] + "|" + ev.Tags["fd_remote"] + "|" + ev.Tags["unix_path"]
 	default:
 		return "*"
 	}

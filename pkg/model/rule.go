@@ -149,7 +149,8 @@ func (r *Rule) EffectiveWeight() int {
 
 // RuleRateLimit caps how often a rule may fire.
 //
-// PerKey may be one of "pid", "comm", "host", or "rule" (default).
+// PerKey may be one of "pid", "comm", "host", "workload", "workload_target"
+// (cage_workload plus fd_remote / unix_path), or "rule" (default, one global bucket).
 type RuleRateLimit struct {
 	PerMinute uint   `yaml:"per_minute" json:"per_minute"`
 	PerKey    string `yaml:"per_key" json:"per_key,omitempty"`
