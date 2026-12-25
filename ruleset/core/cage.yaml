@@ -119,6 +119,46 @@ remediation: |
   close it, and treat the workload as compromised unless this destination
   should be in its policy.
 ---
+id: workload_fdscan_truncated
+category: hard_deny
+desc: A caged workload has more processes than one inherited-socket scan covers; coverage of its fds is spread over several scans
+severity: warn
+mitre: [T1562]
+match: |
+  event.sensor == "cage.fdscan" &&
+  event.tags["kind"] == "cage_fd_truncated"
+tags: [cage_escape, fd_donation]
+rate_limit:
+  per_minute: 1
+  per_key: rule
+remediation: |
+  The scan reads at most a fixed number of processes per pass and rotates the
+  window, so a donated socket in a workload with this many processes may be
+  noticed only after several scans. A workload that forks that many processes
+  is itself unusual (fork bomb, or a process-per-request design): check it.
+---
+id: workload_unix_connect_flood
+category: hard_deny
+desc: A caged workload connected to so many distinct unix sockets that the per-workload report budget was exceeded (decoy flood, or a scan for a way out)
+severity: high
+mitre: [T1559, T1046]
+match: |
+  event.sensor == "ebpf.unix" &&
+  event.tags["kind"] == "unix_over_budget" &&
+  event.tags["cage_workload"] != ""
+tags: [cage_escape, unix_socket_pivot]
+rate_limit:
+  per_minute: 2
+  per_key: rule
+remediation: |
+  The sensor reports at most 64 distinct unix socket names per workload per 10
+  seconds (host-authority sockets such as docker.sock have a separate reserved
+  budget and are always reported), so connects past that were NOT individually
+  reported (unix_refused counts them, and they are charged to the workload's
+  lost-event total). Real services rarely touch dozens of socket names; this is
+  what a decoy flood or a socket scan looks like. Check the workload's recent
+  connect events and what else it did in that window.
+---
 id: workload_cage_repeated_denials
 category: weak_signal
 desc: A caged workload keeps attempting connections its cage denies (probing or an exfiltration attempt)
