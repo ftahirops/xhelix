@@ -53,8 +53,8 @@ func TestAllowSetDigestIsOrderIndependentAndSetSensitive(t *testing.T) {
 
 func TestInboundHooksAreNotPartOfTheEgressHookSet(t *testing.T) {
 	// Egress-only cages (and receipts written before inbound existed) own
-	// exactly HookCount programs; the bind hooks are an additional pair.
-	if len(egressHooks) != HookCount || len(inboundHooks) != 2 {
+	// exactly HookCount programs; the bind hooks and the peer ingress filter are additional.
+	if len(egressHooks) != HookCount || len(inboundHooks) != 3 {
 		t.Fatal("hook sets changed shape")
 	}
 	for _, h := range inboundHooks {
