@@ -140,9 +140,16 @@ type DestSummary struct {
 	IP              string            `json:"ip"`
 	Port            uint16            `json:"port"`
 	Proto           string            `json:"proto,omitempty"`
+	// Transport is the record's transport identity: tcp | udp | unknown, or
+	// "legacy" for evidence collected before transport was part of the
+	// learning key (its bytes may merge TCP and UDP; Proto is then only what
+	// that old record said, and "" when merged windows disagree). Legacy and
+	// unknown records are never an exact tcp/udp tuple: they need
+	// recollection (or an owner-supplied protocol) before they can compile.
+	Transport       string            `json:"transport,omitempty"`
 	Names           []string          `json:"names,omitempty"`
 	SNIs            []string          `json:"snis,omitempty"`
-	NameMatch       string            `json:"name_match"`   // match | mismatch | unknown
+	NameMatch      string            `json:"name_match"`   // match | mismatch | unknown
 	DirectToIP      string            `json:"direct_to_ip"` // Phase L2.5 tier.DirectToIP: resolved_by_process | not_resolved_observed | unavailable
 	Connects        uint64            `json:"connects"`
 	ConnectSyscalls uint64            `json:"connect_syscalls"`
@@ -723,13 +730,15 @@ func (p *ProfileDossier) addFeatures(w *Window) {
 				p.trunc("outbound")
 				continue
 			}
-			d = &DestSummary{IP: s.IP, Port: s.Port, FirstSeen: s.FirstSeen, LastSeen: s.LastSeen, days: map[string]bool{}}
-			p.dests[key] = d
-		}
-		if d.Proto == "" || s.Proto == "tcp" {
-			if s.Proto != "" {
-				d.Proto = s.Proto
+			d = &DestSummary{IP: s.IP, Port: s.Port, Transport: s.Transport, Proto: s.Proto, FirstSeen: s.FirstSeen, LastSeen: s.LastSeen, days: map[string]bool{}}
+			if s.Transport == "" {
+				d.Transport = TransportLegacy
 			}
+			p.dests[key] = d
+		} else if d.Transport == TransportLegacy && d.Proto != s.Proto {
+			// Legacy windows disagree on the protocol: the record merges
+			// transports and no protocol is chosen (no "prefer TCP").
+			d.Proto = ""
 		}
 		d.Names = mergeList(d.Names, s.Names, 8)
 		d.SNIs = mergeList(d.SNIs, s.SNIs, 8)
@@ -911,7 +920,10 @@ func (p *ProfileDossier) finish(rep Reputation) {
 		if a.Connects+a.ConnectSyscalls != b.Connects+b.ConnectSyscalls {
 			return a.Connects+a.ConnectSyscalls > b.Connects+b.ConnectSyscalls
 		}
-		return a.IP+fmt.Sprint(a.Port) < b.IP+fmt.Sprint(b.Port)
+		if a.IP != b.IP || a.Port != b.Port {
+			return a.IP+fmt.Sprint(a.Port) < b.IP+fmt.Sprint(b.Port)
+		}
+		return a.Transport < b.Transport
 	})
 	for _, in := range p.inbound {
 		p.Inbound = append(p.Inbound, in)

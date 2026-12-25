@@ -74,6 +74,13 @@ type NetOutStat struct {
 	IP              string    `json:"ip"`
 	Port            uint16    `json:"port"`
 	Proto           string    `json:"proto,omitempty"`
+	// Transport is the transport identity this record is keyed on:
+	// "tcp", "udp" or "unknown" (a record whose transport no event named,
+	// e.g. a bare connect() syscall). "" marks a LEGACY record written
+	// before transport was part of the key: its bytes may merge TCP and UDP
+	// and its Proto may reflect insertion order, so it is never trusted as
+	// a protocol (see unit_transport.go).
+	Transport       string    `json:"transport,omitempty"`
 	Connects        uint64    `json:"connects,omitempty"`         // kernel tcp_connect records
 	ConnectSyscalls uint64    `json:"connect_syscalls,omitempty"` // connect() syscall records
 	BytesOut        uint64    `json:"bytes_out,omitempty"`
@@ -300,13 +307,12 @@ func (a *Aggregator) observeUnitNet(w *Window, e model.Event, obs UnitObservatio
 		if ek := EndpointKey(e.Tags["dst_ip"], e.Tags["dst_port"]); ek != "" {
 			a.unitCount(w, &w.Endpoints, ek, "endpoints", a.cfg.MaxKeysPerWindow, true)
 		}
-		d := a.netOut(w, ip.String(), port, e.Time, obs.Signals&unitDestSignals != 0)
+		d := a.netOut(w, ip.String(), port, unitTransport(e), e.Time, obs.Signals&unitDestSignals != 0)
 		if d == nil {
 			return
 		}
 		if e.Tags["src_port"] != "" {
 			d.Connects++
-			d.Proto = "tcp"
 		} else {
 			d.ConnectSyscalls++
 		}
@@ -354,12 +360,9 @@ func (a *Aggregator) observeUnitNet(w *Window, e model.Event, obs UnitObservatio
 			}
 			return
 		}
-		d := a.netOut(w, ip.String(), port, e.Time, obs.Signals&unitDestSignals != 0)
+		d := a.netOut(w, ip.String(), port, unitTransport(e), e.Time, obs.Signals&unitDestSignals != 0)
 		if d == nil {
 			return
-		}
-		if p := e.Tags["protocol"]; p != "" && d.Proto == "" {
-			d.Proto = p
 		}
 		if out {
 			d.BytesOut += n
@@ -369,7 +372,7 @@ func (a *Aggregator) observeUnitNet(w *Window, e model.Event, obs UnitObservatio
 		a.addDestNames(w, d, obs)
 	case "net_close", "net_udp_close":
 		if obs.FlowKnown && !obs.FlowInbound && ip != nil && portOK {
-			if d := w.NetOut[netOutKey(ip.String(), port)]; d != nil {
+			if d := w.NetOut[netOutKeyT(ip.String(), port, unitTransport(e))]; d != nil {
 				a.addDestNames(w, d, obs)
 				d.LastSeen = maxTime(d.LastSeen, e.Time)
 			}
@@ -403,7 +406,7 @@ func (a *Aggregator) flagUnitDest(w *Window, e model.Event, obs UnitObservation,
 		a.unitDrop(w, "signal_unattributed", false)
 		return
 	}
-	d := a.netOut(w, ip.String(), port, e.Time, true)
+	d := a.netOut(w, ip.String(), port, unitTransport(e), e.Time, true)
 	if d == nil {
 		return // net_out overflow already marks the window incomplete
 	}
@@ -419,8 +422,8 @@ func maxTime(a, b time.Time) time.Time {
 
 func netOutKey(ip string, port uint16) string { return ip + "|" + strconv.Itoa(int(port)) }
 
-func (a *Aggregator) netOut(w *Window, ip string, port uint16, at time.Time, flagged bool) *NetOutStat {
-	key := netOutKey(ip, port)
+func (a *Aggregator) netOut(w *Window, ip string, port uint16, transport string, at time.Time, flagged bool) *NetOutStat {
+	key := netOutKeyT(ip, port, transport)
 	if w.NetOut == nil {
 		w.NetOut = map[string]*NetOutStat{}
 	}
@@ -433,7 +436,10 @@ func (a *Aggregator) netOut(w *Window, ip string, port uint16, at time.Time, fla
 		if !a.unitAdmit(w, len(w.NetOut), max, uint64(unitReserveNetOut+len(key)), "net_out", true) {
 			return nil
 		}
-		d = &NetOutStat{IP: ip, Port: port, FirstSeen: at, LastSeen: at}
+		d = &NetOutStat{IP: ip, Port: port, Transport: transport, FirstSeen: at, LastSeen: at}
+		if transport == TransportTCP || transport == TransportUDP {
+			d.Proto = transport
+		}
 		w.NetOut[key] = d
 	} else {
 		a.observedFeatures++

@@ -92,11 +92,17 @@ func aliasOfKey(kind tier.Kind, key string, ev map[string]string) aliasKey {
 			a.names[strings.ToLower(host)] = true
 			a.port = parsePort(port)
 		} else {
-			ip, port, _ := lastCut(rest, "|")
+			// egress:<ip>|<port> (legacy, transport unknown to the key) or
+			// egress:<ip>|<port>|<tcp|udp|unknown>.
+			ip, port, _ := strings.Cut(rest, "|")
+			port, transport, _ := strings.Cut(port, "|")
 			if p := net.ParseIP(ip); p != nil {
 				a.ip = p.String()
 			}
 			a.port = parsePort(port)
+			if transport == "tcp" || transport == "udp" {
+				a.proto = transport
+			}
 		}
 	case strings.HasPrefix(key, "exec:"):
 		a.kind = tier.KindExec
@@ -135,9 +141,15 @@ func (o OwnerSpec) aliases(a aliasKey, critical bool) bool {
 			return false
 		}
 		if ip := net.ParseIP(o.Host); ip != nil {
-			return a.ip != "" && a.ip == ip.String() && a.port == o.Port
+			// A transport-keyed learned item overlaps the owner item only
+			// over the same transport; a legacy (transport-less) one may
+			// cover either, so it still aliases (conservative).
+			return a.ip != "" && a.ip == ip.String() && a.port == o.Port && (a.proto == "" || a.proto == o.Proto)
 		}
 		if !a.names[strings.ToLower(o.Host)] {
+			return false
+		}
+		if a.proto != "" && a.proto != o.Proto && !critical {
 			return false
 		}
 		return critical || a.port == o.Port

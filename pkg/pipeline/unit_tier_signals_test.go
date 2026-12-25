@@ -73,7 +73,7 @@ func TestHandleRecordsDetectorFlagPerDestination(t *testing.T) {
 	if len(ws) != 1 || ws[0].Subject.Version != img.SHA256 {
 		t.Fatalf("windows %+v", ws)
 	}
-	d := ws[0].NetOut["169.254.169.254|80"]
+	d := ws[0].NetOut["169.254.169.254|80|tcp"]
 	if d == nil || d.Signals[tier.FlagIMDSUnexpected] != 1 || d.Signals[tier.FlagBeacon] != 0 {
 		t.Fatalf("dest %+v", d)
 	}

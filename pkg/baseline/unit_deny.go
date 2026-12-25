@@ -15,7 +15,14 @@ import (
 // destination with any allowed attempt is real behaviour and is learned, and
 // one that is allowed after a policy change is learned again from then on.
 type DenyJudge interface {
+	// DeniedOnly is the protocol-less verdict: any allowed attempt at ip:port
+	// over ANY protocol makes it false. It is used only for records whose
+	// transport is not known (legacy or unknown).
 	DeniedOnly(workload, ip string, port uint16) bool
+	// DeniedOnlyProto is the verdict for exactly one transport ("tcp" or
+	// "udp"): an allowed attempt over the OTHER protocol never makes a
+	// denied tuple learnable.
+	DeniedOnlyProto(workload, ip string, port uint16, proto string) bool
 	DeniedBindOnly(workload string, port uint16) bool
 }
 
@@ -47,7 +54,13 @@ func (a *Aggregator) pruneDenied(w *Window) {
 	}
 	var dropped []*NetOutStat
 	for key, d := range w.NetOut {
-		if judge.DeniedOnly(name, d.IP, d.Port) {
+		var denied bool
+		if d.Transport == TransportTCP || d.Transport == TransportUDP {
+			denied = judge.DeniedOnlyProto(name, d.IP, d.Port, d.Transport)
+		} else {
+			denied = judge.DeniedOnly(name, d.IP, d.Port)
+		}
+		if denied {
 			note(key, d.Connects+d.ConnectSyscalls)
 			dropped = append(dropped, d)
 			delete(w.NetOut, key)

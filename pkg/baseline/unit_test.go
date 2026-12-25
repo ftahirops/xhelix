@@ -145,12 +145,17 @@ func TestUnitNetFeatures(t *testing.T) {
 	a.ObserveUnit(unitEv(at, "ebpf.net", "net_bind", map[string]string{"dst_port": "443", "protocol": "tcp"}), o)
 
 	w := onlyWindow(t, a.FlushAll())
-	if len(w.NetOut) != 1 {
+	if len(w.NetOut) != 2 {
 		t.Fatalf("outbound destinations %v", w.NetOut)
 	}
-	d := w.NetOut["10.0.0.5|5432"]
-	if d == nil || d.Proto != "tcp" || d.Connects != 1 || d.ConnectSyscalls != 1 || d.BytesOut != 1200 || d.BytesIn != 300 {
+	d := w.NetOut["10.0.0.5|5432|tcp"]
+	if d == nil || d.Proto != "tcp" || d.Transport != "tcp" || d.Connects != 1 || d.ConnectSyscalls != 0 || d.BytesOut != 1200 || d.BytesIn != 300 {
 		t.Fatalf("dest %+v", d)
+	}
+	// The bare connect() syscall names no transport: it is its own record,
+	// never folded into TCP.
+	if u := w.NetOut["10.0.0.5|5432|unknown"]; u == nil || u.ConnectSyscalls != 1 || u.Proto != "" || u.BytesOut != 0 {
+		t.Fatalf("unknown-transport record %+v", u)
 	}
 	if strings.Join(d.Names, ",") != "db.internal" || strings.Join(d.SNIs, ",") != "db.internal" || NameMatch(d.Names, d.SNIs) != "match" {
 		t.Fatalf("names %v snis %v", d.Names, d.SNIs)
