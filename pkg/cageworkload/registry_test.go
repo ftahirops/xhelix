@@ -519,7 +519,7 @@ func TestRenderGatedDropIn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := "[Unit]\nAfter=xhelix.service\n\n[Service]\nSlice=xhelix-project1.slice\nExecCondition=+/usr/local/bin/xhelixctl cage verify project1\n"
+	want := "[Unit]\nAfter=xhelix.service\n\n[Service]\nSlice=xhelix-project1.slice\nExecCondition=+/usr/local/bin/xhelixctl cage verify --require-caged project1\n"
 	if !strings.Contains(got, want) {
 		t.Fatalf("gated drop-in:\n%s", got)
 	}

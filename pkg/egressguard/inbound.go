@@ -29,6 +29,12 @@ type InboundReceipt struct {
 	Generation uint64        `json:"generation"`
 	Ports      []InboundPort `json:"ports"`
 	ProgramIDs [2]uint32     `json:"program_ids"`
+	// Peers is the exact sorted set of inbound TCP peer rules the kernel
+	// enforces (who may open a connection to which local port), and
+	// PeerProgramID the effective cgroup_skb/ingress program. Both are absent
+	// in receipts written before peer filtering existed. See InboundPeerRule.
+	Peers         []InboundPeerRule `json:"peers,omitempty"`
+	PeerProgramID uint32            `json:"peer_program_id,omitempty"`
 }
 
 // Valid checks structure only (sorted, unique, valid ports, nonzero IDs); the
@@ -42,6 +48,17 @@ func (r InboundReceipt) Valid() bool {
 			return false
 		}
 		if i > 0 && !inboundPortLess(r.Ports[i-1], p) {
+			return false
+		}
+	}
+	if len(r.Peers) > bindPerPolicyLimit {
+		return false
+	}
+	for i, p := range r.Peers {
+		if p.Validate() != nil {
+			return false
+		}
+		if i > 0 && !peerRuleLess(r.Peers[i-1], p) {
 			return false
 		}
 	}
@@ -83,4 +100,97 @@ const bindPerPolicyLimit = 1024
 // InboundPolicyBackend is the optional inbound (bind) enforcement capability.
 type InboundPolicyBackend interface {
 	InstallInboundPolicy(WorkloadPolicyReceipt, []InboundPort) (InboundReceipt, error)
+}
+
+// Peer classes mirror pkg/baseline.PeerBucket. PeerAny ("") matches every peer.
+const (
+	PeerAny       = ""
+	PeerLoopback  = "loopback"
+	PeerLinkLocal = "link_local"
+	PeerPrivate   = "private"
+	PeerPublic    = "public"
+)
+
+// InboundPeerRule allows one peer class to open TCP connections to one local
+// port of a caged listener. Class "" means any peer. Only TCP is filtered;
+// UDP has no connection setup the hook can judge.
+type InboundPeerRule struct {
+	Port  uint16 `json:"port"`
+	Class string `json:"class,omitempty"`
+}
+
+// PeerClassID returns the kernel class number (0 = any) or false for a class
+// the kernel cannot judge ("unknown" and anything else are NOT enforceable).
+func PeerClassID(class string) (uint32, bool) {
+	switch class {
+	case PeerAny:
+		return 0, true
+	case PeerLoopback:
+		return 1, true
+	case PeerLinkLocal:
+		return 2, true
+	case PeerPrivate:
+		return 3, true
+	case PeerPublic:
+		return 4, true
+	}
+	return 0, false
+}
+
+func (r InboundPeerRule) Validate() error {
+	if r.Port == 0 {
+		return errors.New("egressguard: inbound peer rule port must be nonzero")
+	}
+	if _, ok := PeerClassID(r.Class); !ok {
+		return errors.New("egressguard: inbound peer rule class cannot be enforced: " + r.Class)
+	}
+	return nil
+}
+
+func peerRuleLess(a, b InboundPeerRule) bool {
+	if a.Port != b.Port {
+		return a.Port < b.Port
+	}
+	ia, _ := PeerClassID(a.Class)
+	ib, _ := PeerClassID(b.Class)
+	return ia < ib
+}
+
+// NormalizePeerRules validates, rejects duplicates and sorts.
+func NormalizePeerRules(rules []InboundPeerRule) ([]InboundPeerRule, error) {
+	if len(rules) > bindPerPolicyLimit {
+		return nil, errors.New("egressguard: oversized inbound peer rule list")
+	}
+	out := make([]InboundPeerRule, len(rules))
+	copy(out, rules)
+	for _, r := range out {
+		if err := r.Validate(); err != nil {
+			return nil, err
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return peerRuleLess(out[i], out[j]) })
+	for i := 1; i < len(out); i++ {
+		if out[i] == out[i-1] {
+			return nil, errors.New("egressguard: duplicate inbound peer rule")
+		}
+	}
+	return out, nil
+}
+
+// AnyPeerRules is the rule set of a bind-only policy: every TCP port in the
+// list accepts connections from any peer (the behaviour before peer rules).
+func AnyPeerRules(ports []InboundPort) []InboundPeerRule {
+	var out []InboundPeerRule
+	for _, p := range ports {
+		if p.Protocol == 6 {
+			out = append(out, InboundPeerRule{Port: p.Port})
+		}
+	}
+	return out
+}
+
+// InboundPeerPolicyBackend installs the bind() policy together with explicit
+// peer rules. InstallInboundPolicy (no rules given) means "any peer".
+type InboundPeerPolicyBackend interface {
+	InstallInboundPolicyPeers(WorkloadPolicyReceipt, []InboundPort, []InboundPeerRule) (InboundReceipt, error)
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 
 	"github.com/cilium/ebpf"
@@ -19,9 +20,38 @@ import (
 // cage's ACTIVE generation of xh_bind_ports. The policy row, the CLOSED/ACTIVE
 // protocol, the pins and the reconcile rules mirror the egress policy.
 
-var inboundHooks = [2]egressHookSpec{
+// The third hook is the peer filter (cgroup_skb/ingress): it judges the SYN of
+// every inbound TCP connection against xh_peer_rules.
+var inboundHooks = [3]egressHookSpec{
 	{name: bindProg4Name, attach: ebpf.AttachCGroupInet4Bind},
 	{name: bindProg6Name, attach: ebpf.AttachCGroupInet6Bind},
+	{name: peerProgName, attach: ebpf.AttachCGroupInetIngress},
+}
+
+const (
+	peerRulesName = "xh_peer_rules"
+	peerProgName  = "xh_peer_ingress"
+	peerRuleLimit = 16384
+)
+
+type peerRuleKey struct {
+	CGroupID uint64
+	Port     uint32
+	Class    uint32
+}
+
+func peerKey(cgroupID uint64, r InboundPeerRule) peerRuleKey {
+	id, _ := PeerClassID(r.Class)
+	return peerRuleKey{CGroupID: cgroupID, Port: uint32(r.Port), Class: id}
+}
+
+func peerClassName(id uint32) (string, bool) {
+	for _, n := range []string{PeerAny, PeerLoopback, PeerLinkLocal, PeerPrivate, PeerPublic} {
+		if v, _ := PeerClassID(n); v == id {
+			return n, true
+		}
+	}
+	return "", false
 }
 
 type bindPortKey struct {
@@ -31,7 +61,7 @@ type bindPortKey struct {
 }
 
 func isBindPinName(name string) bool {
-	return name == bindProg4Name || name == bindProg6Name
+	return name == bindProg4Name || name == bindProg6Name || name == peerProgName
 }
 
 // validateInboundABI rejects an object that lacks the inbound maps/programs or
@@ -42,9 +72,17 @@ func validateInboundABI(spec *ebpf.CollectionSpec) error {
 		qm == nil || qm.Type != ebpf.Hash || qm.MaxEntries != bindPortLimit || qm.KeySize != 16 || qm.ValueSize != 8 {
 		return errors.New("egressguard: BPF object is stale: it lacks the inbound (bind) policy maps; rebuild and install the matching xhelix-egressguard.o")
 	}
+	rm := spec.Maps[peerRulesName]
+	if rm == nil || rm.Type != ebpf.Hash || rm.MaxEntries != peerRuleLimit || rm.KeySize != 16 || rm.ValueSize != 8 {
+		return errors.New("egressguard: BPF object is stale: it lacks the inbound peer rule map; rebuild and install the matching xhelix-egressguard.o")
+	}
 	for _, hook := range inboundHooks {
 		prog := spec.Programs[hook.name]
-		if prog == nil || prog.AttachType != hook.attach || prog.Type != ebpf.CGroupSockAddr {
+		wantType := ebpf.CGroupSockAddr
+		if hook.name == peerProgName {
+			wantType = ebpf.CGroupSKB
+		}
+		if prog == nil || prog.AttachType != hook.attach || prog.Type != wantType {
 			return errors.New("egressguard: BPF object is stale: it lacks the cgroup/bind4 and cgroup/bind6 programs; rebuild and install the matching xhelix-egressguard.o")
 		}
 	}
@@ -58,6 +96,14 @@ func validateInboundABI(spec *ebpf.CollectionSpec) error {
 // leaves the policy CLOSED (every bind denied) and returns an error; the caller
 // then removes the whole cage.
 func (e *ebpfBackend) InstallInboundPolicy(receipt WorkloadPolicyReceipt, ports []InboundPort) (InboundReceipt, error) {
+	// No explicit peer rules: every TCP listener accepts any peer (the
+	// behaviour before peer filtering existed).
+	return e.InstallInboundPolicyPeers(receipt, ports, AnyPeerRules(ports))
+}
+
+// InstallInboundPolicyPeers is InstallInboundPolicy with explicit TCP peer
+// rules. A rule for a port the cage may not bind is rejected.
+func (e *ebpfBackend) InstallInboundPolicyPeers(receipt WorkloadPolicyReceipt, ports []InboundPort, peers []InboundPeerRule) (InboundReceipt, error) {
 	var out InboundReceipt
 	if e.mode != ModeEnforce {
 		return out, ErrEnforcementBackendUnavailable
@@ -68,6 +114,15 @@ func (e *ebpfBackend) InstallInboundPolicy(receipt WorkloadPolicyReceipt, ports 
 	norm, err := NormalizeInboundPorts(ports)
 	if err != nil {
 		return out, err
+	}
+	normPeers, err := NormalizePeerRules(peers)
+	if err != nil {
+		return out, err
+	}
+	for _, r := range normPeers {
+		if !slices.Contains(norm, InboundPort{Protocol: 6, Port: r.Port}) {
+			return out, fmt.Errorf("egressguard: peer rule for port %d without a TCP bind entry", r.Port)
+		}
 	}
 	cgroupID := receipt.CGroupID
 	e.mu.Lock()
@@ -93,12 +148,13 @@ func (e *ebpfBackend) InstallInboundPolicy(receipt WorkloadPolicyReceipt, ports 
 	if lerr := e.bindPols.Lookup(cgroupID, &existing); lerr == nil {
 		if existing.State == egressPolicyActive {
 			// Idempotent retry of an install whose reply was lost.
-			rec := &InboundReceipt{Generation: existing.Generation, Ports: norm}
+			rec := &InboundReceipt{Generation: existing.Generation, Ports: norm, Peers: normPeers}
 			ids, ierr := e.inboundProgramIDsLocked(cgroupID)
 			if ierr != nil {
 				return out, ierr
 			}
-			rec.ProgramIDs = ids
+			rec.ProgramIDs = [2]uint32{ids[0], ids[1]}
+			rec.PeerProgramID = ids[2]
 			if verr := e.verifyInboundReceiptLocked(cgroupID, rec); verr != nil {
 				return out, fmt.Errorf("egressguard: a different inbound policy is already active: %w", verr)
 			}
@@ -131,6 +187,9 @@ func (e *ebpfBackend) InstallInboundPolicy(receipt WorkloadPolicyReceipt, ports 
 		for _, p := range norm {
 			_ = e.bindPorts.Delete(bindKey(cgroupID, p))
 		}
+		for _, r := range normPeers {
+			_ = e.peerRules.Delete(peerKey(cgroupID, r))
+		}
 		if err := e.bindPols.Put(cgroupID, closed); err != nil {
 			return InboundReceipt{}, fmt.Errorf("%w; failed to restore CLOSED inbound policy: %v", cause, err)
 		}
@@ -155,6 +214,19 @@ func (e *ebpfBackend) InstallInboundPolicy(receipt WorkloadPolicyReceipt, ports 
 			return failClosed(fmt.Errorf("egressguard: verify staged inbound port: %w", err))
 		}
 	}
+	for _, r := range normPeers {
+		key := peerKey(cgroupID, r)
+		if err := e.peerRules.Put(key, egressAllowValue{Generation: gen}); err != nil {
+			return failClosed(fmt.Errorf("egressguard: stage inbound peer rule: %w", err))
+		}
+		var observed egressAllowValue
+		if err := e.peerRules.Lookup(key, &observed); err != nil || observed.Generation != gen {
+			if err == nil {
+				err = errors.New("generation mismatch")
+			}
+			return failClosed(fmt.Errorf("egressguard: verify staged inbound peer rule: %w", err))
+		}
+	}
 	active := egressPolicyState{Generation: gen, State: egressPolicyActive}
 	if err := e.bindPols.Put(cgroupID, active); err != nil {
 		return failClosed(fmt.Errorf("egressguard: activate inbound policy: %w", err))
@@ -164,7 +236,7 @@ func (e *ebpfBackend) InstallInboundPolicy(receipt WorkloadPolicyReceipt, ports 
 	if err != nil {
 		return failClosed(err)
 	}
-	rec := InboundReceipt{Generation: gen, Ports: norm, ProgramIDs: ids}
+	rec := InboundReceipt{Generation: gen, Ports: norm, Peers: normPeers, ProgramIDs: [2]uint32{ids[0], ids[1]}, PeerProgramID: ids[2]}
 	if err := e.verifyInboundReceiptLocked(cgroupID, &rec); err != nil {
 		return failClosed(err)
 	}
@@ -180,9 +252,11 @@ func bindKey(cgroupID uint64, p InboundPort) bindPortKey {
 
 // inboundProgramIDsLocked returns the program IDs of the owned links, and
 // proves they are the effective (only) bind programs of the cgroup.
-func (e *ebpfBackend) inboundProgramIDsLocked(cgroupID uint64) ([2]uint32, error) {
-	var owned, observed [2]uint32
-	if len(e.inLinks[cgroupID]) != len(inboundHooks) {
+func (e *ebpfBackend) inboundProgramIDsLocked(cgroupID uint64) ([3]uint32, error) {
+	var owned, observed [3]uint32
+	// Custody written before peer filtering holds only the two bind hooks
+	// (legacy): it keeps its bind-only semantics until the cage is removed.
+	if n := len(e.inLinks[cgroupID]); n != len(inboundHooks) && n != len(inboundHooks)-1 {
 		return owned, errors.New("egressguard: inbound hooks are not owned for this cgroup")
 	}
 	for i, l := range e.inLinks[cgroupID] {
@@ -203,8 +277,8 @@ func (e *ebpfBackend) inboundProgramIDsLocked(cgroupID uint64) ([2]uint32, error
 	return owned, nil
 }
 
-func (e *ebpfBackend) observeInboundIDsLocked(cgroupID uint64) ([2]uint32, error) {
-	var ids [2]uint32
+func (e *ebpfBackend) observeInboundIDsLocked(cgroupID uint64) ([3]uint32, error) {
+	var ids [3]uint32
 	root, err := cleanDedicatedRoot(e.root)
 	if err != nil {
 		return ids, err
@@ -333,11 +407,23 @@ func (e *ebpfBackend) verifyInboundReceiptLocked(cgroupID uint64, r *InboundRece
 			return errors.New("egressguard: inbound port set differs from workload receipt")
 		}
 	}
+	got2, err := e.inboundPeersLocked(cgroupID, r.Generation)
+	if err != nil {
+		return err
+	}
+	if len(got2) != len(r.Peers) {
+		return errors.New("egressguard: inbound peer rules differ from workload receipt")
+	}
+	for i := range got2 {
+		if got2[i] != r.Peers[i] {
+			return errors.New("egressguard: inbound peer rules differ from workload receipt")
+		}
+	}
 	ids, err := e.inboundProgramIDsLocked(cgroupID)
 	if err != nil {
 		return err
 	}
-	if ids != r.ProgramIDs {
+	if [2]uint32{ids[0], ids[1]} != r.ProgramIDs || ids[2] != r.PeerProgramID {
 		return errors.New("egressguard: inbound hook ownership differs from workload receipt")
 	}
 	return nil
@@ -369,6 +455,42 @@ func (e *ebpfBackend) inboundPortsLocked(cgroupID, generation uint64) ([]Inbound
 	return norm, nil
 }
 
+// inboundPeersLocked lists the cgroup's peer rules, sorted. A row of another
+// generation is an error.
+func (e *ebpfBackend) inboundPeersLocked(cgroupID, generation uint64) ([]InboundPeerRule, error) {
+	var rules []InboundPeerRule
+	it := e.peerRules.Iterate()
+	var key peerRuleKey
+	var value egressAllowValue
+	for it.Next(&key, &value) {
+		if key.CGroupID != cgroupID {
+			continue
+		}
+		name, ok := peerClassName(key.Class)
+		if value.Generation != generation || !ok || key.Port == 0 || key.Port > 65535 {
+			return nil, errors.New("egressguard: inbound peer rule does not match its generation")
+		}
+		rules = append(rules, InboundPeerRule{Port: uint16(key.Port), Class: name})
+	}
+	if err := it.Err(); err != nil {
+		return nil, fmt.Errorf("egressguard: enumerate inbound peer rules: %w", err)
+	}
+	return NormalizePeerRules(rules)
+}
+
+func (e *ebpfBackend) peerRuleKeysLocked(cgroupID uint64) ([]peerRuleKey, error) {
+	var keys []peerRuleKey
+	it := e.peerRules.Iterate()
+	var key peerRuleKey
+	var value egressAllowValue
+	for it.Next(&key, &value) {
+		if key.CGroupID == cgroupID {
+			keys = append(keys, key)
+		}
+	}
+	return keys, it.Err()
+}
+
 // removeInboundLocked closes, empties and detaches the cgroup's inbound policy.
 // Absent state is success. The caller has proven the cgroup empty.
 func (e *ebpfBackend) removeInboundLocked(cgroupID uint64) error {
@@ -390,7 +512,11 @@ func (e *ebpfBackend) removeInboundLocked(cgroupID uint64) error {
 	if err := it.Err(); err != nil {
 		return fmt.Errorf("egressguard: enumerate inbound ports: %w", err)
 	}
-	if !hasRow && len(ports) == 0 && len(e.inLinks[cgroupID]) == 0 {
+	peerKeys, perr := e.peerRuleKeysLocked(cgroupID)
+	if perr != nil {
+		return fmt.Errorf("egressguard: enumerate inbound peer rules: %w", perr)
+	}
+	if !hasRow && len(ports) == 0 && len(peerKeys) == 0 && len(e.inLinks[cgroupID]) == 0 {
 		return nil
 	}
 	if hasRow {
@@ -404,6 +530,11 @@ func (e *ebpfBackend) removeInboundLocked(cgroupID uint64) error {
 	for _, k := range ports {
 		if err := e.bindPorts.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 			return fmt.Errorf("egressguard: remove inbound port: %w", err)
+		}
+	}
+	for _, k := range peerKeys {
+		if err := e.peerRules.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return fmt.Errorf("egressguard: remove inbound peer rule: %w", err)
 		}
 	}
 	if len(e.inLinks[cgroupID]) != 0 {
@@ -423,7 +554,7 @@ func (e *ebpfBackend) removeInboundLocked(cgroupID uint64) error {
 	if err != nil {
 		return err
 	}
-	if ids != [2]uint32{} {
+	if ids != [3]uint32{} {
 		return errors.New("egressguard: inbound hooks remain after removal")
 	}
 	if hasRow {
@@ -466,6 +597,19 @@ func (e *ebpfBackend) loadPinnedInboundLocked(ids map[uint64]struct{}) error {
 	if err := pit.Err(); err != nil {
 		return fmt.Errorf("egressguard: iterate pinned inbound ports: %w", err)
 	}
+	rit := e.peerRules.Iterate()
+	var rkey peerRuleKey
+	var rvalue egressAllowValue
+	for rit.Next(&rkey, &rvalue) {
+		row, ok := rows[rkey.CGroupID]
+		_, known := peerClassName(rkey.Class)
+		if !ok || rvalue.Generation == 0 || rvalue.Generation != row.Generation || rkey.Port == 0 || rkey.Port > 65535 || !known {
+			return errors.New("egressguard: orphaned or mismatched pinned inbound peer rule; preserving state and refusing admission")
+		}
+	}
+	if err := rit.Err(); err != nil {
+		return fmt.Errorf("egressguard: iterate pinned inbound peer rules: %w", err)
+	}
 	for cg, row := range rows {
 		e.inState[cg] = row
 	}
@@ -492,7 +636,10 @@ func (e *ebpfBackend) loadPinnedInboundLinksLocked(cgroupID uint64) error {
 		}
 		return nil
 	}
-	if len(present) != len(inboundHooks) {
+	// Complete (bind4, bind6, peer ingress) or legacy (bind4, bind6 only, written
+	// before peer filtering existed: kept, bind-only, until the cage is removed).
+	legacy := len(present) == len(inboundHooks)-1 && !slices.Contains(present, peerProgName)
+	if len(present) != len(inboundHooks) && !legacy {
 		return errors.New("egressguard: incomplete pinned inbound hook set; preserving pins and refusing admission")
 	}
 	fd, _, err := openUniqueCgroup(e.root, cgroupID)
@@ -502,6 +649,9 @@ func (e *ebpfBackend) loadPinnedInboundLinksLocked(cgroupID uint64) error {
 	defer unix.Close(fd)
 	loaded := make([]link.Link, 0, len(inboundHooks))
 	for _, hook := range inboundHooks {
+		if legacy && hook.name == peerProgName {
+			continue
+		}
 		owned, err := link.LoadPinnedLink(filepath.Join(dir, hook.name), nil)
 		if err != nil {
 			closeLinks(loaded)
@@ -540,6 +690,15 @@ func (e *ebpfBackend) pruneVanishedInboundLocked(id uint64) error {
 	for _, k := range ports {
 		if err := e.bindPorts.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
 			return fmt.Errorf("delete inbound port: %w", err)
+		}
+	}
+	peerKeys, err := e.peerRuleKeysLocked(id)
+	if err != nil {
+		return err
+	}
+	for _, k := range peerKeys {
+		if err := e.peerRules.Delete(k); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			return fmt.Errorf("delete inbound peer rule: %w", err)
 		}
 	}
 	delete(e.inState, id)

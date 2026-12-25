@@ -103,11 +103,25 @@ func (p *Protector) Harden() {
 		}
 	}
 
+	p.recordBaseline()
+}
+
+// recordBaseline hashes the running binary and (when present) the config.
+// An absent config is legitimate (xhelix runs on defaults); an unhashable
+// binary leaves no baseline, which Verify reports instead of passing.
+func (p *Protector) recordBaseline() {
 	if p.binary != "" {
-		hash, err := hashFile(p.binary)
-		if err == nil {
+		if hash, err := hashFile(p.binary); err == nil {
 			p.integrity["binary"] = hash
 			p.log.Info("selfprotect: baseline binary hash", "sha256", hash)
+		} else {
+			p.log.Warn("selfprotect: cannot baseline binary", "err", err)
+		}
+	}
+	if p.config != "" {
+		if hash, err := hashFile(p.config); err == nil {
+			p.integrity["config"] = hash
+			p.log.Info("selfprotect: baseline config hash", "sha256", hash)
 		}
 	}
 }
@@ -115,6 +129,13 @@ func (p *Protector) Harden() {
 // Verify checks the running binary and config against baselines.
 func (p *Protector) Verify() []IntegrityFinding {
 	var findings []IntegrityFinding
+	if p.integrity["binary"] == "" {
+		findings = append(findings, IntegrityFinding{
+			What:   "binary",
+			Path:   p.binary,
+			Reason: "no baseline recorded: integrity cannot be asserted",
+		})
+	}
 	for what, want := range p.integrity {
 		var path string
 		switch what {

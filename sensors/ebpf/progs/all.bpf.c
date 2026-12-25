@@ -54,6 +54,7 @@ enum xh_event_kind {
     XH_EV_FILE_WRITE     = 34,
     XH_EV_FILE_TAINT_HIT = 35,
     XH_EV_CGROUP_MOVE    = 36,
+    XH_EV_UNIX_CONNECT   = 37,
 };
 
 /* Kind flag bits. Bit 31 marks the v2 process-generation extension; bit 30
@@ -491,11 +492,20 @@ struct {
    tracepoint below uses it to put a slice into xh_scope AT CREATION TIME, so
    a process started in a brand-new (or recreated) slice is in scope from its
    first instruction instead of after the next userspace refresh. */
+#define XH_SLICE_PATH_MAX 96
+/* The value carries the FULL registered path: the 64-bit FNV key is only an
+   index, and the hook compares the path bytes, so a cgroup crafted to collide
+   with a registered slice's hash is NOT put in scope under its identity. */
+struct xh_scope_name {
+    __u32 idx;
+    __u32 len; /* path length without the NUL */
+    char  path[XH_SLICE_PATH_MAX];
+};
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(max_entries, 1024);
     __type(key, __u64);
-    __type(value, __u32);
+    __type(value, struct xh_scope_name);
 } xh_scope_names SEC(".maps");
 
 struct {
@@ -1672,9 +1682,31 @@ struct {
     __type(value, struct xh_fork_rl);
 } xh_fork_rl_map SEC(".maps");
 
-static __always_inline int xh_fork_admit(void) {
+/* Scoped mode: the limiter is PER WORKLOAD SLICE (a per-CPU hash keyed by the
+   slice id), and only in-scope forks consume it, so a fork storm in one
+   workload or any out-of-scope process cannot exhaust another workload's
+   budget. A refused fork is charged to the slice (xh_scope_account). Host
+   mode (slice 0) keeps the single per-CPU window. */
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+    __uint(max_entries, 1024);
+    __type(key, __u64);
+    __type(value, struct xh_fork_rl);
+} xh_fork_rl_slice SEC(".maps");
+
+static __always_inline int xh_fork_admit(__u64 slice) {
     __u32 zero = 0;
-    struct xh_fork_rl *rl = bpf_map_lookup_elem(&xh_fork_rl_map, &zero);
+    struct xh_fork_rl *rl;
+    if (slice) {
+        rl = bpf_map_lookup_elem(&xh_fork_rl_slice, &slice);
+        if (!rl) {
+            struct xh_fork_rl fresh = { .window_start_ns = bpf_ktime_get_ns(), .count = 0 };
+            bpf_map_update_elem(&xh_fork_rl_slice, &slice, &fresh, BPF_NOEXIST);
+            rl = bpf_map_lookup_elem(&xh_fork_rl_slice, &slice);
+        }
+    } else {
+        rl = bpf_map_lookup_elem(&xh_fork_rl_map, &zero);
+    }
     if (!rl) return 1;
     __u64 now = bpf_ktime_get_ns();
     if (now - rl->window_start_ns >= XH_FORK_WINDOW_NS) {
@@ -1687,6 +1719,7 @@ static __always_inline int xh_fork_admit(void) {
         __u32 idx = XH_STAT_FORK_RATE_LIMITED;
         __u64 *c = bpf_map_lookup_elem(&xh_reserve_stats, &idx);
         if (c) __sync_fetch_and_add(c, 1);
+        xh_scope_account(slice, 1);
         return 0;
     }
     rl->count++;
@@ -1701,8 +1734,11 @@ int raw_tp_proc_fork(struct bpf_raw_tracepoint_args *ctx) {
     __u32 child_pid = BPF_CORE_READ(child, pid);
     __u32 child_tgid = BPF_CORE_READ(child, tgid);
     if (child_pid == 0 || child_pid != child_tgid) return 0; /* thread, not a process */
-    if (!xh_fork_admit()) return 0;
-    struct xh_proc_fork_evt *e = xh_reserve(sizeof(*e));
+    /* Scope first: an out-of-scope fork neither consumes a budget nor is it counted. */
+    __u64 slice = 0;
+    if (!xh_in_scope(&slice)) return 0;
+    if (!xh_fork_admit(slice)) return 0;
+    struct xh_proc_fork_evt *e = xh_reserve_core(sizeof(*e), slice, 0, 1);
     if (!e) return 0;
     xh_fill_hdr(&e->hdr, XH_EV_PROC_FORK);
     e->child_pid = child_tgid;
@@ -1917,12 +1953,17 @@ struct {
 SEC("uprobe/SSL_read")
 int up_ssl_read_entry(struct pt_regs *ctx) {
     if (xh_is_self()) return 0;
+    /* Scope first: an out-of-scope process must not occupy the shared map; an
+       insert failure is charged to the workload it belongs to. */
+    __u64 slice = 0;
+    if (!xh_scope_lookup(&slice)) return 0;
     __u64 tid = bpf_get_current_pid_tgid();
     struct xh_ssl_ctx c = {
         .buf_addr = (__u64)PT_REGS_PARM2(ctx),
         .num      = (__u64)PT_REGS_PARM3(ctx),
     };
-    bpf_map_update_elem(&xh_ssl_ctx_map, &tid, &c, BPF_ANY);
+    if (bpf_map_update_elem(&xh_ssl_ctx_map, &tid, &c, BPF_ANY) != 0)
+        xh_scope_account(slice, 1);
     return 0;
 }
 
@@ -2216,12 +2257,17 @@ static __always_inline void xh_save_netbytes_ctx(struct sock *sk,
                                                   __u8 protocol,
                                                   struct msghdr *msg) {
     if (xh_is_self() || !sk) return;
+    /* Scope first: only a workload's own calls occupy the shared map, and an
+       insert failure is charged to that workload (not just the global counter). */
+    __u64 slice = 0;
+    if (!xh_scope_lookup(&slice)) return;
     __u64 key = bpf_get_current_pid_tgid();
     struct xh_netbytes_ctx c = {
         .sk = (__u64)sk, .dir = dir, .quic = quic, .protocol = protocol,
         .msg = (__u64)msg,
     };
     if (bpf_map_update_elem(&xh_netbytes_ctx_map, &key, &c, BPF_ANY) != 0) {
+        xh_scope_account(slice, 1);
         __u32 dropped = 1;
         __u64 *count = bpf_map_lookup_elem(&xh_reserve_stats, &dropped);
         if (count) __sync_fetch_and_add(count, 1);
@@ -2562,6 +2608,8 @@ static __always_inline int xh_emit_net_bytes_now(struct sock *sk,
     return 1;
 }
 
+static __always_inline int xh_iter_segs(struct msghdr *msg, __u64 *b0, __u64 *l0,
+                                        __u64 *b1, __u64 *l1);
 /* xh_maybe_capture_db — capture the leading bytes of an outbound write to a
    backing-store port so userspace can derive a coarse (verb, object). Uses the
    ITER_UBUF single-buffer case (msg_iter.__ubuf_iovec.iov_base) — the common
@@ -2579,19 +2627,30 @@ static __always_inline void xh_maybe_capture_db(struct sock *sk,
     dport = bpf_ntohs(dport);
     if (dport != 3306 && dport != 5432 && dport != 6379) return;
 
-    void *base = (void *)BPF_CORE_READ(msg, msg_iter.__ubuf_iovec.iov_base);
-    if (!base) return;
+    /* The first segment of either iterator type (ITER_UBUF, or the first
+       iovec of ITER_IOVEC: writev / sendmsg with 2+ segments). The old code
+       read the ubuf union member for both, and for an iovec that member holds
+       the KERNEL pointer to the iovec array, so the user read failed and an
+       event with dlen=cap and zero bytes was emitted. */
+    __u64 base = 0, seglen = 0, b1 = 0, l1 = 0;
+    if (!xh_iter_segs(msg, &base, &seglen, &b1, &l1) || !base) return;
 
     __u32 cap = size;
+    if (seglen < cap) cap = (__u32)seglen;
     if (cap > XH_DB_BUF_MAX) cap = XH_DB_BUF_MAX;
+    if (cap == 0) return;
+
+    /* Read BEFORE reserving: a failed read emits nothing (no event of zeros). */
+    __u8 buf[XH_DB_BUF_MAX] = {};
+    if (bpf_probe_read_user(buf, cap & 0xff, (void *)base) != 0)
+        return;
 
     struct xh_dbquery_evt *e = xh_reserve(sizeof(*e));
     if (!e) return;
     xh_fill_hdr(&e->hdr, XH_EV_DB_QUERY);
     e->dport = dport;
     e->dlen = (__u16)cap;
-    __builtin_memset(e->data, 0, sizeof(e->data));
-    bpf_probe_read_user(e->data, cap, base);
+    __builtin_memcpy(e->data, buf, sizeof(buf));
     bpf_ringbuf_submit(e, 0);
 }
 
@@ -3345,6 +3404,8 @@ static __always_inline void xh_dns_stash_recv(struct sock *sk, struct msghdr *ms
     /* Capture disabled: nothing below may cost anything. */
     __u32 rate = 0;
     if (!xh_dnscap_rate(&rate)) return;
+    __u64 dslice = 0;
+    if (!xh_scope_lookup(&dslice)) return; /* scope first: out-of-scope tasks never occupy the map */
     /* A context still present for this thread means its kretprobe never ran
        (kretprobe maxactive exhausted / missed return). Drop it so the next
        return cannot consume a stale buffer, and count the loss. */
@@ -3367,8 +3428,10 @@ static __always_inline void xh_dns_stash_recv(struct sock *sk, struct msghdr *ms
     struct xh_dns_recv r = { .sk = (__u64)sk, .msg = (__u64)msg, .proto = proto };
     __u64 b1, l1;
     if (!xh_iter_segs(msg, &r.base, &r.len, &b1, &l1)) return;
-    if (bpf_map_update_elem(&xh_dns_recv_ctx, &tid, &r, BPF_ANY) != 0)
+    if (bpf_map_update_elem(&xh_dns_recv_ctx, &tid, &r, BPF_ANY) != 0) {
         xh_stat_inc(XH_STAT_DNS_ADMISSION);
+        xh_scope_account(dslice, 1);
+    }
 }
 
 /* Recv-path return: copy what was actually delivered (≤512 bytes). */
@@ -3508,16 +3571,46 @@ struct xh_cgroup_move_evt {
     __u32 threadgroup;
 };
 
+/* The cage slice (xh_scope id) of an ARBITRARY task, 0 when it is in none.
+   The task's default-hierarchy cgroup's ancestor at the slice level. Used by
+   the move hook below, where the mover (current) can be outside every
+   workload (root, or the service manager) while the task it moves is inside. */
+static __always_inline __u64 xh_task_slice(struct task_struct *t) {
+    if (!t)
+        return 0;
+    struct css_set *cs = BPF_CORE_READ(t, cgroups);
+    if (!cs)
+        return 0;
+    struct cgroup *cg = BPF_CORE_READ(cs, dfl_cgrp);
+    if (!cg || BPF_CORE_READ(cg, level) < XH_SCOPE_LEVEL)
+        return 0;
+    struct cgroup *anc = NULL;
+    if (bpf_probe_read_kernel(&anc, sizeof(anc), &cg->ancestors[XH_SCOPE_LEVEL]) != 0 || !anc)
+        return 0;
+    __u64 id = BPF_CORE_READ(anc, kn, id);
+    if (!id || !bpf_map_lookup_elem(&xh_scope, &id))
+        return 0;
+    return id;
+}
+
 SEC("kprobe/cgroup_attach_task")
 int kp_cgroup_attach_task(struct pt_regs *ctx) {
     if (!xh_scope_mode_on())
         return 0;
-    __u64 slice = 0;
-    if (!xh_scope_lookup(&slice) || !slice)
-        return 0;
     struct cgroup *dst = (struct cgroup *)PT_REGS_PARM1(ctx);
     struct task_struct *leader = (struct task_struct *)PT_REGS_PARM2(ctx);
-    struct xh_cgroup_move_evt *e = xh_reserve(sizeof(*e));
+    /* Reported when the MOVER is in scope (a workload process moving itself or
+       a child) OR the MOVED task is: a mover outside every workload (root from
+       a shell, a cron job) taking a workload process out of its slice is the
+       same escape and was invisible when only the mover was judged. The task
+       still sits in its source cgroup here (this runs before the move). */
+    __u64 slice = 0;
+    if (!xh_scope_lookup(&slice) || !slice) {
+        slice = xh_task_slice(leader);
+        if (!slice)
+            return 0;
+    }
+    struct xh_cgroup_move_evt *e = xh_reserve_core(sizeof(*e), slice, 0, 1);
     if (!e)
         return 0;
     xh_fill_hdr(&e->hdr, XH_EV_CGROUP_MOVE);
@@ -3565,7 +3658,6 @@ int tp_cgroup_attach_task(struct trace_event_raw_cgroup_migrate *ctx) {
    task can enter it. If the slice's path hashes to a registered workload name
    (xh_scope_names, filled by userspace) the new cgroup id goes straight into
    xh_scope, with its accounting entry. */
-#define XH_SLICE_PATH_MAX 96
 SEC("tp/cgroup/cgroup_mkdir")
 int tp_cgroup_mkdir(struct trace_event_raw_cgroup *ctx) {
     if (ctx->level != XH_SCOPE_LEVEL || !xh_scope_mode_on())
@@ -3583,9 +3675,18 @@ int tp_cgroup_mkdir(struct trace_event_raw_cgroup *ctx) {
         h ^= (__u8)path[i];
         h *= 0x100000001b3ULL;
     }
-    __u32 *idx = bpf_map_lookup_elem(&xh_scope_names, &h);
-    if (!idx)
+    struct xh_scope_name *nm = bpf_map_lookup_elem(&xh_scope_names, &h);
+    if (!nm)
         return 0;
+    if (nm->len != (__u32)(n - 1))
+        return 0;
+    for (int i = 0; i < XH_SLICE_PATH_MAX - 1; i++) {
+        if (i >= n - 1)
+            break;
+        if (path[i] != nm->path[i])
+            return 0; /* same hash, different path: not the registered slice */
+    }
+    __u32 *idx = &nm->idx;
     __u64 id = ctx->id;
     struct xh_scope_acct fresh = {};
     if (bpf_map_update_elem(&xh_scope_acct, &id, &fresh, BPF_NOEXIST) != 0 &&
@@ -3624,6 +3725,233 @@ int kp_cgroup_post_fork(struct pt_regs *ctx) {
     e->threadgroup = 2; /* 2 = placed at fork (CLONE_INTO_CGROUP) */
     bpf_ringbuf_submit(e, 0);
     return 0;
+}
+
+/* ---- AF_UNIX connects of caged workloads (scoped mode only).
+   The cage restricts a workload's own connect(2) to IP destinations; a unix
+   socket to an UNCAGED local service (a relay, a docker.sock) is a way out the
+   cage does not see. Hooked in the kernel at the LSM call sites, after the
+   peer was looked up: security_unix_stream_connect (stream/seqpacket
+   connect) and security_unix_may_send (datagram connect and each send). The
+   path is the PEER's bound name, read from kernel memory: it cannot be raced
+   by a thread rewriting the user's sockaddr, follows symlinks (a link to
+   docker.sock reports docker.sock) and covers io_uring. An unbound peer
+   (socketpair, unnamed) has no name and is not reported.
+   Volume control, per workload: the same (slice, name) at most once per 5 s,
+   and at most 64 reports per slice per 10 s, then the rest are counted in
+   xh_unix_stats[1] and dropped (the first 64 distinct names already alert). */
+struct xh_unix_evt {
+    struct xh_event_hdr hdr;
+    __u64 slice;  /* cage slice id of the connecting workload (resolved without /proc: the client may be gone) */
+    __u32 len;    /* valid bytes of path (sun_path as bound; abstract names start with a NUL) */
+    __u32 flavor; /* 0 = stream connect, 1 = datagram */
+    char  path[108];
+};
+
+struct xh_uconn_key { __u64 slice; __u64 hash; };
+/* n = reports in the window for ordinary names, hi = for LOOSE host-authority
+   look-alikes (their own capped budget), over = ordinary reports refused,
+   hi_over = loose look-alike reports refused (both cumulative; userspace
+   reads them and alerts when they grow). A connect to an EXACT host-authority
+   path (xh_unix_exact_hi) uses no budget at all. */
+struct xh_unix_budget_val { __u64 window_start; __u64 n; __u64 hi; __u64 over; __u64 hi_over; };
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 4096);
+    __type(key, struct xh_uconn_key);
+    __type(value, __u64);
+} xh_unix_seen SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 256);
+    __type(key, __u64);
+    __type(value, struct xh_unix_budget_val);
+} xh_unix_budget SEC(".maps");
+
+/* [0] reports emitted, [1] over the per-slice budget, [2] suppressed as repeats */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 4);
+    __type(key, __u32);
+    __type(value, __u64);
+} xh_unix_stats SEC(".maps");
+
+#define XH_UNIX_REPEAT_NS  5000000000ULL
+#define XH_UNIX_BUDGET_WIN 10000000000ULL
+#define XH_UNIX_BUDGET_MAX 64
+/* Host-authority sockets (docker, containerd, the system bus, systemd private,
+   ssh agent) have their OWN budget: decoy connects to many throwaway names
+   exhaust the ordinary one and must not hide a later connect to docker.sock. */
+#define XH_UNIX_HI_BUDGET_MAX 64
+
+/* Compare the tail / head of the bound name with a literal. The name buffer is
+   128 bytes and every index is masked, so the verifier sees a bounded access. */
+#define XH_UNIX_SUFFIX(P, N, LIT) ({                                           \
+    int _l = (int)sizeof(LIT) - 1;                                              \
+    int _ok = (N) >= _l;                                                        \
+    _Pragma("unroll")                                                           \
+    for (int _i = 0; _i < _l; _i++)                                             \
+        if (_ok && (P)[((N) - _l + _i) & 0x7f] != (LIT)[_i]) _ok = 0;           \
+    _ok; })
+#define XH_UNIX_PREFIX(P, N, LIT) ({                                           \
+    int _l = (int)sizeof(LIT) - 1;                                              \
+    int _ok = (N) >= _l;                                                        \
+    _Pragma("unroll")                                                           \
+    for (int _i = 0; _i < _l; _i++)                                             \
+        if (_ok && (P)[_i & 0x7f] != (LIT)[_i]) _ok = 0;                        \
+    _ok; })
+
+/* The real host-authority sockets, matched by EXACT full path (the same list
+   as pipeline.highRiskExact, /var/run spelled out). A workload cannot create
+   a socket at these paths, so a name that matches here is the real service and
+   needs no budget: the 5 s per-name repeat suppression bounds its volume. */
+#define XH_UNIX_EXACT(P, N, LIT) ({                                            \
+    int _l = (int)sizeof(LIT) - 1;                                              \
+    int _ok = (N) == _l;                                                        \
+    _Pragma("unroll")                                                           \
+    for (int _i = 0; _i < _l; _i++)                                             \
+        if (_ok && (P)[_i & 0x7f] != (LIT)[_i]) _ok = 0;                        \
+    _ok; })
+static __always_inline int xh_unix_exact_hi(const char *p, int n) {
+    return XH_UNIX_EXACT(p, n, "/run/docker.sock") || XH_UNIX_EXACT(p, n, "/var/run/docker.sock") ||
+           XH_UNIX_EXACT(p, n, "/run/podman/podman.sock") || XH_UNIX_EXACT(p, n, "/var/run/podman/podman.sock") ||
+           XH_UNIX_EXACT(p, n, "/run/containerd/containerd.sock") || XH_UNIX_EXACT(p, n, "/var/run/containerd/containerd.sock") ||
+           XH_UNIX_EXACT(p, n, "/run/crio/crio.sock") || XH_UNIX_EXACT(p, n, "/var/run/crio/crio.sock") ||
+           XH_UNIX_EXACT(p, n, "/run/cri-dockerd.sock") || XH_UNIX_EXACT(p, n, "/var/run/cri-dockerd.sock") ||
+           XH_UNIX_EXACT(p, n, "/run/dbus/system_bus_socket") || XH_UNIX_EXACT(p, n, "/var/run/dbus/system_bus_socket") ||
+           XH_UNIX_EXACT(p, n, "/run/systemd/private") || XH_UNIX_EXACT(p, n, "/var/run/systemd/private") ||
+           XH_UNIX_EXACT(p, n, "/run/snapd.socket") || XH_UNIX_EXACT(p, n, "/var/run/snapd.socket") ||
+           XH_UNIX_EXACT(p, n, "/run/lxd/unix.socket") || XH_UNIX_EXACT(p, n, "/var/lib/lxd/unix.socket") ||
+           XH_UNIX_EXACT(p, n, "/var/snap/lxd/common/lxd/unix.socket");
+}
+
+/* LOOSE look-alikes: a conservative mirror of pipeline.ClassifyUnixSocket's
+   pattern rules. A workload can bind a name like this itself, so it only gets
+   its own small capped budget (never the exact names' free pass). Path suffix
+   rules never apply to an abstract name (first byte NUL): only the abstract
+   prefixes below do. */
+static __always_inline int xh_unix_high_risk(const char *p, int n) {
+    if (n > 0 && p[0] == 0)
+        return XH_UNIX_PREFIX(p, n, "\0/org/freedesktop/systemd1") || XH_UNIX_PREFIX(p, n, "\0/org/freedesktop/dbus") ||
+               XH_UNIX_PREFIX(p, n, "\0dbus-");
+    return XH_UNIX_SUFFIX(p, n, "docker.sock") || XH_UNIX_SUFFIX(p, n, "podman.sock") ||
+           XH_UNIX_SUFFIX(p, n, "containerd.sock") || XH_UNIX_SUFFIX(p, n, "containerd-debug.sock") ||
+           XH_UNIX_SUFFIX(p, n, "crio.sock") || XH_UNIX_SUFFIX(p, n, "cri-dockerd.sock") ||
+           XH_UNIX_SUFFIX(p, n, "system_bus_socket") || XH_UNIX_SUFFIX(p, n, "/systemd/private") ||
+           XH_UNIX_SUFFIX(p, n, "/snapd.socket") || XH_UNIX_SUFFIX(p, n, "/unix.socket") ||
+           XH_UNIX_SUFFIX(p, n, "/keyring/ssh") || XH_UNIX_SUFFIX(p, n, "/openssh_agent") ||
+           XH_UNIX_PREFIX(p, n, "/run/docker/") || XH_UNIX_PREFIX(p, n, "/var/run/docker/") ||
+           XH_UNIX_PREFIX(p, n, "/tmp/ssh-") || XH_UNIX_PREFIX(p, n, "/run/user/");
+}
+
+static __always_inline void xh_unix_stat(__u32 idx) {
+    __u64 *v = bpf_map_lookup_elem(&xh_unix_stats, &idx);
+    if (v) __sync_fetch_and_add(v, 1);
+}
+
+static __always_inline int xh_unix_report(struct sock *peer, __u32 flavor) {
+    if (!peer || !xh_scope_mode_on() || xh_is_self())
+        return 0;
+    __u64 slice = 0;
+    if (!xh_scope_lookup(&slice) || !slice)
+        return 0;
+    struct unix_address *a = BPF_CORE_READ((struct unix_sock *)peer, addr);
+    if (!a)
+        return 0;
+    int alen = BPF_CORE_READ(a, len);
+    int n = alen - 2; /* offsetof(struct sockaddr_un, sun_path) */
+    if (n <= 0)
+        return 0;
+    if (n > 108)
+        n = 108;
+    char path[128] = {};
+    if (bpf_probe_read_kernel(path, n & 0x7f, (const char *)a->name + 2) != 0)
+        return 0;
+    /* a pathname socket's bound length includes its NUL: judge the name without it */
+    int hn = n;
+    if (hn > 0 && path[(hn - 1) & 0x7f] == 0)
+        hn--;
+    int exact = xh_unix_exact_hi(path, hn);
+    int high = !exact && xh_unix_high_risk(path, hn);
+    __u64 h = 0xcbf29ce484222325ULL; /* FNV-1a 64 over the valid bytes */
+    for (int i = 0; i < 108; i++) {
+        if (i >= n)
+            break;
+        h ^= (__u8)path[i];
+        h *= 0x100000001b3ULL;
+    }
+    __u64 now = bpf_ktime_get_ns();
+    struct xh_uconn_key k = { .slice = slice, .hash = h };
+    __u64 *seen = bpf_map_lookup_elem(&xh_unix_seen, &k);
+    if (seen && now - *seen < XH_UNIX_REPEAT_NS) {
+        xh_unix_stat(2);
+        return 0;
+    }
+    struct xh_unix_budget_val *b = bpf_map_lookup_elem(&xh_unix_budget, &slice);
+    if (!b) {
+        struct xh_unix_budget_val nb = { .window_start = now };
+        bpf_map_update_elem(&xh_unix_budget, &slice, &nb, BPF_NOEXIST);
+        b = bpf_map_lookup_elem(&xh_unix_budget, &slice);
+        if (!b)
+            return 0;
+    }
+    if (now - b->window_start >= XH_UNIX_BUDGET_WIN) {
+        b->window_start = now;
+        b->n = 0;
+        b->hi = 0;
+    }
+    if (exact) {
+        /* the real host-authority socket: no budget, the per-name repeat
+           suppression above bounds it */
+    } else if (high) {
+        if (b->hi >= XH_UNIX_HI_BUDGET_MAX) {
+            /* a refused look-alike is its OWN counter (hi_over): userspace
+               raises a distinct critical alert, never "an ordinary flood" */
+            b->hi_over++;
+            xh_unix_stat(1);
+            xh_scope_account(slice, 1);
+            return 0;
+        }
+        b->hi++;
+    } else {
+        if (b->n >= XH_UNIX_BUDGET_MAX) {
+            /* Counted, charged to the workload, and surfaced: userspace alerts
+               when `over` grows (the first 64 distinct names already alerted). */
+            b->over++;
+            xh_unix_stat(1);
+            xh_scope_account(slice, 1);
+            return 0;
+        }
+        b->n++;
+    }
+    bpf_map_update_elem(&xh_unix_seen, &k, &now, BPF_ANY);
+    /* a host-authority connect is HIGH priority (never shed as LOW traffic) */
+    struct xh_unix_evt *e = xh_reserve_core(sizeof(*e), slice, (exact || high) ? 0 : 1, 1);
+    if (!e)
+        return 0;
+    xh_fill_hdr(&e->hdr, XH_EV_UNIX_CONNECT);
+    e->slice = slice;
+    e->len = n;
+    e->flavor = flavor;
+    __builtin_memcpy(e->path, path, sizeof(e->path));
+    bpf_ringbuf_submit(e, 0);
+    xh_unix_stat(0);
+    return 0;
+}
+
+SEC("kprobe/security_unix_stream_connect")
+int kp_unix_stream_connect(struct pt_regs *ctx) {
+    return xh_unix_report((struct sock *)PT_REGS_PARM2(ctx), 0);
+}
+
+SEC("kprobe/security_unix_may_send")
+int kp_unix_may_send(struct pt_regs *ctx) {
+    struct socket *other = (struct socket *)PT_REGS_PARM2(ctx);
+    if (!other)
+        return 0;
+    return xh_unix_report(BPF_CORE_READ(other, sk), 1);
 }
 
 static __always_inline int xh_emit_net_close(struct sock *sk, __u32 protocol) {

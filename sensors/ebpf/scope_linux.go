@@ -67,12 +67,8 @@ func (a scopeAcct) add(o scopeAcct) scopeAcct {
 // the path has no such form or is too long for the kernel hook (96 bytes); such
 // a slice is still put in scope by the refresh, just not at creation.
 func sliceNameHash(path string) (uint64, bool) {
-	i := strings.LastIndex(path, "/xhelix.slice/")
-	if i < 0 {
-		return 0, false
-	}
-	rel := path[i:]
-	if len(rel) >= 96 {
+	rel, ok := sliceRel(path)
+	if !ok {
 		return 0, false
 	}
 	h := uint64(0xcbf29ce484222325)
@@ -81,6 +77,56 @@ func sliceNameHash(path string) (uint64, bool) {
 		h *= 0x100000001b3
 	}
 	return h, true
+}
+
+// sliceRel is the part of a slice path the kernel hook sees.
+func sliceRel(path string) (string, bool) {
+	i := strings.LastIndex(path, "/xhelix.slice/")
+	if i < 0 {
+		return "", false
+	}
+	rel := path[i:]
+	if len(rel) >= 96 {
+		return "", false
+	}
+	return rel, true
+}
+
+// scopeNameVal mirrors struct xh_scope_name: the index AND the full registered
+// path, which the cgroup_mkdir hook compares byte for byte (the FNV key alone
+// is not collision resistant).
+type scopeNameVal struct {
+	Idx  uint32
+	Len  uint32
+	Path [96]byte
+}
+
+func newScopeNameVal(idx uint32, path string) (scopeNameVal, bool) {
+	rel, ok := sliceRel(path)
+	if !ok {
+		return scopeNameVal{}, false
+	}
+	v := scopeNameVal{Idx: idx, Len: uint32(len(rel))}
+	copy(v.Path[:], rel)
+	return v, true
+}
+
+// adoptableKernelSlice: a cgroup id the kernel put in xh_scope (cgroup_mkdir)
+// is adopted only when the registered path of its workload index resolves, NOW,
+// to that very id (inoOf stats the path; 0 = absent). Anything else is
+// evicted and never counted. A fresh stat, not the refresh's earlier one: a
+// slice created while this refresh runs is legitimate and must stay.
+func adoptableKernelSlice(id uint64, idx uint32, idxPath map[uint32]string, inoOf func(string) uint64) bool {
+	p, ok := idxPath[idx]
+	return ok && id != 0 && inoOf(p) == id
+}
+
+func statIno(path string) uint64 {
+	var st syscall.Stat_t
+	if err := syscall.Stat(path, &st); err != nil || st.Mode&syscall.S_IFMT != syscall.S_IFDIR {
+		return 0
+	}
+	return st.Ino
 }
 
 // initScope arms scoped collection. It fails (and the sensor does not start)
@@ -169,7 +215,11 @@ func (b *linuxBackend) refreshScopeIn(coll *ebpf.Collection) error {
 	if names := coll.Maps["xh_scope_names"]; names != nil {
 		for h, idx := range wantNames {
 			if cur, have := b.scope.names[h]; !have || cur != idx {
-				if err := names.Update(h, idx, ebpf.UpdateAny); err != nil {
+				val, ok := newScopeNameVal(idx, b.scope.idxPath[idx])
+				if !ok {
+					continue
+				}
+				if err := names.Update(h, val, ebpf.UpdateAny); err != nil {
 					note(err)
 					continue
 				}
@@ -198,9 +248,18 @@ func (b *linuxBackend) refreshScopeIn(coll *ebpf.Collection) error {
 		if _, known := b.scope.ids[kid]; known {
 			continue
 		}
-		if p, ok := b.scope.idxPath[kidx]; ok {
-			b.scope.ids[kid] = p
+		if adoptableKernelSlice(kid, kidx, b.scope.idxPath, statIno) {
+			b.scope.ids[kid] = b.scope.idxPath[kidx]
+			continue
 		}
+		// Not a slice this daemon resolved from a registered path (a hash
+		// collision, or a registered name recreated under another id before
+		// we looked): out of scope, its accounting dropped, never retired
+		// into a workload's totals.
+		if err := scope.Delete(kid); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			note(err)
+		}
+		_ = acct.Delete(kid)
 	}
 	for id := range b.scope.ids {
 		if _, keep := want[id]; !keep {
@@ -252,6 +311,7 @@ func (b *linuxBackend) scopeRefreshLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			_ = b.refreshScope()
+			b.pollUnixOver()
 		}
 	}
 }

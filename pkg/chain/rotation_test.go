@@ -35,7 +35,7 @@ func TestRotation_CapsBatchCount(t *testing.T) {
 	count := 0
 	for _, e := range entries {
 		// checkpoint.json is not a batch file.
-		if !e.IsDir() && e.Name() != CheckpointFile {
+		if !e.IsDir() && e.Name() != CheckpointFile && e.Name() != HeadFile {
 			count++
 		}
 	}
@@ -61,7 +61,7 @@ func TestRotation_ZeroMaxBatchesIsUnbounded(t *testing.T) {
 	}
 
 	entries, _ := os.ReadDir(dir)
-	if len(entries) != 10 {
+	if len(entries) != 11 { // 10 batches + head.json
 		t.Errorf("zero MaxBatches must keep all files; got %d", len(entries))
 	}
 }

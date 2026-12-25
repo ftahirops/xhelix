@@ -11,6 +11,9 @@ import (
 
 func TestSliceOwnersMapsReceiptsToWorkloads(t *testing.T) {
 	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	write := func(name string, rec Record, mode os.FileMode) {
 		raw, _ := json.Marshal(rec)
 		path := filepath.Join(dir, name+".json")

@@ -62,6 +62,9 @@ const (
 	// KindCgroupMove: a process of a registered workload moved a task to
 	// another cgroup (scoped mode only).
 	KindCgroupMove EventKind = 36
+	// KindUnixConnect: a process of a registered workload connected (or sent) to
+	// a bound unix socket (scoped mode only).
+	KindUnixConnect EventKind = 37
 )
 
 // String returns a stable, lowercase token for the kind.
@@ -103,6 +106,8 @@ func (k EventKind) String() string {
 		return "cap_set"
 	case KindCgroupMove:
 		return "cgroup_move"
+	case KindUnixConnect:
+		return "unix_connect"
 	case KindPivotRoot:
 		return "pivot_root"
 	case KindUnshare:

@@ -228,14 +228,55 @@ func TestWrongKeyDetected(t *testing.T) {
 	}
 }
 
-// Documents a known limit of the format: deleting the NEWEST batches
-// leaves a self-consistent prefix, so the verifier cannot flag it.
-func TestTailDropIsNotDetectable_KnownLimit(t *testing.T) {
+// Deleting the NEWEST batches: caught by the signed head record while it is left
+// behind; with it deleted too only an external anchor can tell.
+func TestTailDropDetectedByHeadRecordAndAnchors(t *testing.T) {
 	dir, key, files := fixture(t)
 	os.Remove(files[3])
 	code, out := runVerify(t, "--chain", dir, "--pub", key)
-	if code != 0 || !strings.Contains(out, "OK: 3 batches") {
+	if code != 1 || !strings.Contains(out, "truncated") {
+		t.Fatalf("head record: code=%d out=%q", code, out)
+	}
+	os.Remove(filepath.Join(dir, chain.HeadFile))
+	if code, out = runVerify(t, "--chain", dir, "--pub", key); code != 0 || !strings.Contains(out, "OK: 3 batches") {
 		t.Fatalf("code=%d out=%q", code, out)
+	}
+	if code, out = runVerify(t, "--chain", dir, "--pub", key, "--expect-min-batches", "4"); code != 1 || !strings.Contains(out, "truncated") {
+		t.Fatalf("expect-min-batches: code=%d out=%q", code, out)
+	}
+}
+
+// F2: an emptied or missing chain is a failure unless --allow-empty.
+func TestEmptyOrMissingChainFails(t *testing.T) {
+	_, key, _ := fixture(t)
+	empty := t.TempDir()
+	if code, out := runVerify(t, "--chain", empty, "--pub", key); code != 1 {
+		t.Fatalf("empty: code=%d out=%q", code, out)
+	}
+	if code, out := runVerify(t, "--chain", filepath.Join(empty, "nope"), "--pub", key); code != 1 {
+		t.Fatalf("missing: code=%d out=%q", code, out)
+	}
+	if code, out := runVerify(t, "--chain", empty, "--pub", key, "--allow-empty"); code != 0 {
+		t.Fatalf("allow-empty: code=%d out=%q", code, out)
+	}
+}
+
+func TestExpectHeadFlag(t *testing.T) {
+	dir, key, _ := fixture(t)
+	_, out := runVerify(t, "--chain", dir, "--pub", key)
+	i := strings.Index(out, "head: id=")
+	if i < 0 {
+		t.Fatalf("no head line: %q", out)
+	}
+	var id, hash string
+	line := strings.Fields(out[i:])
+	id = strings.TrimPrefix(line[1], "id=")
+	hash = strings.TrimPrefix(line[2], "hash=")
+	if code, out := runVerify(t, "--chain", dir, "--pub", key, "--expect-head", id+":"+hash); code != 0 {
+		t.Fatalf("good head: code=%d out=%q", code, out)
+	}
+	if code, _ := runVerify(t, "--chain", dir, "--pub", key, "--expect-head", id+":"+strings.Repeat("0", 64)); code != 1 {
+		t.Fatalf("bad head accepted")
 	}
 }
 

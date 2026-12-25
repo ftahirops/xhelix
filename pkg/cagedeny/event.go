@@ -46,6 +46,9 @@ func ToModel(e Event, host string) model.Event {
 		if e.Tuple.Kind == 2 {
 			t["denied_op"] = "bind"
 		}
+		if e.Tuple.Kind == 3 {
+			t["denied_op"] = "inbound" // peer refused by the inbound peer rules
+		}
 		t["denied"] = strconv.FormatUint(e.Denied, 10)
 	default:
 		t["kind"] = "cage_deny_summary"

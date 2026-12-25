@@ -17,6 +17,9 @@ import (
 const (
 	StatKindEgress uint32 = 1
 	StatKindBind   uint32 = 2
+	// StatKindPeer is an inbound TCP connection refused by the peer rules: IP
+	// is the PEER, Port the local (listening) port.
+	StatKindPeer uint32 = 3
 )
 
 const (
@@ -80,11 +83,11 @@ func decodeStatKey(key []byte) (DenyTuple, error) {
 	proto := binary.LittleEndian.Uint32(key[12:16])
 	port := binary.LittleEndian.Uint32(key[16:20])
 	t.Kind = binary.LittleEndian.Uint32(key[20:24])
-	if t.Owner == 0 || port > 65535 || proto > 255 || (t.Kind != StatKindEgress && t.Kind != StatKindBind) {
+	if t.Owner == 0 || port > 65535 || proto > 255 || (t.Kind != StatKindEgress && t.Kind != StatKindBind && t.Kind != StatKindPeer) {
 		return t, errors.New("egressguard: verdict key is malformed")
 	}
 	t.Protocol, t.Port = uint8(proto), uint16(port)
-	if t.Kind == StatKindEgress {
+	if t.Kind == StatKindEgress || t.Kind == StatKindPeer {
 		switch family {
 		case 2:
 			t.IP = netip.AddrFrom4([4]byte(key[24:28]))

@@ -23,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/xhelix/xhelix/pkg/chain"
 	"github.com/xhelix/xhelix/pkg/chainmirror"
 )
 
@@ -583,7 +584,12 @@ func validateManifest(m chainmirror.Manifest, p Pin) error {
 	prev, _ := hex.DecodeString(m.PrevHashHex)
 	body, _ := hex.DecodeString(m.BodyHashHex)
 	sig, e := hex.DecodeString(m.SignatureHex)
-	if e != nil || len(sig) != ed25519.SignatureSize || !ed25519.Verify(p.HostPublicKey, append(append([]byte(nil), prev...), body...), sig) {
+	var p32, b32 [32]byte
+	var k16 [16]byte
+	copy(p32[:], prev)
+	copy(b32[:], body)
+	copy(k16[:], keyID)
+	if e != nil || !chain.VerifyBatchSignature(p.HostPublicKey, m.BatchID, m.StartTime, m.EndTime, m.EventCount, p32, b32, k16, sig) {
 		return errors.New("invalid chain signature")
 	}
 	return nil

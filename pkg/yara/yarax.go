@@ -79,6 +79,14 @@ func (e *External) Scan(ctx context.Context, path string) ([]string, error) {
 	if err != nil {
 		// yara/yara-x return non-zero when no matches but produce no
 		// output; treat that as "no match" rather than error.
+		// A timeout or a signal kill means the file was NOT scanned:
+		// report it, never "no match" (fail closed).
+		if scanCtx.Err() != nil {
+			return nil, fmt.Errorf("yara scan: unscanned (timeout/cancel): %w", scanCtx.Err())
+		}
+		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() < 0 {
+			return nil, fmt.Errorf("yara scan: unscanned (engine killed): %w", err)
+		}
 		if exitErr, ok := err.(*exec.ExitError); ok && len(exitErr.Stderr) == 0 {
 			return nil, nil
 		}

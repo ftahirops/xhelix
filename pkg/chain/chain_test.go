@@ -93,8 +93,7 @@ func TestFinalizedCallbackExposesOnlyPersistedVerifiedMetadata(t *testing.T) {
 		if hash != batch.Hash {
 			t.Fatalf("callback chain hash does not match persisted bytes")
 		}
-		signed := append(hdr.PrevHash[:], hdr.BodyHash[:]...)
-		if !ed25519.Verify(pub, signed, hdr.Signature[:]) || string(batch.PublicKey) != string(pub) {
+		if !verifyHeaderSig(pub, hdr) || string(batch.PublicKey) != string(pub) {
 			t.Fatal("callback metadata failed signature verification")
 		}
 	}

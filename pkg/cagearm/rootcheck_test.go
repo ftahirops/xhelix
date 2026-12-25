@@ -3,6 +3,7 @@ package cagearm
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -29,7 +30,7 @@ func TestParseSystemctlShow(t *testing.T) {
 	}
 	for _, c := range cases {
 		got, err := ParseSystemctlShow(c.out)
-		if (err != nil) != c.err || got != c.want {
+		if (err != nil) != c.err || !reflect.DeepEqual(got, c.want) {
 			t.Errorf("%s: got %+v err=%v, want %+v err=%v", c.name, got, err, c.want, c.err)
 		}
 	}
@@ -85,7 +86,7 @@ func TestCheckWorkloadRootFailsClosed(t *testing.T) {
 	if v := CheckWorkloadRoot(w, bad, nil); !v.Refuse {
 		t.Error("an identity error must refuse")
 	}
-	ok := func(cageworkload.Workload) (UnitIdentity, error) { return UnitIdentity{User: "1001"}, nil }
+	ok := func(cageworkload.Workload) (UnitIdentity, error) { return UnitIdentity{User: "1001", Props: SafeSandbox()}, nil }
 	if v := CheckWorkloadRoot(w, ok, nil); v.Refuse {
 		t.Errorf("a non-root unit was refused: %+v", v)
 	}

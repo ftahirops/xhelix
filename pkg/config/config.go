@@ -15,7 +15,9 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/xhelix/xhelix/pkg/landlock"
 	"github.com/xhelix/xhelix/pkg/protectedsvc"
+	"github.com/xhelix/xhelix/pkg/selfseccomp"
 )
 
 // Config is the root document.
@@ -1002,12 +1004,16 @@ type ChainConfig struct {
 	// MaxBytes caps the total bytes of *.bin batch files under Dir (oldest
 	// pruned first, same as MaxBatches). 0 = use default (1 GiB).
 	MaxBytes int64 `yaml:"max_bytes"`
-	// AdoptUnanchoredPrefix lets pruning certify a chain that was pruned by a
-	// build that wrote no checkpoints (its first batch is not the genesis and no
-	// checkpoint file exists). Default false: the same state is what deleting the
-	// prefix and the checkpoint looks like, so adopting it is an explicit, logged
-	// operator decision, needed once, then removed from the config.
+	// AdoptUnanchoredPrefix is DEPRECATED and ignored (the daemon logs a warning
+	// if it is set): a standing flag also laundered an attacker's deletion of the
+	// prefix and checkpoint.json for as long as it stayed on. Adopt a chain pruned
+	// by a build without checkpoints offline, once, with the daemon stopped:
+	// `xhelix-verify adopt --chain DIR --key KEYFILE`.
 	AdoptUnanchoredPrefix bool `yaml:"adopt_unanchored_prefix"`
+	// AnchorEvery writes the head (batch id + hash) to syslog every N batches so
+	// deleting the newest batches is detectable offline against an off-host copy
+	// of the log (xhelix-verify --expect-head). 0 = default 60; negative = off.
+	AnchorEvery int `yaml:"anchor_every"`
 }
 
 // ChainMirrorConfig opts into best-effort off-host chain mirroring. A URL
@@ -1032,6 +1038,10 @@ type ChainMirrorConfig struct {
 // fields default to safe values; the daemon ships with everything in
 // the most permissive setting and operators promote per-feature.
 type HardeningConfig struct {
+	// FailClosed aborts daemon startup when a REQUESTED self-seccomp or Landlock
+	// filter could not be installed (default false: log and continue unfiltered,
+	// the historical behaviour). Mode strings are validated at load either way.
+	FailClosed  bool              `yaml:"fail_closed"`
 	Egressguard EgressguardConfig `yaml:"egressguard"`
 	// EgressRefreshEnforce promotes the live FQDN egress refresher
 	// (SP-1b.2b.2) from shadow (log-only) to ENFORCE (writes 51- drop-ins
@@ -1566,6 +1576,9 @@ func Load(path string) (Config, error) {
 	if cfg.Chain.Mirror.URL != "" && !cfg.Chain.Enabled {
 		return cfg, fmt.Errorf("config: chain.mirror.url requires chain.enabled")
 	}
+	if err := cfg.validateHardeningModes(); err != nil {
+		return cfg, fmt.Errorf("config: %w", err)
+	}
 	if err := cfg.validateNativeRelease(); err != nil {
 		return cfg, fmt.Errorf("config: %w", err)
 	}
@@ -1576,6 +1589,18 @@ func Load(path string) (Config, error) {
 		return cfg, fmt.Errorf("config: %w", err)
 	}
 	return cfg, nil
+}
+
+// validateHardeningModes refuses an unknown seccomp/landlock mode: a typo such
+// as "enfroce" used to parse as "off" and silently disable the filter.
+func (c Config) validateHardeningModes() error {
+	if _, err := selfseccomp.ParseModeStrict(c.Hardening.Seccomp.Mode); err != nil {
+		return fmt.Errorf("hardening.seccomp.mode: %w", err)
+	}
+	if _, err := landlock.ParseModeStrict(c.Hardening.Landlock.Mode); err != nil {
+		return fmt.Errorf("hardening.landlock.mode: %w", err)
+	}
+	return nil
 }
 
 func (c Config) validateXGenStackIncidentBridge() error {

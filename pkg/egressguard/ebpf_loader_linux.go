@@ -69,6 +69,7 @@ type ebpfBackend struct {
 	allows      *ebpf.Map
 	bindPols    *ebpf.Map // inbound (bind) policy rows, see inbound_linux.go
 	bindPorts   *ebpf.Map
+	peerRules   *ebpf.Map // inbound TCP peer rules (xh_peer_rules)
 	inLinks     map[uint64][]link.Link
 	inState     map[uint64]egressPolicyState
 	links       map[uint64][]link.Link
@@ -973,7 +974,7 @@ func (e *ebpfBackend) ensureLoadedLocked() error {
 	// All maps are pinned so reopened programs share exactly the same state.
 	// Deny values carry monotonic expiry timestamps and are reconstructed only
 	// within this boot-scoped pin namespace.
-	for _, name := range []string{egressMapName, egressPolicyName, egressAllowName, egressInboundName, bindPoliciesName, bindPortsName, statDeniedName, statAllowedName, statTotalName, statLostName} {
+	for _, name := range []string{egressMapName, egressPolicyName, egressAllowName, egressInboundName, bindPoliciesName, bindPortsName, peerRulesName, statDeniedName, statAllowedName, statTotalName, statLostName} {
 		spec.Maps[name].Pinning = ebpf.PinByName
 	}
 	coll, err := ebpf.NewCollectionWithOptions(spec, ebpf.CollectionOptions{Maps: ebpf.MapOptions{PinPath: filepath.Join(e.pinRoot, "maps")}})
@@ -994,6 +995,11 @@ func (e *ebpfBackend) ensureLoadedLocked() error {
 	}
 	e.collection, e.denies, e.policies, e.allows = coll, m, pm, am
 	e.bindPols, e.bindPorts = bpm, bportm
+	if e.peerRules = coll.Maps[peerRulesName]; e.peerRules == nil {
+		coll.Close()
+		e.bindPols, e.bindPorts, e.peerRules = nil, nil, nil
+		return errors.New("egressguard: required inbound peer rule map missing after load")
+	}
 	if err := e.loadPinnedPolicyStateLocked(); err != nil {
 		for _, ls := range e.links {
 			for _, l := range ls {
@@ -1011,7 +1017,7 @@ func (e *ebpfBackend) ensureLoadedLocked() error {
 		clear(e.allowKeys)
 		coll.Close()
 		e.collection, e.denies, e.policies, e.allows = nil, nil, nil, nil
-		e.bindPols, e.bindPorts = nil, nil
+		e.bindPols, e.bindPorts, e.peerRules = nil, nil, nil
 		return err
 	}
 	return nil
@@ -1141,7 +1147,7 @@ func (e *ebpfBackend) Close() error {
 	clear(e.allowKeys)
 	clear(e.policyState)
 	if e.collection != nil {
-		e.bindPols, e.bindPorts = nil, nil
+		e.bindPols, e.bindPorts, e.peerRules = nil, nil, nil
 		e.collection.Close()
 		e.collection = nil
 		e.denies = nil

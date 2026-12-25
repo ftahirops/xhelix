@@ -37,6 +37,7 @@ package landlock
 import (
 	"fmt"
 	"log/slog"
+	"strings"
 )
 
 // Mode is the install policy.
@@ -61,16 +62,25 @@ func (m Mode) String() string {
 	return "unknown"
 }
 
-// ParseMode parses an operator-supplied string into a Mode. Empty or
-// unrecognized → ModeOff (the safe default).
+// ParseMode parses an operator-supplied string (case-insensitive, trimmed).
+// Unrecognized -> ModeOff; config loading must use ParseModeStrict so a typo is
+// refused instead of silently disabling the restriction.
 func ParseMode(s string) Mode {
-	switch s {
+	m, _ := ParseModeStrict(s)
+	return m
+}
+
+// ParseModeStrict is ParseMode that reports an unknown value as an error.
+func ParseModeStrict(s string) (Mode, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "off":
+		return ModeOff, nil
 	case "dry-run", "dryrun", "audit":
-		return ModeDryRun
+		return ModeDryRun, nil
 	case "enforce":
-		return ModeEnforce
+		return ModeEnforce, nil
 	}
-	return ModeOff
+	return ModeOff, fmt.Errorf("unknown landlock mode %q (want off, dry-run or enforce)", s)
 }
 
 // Policy describes the filesystem surface xhelix needs.
@@ -84,6 +94,11 @@ type Policy struct {
 	// ReadWrite paths the daemon may read + write. Typically:
 	// /var/lib/xhelix, /var/log/xhelix, /run/xhelix, /tmp.
 	ReadWrite []string
+
+	// NoExec paths the daemon may read + write but NOT execute from. World
+	// writable scratch space (/tmp, /var/tmp) is where dropped payloads run from;
+	// the daemon has no reason to exec there.
+	NoExec []string
 }
 
 // DefaultPolicy returns the baseline xhelix landlock allowlist.
@@ -114,6 +129,8 @@ func DefaultPolicy() Policy {
 			"/home",
 			"/root",
 		},
+		// Temp scratch — Go runtime + helper subprocess writes, never exec.
+		NoExec: []string{"/tmp", "/var/tmp"},
 		ReadWrite: []string{
 			// xhelix's own state
 			"/var/lib/xhelix",
@@ -121,9 +138,6 @@ func DefaultPolicy() Policy {
 			"/run/xhelix",
 			// Forensic snapshot dir
 			"/var/lib/xhelix/forensic",
-			// Temp scratch — Go runtime + helper subprocess writes
-			"/tmp",
-			"/var/tmp",
 			// Lock files for helpers (nft, chattr) — usually under /run
 			"/run/lock",
 			// Found by enforcing on a real install (2026-12-24): without these
@@ -178,6 +192,9 @@ func Apply(p Policy, mode Mode, log *slog.Logger) error {
 			}
 			for _, path := range p.ReadWrite {
 				log.Info("landlock: would allow read+write", "path", path)
+			}
+			for _, path := range p.NoExec {
+				log.Info("landlock: would allow read+write, no execute", "path", path)
 			}
 		}
 		return nil

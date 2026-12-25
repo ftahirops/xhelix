@@ -65,13 +65,9 @@ func TestSaveLoadRoundTripAndPerms(t *testing.T) {
 func TestCorruptBaselineLoadsEmptyNotPanics(t *testing.T) {
 	p := filepath.Join(t.TempDir(), "sbom.json")
 	os.WriteFile(p, []byte("{not json"), 0o600)
-	b, err := NewBaseline(p)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(b.packages) != 0 || len(b.binaries) != 0 {
-		t.Error("corrupt baseline produced data")
-	}
+	// Superseded: a corrupt baseline is now a loud error (see
+	// sbom_corrupt_test.go); load() itself must still error.
+	b := &Baseline{path: p}
 	if err := b.load(); err == nil {
 		t.Error("load of corrupt file must return an error")
 	}

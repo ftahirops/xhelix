@@ -94,13 +94,13 @@ type Chain struct {
 	// return aborts the prune (test-only crash injection).
 	pruneHook func(i int) error
 
-	// AdoptUnanchoredPrefix: let pruning certify a chain whose first batch is
-	// not the genesis and has NO checkpoint at all (a chain pruned by a build
-	// that did not write checkpoints). Off by default: "no checkpoint" is also
-	// exactly what deleting the prefix AND the checkpoint looks like, and no code
-	// can tell the two apart, so adopting is the operator's explicit, logged
-	// decision (config chain.adopt_unanchored_prefix), needed once.
-	AdoptUnanchoredPrefix bool
+	// AnchorEvery > 0 with a non-nil Anchor calls Anchor for every batch whose
+	// id is a multiple of AnchorEvery. Anchor is the external head anchor
+	// (syslog, see SyslogAnchor): deleting the newest batches of the local chain
+	// is only detectable against a copy of the head kept somewhere the attacker
+	// cannot reach. It runs under the chain lock and must not block.
+	AnchorEvery uint64
+	Anchor      func(FinalizedBatch)
 
 	// rotErr is the most recent pruning failure (guarded by mu). A failed
 	// checkpoint write stops pruning by design (nothing is deleted without a
@@ -230,8 +230,7 @@ func (c *Chain) RetainedBatches() ([]FinalizedBatch, error) {
 		if sha256.Sum256(body) != h.BodyHash || h.HostKeyID != c.HostKeyID {
 			return nil, fmt.Errorf("retained batch %d body or host key mismatch", h.BatchID)
 		}
-		signed := append(append([]byte(nil), h.PrevHash[:]...), h.BodyHash[:]...)
-		if !ed25519.Verify(pub, signed, h.Signature[:]) {
+		if !verifyHeaderSig(pub, h) {
 			return nil, fmt.Errorf("retained batch %d signature invalid", h.BatchID)
 		}
 		hash := sha256.Sum256(append(headerBytes(h), body...))
@@ -273,8 +272,7 @@ func (c *Chain) finalizeBatchLocked() (FinalizedBatch, error) {
 	if hdr.EndTime.IsZero() {
 		hdr.EndTime = now
 	}
-	signed := append(hdr.PrevHash[:], hdr.BodyHash[:]...)
-	sig := ed25519.Sign(c.PrivKey, signed)
+	sig := ed25519.Sign(c.PrivKey, signedBytesV2(hdr))
 	copy(hdr.Signature[:], sig)
 
 	path := filepath.Join(c.Dir, fmt.Sprintf("%016x.bin", hdr.BatchID))
@@ -290,6 +288,12 @@ func (c *Chain) finalizeBatchLocked() (FinalizedBatch, error) {
 	finalized := FinalizedBatch{Header: hdr, Hash: c.prevHash, PublicKey: append(ed25519.PublicKey(nil), pub...), FinalizedAt: now}
 	if c.OnFinalized != nil {
 		c.OnFinalized(finalized)
+	}
+	if err := writeHead(c.Dir, c.PrivKey, hdr.BatchID, c.prevHash, now); err != nil {
+		slog.Warn("chain: head record not written", "err", err)
+	}
+	if c.Anchor != nil && c.AnchorEvery > 0 && hdr.BatchID%c.AnchorEvery == 0 {
+		c.Anchor(finalized)
 	}
 
 	// Rotate: delete oldest batches if we exceed MaxBatches. 0 = no
@@ -349,10 +353,8 @@ func (c *Chain) rotateLocked() error {
 	// earlier by someone with file access (no key needed) would be turned into a
 	// signed, legitimate-looking state by the next prune.
 	pub, _ := c.PrivKey.Public().(ed25519.PublicKey)
-	if _, adopted, verr := verifyFiles(c.Dir, files[:remove+1], pub, c.AdoptUnanchoredPrefix); verr != nil {
+	if _, _, verr := verifyFiles(c.Dir, files[:remove+1], pub, false, nil); verr != nil {
 		return fmt.Errorf("chain prune: refusing to certify a chain range that does not verify: %w", verr)
-	} else if adopted {
-		slog.Warn("chain: adopting an unanchored first batch as the checkpoint anchor (chain.adopt_unanchored_prefix is set); the earlier prefix cannot be authenticated", "dir", c.Dir)
 	}
 	next, _, err := readBatch(files[remove])
 	if err != nil {
@@ -398,16 +400,148 @@ func (c *Chain) resume() error {
 	return nil
 }
 
+// ErrEmptyChain is returned by Verify when the directory holds no batches (or
+// does not exist): an emptied or missing chain must never read as "verified".
+var ErrEmptyChain = errors.New("chain: no batches found (empty or missing chain directory); set AllowEmpty / --allow-empty only for a chain that has never been written")
+
+// VerifyOptions are the extra assertions an offline verifier can make.
+type VerifyOptions struct {
+	// AllowEmpty accepts a chain with zero batches (default: ErrEmptyChain).
+	AllowEmpty bool
+	// ExpectMinBatches requires the head to be at least this far along: the last
+	// batch id + 1 (pruned batches count) must be >= this value. 0 = no check.
+	ExpectMinBatches uint64
+	// HaveExpectHead requires the batch with id ExpectHeadID to be retained and
+	// to hash to ExpectHead (the id and hash an external anchor logged).
+	HaveExpectHead bool
+	ExpectHeadID   uint64
+	ExpectHead     [32]byte
+}
+
+// VerifyResult describes a verified chain.
+type VerifyResult struct {
+	Batches  int      // retained batches verified
+	Legacy   int      // batches signed with the old scheme (header metadata unauthenticated)
+	HeadID   uint64   // id of the last retained batch
+	HeadHash [32]byte // hash of the last retained batch
+	HeadFile bool     // a valid signed head record was present and consistent
+}
+
 // Verify walks every batch in dir in order and confirms the chain is
 // internally consistent and validly signed by pub. Returns the
-// number of batches verified and the first error encountered.
+// number of batches verified and the first error encountered. An empty or
+// missing chain is an error (ErrEmptyChain).
 func Verify(dir string, pub ed25519.PublicKey) (int, error) {
+	r, err := VerifyWith(dir, pub, VerifyOptions{})
+	return r.Batches, err
+}
+
+// VerifyWith is Verify with explicit options and a detailed result.
+func VerifyWith(dir string, pub ed25519.PublicKey, o VerifyOptions) (VerifyResult, error) {
+	var r VerifyResult
 	files, err := batchFiles(dir)
 	if err != nil {
-		return 0, err
+		return r, err
 	}
-	n, _, err := verifyFiles(dir, files, pub, false)
-	return n, err
+	if len(files) == 0 && !o.AllowEmpty {
+		return r, ErrEmptyChain
+	}
+	var matched bool
+	visit := func(h Header, hash [32]byte) {
+		r.HeadID, r.HeadHash = h.BatchID, hash
+		if !verifySigV2(pub, h) {
+			r.Legacy++
+		}
+		if o.HaveExpectHead && h.BatchID == o.ExpectHeadID && hash == o.ExpectHead {
+			matched = true
+		}
+	}
+	n, _, err := verifyFiles(dir, files, pub, false, visit)
+	r.Batches = n
+	if err != nil {
+		return r, err
+	}
+	if n == 0 {
+		return r, nil
+	}
+	if o.ExpectMinBatches > 0 && r.HeadID+1 < o.ExpectMinBatches {
+		return r, fmt.Errorf("chain head is batch %d but at least %d batches were expected: the tail has been truncated", r.HeadID, o.ExpectMinBatches)
+	}
+	if o.HaveExpectHead && !matched {
+		return r, fmt.Errorf("expected head batch %d with hash %x is not in the chain (tail truncated, or the chain was rewritten)", o.ExpectHeadID, o.ExpectHead)
+	}
+	hid, hhash, herr := loadHead(dir, pub)
+	switch {
+	case herr == nil:
+		if r.HeadID < hid || (r.HeadID == hid && r.HeadHash != hhash) {
+			return r, fmt.Errorf("signed head record names batch %d but the chain ends at batch %d: the tail has been truncated or replaced", hid, r.HeadID)
+		}
+		r.HeadFile = true
+	case errors.Is(herr, os.ErrNotExist):
+		// absent: older chain, or deleted along with the tail. Not provable either way.
+	default:
+		return r, fmt.Errorf("signed head record invalid: %w", herr)
+	}
+	return r, nil
+}
+
+// Adopt is the offline operator action for a chain whose prefix was pruned by a
+// build that wrote no checkpoint: it authenticates every retained batch, then
+// signs a checkpoint for the first one. Run it with the daemon stopped, once. It
+// replaces the old standing config flag, which also laundered an attacker's
+// deletion of the prefix and checkpoint for as long as it stayed on.
+func Adopt(dir string, priv ed25519.PrivateKey) error {
+	files, err := batchFiles(dir)
+	if err != nil {
+		return err
+	}
+	if len(files) == 0 {
+		return ErrEmptyChain
+	}
+	pub, _ := priv.Public().(ed25519.PublicKey)
+	_, adopted, err := verifyFiles(dir, files, pub, true, nil)
+	if err != nil {
+		return err
+	}
+	if !adopted {
+		return errors.New("chain adopt: nothing to adopt (the chain starts at genesis or already has a valid checkpoint)")
+	}
+	first, _, err := readBatch(files[0])
+	if err != nil {
+		return err
+	}
+	return writeCheckpoint(dir, priv, first.PrevHash, first.BatchID, time.Now())
+}
+
+// signedBytesV2 is what a v2 signature covers: every header field except the
+// signature itself, so BatchID, times, count and host key are authenticated.
+func signedBytesV2(h Header) []byte {
+	var buf bytes.Buffer
+	buf.WriteString("xhelix-chain-batch-v2\n")
+	_ = binary.Write(&buf, binary.LittleEndian, h.BatchID)
+	_ = binary.Write(&buf, binary.LittleEndian, h.StartTime.UnixNano())
+	_ = binary.Write(&buf, binary.LittleEndian, h.EndTime.UnixNano())
+	_ = binary.Write(&buf, binary.LittleEndian, h.EventCount)
+	buf.Write(h.PrevHash[:])
+	buf.Write(h.BodyHash[:])
+	buf.Write(h.HostKeyID[:])
+	return buf.Bytes()
+}
+
+func verifySigV2(pub ed25519.PublicKey, h Header) bool {
+	return ed25519.Verify(pub, signedBytesV2(h), h.Signature[:])
+}
+
+// verifyHeaderSig accepts a v2 signature or a legacy one (PrevHash||BodyHash,
+// written by builds before the v2 format). Accepting legacy is not a downgrade
+// path: a forger needs the key for either, and a v2-signed header never verifies
+// as legacy.
+func verifyHeaderSig(pub ed25519.PublicKey, h Header) bool {
+	if verifySigV2(pub, h) {
+		return true
+	}
+	legacy := append(append([]byte(nil), h.PrevHash[:]...), h.BodyHash[:]...)
+	return ed25519.Verify(pub, legacy, h.Signature[:])
 }
 
 // verifyFiles checks a sorted (oldest first) run of batch files: signatures,
@@ -417,7 +551,7 @@ func Verify(dir string, pub ed25519.PublicKey) (int, error) {
 // laundered into a signed state. adopt lets a first batch that is not the genesis
 // and has no checkpoint file at all pass (reported via the adopted result); it is
 // never used by Verify.
-func verifyFiles(dir string, files []string, pub ed25519.PublicKey, adopt bool) (n int, adopted bool, err error) {
+func verifyFiles(dir string, files []string, pub ed25519.PublicKey, adopt bool, visit func(Header, [32]byte)) (n int, adopted bool, err error) {
 	var prevHash, cpAnchor [32]byte
 	var firstID, cpPruned uint64
 	var needCP, covered bool
@@ -459,11 +593,13 @@ func verifyFiles(dir string, files []string, pub ed25519.PublicKey, adopt bool) 
 		if got := sha256.Sum256(body); got != hdr.BodyHash {
 			return i, false, fmt.Errorf("batch %d: body_hash mismatch", hdr.BatchID)
 		}
-		signed := append(hdr.PrevHash[:], hdr.BodyHash[:]...)
-		if !ed25519.Verify(pub, signed, hdr.Signature[:]) {
+		if !verifyHeaderSig(pub, hdr) {
 			return i, false, fmt.Errorf("batch %d: signature invalid", hdr.BatchID)
 		}
 		prevHash = sha256.Sum256(append(headerBytes(hdr), body...))
+		if visit != nil {
+			visit(hdr, prevHash)
+		}
 	}
 	if needCP && !covered {
 		return 0, false, fmt.Errorf("batch %d: a prefix of the chain is missing and no valid signed checkpoint covers it (checkpoint is stale or does not match)", firstID)

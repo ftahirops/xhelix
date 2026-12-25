@@ -589,8 +589,10 @@ func TestRefresherPolicyErrorSkipsWorkloadAndNeverWidens(t *testing.T) {
 	rig.look.set("api.example.com", "93.184.216.99") // resolver change that must NOT be applied
 	rig.clock.Add(5 * time.Minute)
 	rig.ref.Refresh(ctx)
-	if rig.upd.calls != 1 {
-		t.Fatalf("updated although the policy could not be verified: %d calls", rig.upd.calls)
+	// The policy no longer verifies: the kernel set is NARROWED to the static set
+	// (one update), never widened by the new resolver answer.
+	if rig.upd.calls != 2 || ips(rig.upd.last) != "203.0.113.9:5432" {
+		t.Fatalf("policy failure: %d calls, set %q; want one narrowing to the static set", rig.upd.calls, ips(rig.upd.last))
 	}
 	if e := rig.ref.Status().Workloads[0].LastError; !strings.Contains(e, "active policy") {
 		t.Fatalf("policy failure not exposed: %q", e)

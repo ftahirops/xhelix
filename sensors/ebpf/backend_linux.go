@@ -63,6 +63,8 @@ type linuxBackend struct {
 	fcgiPorts        []uint16       // ports written to xh_fcgi_ports (guarded by mu)
 	unixIDs          *UnixIDSet     // P2b-F listener-identity allow set (nil = not armed)
 	deferredUnix     []deferredProg // unix probes not attached yet (guarded by mu)
+	unixOverSeen     map[uint64]uint64 // refused unix-connect reports already alerted per slice (scope refresh goroutine only)
+	unixHiOverSeen   map[uint64]uint64 // same for refused host-authority look-alike reports
 	unixProbes       string         // "eager", "lazy_pending", "lazy_attached" (guarded by mu)
 	fc               *fcState       // P2b-G file-chain loader state (guarded by mu)
 	dnsCapture       atomic.Bool    // xh_dnscap_cfg_map enabled the capture
@@ -691,6 +693,17 @@ func (b *linuxBackend) loadELF(parent context.Context, path string) error {
 				b.recordProgramHealth(name, sec, "not_loaded", "scoped-mode hook; tracepoint unavailable: "+err.Error())
 				continue
 			}
+		case sec == "kprobe/security_unix_stream_connect", sec == "kprobe/security_unix_may_send":
+			// Scoped-mode reports of a workload process connecting to a bound
+			// unix socket (XH_EV_UNIX_CONNECT). In host mode the program would
+			// emit nothing, so it is not attached at all (no per-send kprobe
+			// cost on every datagram of the host). In SCOPED mode a failure
+			// falls through to the skipped-program path (coverage incomplete).
+			if b.cfg.ScopeSlices == nil {
+				b.recordProgramHealth(name, sec, "not_loaded", "scoped-mode hook; not attached in host mode")
+				continue
+			}
+			lnk, err = link.Kprobe(strings.TrimPrefix(sec, "kprobe/"), prog, nil)
 		case sec == "kprobe/cgroup_post_fork":
 			// Scoped-mode reports of a workload process moving a task to
 			// another cgroup (by writing cgroup.procs, or by starting a child
