@@ -3749,7 +3749,10 @@ struct xh_unix_evt {
 };
 
 struct xh_uconn_key { __u64 slice; __u64 hash; };
-struct xh_unix_budget_val { __u64 window_start; __u64 n; };
+/* n = reports in the window for ordinary names, hi = for host-authority names
+   (reserved budget), over = ordinary reports refused (cumulative; userspace
+   reads it and alerts when it grows). */
+struct xh_unix_budget_val { __u64 window_start; __u64 n; __u64 hi; __u64 over; };
 
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
@@ -3776,6 +3779,43 @@ struct {
 #define XH_UNIX_REPEAT_NS  5000000000ULL
 #define XH_UNIX_BUDGET_WIN 10000000000ULL
 #define XH_UNIX_BUDGET_MAX 64
+/* Host-authority sockets (docker, containerd, the system bus, systemd private,
+   ssh agent) have their OWN budget: decoy connects to many throwaway names
+   exhaust the ordinary one and must not hide a later connect to docker.sock. */
+#define XH_UNIX_HI_BUDGET_MAX 256
+
+/* Compare the tail / head of the bound name with a literal. The name buffer is
+   128 bytes and every index is masked, so the verifier sees a bounded access. */
+#define XH_UNIX_SUFFIX(P, N, LIT) ({                                           \
+    int _l = (int)sizeof(LIT) - 1;                                              \
+    int _ok = (N) >= _l;                                                        \
+    _Pragma("unroll")                                                           \
+    for (int _i = 0; _i < _l; _i++)                                             \
+        if (_ok && (P)[((N) - _l + _i) & 0x7f] != (LIT)[_i]) _ok = 0;           \
+    _ok; })
+#define XH_UNIX_PREFIX(P, N, LIT) ({                                           \
+    int _l = (int)sizeof(LIT) - 1;                                              \
+    int _ok = (N) >= _l;                                                        \
+    _Pragma("unroll")                                                           \
+    for (int _i = 0; _i < _l; _i++)                                             \
+        if (_ok && (P)[_i & 0x7f] != (LIT)[_i]) _ok = 0;                        \
+    _ok; })
+
+/* A conservative kernel-side mirror of pipeline.ClassifyUnixSocket: it may
+   over-include (userspace classifies exactly) but must not miss a name the
+   userspace list calls high risk. */
+static __always_inline int xh_unix_high_risk(const char *p, int n) {
+    return XH_UNIX_SUFFIX(p, n, "docker.sock") || XH_UNIX_SUFFIX(p, n, "podman.sock") ||
+           XH_UNIX_SUFFIX(p, n, "containerd.sock") || XH_UNIX_SUFFIX(p, n, "containerd-debug.sock") ||
+           XH_UNIX_SUFFIX(p, n, "crio.sock") || XH_UNIX_SUFFIX(p, n, "cri-dockerd.sock") ||
+           XH_UNIX_SUFFIX(p, n, "system_bus_socket") || XH_UNIX_SUFFIX(p, n, "/systemd/private") ||
+           XH_UNIX_SUFFIX(p, n, "/snapd.socket") || XH_UNIX_SUFFIX(p, n, "/unix.socket") ||
+           XH_UNIX_SUFFIX(p, n, "/keyring/ssh") || XH_UNIX_SUFFIX(p, n, "/openssh_agent") ||
+           XH_UNIX_PREFIX(p, n, "/run/docker/") || XH_UNIX_PREFIX(p, n, "/var/run/docker/") ||
+           XH_UNIX_PREFIX(p, n, "/tmp/ssh-") || XH_UNIX_PREFIX(p, n, "/run/user/") ||
+           XH_UNIX_PREFIX(p, n, "\0/org/freedesktop/systemd1") || XH_UNIX_PREFIX(p, n, "\0/org/freedesktop/dbus") ||
+           XH_UNIX_PREFIX(p, n, "\0dbus-");
+}
 
 static __always_inline void xh_unix_stat(__u32 idx) {
     __u64 *v = bpf_map_lookup_elem(&xh_unix_stats, &idx);
@@ -3797,9 +3837,10 @@ static __always_inline int xh_unix_report(struct sock *peer, __u32 flavor) {
         return 0;
     if (n > 108)
         n = 108;
-    char path[108] = {};
+    char path[128] = {};
     if (bpf_probe_read_kernel(path, n & 0x7f, (const char *)a->name + 2) != 0)
         return 0;
+    int high = xh_unix_high_risk(path, n);
     __u64 h = 0xcbf29ce484222325ULL; /* FNV-1a 64 over the valid bytes */
     for (int i = 0; i < 108; i++) {
         if (i >= n)
@@ -3816,7 +3857,7 @@ static __always_inline int xh_unix_report(struct sock *peer, __u32 flavor) {
     }
     struct xh_unix_budget_val *b = bpf_map_lookup_elem(&xh_unix_budget, &slice);
     if (!b) {
-        struct xh_unix_budget_val nb = { .window_start = now, .n = 0 };
+        struct xh_unix_budget_val nb = { .window_start = now };
         bpf_map_update_elem(&xh_unix_budget, &slice, &nb, BPF_NOEXIST);
         b = bpf_map_lookup_elem(&xh_unix_budget, &slice);
         if (!b)
@@ -3825,21 +3866,37 @@ static __always_inline int xh_unix_report(struct sock *peer, __u32 flavor) {
     if (now - b->window_start >= XH_UNIX_BUDGET_WIN) {
         b->window_start = now;
         b->n = 0;
+        b->hi = 0;
     }
-    if (b->n >= XH_UNIX_BUDGET_MAX) {
-        xh_unix_stat(1);
-        return 0;
+    if (high) {
+        if (b->hi >= XH_UNIX_HI_BUDGET_MAX) {
+            b->over++;
+            xh_unix_stat(1);
+            xh_scope_account(slice, 1);
+            return 0;
+        }
+        b->hi++;
+    } else {
+        if (b->n >= XH_UNIX_BUDGET_MAX) {
+            /* Counted, charged to the workload, and surfaced: userspace alerts
+               when `over` grows (the first 64 distinct names already alerted). */
+            b->over++;
+            xh_unix_stat(1);
+            xh_scope_account(slice, 1);
+            return 0;
+        }
+        b->n++;
     }
-    b->n++;
     bpf_map_update_elem(&xh_unix_seen, &k, &now, BPF_ANY);
-    struct xh_unix_evt *e = xh_reserve_core(sizeof(*e), slice, 1, 1);
+    /* a host-authority connect is HIGH priority (never shed as LOW traffic) */
+    struct xh_unix_evt *e = xh_reserve_core(sizeof(*e), slice, high ? 0 : 1, 1);
     if (!e)
         return 0;
     xh_fill_hdr(&e->hdr, XH_EV_UNIX_CONNECT);
     e->slice = slice;
     e->len = n;
     e->flavor = flavor;
-    __builtin_memcpy(e->path, path, sizeof(path));
+    __builtin_memcpy(e->path, path, sizeof(e->path));
     bpf_ringbuf_submit(e, 0);
     xh_unix_stat(0);
     return 0;

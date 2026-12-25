@@ -41,8 +41,15 @@ type FDScanConfig struct {
 	// Allowed returns the workload's allowed-destination test; an error
 	// means the policy cannot be read and the workload is skipped (counted).
 	Allowed func(workload string) (func(netip.AddrPort) bool, error)
-	// MaxPIDs bounds the processes scanned per workload (default 2048).
+	// MaxPIDs bounds the processes scanned per workload PER SCAN (default
+	// 2048). A workload with more processes is covered by a window that
+	// rotates between scans, so no pid is permanently skipped, and the scan
+	// reports the truncation (FDStats.TruncatedWorkloads).
 	MaxPIDs int
+	// ListenAllowed says whether the workload may listen on a port (its
+	// policy's listen entries). A listener only exempts the connections it
+	// accepted when this is true; nil means every port counts.
+	ListenAllowed func(workload string, port uint16) bool
 }
 
 // FDFinding: a process in the cage holds an established connection the
@@ -61,13 +68,17 @@ type FDStats struct {
 	Workloads int // scanned
 	Skipped   int // policy unreadable
 	PIDs      int
-	Truncated int // workloads cut off at MaxPIDs
+	Truncated int // workloads that had more processes than MaxPIDs this scan
+	// TruncatedWorkloads names them: their pids were covered by a rotating
+	// window, so a donor may be seen only on a later scan.
+	TruncatedWorkloads []string
 }
 
 // FDScanner holds the report-once memory. Not safe for concurrent Scan calls.
 type FDScanner struct {
 	cfg      FDScanConfig
 	reported map[fdKey]bool
+	offset   map[string]int // per workload: where the next truncated window starts
 }
 
 type fdKey struct {
@@ -87,7 +98,7 @@ func NewFDScanner(cfg FDScanConfig) *FDScanner {
 	if cfg.MaxPIDs <= 0 {
 		cfg.MaxPIDs = 2048
 	}
-	return &FDScanner{cfg: cfg, reported: map[fdKey]bool{}}
+	return &FDScanner{cfg: cfg, reported: map[fdKey]bool{}, offset: map[string]int{}}
 }
 
 // Scan reads every workload's slice once and returns the NEW findings (a
@@ -104,9 +115,19 @@ func (s *FDScanner) Scan() ([]FDFinding, FDStats) {
 			continue
 		}
 		st.Workloads++
-		pids, trunc := slicePIDs(filepath.Join(s.cfg.CgroupRoot, w.SlicePath), s.cfg.MaxPIDs)
-		if trunc {
+		pids, hardCut := slicePIDs(filepath.Join(s.cfg.CgroupRoot, w.SlicePath), maxCollectPIDs)
+		if len(pids) > s.cfg.MaxPIDs || hardCut {
 			st.Truncated++
+			st.TruncatedWorkloads = append(st.TruncatedWorkloads, w.Name)
+			if len(pids) > s.cfg.MaxPIDs {
+				off := s.offset[w.Name] % len(pids)
+				window := make([]int, 0, s.cfg.MaxPIDs)
+				for i := 0; i < s.cfg.MaxPIDs; i++ {
+					window = append(window, pids[(off+i)%len(pids)])
+				}
+				s.offset[w.Name] = (off + s.cfg.MaxPIDs) % len(pids)
+				pids = window
+			}
 		}
 		// One table read per network namespace per scan, not one per process.
 		cands := map[string]map[uint64]tcpRow{}
@@ -118,7 +139,7 @@ func (s *FDScanner) Scan() ([]FDFinding, FDStats) {
 			}
 			c, ok := cands[ns]
 			if !ok {
-				c = s.candidates(pid, allowed)
+				c = s.candidates(pid, w.Name, allowed)
 				cands[ns] = c
 			}
 			if len(c) == 0 {
@@ -148,20 +169,37 @@ func (s *FDScanner) Scan() ([]FDFinding, FDStats) {
 
 // candidates are the ESTABLISHED outbound sockets of pid's network namespace
 // that are public, not an accepted connection, and not allowed.
-func (s *FDScanner) candidates(pid int, allowed func(netip.AddrPort) bool) map[uint64]tcpRow {
+func (s *FDScanner) candidates(pid int, workload string, allowed func(netip.AddrPort) bool) map[uint64]tcpRow {
 	var rows []tcpRow
 	for _, name := range []string{"net/tcp", "net/tcp6"} {
 		rows = append(rows, readTCP(filepath.Join(s.cfg.Proc, strconv.Itoa(pid), name), strings.HasSuffix(name, "6"))...)
 	}
-	listening := map[uint16]bool{}
+	// A connection a listener accepted has the listener's local address (or,
+	// under a wildcard listener, any local address) and its port. Keying by
+	// port alone let a workload open any listener and then keep sockets that
+	// merely use that port number as their local port.
+	listenExact := map[netip.AddrPort]bool{}
+	listenWild := map[uint16]bool{}
 	for _, r := range rows {
-		if r.state == 0x0A {
-			listening[r.local.Port()] = true
+		if r.state != 0x0A {
+			continue
 		}
+		if s.cfg.ListenAllowed != nil && !s.cfg.ListenAllowed(workload, r.local.Port()) {
+			continue // a listener the policy does not register exempts nothing
+		}
+		a := r.local.Addr().Unmap()
+		if a.IsUnspecified() {
+			listenWild[r.local.Port()] = true
+		} else {
+			listenExact[netip.AddrPortFrom(a, r.local.Port())] = true
+		}
+	}
+	accepted := func(l netip.AddrPort) bool {
+		return listenWild[l.Port()] || listenExact[netip.AddrPortFrom(l.Addr().Unmap(), l.Port())]
 	}
 	out := map[uint64]tcpRow{}
 	for _, r := range rows {
-		if r.state != 0x01 || !r.remote.Addr().IsValid() || LocalKind(r.remote.Addr()) != "" || listening[r.local.Port()] {
+		if r.state != 0x01 || !r.remote.Addr().IsValid() || LocalKind(r.remote.Addr()) != "" || accepted(r.local) {
 			continue
 		}
 		if allowed(netip.AddrPortFrom(r.remote.Addr().Unmap(), r.remote.Port())) {
@@ -171,6 +209,10 @@ func (s *FDScanner) candidates(pid int, allowed func(netip.AddrPort) bool) map[u
 	}
 	return out
 }
+
+// maxCollectPIDs bounds how many pids of one workload are listed per scan (the
+// per-scan work bound is MaxPIDs; this only bounds the listing).
+const maxCollectPIDs = 65536
 
 // slicePIDs lists the processes in a slice and every cgroup below it
 // (bounded: depth 4, 512 directories, max pids).

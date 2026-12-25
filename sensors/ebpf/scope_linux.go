@@ -311,6 +311,7 @@ func (b *linuxBackend) scopeRefreshLoop(ctx context.Context) {
 			return
 		case <-t.C:
 			_ = b.refreshScope()
+			b.pollUnixOver()
 		}
 	}
 }

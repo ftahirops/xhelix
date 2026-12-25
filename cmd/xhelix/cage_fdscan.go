@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/cagearm"
@@ -32,6 +33,16 @@ func cageFDScanEvent(f cagepivot.FDFinding, host string) model.Event {
 	return ev
 }
 
+// cageFDTruncatedEvent tells the operator a workload had more processes than
+// one scan covers (workload_fdscan_truncated).
+func cageFDTruncatedEvent(workload, host string) model.Event {
+	ev := model.NewEvent("cage.fdscan", model.SeverityWarn)
+	ev.Host = host
+	ev.Tags["kind"] = "cage_fd_truncated"
+	ev.Tags["src_workload"], ev.Tags["cage_workload"] = workload, workload
+	return ev
+}
+
 // startCageFDScan scans the armed workloads' file descriptors periodically.
 // Only ARMED workloads are scanned (an uncaged workload has no policy to
 // compare against). dnsRefresh is cage.dns_refresh: with it on, hostnames in
@@ -39,6 +50,11 @@ func cageFDScanEvent(f cagepivot.FDFinding, host string) model.Event {
 // policy lists names is skipped (and counted) rather than flagged wrongly.
 func startCageFDScan(ctx context.Context, armer *cagearm.Armer, events chan<- model.Event, host string, dnsRefresh bool, log *slog.Logger) {
 	reg := cageWorkloadRegistry(log)
+	// Listen ports the workload's active policy registers, refreshed with
+	// Allowed (once per workload per scan). A listener on any other port does
+	// not exempt the connections that use its port number.
+	var listenMu sync.Mutex
+	listenPorts := map[string]map[uint16]bool{}
 	sc := cagepivot.NewFDScanner(cagepivot.FDScanConfig{
 		Workloads: func() []cagepivot.FDWorkload {
 			var out []cagepivot.FDWorkload
@@ -49,11 +65,27 @@ func startCageFDScan(ctx context.Context, armer *cagearm.Armer, events chan<- mo
 			}
 			return out
 		},
+		ListenAllowed: func(workload string, port uint16) bool {
+			listenMu.Lock()
+			defer listenMu.Unlock()
+			return listenPorts[workload][port]
+		},
 		Allowed: func(workload string) (func(netip.AddrPort) bool, error) {
 			al, err := cageAllowed(workload)
 			if err != nil {
 				return nil, err
 			}
+			ports := map[uint16]bool{}
+			if pol, perr := cagePolicySource().ActivePolicy("workload:"+workload, ""); perr == nil {
+				for _, l := range pol.Listen {
+					if l.Proto == "tcp" {
+						ports[l.Port] = true
+					}
+				}
+			}
+			listenMu.Lock()
+			listenPorts[workload] = ports
+			listenMu.Unlock()
 			if dnsRefresh && len(al.Names) > 0 {
 				return nil, fmt.Errorf("policy lists hostnames and cage.dns_refresh is on")
 			}
@@ -81,6 +113,16 @@ func startCageFDScan(ctx context.Context, armer *cagearm.Armer, events chan<- mo
 				// Visible, not silent: these workloads' inherited sockets are not being judged.
 				log.Warn("cage fd scan: workloads skipped (policy unreadable or lists hostnames with dns_refresh on)", "skipped", st.Skipped)
 				lastSkipped = st.Skipped
+			}
+			// A scan that could not cover every process of a workload in one pass
+			// (a window rotates over the rest) is visible, naming the workload.
+			for _, w := range st.TruncatedWorkloads {
+				log.Warn("cage fd scan truncated: the workload has more processes than one scan covers; the window rotates", "workload", w)
+				select {
+				case events <- cageFDTruncatedEvent(w, host):
+				case <-ctx.Done():
+					return
+				}
 			}
 			for _, f := range found {
 				select {
