@@ -55,11 +55,11 @@ func TestVclockIntervalDividesByScale(t *testing.T) {
 	old := vclockInst.scale
 	defer func() { vclockInst.scale = old }()
 	vclockInst.scale = 1000
-	if d := vclockInterval(30 * time.Second); d != 30*time.Millisecond {
+	if d := vclockInterval(300 * time.Second); d != 300*time.Millisecond {
 		t.Fatalf("interval %v", d)
 	}
 	vclockInst.scale = 1e9
-	if d := vclockInterval(time.Second); d < 5*time.Millisecond {
+	if d := vclockInterval(time.Second); d < vclockMinInterval {
 		t.Fatalf("interval floor violated: %v", d)
 	}
 }

@@ -29,6 +29,8 @@ const vclockMarker = "xhelix-vm-injected-clock"
 
 const vclockEnabled = true
 
+const vclockMinInterval = 250 * time.Millisecond
+
 type vclockT struct {
 	mu       sync.Mutex
 	scale    float64
@@ -114,10 +116,12 @@ func vclockInterval(d time.Duration) time.Duration {
 	if s <= 1 {
 		return d
 	}
-	if n := time.Duration(float64(d) / s); n >= 5*time.Millisecond {
+	// 250ms floor: faster loss sampling/flushing/ticking only burns CPU on a
+	// small VM and the resulting loss would itself make windows incomplete.
+	if n := time.Duration(float64(d) / s); n >= vclockMinInterval {
 		return n
 	}
-	return 5 * time.Millisecond
+	return vclockMinInterval
 }
 
 // vclockEventTime maps a real event timestamp to virtual time.
