@@ -106,7 +106,7 @@ func registerShadowRuntime(background *lifecycle.Group, members []sensors.Sensor
 	}
 	shadowLossSource.Store(&src)
 	background.Go("shadow-gate", func(ctx context.Context) {
-		t := time.NewTicker(vclockInterval(shadowTickEvery))
+		t := time.NewTicker(vclockTickInterval(shadowTickEvery))
 		defer t.Stop()
 		for {
 			select {

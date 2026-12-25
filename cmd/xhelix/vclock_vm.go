@@ -124,6 +124,25 @@ func vclockInterval(d time.Duration) time.Duration {
 	return vclockMinInterval
 }
 
+// vclockTickInterval is the shadow gate's tick. It must stay well below the
+// gate's StartTolerance (90s of virtual time): a window that opens later than
+// that after its hour boundary is incomplete, so at 400x a 250ms tick (100s
+// virtual) would randomly invalidate windows. 1/3 of the tolerance, 20ms floor.
+func vclockTickInterval(d time.Duration) time.Duration {
+	s := vclockGet().scale
+	if s <= 1 {
+		return d
+	}
+	n := time.Duration(float64(30*time.Second) / s) // 30s virtual: a third of StartTolerance
+	if n < 20*time.Millisecond {
+		n = 20 * time.Millisecond
+	}
+	if n > d {
+		n = d
+	}
+	return n
+}
+
 // vclockEventTime maps a real event timestamp to virtual time.
 func vclockEventTime() func(time.Time) time.Time {
 	c := vclockGet()

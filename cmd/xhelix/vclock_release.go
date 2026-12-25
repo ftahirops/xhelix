@@ -22,6 +22,9 @@ func vclockNow() time.Time { return time.Now().UTC() }
 // vclockInterval is a chain ticker period.
 func vclockInterval(d time.Duration) time.Duration { return d }
 
+// vclockTickInterval is the shadow gate's tick period.
+func vclockTickInterval(d time.Duration) time.Duration { return d }
+
 // vclockEventTime returns nil: the pipeline keeps the event's own time.
 func vclockEventTime() func(time.Time) time.Time { return nil }
 
