@@ -4029,8 +4029,6 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	registerCageDNS(ctx, apiSrv, cfg.Cage.DNSRefresh, log)
 	// Cage deny marker: kernel denial counters -> events, alerts, learning judge.
 	startCageDeny(ctx, apiSrv, func() egressguard.Guard { return foundation.EgressGuard }, cageArmer, events, hostname, log)
-	// Cage exec allow-list (pkg/cageexec); cage.exec_mode, default off.
-	startCageExec(ctx, cfg.Cage.ExecMode, cageArmer, cagePolicySource(), events, hostname, log)
 	registerBehaviorBaselineAPI(apiSrv, baselineScorer, func() error {
 		if err := intelligenceGate.Check(); err != nil {
 			return err

@@ -862,10 +862,6 @@ type CageConfig struct {
 	// resolved addresses are added to the workload's kernel allow set (the
 	// kernel still matches IP:port only). DEFAULT false.
 	DNSRefresh bool `yaml:"dns_refresh"`
-	// ExecMode enforces the exec_allow list of every armed cage (pkg/cageexec,
-	// fanotify FAN_OPEN_EXEC_PERM): "off" (default), "detect" (report only) or
-	// "enforce" (refuse with EPERM a binary whose path+sha256 is not listed).
-	ExecMode string `yaml:"exec_mode"`
 }
 
 type EBPFSensorConfig struct {
