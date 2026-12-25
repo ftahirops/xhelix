@@ -356,7 +356,20 @@ func (p *ProfileDossier) tierItems(unit string) {
 		p.Items = append(p.Items, &TieredItem{Unit: unit, SHA256: sha, Kind: kind, Key: key, Tier: res.Tier, Reasons: res.Reasons, Evidence: ev, FirstSeen: first, LastSeen: last, Rubric: res.Rubric, NeverAllowed: res.Tier == tier.Critical})
 		return res
 	}
+	// A bare connect() syscall names no transport. When the same ip:port
+	// also has a record whose transport an event did name, the unknown
+	// record adds no reviewable item (it stays in the dossier, visible, and
+	// is never promoted into either transport).
+	known := map[string]bool{}
 	for _, d := range p.Outbound {
+		if d.Transport == TransportTCP || d.Transport == TransportUDP {
+			known[d.IP+"|"+strconv.Itoa(int(d.Port))] = true
+		}
+	}
+	for _, d := range p.Outbound {
+		if d.Transport == TransportUnknown && known[d.IP+"|"+strconv.Itoa(int(d.Port))] {
+			continue
+		}
 		sig := base
 		d.src.signals(&sig)
 		v := p.classify(d.IP, d.Port, d.SNIs, d.Names)
@@ -384,8 +397,14 @@ func (p *ProfileDossier) tierItems(unit string) {
 			sig.IMDS = env.IsMetadata(d.IP)
 		}
 		sig.ComboSensitiveUnknownDest, sig.ComboSensitiveUnknownDestWeak, sig.ComboDetail = comboSignals(d.combo)
+		// Legacy records keep the legacy item key (egress:<ip>|<port>) so
+		// earlier reviews of them still resolve; every transport-keyed record
+		// gets egress:<ip>|<port>|<tcp|udp|unknown>.
 		key := "egress:" + netOutKey(d.IP, d.Port)
-		ev := map[string]string{"dest": d.IP + ":" + strconv.Itoa(int(d.Port)), "proto": d.Proto, "names": strings.Join(d.Names, ","), "snis": strings.Join(d.SNIs, ","), "name_match": d.NameMatch, "direct_to_ip": d.DirectToIP,
+		if d.Transport != TransportLegacy {
+			key = "egress:" + netOutKeyT(d.IP, d.Port, d.Transport)
+		}
+		ev := map[string]string{"dest": d.IP + ":" + strconv.Itoa(int(d.Port)), "proto": d.Proto, "transport": d.Transport,"names": strings.Join(d.Names, ","), "snis": strings.Join(d.SNIs, ","), "name_match": d.NameMatch, "direct_to_ip": d.DirectToIP,
 			"connects": u64(d.Connects + d.ConnectSyscalls), "bytes_out": u64(d.BytesOut), "bytes_in": u64(d.BytesIn), "windows": strconv.Itoa(d.Windows), "active_days": strconv.Itoa(d.ActiveDays), "signals": countsString(d.Signals)}
 		res := add(tier.KindEgress, key, tier.Item{IP: d.IP, Port: d.Port, Proto: d.Proto, Names: d.Names, SNIs: d.SNIs, Flags: d.Signals}, sig, d.FirstSeen, d.LastSeen, ev)
 		setReasons(&d.Tier, &d.TierReasons, res)

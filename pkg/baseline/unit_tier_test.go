@@ -51,10 +51,10 @@ func TestUnitSignalFlagsRecorded(t *testing.T) {
 	if parent == nil || child == nil {
 		t.Fatalf("windows %d", len(ws))
 	}
-	if d := parent.NetOut["203.0.113.66|443"]; d == nil || d.Signals[tier.FlagBeacon] != 2 {
+	if d := parent.NetOut["203.0.113.66|443|tcp"]; d == nil || d.Signals[tier.FlagBeacon] != 2 {
 		t.Fatalf("beacon flag %+v", d)
 	}
-	if d := parent.NetOut["198.51.100.7|443"]; d == nil || d.Signals[tier.FlagTLSNoSNI] != 1 {
+	if d := parent.NetOut["198.51.100.7|443|unknown"]; d == nil || d.Signals[tier.FlagTLSNoSNI] != 1 {
 		t.Fatalf("no-sni flag %+v", parent.NetOut)
 	}
 	if _, ok := parent.NetOut["192.0.2.9|51000"]; ok || parent.DroppedFeatures["signal_inbound_ignored"] != 1 || hasReason(parent, "overflow:signal_inbound_ignored") {
@@ -70,7 +70,7 @@ func TestUnitSignalFlagsRecorded(t *testing.T) {
 	// Round trip through JSON (persisted form) keeps flags and sources.
 	raw, _ := json.Marshal(parent)
 	var back Window
-	if err := json.Unmarshal(raw, &back); err != nil || back.NetOut["203.0.113.66|443"].Signals[tier.FlagBeacon] != 2 || len(back.SignalSources) == 0 {
+	if err := json.Unmarshal(raw, &back); err != nil || back.NetOut["203.0.113.66|443|tcp"].Signals[tier.FlagBeacon] != 2 || len(back.SignalSources) == 0 {
 		t.Fatalf("round trip %v %+v", err, back.SignalSources)
 	}
 	// A source that is off for some events is off for the window.
@@ -98,7 +98,7 @@ func TestUnitFlaggedItemSurvivesCap(t *testing.T) {
 	b.Signals = UnitSigBeacon
 	a.ObserveUnit(unitEv(at, "ebpf.net", "net_connect", map[string]string{"dst_ip": "203.0.113.66", "dst_port": "443"}), b)
 	w := onlyWindow(t, a.FlushAll())
-	if d := w.NetOut["203.0.113.66|443"]; d == nil || d.Signals[tier.FlagBeacon] != 1 {
+	if d := w.NetOut["203.0.113.66|443|unknown"]; d == nil || d.Signals[tier.FlagBeacon] != 1 {
 		t.Fatal("flagged destination evicted by benign flood")
 	}
 	if !w.Incomplete {
@@ -219,7 +219,7 @@ func TestTierRunMultiDayHistory(t *testing.T) {
 
 	// Day 4: a beacon to an unknown bare IP => CRITICAL.
 	w := unitWindow("nginx.service", testSHA, day.AddDate(0, 0, 3), fullSources)
-	w.NetOut["203.0.113.66|443"] = dest("203.0.113.66", 443, w.Hour, map[string]uint64{tier.FlagBeacon: 9})
+	w.NetOut["203.0.113.66|443|unknown"] = dest("203.0.113.66", 443, w.Hour, map[string]uint64{tier.FlagBeacon: 9})
 	w.SignalSources = dnsFullSources
 	f.write(t, w)
 	now = day.AddDate(0, 0, 4)
@@ -242,7 +242,7 @@ func TestTierRunMultiDayHistory(t *testing.T) {
 	// Repeated evidence: no new alert, record or incident.
 	f.write(t, func() *Window {
 		w := unitWindow("nginx.service", testSHA, day.AddDate(0, 0, 4), fullSources)
-		w.NetOut["203.0.113.66|443"] = dest("203.0.113.66", 443, w.Hour, map[string]uint64{tier.FlagBeacon: 9})
+		w.NetOut["203.0.113.66|443|unknown"] = dest("203.0.113.66", 443, w.Hour, map[string]uint64{tier.FlagBeacon: 9})
 	w.SignalSources = dnsFullSources
 		return w
 	}())
@@ -312,7 +312,7 @@ func TestTierRunIncidentFailureRetries(t *testing.T) {
 	f.runner.Incidents = nil
 	day := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
 	w := unitWindow("nginx.service", testSHA, day, fullSources)
-	w.NetOut["203.0.113.66|443"] = dest("203.0.113.66", 443, day, map[string]uint64{tier.FlagBeacon: 9})
+	w.NetOut["203.0.113.66|443|unknown"] = dest("203.0.113.66", 443, day, map[string]uint64{tier.FlagBeacon: 9})
 	w.SignalSources = dnsFullSources
 	f.write(t, w)
 	st := f.runner.Run(day.AddDate(0, 0, 1))
@@ -339,7 +339,7 @@ func TestTierRunWithoutLog(t *testing.T) {
 	f.runner.Log, f.runner.LogErr = nil, os.ErrInvalid
 	day := time.Date(2026, 11, 20, 10, 0, 0, 0, time.UTC)
 	w := unitWindow("nginx.service", testSHA, day, fullSources)
-	w.NetOut["203.0.113.66|443"] = dest("203.0.113.66", 443, day, map[string]uint64{tier.FlagBeacon: 9})
+	w.NetOut["203.0.113.66|443|unknown"] = dest("203.0.113.66", 443, day, map[string]uint64{tier.FlagBeacon: 9})
 	w.SignalSources = dnsFullSources
 	f.write(t, w)
 	for i := 0; i < 3; i++ {

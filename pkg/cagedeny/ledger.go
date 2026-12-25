@@ -175,13 +175,18 @@ type persisted struct {
 	Totals map[string]uint64 `json:"totals"` // owner cgroup id -> reported total
 }
 
-// judgeKey is what learning looks up: the destination without protocol (a
-// learned endpoint item has no protocol either).
+// judgeKey is what learning looks up. proto 0 is the protocol-less aggregate
+// (every protocol to the destination, used for records whose transport is
+// unknown and for bind ports); proto 6 / 17 is exactly one transport, so an
+// allowed TCP attempt can never make a denied UDP tuple look learnable (and
+// the reverse). This is separate from the advisory twin classification below,
+// which only decides what is REPORTED.
 type judgeKey struct {
 	workload string
 	bind     bool
 	ip       netip.Addr
 	port     uint16
+	proto    uint8
 }
 
 // Ledger polls the kernel counters. Poll and the read methods are safe for
@@ -357,15 +362,25 @@ func (l *Ledger) Poll() ([]Event, error) {
 		sumTuples[t.Owner] += t.Denied
 		sumAllowed[t.Owner] += t.Allowed
 		if name := names[t.Owner]; name != "" {
-			if len(judge) >= maxJudgeTuples {
+			// Each egress tuple lands in two entries (exact protocol and the
+			// protocol-less aggregate), so the cap counts both.
+			if len(judge) >= 2*maxJudgeTuples {
 				capHit = true
 				continue
 			}
-			jk := judgeKey{workload: name, bind: t.Kind != egressguard.StatKindEgress, ip: t.IP.Unmap(), port: t.Port}
+			isBind := t.Kind != egressguard.StatKindEgress
+			jk := judgeKey{workload: name, bind: isBind, ip: t.IP.Unmap(), port: t.Port}
 			s := judge[jk]
 			s.denied += t.Denied
 			s.allowed += t.Allowed
 			judge[jk] = s
+			if !isBind {
+				jk.proto = t.Protocol
+				s := judge[jk]
+				s.denied += t.Denied
+				s.allowed += t.Allowed
+				judge[jk] = s
+			}
 		}
 		prev, had := l.last[k]
 		var d uint64
@@ -538,6 +553,27 @@ func (l *Ledger) DeniedOnly(workload, ip string, port uint16) bool {
 		return false
 	}
 	return l.deniedOnly(judgeKey{workload: workload, ip: a.Unmap(), port: port})
+}
+
+// DeniedOnlyProto is DeniedOnly for exactly one transport ("tcp" or "udp"):
+// only attempts over that protocol count, so an allowed TCP attempt to
+// ip:port never makes a denied UDP attempt to the same ip:port learnable, and
+// a denied UDP attempt never hides a real TCP destination. Any other protocol
+// string is judged protocol-less (fail closed: any allowed attempt over any
+// protocol is then required).
+func (l *Ledger) DeniedOnlyProto(workload, ip string, port uint16, proto string) bool {
+	a, err := netip.ParseAddr(ip)
+	if err != nil {
+		return false
+	}
+	k := judgeKey{workload: workload, ip: a.Unmap(), port: port}
+	switch proto {
+	case "tcp":
+		k.proto = 6
+	case "udp":
+		k.proto = 17
+	}
+	return l.deniedOnly(k)
 }
 
 // DeniedBindOnly is DeniedOnly for a listen port the cage refused to bind.

@@ -182,7 +182,7 @@ func TestChildIOOnParentSocketKeepsDestinationSignals(t *testing.T) {
 	if len(ws) != 1 {
 		t.Fatalf("windows %d", len(ws))
 	}
-	d := ws[0].NetOut[bad+"|443"]
+	d := ws[0].NetOut[bad+"|443|tcp"]
 	if d == nil || d.BytesOut != 900 || d.Signals[tier.FlagIntelBadIP] == 0 {
 		t.Fatalf("child's I/O on the parent's flow lost its destination signals: dest=%+v unattributed=%d", d, ws[0].UnattributedFlowBytes)
 	}

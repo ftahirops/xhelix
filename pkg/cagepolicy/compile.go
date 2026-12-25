@@ -248,6 +248,19 @@ func lastCut(s, sep string) (string, string) {
 	return s[:i], s[i+len(sep):]
 }
 
+// splitEgressKey splits the part of an egress item key after "egress:" into
+// ip, port and transport. A legacy key has two fields (transport "").
+func splitEgressKey(rest string) (ip, port, transport string) {
+	parts := strings.Split(rest, "|")
+	switch len(parts) {
+	case 2:
+		return parts[0], parts[1], ""
+	case 3:
+		return parts[0], parts[1], parts[2]
+	}
+	return rest, "", ""
+}
+
 func okProto(p string) bool { return p == "tcp" || p == "udp" }
 
 func okPort(s string) (uint16, bool) {
@@ -337,6 +350,12 @@ type behaviour struct {
 	class string
 	id    string
 	peer  string // inbound only; "" = any peer
+	// transport is the egress transport named by the key ("tcp", "udp",
+	// "unknown") or "" for a legacy transport-less key. It is deliberately
+	// NOT part of id: the exported BehaviourOf (used by the shadow gate to
+	// look up denied items by ip:port) keeps the protocol-less id, so a
+	// rejected item can only ever over-deny there, never under-deny.
+	transport string
 }
 
 func behaviourOf(key string) behaviour {
@@ -345,9 +364,9 @@ func behaviourOf(key string) behaviour {
 		host, ps := lastCut(strings.TrimPrefix(key, "egress:name:"), "|")
 		return behaviour{class: "egress", id: "name:" + strings.ToLower(host) + "|" + normPort(ps)}
 	case strings.HasPrefix(key, "egress:"):
-		ips, ps := lastCut(strings.TrimPrefix(key, "egress:"), "|")
+		ips, ps, tr := splitEgressKey(strings.TrimPrefix(key, "egress:"))
 		if ip, err := netip.ParseAddr(ips); err == nil {
-			return behaviour{class: "egress", id: ip.WithZone("").Unmap().String() + "|" + normPort(ps)}
+			return behaviour{class: "egress", id: ip.WithZone("").Unmap().String() + "|" + normPort(ps), transport: tr}
 		}
 	case strings.HasPrefix(key, "exec:"):
 		sha, p := lastCutFirst(strings.TrimPrefix(key, "exec:"), "|")
@@ -374,7 +393,7 @@ func normPort(s string) string {
 	return s
 }
 
-type deniedRef struct{ id, key, marker, peer string }
+type deniedRef struct{ id, key, marker, peer, transport string }
 
 // denyIndex indexes rejected and deferred items by normalised behaviour.
 type denyIdx map[string][]deniedRef
@@ -385,7 +404,7 @@ func denyIndex(c review.Candidate) denyIdx {
 		for _, it := range l {
 			b := behaviourOf(it.Key)
 			k := b.class + "\x00" + b.id
-			idx[k] = append(idx[k], deniedRef{id: it.ID, key: it.Key, marker: marker, peer: b.peer})
+			idx[k] = append(idx[k], deniedRef{id: it.ID, key: it.Key, marker: marker, peer: b.peer, transport: b.transport})
 		}
 	}
 	add(c.Rejected, MarkerExplicitDeny)
@@ -399,6 +418,12 @@ func denyIndex(c review.Candidate) denyIdx {
 // classes must match (or the denial must be peer-less).
 func (d denyIdx) conflict(a behaviour) (deniedRef, bool) {
 	for _, r := range d[a.class+"\x00"+a.id] {
+		if a.class == "egress" && a.transport != "" && r.transport != "" && a.transport != r.transport {
+			// An egress key carries its transport: a denial of UDP never
+			// blocks the TCP tuple. A transport-less (legacy) key on either
+			// side covers every transport of its ip:port.
+			continue
+		}
 		if a.class != "listen" || a.peer == "" || r.peer == "" || a.peer == r.peer {
 			return r, true
 		}
@@ -441,14 +466,29 @@ func mapItem(it review.CandItem, b Basis, egress map[string]*EgressAllow, named 
 		n.Basis = append(n.Basis, b)
 		return classNamed, ""
 	case strings.HasPrefix(it.Key, "egress:"):
-		ips, ps := lastCut(strings.TrimPrefix(it.Key, "egress:"), "|")
+		ips, ps, keyTransport := splitEgressKey(strings.TrimPrefix(it.Key, "egress:"))
 		ip, err := netip.ParseAddr(ips)
 		port, okp := okPort(ps)
 		if err != nil || ip.Zone() != "" || !okp {
 			return "", "egress item without a valid IP or port"
 		}
-		if ip.Is4In6() || it.Key != "egress:"+ip.String()+"|"+strconv.Itoa(int(port)) {
-			return "", "egress key is not in canonical form (egress:<canonical ip>|<port>, no mapped-IPv4, signs or leading zeros): not allowed"
+		canon := "egress:" + ip.String() + "|" + strconv.Itoa(int(port))
+		if keyTransport != "" {
+			canon += "|" + keyTransport
+		}
+		if ip.Is4In6() || it.Key != canon {
+			return "", "egress key is not in canonical form (egress:<canonical ip>|<port>[|tcp|udp], no mapped-IPv4, signs or leading zeros): not allowed"
+		}
+		switch keyTransport {
+		case "tcp", "udp":
+			// The key names the transport the learner observed: it is
+			// authoritative and cannot be overridden by evidence.
+			if proto != "" && proto != keyTransport {
+				return "", "egress item key names " + keyTransport + " but its evidence says " + proto + ": refused"
+			}
+			proto = keyTransport
+		case "unknown":
+			return "", "egress record has no known transport (a bare connect() was seen, no TCP/UDP evidence): recollect before it can be allowed"
 		}
 		if ip.IsUnspecified() || ip.IsMulticast() {
 			return "", "egress destination is unspecified or multicast"

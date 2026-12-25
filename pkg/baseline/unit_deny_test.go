@@ -9,6 +9,14 @@ import (
 type fakeJudge struct {
 	denied map[string]bool // "workload|ip|port"
 	bind   map[string]bool // "workload|port"
+	proto  map[string]bool // "workload|ip|port|proto"
+}
+
+func (f fakeJudge) DeniedOnlyProto(w, ip string, port uint16, proto string) bool {
+	if f.proto != nil {
+		return f.proto[w+"|"+ip+"|"+itoa(int(port))+"|"+proto]
+	}
+	return f.denied[w+"|"+ip+"|"+itoa(int(port))]
 }
 
 func (f fakeJudge) DeniedOnly(w, ip string, port uint16) bool {
@@ -34,7 +42,7 @@ func denyObs(path string) UnitObservation {
 }
 
 func feedNet(a *Aggregator, at time.Time, path, ip, port string) {
-	ev := unitEv(at, "ebpf.net", "net_connect", map[string]string{"dst_ip": ip, "dst_port": port})
+	ev := unitEv(at, "ebpf.net", "net_connect", map[string]string{"dst_ip": ip, "dst_port": port, "protocol": "tcp", "src_port": "40000"})
 	a.ObserveUnit(ev, denyObs(path))
 }
 
@@ -60,12 +68,12 @@ func TestFlushDropsDestinationsTheCageOnlyDenied(t *testing.T) {
 	if w.Binary != "workload:project1" {
 		t.Fatalf("window is for %q", w.Binary)
 	}
-	for _, gone := range []string{"1.0.0.1|443", "8.8.8.8|53"} {
+	for _, gone := range []string{"1.0.0.1|443|tcp", "8.8.8.8|53|tcp"} {
 		if _, ok := w.NetOut[gone]; ok {
 			t.Errorf("denied-only destination %s was learned", gone)
 		}
 	}
-	for _, kept := range []string{"1.1.1.1|443", "9.9.9.9|53"} {
+	for _, kept := range []string{"1.1.1.1|443|tcp", "9.9.9.9|53|tcp"} {
 		if _, ok := w.NetOut[kept]; !ok {
 			t.Errorf("destination %s was dropped", kept)
 		}
@@ -76,7 +84,7 @@ func TestFlushDropsDestinationsTheCageOnlyDenied(t *testing.T) {
 	if _, ok := w.ListenPorts["tcp:8080"]; !ok {
 		t.Error("an allowed listen port was dropped")
 	}
-	if w.DeniedNotLearned["1.0.0.1|443"] != 3 || w.DeniedNotLearned["8.8.8.8|53"] != 3 || w.DeniedNotLearned["bind|9999"] != 1 {
+	if w.DeniedNotLearned["1.0.0.1|443|tcp"] != 3 || w.DeniedNotLearned["8.8.8.8|53|tcp"] != 3 || w.DeniedNotLearned["bind|9999"] != 1 {
 		t.Errorf("the dropped attempts must stay visible: %v", w.DeniedNotLearned)
 	}
 	for k := range w.Endpoints {
@@ -93,7 +101,7 @@ func TestFlushWithoutJudgeLearnsEverything(t *testing.T) {
 	a := NewAggregator(Config{UnitLearning: true, KeepHours: 1, WorkloadResolver: testResolver})
 	feedNet(a, at, "/xhelix.slice/xhelix-project1.slice/app.service", "1.0.0.1", "443")
 	w := onlyWindow(t, a.FlushAll())
-	if _, ok := w.NetOut["1.0.0.1|443"]; !ok || len(w.DeniedNotLearned) != 0 {
+	if _, ok := w.NetOut["1.0.0.1|443|tcp"]; !ok || len(w.DeniedNotLearned) != 0 {
 		t.Fatalf("no judge must mean no change: %v %v", w.NetOut, w.DeniedNotLearned)
 	}
 }
@@ -107,7 +115,7 @@ func TestJudgeAppliesOnlyToTheWorkloadItWasAskedFor(t *testing.T) {
 	feedNet(a, at, "/xhelix.slice/xhelix-project2.slice/app.service", "1.0.0.1", "443")
 	feedNet(a, at, "/system.slice/nginx.service", "1.0.0.1", "443")
 	for _, w := range a.FlushAll() {
-		if _, ok := w.NetOut["1.0.0.1|443"]; !ok {
+		if _, ok := w.NetOut["1.0.0.1|443|tcp"]; !ok {
 			t.Errorf("%s lost a destination it was never denied", w.Binary)
 		}
 	}
@@ -122,7 +130,7 @@ func TestFlushReadyPrunesToo(t *testing.T) {
 	feedNet(a, at, "/xhelix.slice/xhelix-project1.slice/app.service", "1.0.0.1", "443")
 	feedNet(a, at, "/xhelix.slice/xhelix-project1.slice/app.service", "1.1.1.1", "443")
 	w := onlyWindow(t, a.FlushReady(at.Add(5*time.Hour)))
-	if w.NetOut["1.0.0.1|443"] != nil || w.NetOut["1.1.1.1|443"] == nil {
+	if w.NetOut["1.0.0.1|443|tcp"] != nil || w.NetOut["1.1.1.1|443|tcp"] == nil {
 		t.Fatalf("FlushReady did not prune: %v", w.NetOut)
 	}
 }
@@ -133,7 +141,7 @@ func TestNilJudgeResultIsSafe(t *testing.T) {
 	at := time.Date(2026, 12, 24, 10, 5, 0, 0, time.UTC)
 	a := NewAggregator(Config{UnitLearning: true, KeepHours: 1, WorkloadResolver: testResolver, DenyJudge: func() DenyJudge { return nil }})
 	feedNet(a, at, "/xhelix.slice/xhelix-project1.slice/app.service", "1.0.0.1", "443")
-	if w := onlyWindow(t, a.FlushAll()); w.NetOut["1.0.0.1|443"] == nil {
+	if w := onlyWindow(t, a.FlushAll()); w.NetOut["1.0.0.1|443|tcp"] == nil {
 		t.Fatal("nil judge dropped data")
 	}
 }

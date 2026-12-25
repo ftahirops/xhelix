@@ -73,7 +73,7 @@ func TestUnitTierAPIEndToEnd(t *testing.T) {
 	if err := client.Call("behavior.items", map[string]any{"unit": "worker", "tier": "CRITICAL"}, &items); err != nil {
 		t.Fatal(err)
 	}
-	if !items.Enabled || len(items.Items) != 1 || items.Items[0].Key != "egress:203.0.113.66|443" || !items.Items[0].NeverAllowed || items.Log == nil || items.Log.LastSeq == 0 || items.LastRun == nil {
+	if !items.Enabled || len(items.Items) != 1 || items.Items[0].Key != "egress:203.0.113.66|443|tcp" || !items.Items[0].NeverAllowed || items.Log == nil || items.Log.LastSeq == 0 || items.LastRun == nil {
 		t.Fatalf("items %+v", items)
 	}
 	unavail := false

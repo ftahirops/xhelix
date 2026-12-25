@@ -393,7 +393,12 @@ func CriticalItemAlert(it *TieredItem, incidentID string) model.Alert {
 		ev.Tags["learning_incident_error"] = "learning incident could not be opened; retried next tier run"
 	}
 	if ip, port, ok := strings.Cut(strings.TrimPrefix(it.Key, "egress:"), "|"); ok && it.Kind == tier.KindEgress {
+		// A transport-keyed item is egress:<ip>|<port>|<transport>.
+		port, transport, _ := strings.Cut(port, "|")
 		ev.Tags["dst_ip"], ev.Tags["dst_port"] = ip, port
+		if transport == TransportTCP || transport == TransportUDP {
+			ev.Tags["protocol"] = transport
+		}
 	}
 	reason := "learned item tiered CRITICAL (never allowed into policy): " + it.Unit + " " + it.Key
 	if len(crit) > 0 {
