@@ -101,6 +101,11 @@ func baselineSyscallNames() []string {
 		// Memory
 		"mmap", "mmap2", "munmap", "mprotect", "madvise", "mremap",
 		"mlock", "mlock2", "mlockall", "munlock", "munlockall",
+		// msync: github.com/dgraph-io/ristretto/v2/z MmapFile.Sync/Munmap flushes a
+		// file-backed mapping before unmapping it. Seen only at daemon shutdown (3-5
+		// calls per stop) in the all-threads audit soak (2026-12-24); denied it would
+		// make that flush fail silently. Same number on amd64 and arm64 tables here.
+		"msync",
 		"brk",
 
 		// Signals
@@ -109,6 +114,12 @@ func baselineSyscallNames() []string {
 		"sigaltstack", "signalfd4",
 		"kill", "tkill", "tgkill",
 		"pause",
+		// alarm: not the daemon but a child it starts. pkg/lockout runs `who` to find a
+		// locked-out user's ttys, and glibc's utmp reader arms alarm() around its file
+		// lock. The filter is inherited by every child, so the allowlist has to cover
+		// what these helpers do (audit run of each exec'd tool, 2026-12-24: only `who`
+		// needed anything beyond the daemon's own list). amd64-only; arm64 has no alarm.
+		"alarm",
 
 		// File I/O
 		"read", "write", "pread64", "pwrite64", "readv", "writev",

@@ -15,6 +15,8 @@ import (
 const (
 	seccompSetModeFilter   = 1 // SECCOMP_SET_MODE_FILTER
 	seccompFilterFlagTSYNC = 1 // SECCOMP_FILTER_FLAG_TSYNC
+	seccompFilterFlagLOG   = 2 // SECCOMP_FILTER_FLAG_LOG: also audit-log RET_ERRNO denials
+	installFlags           = seccompFilterFlagTSYNC | seccompFilterFlagLOG
 )
 
 // seccompInstallResult interprets the raw result of seccomp(SET_MODE_FILTER, TSYNC).
@@ -71,7 +73,7 @@ func installForHost(a AllowList, log *slog.Logger) error {
 	// threads carried the allowlist. TSYNC applies it to every thread atomically
 	// (and propagates no_new_privs, which is set first).
 	r1, _, errno := unix.Syscall(unix.SYS_SECCOMP,
-		seccompSetModeFilter, seccompFilterFlagTSYNC, uintptr(unsafe.Pointer(&fprog)))
+		seccompSetModeFilter, installFlags, uintptr(unsafe.Pointer(&fprog)))
 	if err := seccompInstallResult(r1, errno); err != nil {
 		return err
 	}

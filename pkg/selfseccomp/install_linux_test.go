@@ -16,6 +16,19 @@ func TestInstallUsesTSYNC(t *testing.T) {
 	}
 }
 
+// RET_ERRNO denials are NOT written to the kernel audit log unless the filter was
+// installed with SECCOMP_FILTER_FLAG_LOG (RET_LOG always logs). Measured on a VM:
+// 13 denied personality() calls in enforce mode left 0 type=1326 records, so an
+// enforce-mode regression was invisible. Both flags must be set.
+func TestInstallFlagsLogDenials(t *testing.T) {
+	if seccompFilterFlagLOG != 2 {
+		t.Fatalf("SECCOMP_FILTER_FLAG_LOG is 2, have %d", seccompFilterFlagLOG)
+	}
+	if installFlags != seccompFilterFlagTSYNC|seccompFilterFlagLOG {
+		t.Fatalf("install flags %d, want TSYNC|LOG", installFlags)
+	}
+}
+
 // With TSYNC a thread that could not be synchronised is reported as a POSITIVE
 // return value with errno 0; treating that as success would leave the daemon
 // unfiltered while logging "filter installed".
