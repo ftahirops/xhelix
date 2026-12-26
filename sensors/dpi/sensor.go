@@ -1,8 +1,8 @@
 // Package dpi (sensor) sniffs TLS handshakes off the host's network
 // interfaces and attaches the SNI to the matching connstate flow.
 //
-// Implementation strategy: AF_PACKET RX-only socket on each
-// non-loopback interface, with a kernel BPF filter that selects only
+// Implementation strategy: one AF_PACKET RX-only socket (all interfaces,
+// loopback excluded by the filter unless Config.IncludeLoopback), with a kernel BPF filter that selects only
 // TCP packets carrying a TLS handshake (record type 0x16) in the
 // first byte of payload. Userspace parses the ClientHello and calls
 // connstate.AttachSNI on the matching tuple.
@@ -22,9 +22,10 @@ import (
 
 // Config tunes the sensor.
 type Config struct {
-	// Interfaces lists names to listen on. Empty = pick all
-	// non-loopback up-state interfaces at start.
-	Interfaces []string
+	// IncludeLoopback also captures the loopback interface. Off by default:
+	// loopback carries every local packet twice and is not where an external
+	// TLS server name is learned.
+	IncludeLoopback bool
 
 	// MaxBytes caps the slice passed to the parser. 1024 is plenty
 	// for any sane ClientHello; larger wastes memory per packet.

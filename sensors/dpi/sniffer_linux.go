@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 
 	"golang.org/x/sys/unix"
@@ -33,7 +34,7 @@ func (i *impl) start(parent context.Context, cfg Config, tab *connstate.Table) e
 		}
 		open := i.open
 		if open == nil {
-			open = openPacket
+			open = func() (int, error) { return openPacket(cfg) }
 		}
 		fd, err := open()
 		if err != nil {
@@ -51,10 +52,32 @@ func (i *impl) start(parent context.Context, cfg Config, tab *connstate.Table) e
 	})
 }
 
-func openPacket() (int, error) {
-	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, int(htons(unix.ETH_P_ALL)))
+// openPacket opens the packet socket with the kernel filter attached BEFORE it
+// is bound, so no unfiltered packet is ever queued. Only non-loopback TCP/443
+// TLS handshake records reach userspace; everything else is dropped in the
+// kernel without a copy or a wakeup.
+func openPacket(cfg Config) (int, error) {
+	fd, err := unix.Socket(unix.AF_PACKET, unix.SOCK_DGRAM|unix.SOCK_NONBLOCK|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return -1, fmt.Errorf("dpi: AF_PACKET socket: %w (need CAP_NET_RAW?)", err)
+	}
+	var lo uint32
+	if !cfg.IncludeLoopback {
+		if ifc, err := net.InterfaceByName("lo"); err == nil {
+			lo = uint32(ifc.Index)
+		}
+	}
+	prog, err := tlsClientHelloFilter(lo)
+	if err == nil {
+		err = attachFilter(fd, prog)
+	}
+	if err != nil {
+		_ = unix.Close(fd)
+		return -1, fmt.Errorf("dpi: attach kernel filter: %w", err)
+	}
+	if err := unix.Bind(fd, &unix.SockaddrLinklayer{Protocol: htons(unix.ETH_P_ALL)}); err != nil {
+		_ = unix.Close(fd)
+		return -1, fmt.Errorf("dpi: bind packet socket: %w", err)
 	}
 	_ = unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, 1<<20)
 	return fd, nil
