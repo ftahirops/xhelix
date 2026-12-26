@@ -3562,19 +3562,27 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// parses TLS ClientHello and attaches the SNI directly to
 	// connstate. Doesn't go through the event bus; lifecycle is
 	// managed separately.
-	dpiSensor := dpisensor.New(dpisensor.Config{Logger: log, IncludeLoopback: cfg.Sensors.DPI.IncludeLoopback}, connTable)
-	serviceStops = append(serviceStops, serviceStop{"dpi", dpiSensor.Shutdown})
+	// Scoped mode (sensors.ebpf.scope: workloads) replaces the host-wide reader
+	// with sensors/dpiscoped, which captures only registered workloads (dpi_scoped.go).
 	cfgAudit.Witness("sensors.dpi.enabled", "dpisensor.Start")
 	cfgAudit.Witness("sensors.dpi.include_loopback", "dpisensor.New")
-	if !cfg.Sensors.DPI.Enabled {
-		log.Info("dpi sniffer disabled by config (sensors.dpi.enabled=false)")
-	} else if err := dpiSensor.Start(ctx); err != nil {
-		log.Warn("dpi sensor disabled", "err", err)
-	} else {
-		unitSNICaptureSince.Store(time.Now().UnixNano())
-		unitSNICaptureActive.Store(true) // Phase L3: empty SNI on a closed TLS flow is meaningful
-		log.Info("dpi sniffer started (TLS ClientHello → SNI)")
-		defer func() { _ = dpiSensor.Stop() }()
+	scopedDPI, scopedDPIStop := startScopedDPI(ctx, cfg, log, connTable)
+	if scopedDPIStop != nil {
+		serviceStops = append(serviceStops, serviceStop{"dpi-scoped", scopedDPIStop})
+	}
+	if !scopedDPI {
+		dpiSensor := dpisensor.New(dpisensor.Config{Logger: log, IncludeLoopback: cfg.Sensors.DPI.IncludeLoopback}, connTable)
+		serviceStops = append(serviceStops, serviceStop{"dpi", dpiSensor.Shutdown})
+		if !cfg.Sensors.DPI.Enabled {
+			log.Info("dpi sniffer disabled by config (sensors.dpi.enabled=false)")
+		} else if err := dpiSensor.Start(ctx); err != nil {
+			log.Warn("dpi sensor disabled", "err", err)
+		} else {
+			unitSNICaptureSince.Store(time.Now().UnixNano())
+			unitSNICaptureActive.Store(true) // Phase L3: empty SNI on a closed TLS flow is meaningful
+			log.Info("dpi sniffer started (TLS ClientHello → SNI)")
+			defer func() { _ = dpiSensor.Stop() }()
+		}
 	}
 
 	// P2b-E: the FastCGI port set and the learn-request-chains switch reach

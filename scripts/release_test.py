@@ -92,6 +92,16 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'required payload'):
             release.manifest(self.root, 'full', '1.0', 'abc', 123)
 
+    def test_full_mode_cannot_omit_dpiscoped_object(self):
+        for name in release.OBJECTS:
+            if name == 'xhelix-dpiscoped.o':
+                continue
+            path = self.root / 'usr/lib/xhelix' / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b'BPF fixture')
+        with self.assertRaisesRegex(ValueError, 'required payload'):
+            release.manifest(self.root, 'full', '1.0', 'abc', 123)
+
     def test_bpf_compiler_includes_egressguard_as_fourth_object(self):
         calls = []
 
@@ -103,9 +113,11 @@ class ReleaseTests(unittest.TestCase):
              patch.object(release, 'run', side_effect=fake_run):
             release.compile_bpf(self.root, 'clang')
         compile_calls = [call for call in calls if '-c' in call]
-        self.assertEqual(len(compile_calls), 4)
-        self.assertIn('sensors/ebpf/progs/egressguard.bpf.c', compile_calls[-1])
-        self.assertEqual(compile_calls[-1][-1], self.root / 'xhelix-egressguard.o')
+        self.assertEqual(len(compile_calls), 5)
+        self.assertIn('sensors/ebpf/progs/egressguard.bpf.c', compile_calls[3])
+        self.assertEqual(compile_calls[3][-1], self.root / 'xhelix-egressguard.o')
+        self.assertIn('sensors/ebpf/progs/dpiscoped.bpf.c', compile_calls[4])
+        self.assertEqual(compile_calls[4][-1], self.root / 'xhelix-dpiscoped.o')
 
     def test_egressguard_has_connect_sendmsg_and_packet_egress_hooks(self):
         source = (release.ROOT / 'sensors/ebpf/progs/egressguard.bpf.c').read_text()

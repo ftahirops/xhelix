@@ -24,8 +24,8 @@ BINS = sorted(('xhelix xhelixctl xhelix-verify xhelix-launch-helper xhelix-honey
                'xhelix-dnspoison xhelix-watchdog xhelix-replay xhub mynetgate '
                'xhelix-bridge xhelix-graph-server').split())
 META = 'usr/share/xhelix/release-manifest.json'
-BPF_SOURCES = ('all.bpf.c', 'bpflsm.bpf.c', 'taskprobe.bpf.c', 'egressguard.bpf.c')
-OBJECTS = ('xhelix-progs.o', 'xhelix-lsm.o', 'xhelix-taskprobe.o', 'xhelix-egressguard.o')
+BPF_SOURCES = ('all.bpf.c', 'bpflsm.bpf.c', 'taskprobe.bpf.c', 'egressguard.bpf.c', 'dpiscoped.bpf.c')
+OBJECTS = ('xhelix-progs.o', 'xhelix-lsm.o', 'xhelix-taskprobe.o', 'xhelix-egressguard.o', 'xhelix-dpiscoped.o')
 
 
 def run(*args, **kw):
