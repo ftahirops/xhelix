@@ -3564,6 +3564,8 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// managed separately.
 	dpiSensor := dpisensor.New(dpisensor.Config{Logger: log, IncludeLoopback: cfg.Sensors.DPI.IncludeLoopback}, connTable)
 	serviceStops = append(serviceStops, serviceStop{"dpi", dpiSensor.Shutdown})
+	cfgAudit.Witness("sensors.dpi.enabled", "dpisensor.Start")
+	cfgAudit.Witness("sensors.dpi.include_loopback", "dpisensor.New")
 	if !cfg.Sensors.DPI.Enabled {
 		log.Info("dpi sniffer disabled by config (sensors.dpi.enabled=false)")
 	} else if err := dpiSensor.Start(ctx); err != nil {

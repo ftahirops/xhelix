@@ -1,0 +1,107 @@
+{
+ "mode": "baseline",
+ "rep": 2,
+ "meta": {
+  "kernel": "6.8.0-155-generic",
+  "cpu": "AMD Ryzen 5 3600 6-Core Processor",
+  "vcpus": 2,
+  "mem_total_kb": 2014828,
+  "cgroup_fs": "cgroup2fs",
+  "cgroup_driver": "systemd (cgroup v2, transient units via systemd-run)",
+  "xhelix_version": "xhelix 0.0.11-dev (commit unknown)",
+  "daemon_exe_sha256": "7cd3ac72eb98724d",
+  "release_exe_sha256": "0ca86265ca674463",
+  "scope": "40:    scope: workloads",
+  "date": "2026-12-26 06:50:31"
+ },
+ "started": "2026-12-26 06:50:31",
+ "daemon_pid": null,
+ "bpf_before": {
+  "map": {
+   "count": 12,
+   "bytes_memlock": 18566920
+  },
+  "prog": {
+   "count": 14,
+   "bytes_memlock": 57344,
+   "bytes_jited": 3223
+  }
+ },
+ "S1_idle_cold": {
+  "wall_s": 6.0,
+  "sys_cpu_busy_pct": 0.17,
+  "sys_cpu_busy_s": 0.02,
+  "result": null,
+  "mem_available_kb": 1635432
+ },
+ "S2_steady": {
+  "wall_s": 14.01,
+  "sys_cpu_busy_pct": 78.78,
+  "sys_cpu_busy_s": 22.24,
+  "result": {
+   "label": "S2",
+   "mode": "keepalive",
+   "addr": "127.0.0.1:9401",
+   "ok": 500000,
+   "fail": 0,
+   "secs": 13.021190684,
+   "rps": 38398.9461589241,
+   "p50_us": 68,
+   "p95_us": 218,
+   "p99_us": 721,
+   "max_us": 14567,
+   "connect_p50_us": 218,
+   "connect_p99_us": 295
+  },
+  "mem_available_kb": 1634416
+ },
+ "S3_churn": {
+  "wall_s": 61.01,
+  "sys_cpu_busy_pct": 86.95,
+  "sys_cpu_busy_s": 105.45,
+  "result": {
+   "label": "S3",
+   "mode": "churn",
+   "addr": "127.0.0.1:9401",
+   "ok": 491100,
+   "fail": 0,
+   "secs": 60.018171605,
+   "rps": 8182.521840753433,
+   "p50_us": 480,
+   "p95_us": 1490,
+   "p99_us": 2965,
+   "max_us": 23740,
+   "connect_p50_us": 182,
+   "connect_p99_us": 2312
+  },
+  "mem_available_kb": 1607468
+ },
+ "control_denied_port": {
+  "label": "control",
+  "mode": "churn",
+  "addr": "127.0.0.1:9402",
+  "ok": 20,
+  "fail": 0,
+  "secs": 0.00429724,
+  "rps": 4654.150105649208,
+  "p50_us": 73,
+  "p95_us": 114,
+  "p99_us": 114,
+  "max_us": 154,
+  "connect_p50_us": 99,
+  "connect_p99_us": 187
+ },
+ "bpf_after": {
+  "map": {
+   "count": 12,
+   "bytes_memlock": 18566920
+  },
+  "prog": {
+   "count": 14,
+   "bytes_memlock": 57344,
+   "bytes_jited": 3223
+  }
+ },
+ "cage_state_text": "",
+ "finished": "2026-12-26 06:52:16"
+}

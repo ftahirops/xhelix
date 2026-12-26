@@ -1,0 +1,60 @@
+=== rep 1 variant baseline 06:37:18
+wrote /var/tmp/dpib/baseline/cell-baseline-r1.json
+=== rep 1 variant old 06:38:57
+Traceback (most recent call last):
+  File "/opt/perf/perf.py", line 436, in <module>
+    cell(sys.argv[2], int(sys.argv[3]), sys.argv[4] if len(sys.argv) > 4 else "/var/tmp/perf-results")
+  File "/opt/perf/perf.py", line 257, in cell
+    pid = switch_mode(mode)
+          ^^^^^^^^^^^^^^^^^
+  File "/opt/perf/perf.py", line 191, in switch_mode
+    raise RuntimeError("daemon not ready")
+RuntimeError: daemon not ready
+CELL FAILED old 1
+exe: /usr/local/bin/xhelix_old
+Dec 26 06:39:03 xhelix-agent-kq xhelix_old[2583669]: time=2026-12-26T06:39:03.633Z level=INFO msg="dpi sniffer started (TLS ClientHello → SNI)"
+=== rep 1 variant new 06:41:09
+wrote /var/tmp/dpib/new/cell-unscoped-r1.json
+exe: /usr/local/bin/xhelix_new
+Dec 26 06:41:16 xhelix-agent-kq xhelix_new[2584311]: time=2026-12-26T06:41:16.277Z level=INFO msg="dpi sniffer started (TLS ClientHello → SNI)"
+Dec 26 06:41:18 xhelix-agent-kq xhelix_new[2584311]: time=2026-12-26T06:41:18.341Z level=WARN msg="config knob declared but no consumer registered" key=sensors.dpi.enabled value=true issue=unknown-key action="either wire a Witness in code OR remove the field from xhelix.yaml"
+=== rep 1 variant nodpi 06:42:59
+wrote /var/tmp/dpib/nodpi/cell-unscoped-r1.json
+exe: /usr/local/bin/xhelix_new
+Dec 26 06:43:04 xhelix-agent-kq xhelix_new[2584806]: time=2026-12-26T06:43:04.579Z level=INFO msg="xhelix starting" preset=server config=/etc/xhelix/xhelix-nodpi.yaml version=0.0.11-dev commit=unknown
+Dec 26 06:43:07 xhelix-agent-kq xhelix_new[2584806]: time=2026-12-26T06:43:07.044Z level=INFO msg="dpi sniffer disabled by config (sensors.dpi.enabled=false)"
+=== rep 2 variant old 06:44:50
+wrote /var/tmp/dpib/old/cell-unscoped-r2.json
+exe: /usr/local/bin/xhelix_old
+Dec 26 06:43:07 xhelix-agent-kq xhelix_new[2584806]: time=2026-12-26T06:43:07.044Z level=INFO msg="dpi sniffer disabled by config (sensors.dpi.enabled=false)"
+Dec 26 06:44:57 xhelix-agent-kq xhelix_old[2585257]: time=2026-12-26T06:44:57.900Z level=INFO msg="dpi sniffer started (TLS ClientHello → SNI)"
+=== rep 2 variant new 06:46:47
+wrote /var/tmp/dpib/new/cell-unscoped-r2.json
+exe: /usr/local/bin/xhelix_new
+Dec 26 06:46:54 xhelix-agent-kq xhelix_new[2586125]: time=2026-12-26T06:46:54.795Z level=INFO msg="dpi sniffer started (TLS ClientHello → SNI)"
+Dec 26 06:46:57 xhelix-agent-kq xhelix_new[2586125]: time=2026-12-26T06:46:57.099Z level=WARN msg="config knob declared but no consumer registered" key=sensors.dpi.enabled value=true issue=unknown-key action="either wire a Witness in code OR remove the field from xhelix.yaml"
+=== rep 2 variant nodpi 06:48:39
+wrote /var/tmp/dpib/nodpi/cell-unscoped-r2.json
+exe: /usr/local/bin/xhelix_new
+Dec 26 06:48:44 xhelix-agent-kq xhelix_new[2587038]: time=2026-12-26T06:48:44.165Z level=INFO msg="xhelix starting" preset=server config=/etc/xhelix/xhelix-nodpi.yaml version=0.0.11-dev commit=unknown
+Dec 26 06:48:46 xhelix-agent-kq xhelix_new[2587038]: time=2026-12-26T06:48:46.511Z level=INFO msg="dpi sniffer disabled by config (sensors.dpi.enabled=false)"
+=== rep 2 variant baseline 06:50:31
+wrote /var/tmp/dpib/baseline/cell-baseline-r2.json
+=== rep 3 variant new 06:52:16
+wrote /var/tmp/dpib/new/cell-unscoped-r3.json
+exe: /usr/local/bin/xhelix_new
+Dec 26 06:52:21 xhelix-agent-kq xhelix_new[2588474]: time=2026-12-26T06:52:21.649Z level=INFO msg="dpi sniffer started (TLS ClientHello → SNI)"
+Dec 26 06:52:23 xhelix-agent-kq xhelix_new[2588474]: time=2026-12-26T06:52:23.678Z level=WARN msg="config knob declared but no consumer registered" key=sensors.dpi.enabled value=true issue=unknown-key action="either wire a Witness in code OR remove the field from xhelix.yaml"
+=== rep 3 variant nodpi 06:54:05
+wrote /var/tmp/dpib/nodpi/cell-unscoped-r3.json
+exe: /usr/local/bin/xhelix_new
+Dec 26 06:54:09 xhelix-agent-kq xhelix_new[2589100]: time=2026-12-26T06:54:09.933Z level=INFO msg="xhelix starting" preset=server config=/etc/xhelix/xhelix-nodpi.yaml version=0.0.11-dev commit=unknown
+Dec 26 06:54:12 xhelix-agent-kq xhelix_new[2589100]: time=2026-12-26T06:54:12.082Z level=INFO msg="dpi sniffer disabled by config (sensors.dpi.enabled=false)"
+=== rep 3 variant baseline 06:55:55
+wrote /var/tmp/dpib/baseline/cell-baseline-r3.json
+=== rep 3 variant old 06:57:42
+wrote /var/tmp/dpib/old/cell-unscoped-r3.json
+exe: /usr/local/bin/xhelix_old
+Dec 26 06:54:12 xhelix-agent-kq xhelix_new[2589100]: time=2026-12-26T06:54:12.082Z level=INFO msg="dpi sniffer disabled by config (sensors.dpi.enabled=false)"
+Dec 26 06:57:47 xhelix-agent-kq xhelix_old[2590314]: time=2026-12-26T06:57:47.408Z level=INFO msg="dpi sniffer started (TLS ClientHello → SNI)"
+ALLDONE

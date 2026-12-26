@@ -182,8 +182,10 @@ def switch_mode(mode, nworkloads=1):
         pass
     else:
         exe = "/usr/local/bin/xhelix.release" if mode == "observe_rel" else "/usr/local/bin/xhelix"
+        exe = os.environ.get("PERF_EXE", exe)  # DPIB: compare daemon builds (old/new DPI reader)
+        cfgp = os.environ.get("PERF_CFG", "/etc/xhelix/xhelix.yaml")  # DPIB: alternate config (sensors.dpi.enabled=false)
         d = "/etc/systemd/system/xhelix.service.d/40-exe.conf"
-        sh(f"printf '[Service]\\nExecStart=\\nExecStart={exe} run --config /etc/xhelix/xhelix.yaml\\n' | sudo tee {d} >/dev/null && sudo systemctl daemon-reload")
+        sh(f"printf '[Service]\\nExecStart=\\nExecStart={exe} run --config {cfgp}\\n' | sudo tee {d} >/dev/null && sudo systemctl daemon-reload")
         sh("sudo systemctl start xhelix", check=True)
         if not daemon_wait_ready():
             raise RuntimeError("daemon not ready")
