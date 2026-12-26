@@ -664,6 +664,13 @@ type SensorsConfig struct {
 	DNSCapture DNSCaptureConfig       `yaml:"dns_capture"`
 	FCGI       FCGIConfig             `yaml:"fcgi"`
 	FileChain  FileChainConfig        `yaml:"filechain"`
+	DPI        DPISensorConfig        `yaml:"dpi"`
+}
+
+// DPISensorConfig controls the AF_PACKET TLS ClientHello (SNI) reader.
+type DPISensorConfig struct {
+	Enabled         bool `yaml:"enabled"`          // default true; false = reader not started
+	IncludeLoopback bool `yaml:"include_loopback"` // default false: loopback is excluded by the kernel filter
 }
 
 // DefaultFCGIPorts is the FastCGI TCP port set used when sensors.fcgi.ports is
@@ -1499,6 +1506,7 @@ func Default() Config {
 			ReloadOnChange: true,
 		},
 		Sensors: SensorsConfig{
+			DPI: DPISensorConfig{Enabled: true},
 			Heartbeat: HeartbeatSensorConfig{
 				Enabled:  true,
 				Interval: time.Second,

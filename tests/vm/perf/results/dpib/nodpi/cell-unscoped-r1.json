@@ -1,0 +1,122 @@
+{
+ "mode": "unscoped",
+ "rep": 1,
+ "meta": {
+  "kernel": "6.8.0-155-generic",
+  "cpu": "AMD Ryzen 5 3600 6-Core Processor",
+  "vcpus": 2,
+  "mem_total_kb": 2014828,
+  "cgroup_fs": "cgroup2fs",
+  "cgroup_driver": "systemd (cgroup v2, transient units via systemd-run)",
+  "xhelix_version": "xhelix 0.0.11-dev (commit unknown)",
+  "daemon_exe_sha256": "7cd3ac72eb98724d",
+  "release_exe_sha256": "0ca86265ca674463",
+  "scope": "40:    scope: workloads",
+  "date": "2026-12-26 06:43:00"
+ },
+ "started": "2026-12-26 06:43:00",
+ "daemon_pid": 2584806,
+ "bpf_before": {
+  "map": {
+   "count": 55,
+   "bytes_memlock": 173055312
+  },
+  "prog": {
+   "count": 71,
+   "bytes_memlock": 806912,
+   "bytes_jited": 398584
+  }
+ },
+ "S1_idle_cold": {
+  "wall_s": 5.0,
+  "sys_cpu_busy_pct": 7.08,
+  "sys_cpu_busy_s": 0.72,
+  "result": null,
+  "daemon_cpu_s": 0.44,
+  "daemon_cpu_pct_of_one_cpu": 8.79,
+  "daemon_rss_kb_peak": 504488,
+  "daemon_rss_kb_end": 504488,
+  "loss_delta": {},
+  "mem_available_kb": 1008944
+ },
+ "S2_steady": {
+  "wall_s": 15.01,
+  "sys_cpu_busy_pct": 81.14,
+  "sys_cpu_busy_s": 24.27,
+  "result": {
+   "label": "S2",
+   "mode": "keepalive",
+   "addr": "127.0.0.1:9401",
+   "ok": 500000,
+   "fail": 0,
+   "secs": 14.092023409,
+   "rps": 35481.06510245154,
+   "p50_us": 81,
+   "p95_us": 241,
+   "p99_us": 624,
+   "max_us": 15418,
+   "connect_p50_us": 1008,
+   "connect_p99_us": 1444
+  },
+  "daemon_cpu_s": 0.9,
+  "daemon_cpu_pct_of_one_cpu": 6.0,
+  "daemon_rss_kb_peak": 504636,
+  "daemon_rss_kb_end": 504636,
+  "loss_delta": {},
+  "mem_available_kb": 998932
+ },
+ "S3_churn": {
+  "wall_s": 61.04,
+  "sys_cpu_busy_pct": 87.87,
+  "sys_cpu_busy_s": 107.53,
+  "result": {
+   "label": "S3",
+   "mode": "churn",
+   "addr": "127.0.0.1:9401",
+   "ok": 427240,
+   "fail": 0,
+   "secs": 60.033907273,
+   "rps": 7116.644899642397,
+   "p50_us": 578,
+   "p95_us": 1809,
+   "p99_us": 3237,
+   "max_us": 103835,
+   "connect_p50_us": 201,
+   "connect_p99_us": 2388
+  },
+  "daemon_cpu_s": 8.3,
+  "daemon_cpu_pct_of_one_cpu": 13.6,
+  "daemon_rss_kb_peak": 595120,
+  "daemon_rss_kb_end": 595120,
+  "loss_delta": {},
+  "mem_available_kb": 904612
+ },
+ "control_denied_port": {
+  "label": "control",
+  "mode": "churn",
+  "addr": "127.0.0.1:9402",
+  "ok": 20,
+  "fail": 0,
+  "secs": 0.007030451,
+  "rps": 2844.7677112037336,
+  "p50_us": 95,
+  "p95_us": 280,
+  "p99_us": 280,
+  "max_us": 965,
+  "connect_p50_us": 110,
+  "connect_p99_us": 445
+ },
+ "bpf_after": {
+  "map": {
+   "count": 55,
+   "bytes_memlock": 173055312
+  },
+  "prog": {
+   "count": 71,
+   "bytes_memlock": 806912,
+   "bytes_jited": 398584
+  }
+ },
+ "cage_state_text": "No workloads registered.\n",
+ "finished": "2026-12-26 06:44:50"
+}

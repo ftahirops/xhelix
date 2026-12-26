@@ -1,0 +1,109 @@
+{
+ "mode": "baseline",
+ "rep": 1,
+ "meta": {
+  "kernel": "6.8.0-155-generic",
+  "cpu": "AMD Ryzen 5 3600 6-Core Processor",
+  "vcpus": 2,
+  "mem_total_kb": 2014828,
+  "cgroup_fs": "cgroup2fs",
+  "cgroup_driver": "systemd (cgroup v2, transient units via systemd-run)",
+  "xhelix_version": "xhelix 0.0.11-dev (commit unknown)",
+  "daemon_exe_sha256": "7cd3ac72eb98724d",
+  "release_exe_sha256": "0ca86265ca674463",
+  "scope": "40:    scope: workloads",
+  "date": "2026-12-26 06:37:18"
+ },
+ "started": "2026-12-26 06:37:18",
+ "daemon_pid": null,
+ "bpf_before": {
+  "map": {
+   "count": 12,
+   "bytes_memlock": 18566920
+  },
+  "prog": {
+   "count": 23,
+   "bytes_memlock": 102400,
+   "bytes_jited": 20106
+  }
+ },
+ "S1_idle_cold": {
+  "wall_s": 5.0,
+  "sys_cpu_busy_pct": 0.1,
+  "sys_cpu_busy_s": 0.01,
+  "result": null,
+  "mem_available_kb": 1628460
+ },
+ "S2_steady": {
+  "wall_s": 11.0,
+  "sys_cpu_busy_pct": 81.33,
+  "sys_cpu_busy_s": 17.69,
+  "result": {
+   "label": "S2",
+   "mode": "keepalive",
+   "addr": "127.0.0.1:9401",
+   "ok": 500000,
+   "fail": 0,
+   "secs": 10.178429227,
+   "rps": 49123.493306183795,
+   "p50_us": 64,
+   "p95_us": 173,
+   "p99_us": 310,
+   "max_us": 7221,
+   "connect_p50_us": 159,
+   "connect_p99_us": 418
+  },
+  "mem_available_kb": 1618688
+ },
+ "S3_churn": {
+  "wall_s": 61.01,
+  "sys_cpu_busy_pct": 87.69,
+  "sys_cpu_busy_s": 106.36,
+  "result": {
+   "label": "S3",
+   "mode": "churn",
+   "addr": "127.0.0.1:9401",
+   "ok": 517020,
+   "fail": 0,
+   "secs": 60.030142355,
+   "rps": 8612.67322910049,
+   "p50_us": 460,
+   "p95_us": 1374,
+   "p99_us": 2571,
+   "max_us": 25104,
+   "connect_p50_us": 181,
+   "connect_p99_us": 2199
+  },
+  "mem_available_kb": 1614332
+ },
+ "control_denied_port": {
+  "label": "control",
+  "mode": "churn",
+  "addr": "127.0.0.1:9402",
+  "ok": 0,
+  "fail": 20,
+  "secs": 0.000314035,
+  "rps": 0,
+  "p50_us": 0,
+  "p95_us": 0,
+  "p99_us": 0,
+  "max_us": 0,
+  "first_error": "dial tcp 127.0.0.1:9402: connect: operation not permitted",
+  "error_kinds": {
+   "operation not permitted": 20
+  }
+ },
+ "bpf_after": {
+  "map": {
+   "count": 12,
+   "bytes_memlock": 18566920
+  },
+  "prog": {
+   "count": 23,
+   "bytes_memlock": 102400,
+   "bytes_jited": 20106
+  }
+ },
+ "cage_state_text": "",
+ "finished": "2026-12-26 06:38:57"
+}
