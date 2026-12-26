@@ -63,9 +63,13 @@ func openPacket(cfg Config) (int, error) {
 	}
 	var lo uint32
 	if !cfg.IncludeLoopback {
-		if ifc, err := net.InterfaceByName("lo"); err == nil {
-			lo = uint32(ifc.Index)
+		ifc, err := net.InterfaceByName("lo")
+		if err != nil {
+			// Fail closed: without the index loopback could not be excluded.
+			_ = unix.Close(fd)
+			return -1, fmt.Errorf("dpi: cannot exclude loopback: %w", err)
 		}
+		lo = uint32(ifc.Index)
 	}
 	prog, err := tlsClientHelloFilter(lo)
 	if err == nil {
