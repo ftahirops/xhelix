@@ -3562,9 +3562,11 @@ func runDaemon(parent context.Context, cfgPath string) error {
 	// parses TLS ClientHello and attaches the SNI directly to
 	// connstate. Doesn't go through the event bus; lifecycle is
 	// managed separately.
-	dpiSensor := dpisensor.New(dpisensor.Config{Logger: log}, connTable)
+	dpiSensor := dpisensor.New(dpisensor.Config{Logger: log, IncludeLoopback: cfg.Sensors.DPI.IncludeLoopback}, connTable)
 	serviceStops = append(serviceStops, serviceStop{"dpi", dpiSensor.Shutdown})
-	if err := dpiSensor.Start(ctx); err != nil {
+	if !cfg.Sensors.DPI.Enabled {
+		log.Info("dpi sniffer disabled by config (sensors.dpi.enabled=false)")
+	} else if err := dpiSensor.Start(ctx); err != nil {
 		log.Warn("dpi sensor disabled", "err", err)
 	} else {
 		unitSNICaptureSince.Store(time.Now().UnixNano())
