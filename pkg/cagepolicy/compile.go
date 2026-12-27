@@ -106,6 +106,9 @@ func Compile(c review.Candidate, version int, previousHash string) (Policy, erro
 			return Policy{}, fmt.Errorf("allowed item %s (%s) normalises to the same behaviour as %s item %s (%s): deny wins, compile refused",
 				it.ID, review.CleanText(it.Key, 80), d.marker, d.id, review.CleanText(d.key, 80))
 		}
+		if hasWaiverText(it.Reason) && class != classEgress && class != classNamed {
+			return Policy{}, fmt.Errorf("item %s (%s): an exercise waiver applies only to an outbound egress entry", it.ID, review.CleanText(it.Key, 80))
+		}
 		if class == classNamed || class == classRecord {
 			continue // allows nothing in the kernel: not counted as allowed
 		}
@@ -123,10 +126,20 @@ func Compile(c review.Candidate, version int, previousHash string) (Policy, erro
 		e := egress[k]
 		sortBasis(e.Basis)
 		e.Names, e.SNIs = uniqSorted(e.Names), uniqSorted(e.SNIs)
+		w, err := waiverOf(e.Basis)
+		if err != nil {
+			return Policy{}, err
+		}
+		e.Waiver = w
 		p.Egress = append(p.Egress, *e)
 	}
 	for _, k := range sortedKeys(named) {
 		sortBasis(named[k].Basis)
+		w, err := waiverOf(named[k].Basis)
+		if err != nil {
+			return Policy{}, err
+		}
+		named[k].Waiver = w
 		p.EgressNamed = append(p.EgressNamed, *named[k])
 	}
 	for _, k := range sortedKeys(execs) {

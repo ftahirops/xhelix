@@ -23,8 +23,10 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/xhelix/xhelix/pkg/baseline"
+	"github.com/xhelix/xhelix/pkg/cagedns"
 	"github.com/xhelix/xhelix/pkg/cagepolicy"
 	"github.com/xhelix/xhelix/pkg/tier"
 )
@@ -54,6 +56,10 @@ type Observation struct {
 	Addr  netip.Addr
 	Port  uint16
 	Proto uint8 // 6 tcp, 17 udp, 0 unknown (syscall-level connect record)
+	// At is the event time. Named (hostname) entries are judged against the
+	// addresses their name resolved to AT THIS TIME; the zero time means "no
+	// time known" and a named entry then matches nothing (fail closed).
+	At time.Time
 	// exec
 	SHA, Path string
 	// listen (Accept: the local port of an accepted flow; PeerIP only for
@@ -102,11 +108,17 @@ type EgressEntry struct {
 	Addr  netip.Addr
 	Port  uint16
 	Proto uint8
+	// Name is set for a named (hostname) entry; Addr is then invalid: the
+	// entry has no fixed tuple, its addresses come from the NameAddrSource.
+	Name string
 }
 
 // Key is the canonical "<ip>|<port>|<tcp|udp>" form used in windows and
-// reports.
+// reports ("name:<host>|<port>|<proto>" for a named entry).
 func (e EgressEntry) Key() string {
+	if e.Name != "" {
+		return cagepolicy.CoverageKeyName(e.Name, e.Port) + "|" + protoName(e.Proto)
+	}
 	return e.Addr.String() + "|" + strconv.Itoa(int(e.Port)) + "|" + protoName(e.Proto)
 }
 
@@ -115,10 +127,31 @@ type egressKey struct {
 	port  uint16
 	proto uint8
 }
+type listenPeerKey struct {
+	proto uint8
+	port  uint16
+	class string
+}
 type execKey struct{ sha, path string }
 type listenKey struct {
 	proto uint8
 	port  uint16
+}
+
+// NameAddrSource tells the evaluator which addresses a policy hostname
+// resolved to at a given time, as validated by pkg/cagedns (the same filter
+// the enforcer applies). It must return nothing for a name it has no
+// unexpired answer for. It is consulted only for names the SIGNED policy
+// lists; it can never add a name.
+type NameAddrSource interface {
+	ResolvedAddrs(host string, port uint16, proto string, at time.Time) []netip.Addr
+}
+
+type namedEntry struct {
+	host  string
+	port  uint16
+	proto uint8
+	idx   int // index into entries
 }
 
 type denyRef struct {
@@ -138,6 +171,17 @@ type Evaluator struct {
 	fileP   map[string]struct{} // write-capable exact paths
 	deny    map[string][]denyRef
 
+	// named hostname entries (judged only when src != nil); static is the set
+	// of IPs the signed static entries list (the only way a name may reach
+	// restricted address space, as in pkg/cagedns).
+	named  []namedEntry
+	src    NameAddrSource
+	static map[netip.Addr]struct{}
+	// listenPeer holds peer-scoped listen entries: (proto, port, peer class).
+	listenPeer map[listenPeerKey]struct{}
+	// listenPorts holds every port with ANY listen entry (peer-less or scoped).
+	listenPorts map[listenKey]struct{}
+
 	// CannotShadow lists accepted entries the shadow cannot judge.
 	CannotShadow []string
 	// Critical is the number of CRITICAL basis items found anywhere in the
@@ -152,13 +196,23 @@ func denyKey(class, id string) string { return class + "\x00" + id }
 // re-validated through Policy.EgressEndpoints. Allow entries that normalise
 // to a denied behaviour are DROPPED (deny wins, the same rule the compiler
 // enforces by refusing).
-func NewEvaluator(p cagepolicy.Policy) (*Evaluator, error) {
+func NewEvaluator(p cagepolicy.Policy) (*Evaluator, error) { return NewEvaluatorWith(p, nil) }
+
+// NewEvaluatorWith is NewEvaluator with a source of resolved addresses for
+// the policy's named (hostname) egress entries. With a nil source the named
+// entries are listed in CannotShadow (the gate holds). With a source they are
+// judged against the addresses their name resolved to at event time.
+//
+// Peer-scoped listen entries are always judged (against the peer class of
+// the accepted connection's peer address).
+func NewEvaluatorWith(p cagepolicy.Policy, src NameAddrSource) (*Evaluator, error) {
 	if _, err := p.EgressEndpoints(); err != nil { // verifies the hash too
 		return nil, err
 	}
 	e := &Evaluator{
 		egress: map[egressKey]int{}, exec: map[execKey]struct{}{}, listen: map[listenKey]struct{}{},
 		fileC: map[string]struct{}{}, fileP: map[string]struct{}{}, deny: map[string][]denyRef{},
+		src: src, static: map[netip.Addr]struct{}{}, listenPeer: map[listenPeerKey]struct{}{}, listenPorts: map[listenKey]struct{}{},
 	}
 	for _, d := range p.NotAllowed {
 		e.addDeny(d.Key, cagepolicy.MarkerExplicitDeny)
@@ -196,6 +250,7 @@ func NewEvaluator(p cagepolicy.Policy) (*Evaluator, error) {
 			continue
 		}
 		k := egressKey{ip.WithZone("").Unmap(), a.Port, pr}
+		e.static[k.addr] = struct{}{}
 		if _, dup := e.egress[k]; !dup {
 			e.egress[k] = len(e.entries)
 			e.entries = append(e.entries, EgressEntry{Addr: k.addr, Port: k.port, Proto: pr})
@@ -231,17 +286,68 @@ func NewEvaluator(p cagepolicy.Policy) (*Evaluator, error) {
 		}
 	}
 
-	// Entries the shadow (and today's enforcer) cannot judge: they FAIL the
-	// gate, because "zero would-blocks" would otherwise be vacuous for them.
-	for _, n := range p.EgressNamed {
-		e.CannotShadow = append(e.CannotShadow, "named egress (domain, no kernel tuple): "+clean(n.Name)+":"+strconv.Itoa(int(n.Port))+"/"+clean(n.Proto))
+	// Peer-scoped listeners: judged against the peer class of the accepted
+	// connection (the same classifier the learner used).
+	for _, l := range p.Listen {
+		if l.PeerClass == "" || (l.Proto != "tcp" && l.Proto != "udp") || l.Port == 0 {
+			continue
+		}
+		pr := uint8(protoTCP)
+		if l.Proto == "udp" {
+			pr = protoUDP
+		}
+		if denied("listen:"+l.Proto+":"+strconv.Itoa(int(l.Port))+"|"+l.PeerClass, "") {
+			continue
+		}
+		e.listenPeer[listenPeerKey{pr, l.Port, l.PeerClass}] = struct{}{}
+		e.listenPorts[listenKey{pr, l.Port}] = struct{}{}
+	}
+	for _, a := range enforceable {
+		switch a.Proto {
+		case "tcp":
+			e.listenPorts[listenKey{protoTCP, a.Port}] = struct{}{}
+		case "udp":
+			e.listenPorts[listenKey{protoUDP, a.Port}] = struct{}{}
+		}
+	}
+
+	// Named (hostname) entries. They are required coverage entries whether or
+	// not a source is wired (so every Evaluator of one policy enumerates the
+	// same entries); they are JUDGED only with a source. A name list that
+	// pkg/cagedns would refuse as a whole is never judged.
+	if len(p.EgressNamed) > 0 {
+		_, nerr := cagedns.NamesFromPolicy(p)
+		for _, n := range p.EgressNamed {
+			if denied("egress:name:"+n.Name+"|"+strconv.Itoa(int(n.Port)), n.Proto) {
+				continue
+			}
+			var pr uint8
+			switch n.Proto {
+			case "tcp":
+				pr = protoTCP
+			case "udp":
+				pr = protoUDP
+			default:
+				e.CannotShadow = append(e.CannotShadow, "named egress with unknown protocol: "+clean(n.Name)+":"+strconv.Itoa(int(n.Port))+"/"+clean(n.Proto))
+				continue
+			}
+			e.entries = append(e.entries, EgressEntry{Name: n.Name, Port: n.Port, Proto: pr})
+			switch {
+			case nerr != nil:
+				e.CannotShadow = append(e.CannotShadow, "named egress (the policy's name list is invalid and is never resolved): "+clean(n.Name)+":"+strconv.Itoa(int(n.Port))+"/"+clean(n.Proto))
+			case src == nil:
+				e.CannotShadow = append(e.CannotShadow, "named egress (no resolved-address source wired to the shadow): "+clean(n.Name)+":"+strconv.Itoa(int(n.Port))+"/"+clean(n.Proto))
+			default:
+				e.named = append(e.named, namedEntry{host: n.Name, port: n.Port, proto: pr, idx: len(e.entries) - 1})
+			}
+		}
 	}
 	for _, r := range p.Records {
 		e.CannotShadow = append(e.CannotShadow, "record-only item (no enforcement hook): "+clean(r.Key))
 	}
 	for _, l := range p.Listen {
-		if l.PeerClass != "" {
-			e.CannotShadow = append(e.CannotShadow, "peer-scoped listen (peer class "+clean(l.PeerClass)+"): "+clean(l.Proto)+":"+strconv.Itoa(int(l.Port)))
+		if l.PeerClass != "" && ((l.Proto != "tcp" && l.Proto != "udp") || l.Port == 0) {
+			e.CannotShadow = append(e.CannotShadow, "peer-scoped listen with unusable proto or port: "+clean(l.Proto)+":"+strconv.Itoa(int(l.Port)))
 		}
 	}
 	for _, d := range p.Unmapped {
@@ -338,6 +444,11 @@ func (e *Evaluator) Eval(o Observation) Verdict {
 				return Verdict{Result: AllowedAmbiguousProto}
 			}
 		}
+		if len(e.named) > 0 {
+			if v, ok := e.evalNamed(a, o); ok {
+				return v
+			}
+		}
 		key := "egress:" + a.String() + "|" + strconv.Itoa(int(o.Port))
 		return e.block(KindEgress, key, protoName(o.Proto), "")
 	case KindExec:
@@ -358,6 +469,24 @@ func (e *Evaluator) Eval(o Observation) Verdict {
 		peer := ""
 		if o.Accept && o.PeerIP != "" {
 			peer, _ = baseline.PeerBucket(net.ParseIP(o.PeerIP))
+		}
+		if len(e.listenPeer) > 0 {
+			if !o.Accept {
+				// A bind has no peer. If the port is listed for some peer
+				// class the bind itself is the permitted act; the peer is
+				// judged at accept.
+				if _, ok := e.listenPorts[listenKey{o.Proto, o.Port}]; ok {
+					return Verdict{Result: Allowed}
+				}
+			} else if _, scoped := e.listenPorts[listenKey{o.Proto, o.Port}]; scoped {
+				if peer == "" || peer == "unknown" {
+					// peer class unknown: cannot be judged, never a pass
+					return Verdict{Result: Unattributed}
+				}
+				if _, ok := e.listenPeer[listenPeerKey{o.Proto, o.Port, peer}]; ok {
+					return Verdict{Result: Allowed}
+				}
+			}
 		}
 		return e.block(KindListen, "listen:"+protoName(o.Proto)+":"+strconv.Itoa(int(o.Port)), protoName(o.Proto), peer)
 	case KindFileWrite:
@@ -411,4 +540,47 @@ func (e *Evaluator) block(kind Kind, key, proto, peer string) Verdict {
 		return Verdict{Result: WouldBlock, Key: key, Proto: proto, Marker: cagepolicy.MarkerLearnBlock}
 	}
 	return Verdict{Result: WouldBlock, Key: key, Proto: proto}
+}
+
+// restrictedAddr reports addresses a name may not reach unless the signed
+// static entries list that exact address (a cheap mirror of the cagedns
+// filter, applied again here so a source can never widen the policy).
+func restrictedAddr(a netip.Addr) bool {
+	return !a.IsValid() || a.Zone() != "" || a.IsUnspecified() || a.IsMulticast() || a.IsLoopback() ||
+		a.IsLinkLocalUnicast() || a.IsPrivate() || a == netip.MustParseAddr("169.254.169.254")
+}
+
+// evalNamed judges a connect no static tuple matched against the named
+// entries: Allowed when the destination is one of the addresses the entry's
+// name resolved to at the event time. It returns ok=false when nothing
+// matched (the caller then blocks as for any unlisted destination).
+func (e *Evaluator) evalNamed(a netip.Addr, o Observation) (Verdict, bool) {
+	if o.At.IsZero() || e.src == nil {
+		return Verdict{}, false
+	}
+	if restrictedAddr(a) {
+		if _, ok := e.static[a]; !ok {
+			return Verdict{}, false
+		}
+	}
+	ambiguous := false
+	for _, n := range e.named {
+		if n.port != o.Port || (o.Proto != 0 && n.proto != o.Proto) {
+			continue
+		}
+		for _, r := range e.src.ResolvedAddrs(n.host, n.port, protoName(n.proto), o.At) {
+			if r.WithZone("").Unmap() != a {
+				continue
+			}
+			if o.Proto == 0 {
+				ambiguous = true
+				continue
+			}
+			return Verdict{Result: Allowed, Entry: n.idx + 1}, true
+		}
+	}
+	if ambiguous {
+		return Verdict{Result: AllowedAmbiguousProto}, true
+	}
+	return Verdict{}, false
 }

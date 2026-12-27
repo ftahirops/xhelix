@@ -14,6 +14,11 @@ import (
 // (CheckGate) refuses to activate on one.
 const GateSchemaCoverage = 2
 
+// GateSchemaWaiver is the gate report schema of a report whose coverage
+// carries at least one owner exercise waiver (Status "waived"). A report with
+// no waiver stays schema 2, so its hash is unchanged.
+const GateSchemaWaiver = 3
+
 // MaxAmbiguousShare is the tolerated share of the run's outbound connect
 // evaluations whose protocol the record did not carry (matched "tcp or udp").
 // Above it the gate holds: unresolved ambiguity cannot be trusted coverage.
@@ -23,7 +28,7 @@ const MaxAmbiguousShare = 0.05
 const (
 	CoverageCovered = "covered" // exercised at least once (allowed, known protocol) in the run
 	CoverageNever   = "never"   // never exercised in the run
-	CoverageWaived  = "waived"  // owner waived (reserved: see GateCoverage.Waived)
+	CoverageWaived  = "waived"  // never exercised, but waived by a signed per-entry owner waiver of the policy
 )
 
 // CoverageEntry is one required piece of evidence: today, one exact egress
@@ -35,6 +40,8 @@ type CoverageEntry struct {
 	Status       string     `json:"status"`
 	Observations uint64     `json:"observations"`
 	LastObserved *time.Time `json:"last_observed,omitempty"` // nil = never
+	// WaiverReason is the owner's justification when Status is "waived".
+	WaiverReason string `json:"waiver_reason,omitempty"`
 }
 
 // GateCoverage is the enumerated required evidence of one gate report and how
@@ -78,6 +85,9 @@ func CoverageProblems(g GateReport, requireSchema bool) []string {
 		if e.Status == CoverageNever || e.Status == "" {
 			n++
 		}
+		if e.Status == CoverageWaived && (g.GateSchema < GateSchemaWaiver || e.WaiverReason == "") {
+			bad = append(bad, "gate report: a waived coverage entry needs gate schema 3 and the owner's justification")
+		}
 	}
 	if n != c.Uncovered {
 		bad = append(bad, "gate report coverage is inconsistent: uncovered count does not match the entries")
@@ -93,6 +103,33 @@ func CoverageProblems(g GateReport, requireSchema bool) []string {
 	}
 	for i := range bad {
 		bad[i] = review.CleanText(bad[i], 300)
+	}
+	return bad
+}
+
+// WaiverProblems checks a report's waived coverage entries against the SIGNED
+// policy it gates: every waived entry must be a waiver of that policy (a
+// report cannot invent one) with the same justification text. It does not
+// relax anything else.
+func WaiverProblems(g GateReport, p Policy) []string {
+	if g.Coverage == nil {
+		return nil
+	}
+	signed := map[string]WaiverInfo{}
+	for _, w := range p.ExerciseWaivers() {
+		signed[w.Entry+"/"+w.Proto] = w
+	}
+	var bad []string
+	for _, e := range g.Coverage.Required {
+		if e.Status != CoverageWaived {
+			continue
+		}
+		w, ok := signed[e.Entry+"/"+e.Proto]
+		if !ok {
+			bad = append(bad, review.CleanText(fmt.Sprintf("gate report waives %s/%s but the signed policy carries no waiver for it", e.Entry, e.Proto), 300))
+		} else if w.Reason != e.WaiverReason {
+			bad = append(bad, review.CleanText(fmt.Sprintf("gate report waiver text for %s/%s differs from the signed policy", e.Entry, e.Proto), 300))
+		}
 	}
 	return bad
 }

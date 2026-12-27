@@ -70,6 +70,10 @@ type Config struct {
 	// events, so its windows are incomplete. nil = not checked.
 	WorkloadRegistered func(name string) bool
 	Log                *slog.Logger
+	// Names supplies, for the policy's signed hostnames (egress:name:...),
+	// the addresses each resolved to at event time (pkg/cagedns validated).
+	// nil: named entries stay in CannotShadow and HOLD the gate.
+	Names NameAddrSource
 }
 
 // Service owns the active shadow instances.
@@ -182,7 +186,7 @@ func (s *Service) rearm(d recDir, r Record) error {
 	if err != nil || p.Hash != r.PolicyHash {
 		return stop("policy missing or hash changed at daemon start: shadow stopped")
 	}
-	ev, err := NewEvaluator(p)
+	ev, err := NewEvaluatorWith(p, s.cfg.Names)
 	if err != nil {
 		return stop("policy does not verify at daemon start: shadow stopped")
 	}
@@ -231,7 +235,7 @@ func (s *Service) Start(unit, sha string, version int) (Record, bool, error) {
 	if p.Unit != unit || p.SHA256 != sha || p.PolicyVersion != version {
 		return Record{}, false, fmt.Errorf("policy does not match the requested unit, binary or version")
 	}
-	ev, err := NewEvaluator(p) // verifies the hash
+	ev, err := NewEvaluatorWith(p, s.cfg.Names) // verifies the hash
 	if err != nil {
 		return Record{}, false, err
 	}
@@ -569,6 +573,9 @@ func (i *instance) beginWindow(now time.Time, mono time.Duration, startReason st
 }
 
 func (i *instance) observe(o Observation, at time.Time, child bool) {
+	if o.At.IsZero() {
+		o.At = at
+	}
 	v := i.eval.Eval(o)
 	ki := kindIndex(o.Kind)
 	i.mu.RLock()
@@ -993,7 +1000,7 @@ func (s *Service) compute(d recDir, r Record, p cagepolicy.Policy, active *cagep
 			problem = mp
 		}
 	}
-	ev, err := NewEvaluator(p)
+	ev, err := NewEvaluatorWith(p, s.cfg.Names)
 	if err != nil {
 		return cagepolicy.GateReport{}, nil, "", err
 	}

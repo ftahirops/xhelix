@@ -1151,13 +1151,17 @@ type PolicyInfo struct {
 	NamedNotEnforced            int `json:"named_not_enforced"`
 	RecordOnly                  int `json:"record_only"`
 	ListenPeerScopedNotEnforced int `json:"listen_peer_scoped_not_enforced"`
+	// ExerciseWaivers lists the signed per-entry owner waivers of the policy
+	// (entries the soak is allowed not to exercise). Shown to the owner at
+	// activation review; omitted when there are none.
+	ExerciseWaivers []WaiverInfo `json:"exercise_waivers,omitempty"`
 }
 
 func infoOf(p Policy) PolicyInfo {
 	_, peerScoped := p.ListenEndpoints()
 	return PolicyInfo{Version: p.PolicyVersion, Hash: p.Hash, CandidateRev: p.Source.Revision, CandidateHash: p.Source.CandidateHash,
 		AllowedByTier: p.AllowedByTier, AllowedByKind: p.AllowedByKind, Unmapped: len(p.Unmapped), NotAllowed: len(p.NotAllowed) + len(p.DeferredNotAllowed),
-		EnforcedEntries: p.EntryCount(), NamedNotEnforced: p.NamedNotEnforced(), RecordOnly: p.RecordOnly(), ListenPeerScopedNotEnforced: peerScoped}
+		EnforcedEntries: p.EntryCount(), NamedNotEnforced: p.NamedNotEnforced(), RecordOnly: p.RecordOnly(), ListenPeerScopedNotEnforced: peerScoped, ExerciseWaivers: p.ExerciseWaivers()}
 }
 
 // decide applies the activation rules against the replayed state and returns

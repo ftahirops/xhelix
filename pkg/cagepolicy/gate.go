@@ -174,6 +174,7 @@ func CheckGate(g GateReport, p Policy, want DiffSummary, now time.Time) []string
 	if g.Attestation != AttestationHashOnly && g.GateSchema == 0 {
 		bad = append(bad, CoverageProblems(g, true)...)
 	}
+	bad = append(bad, WaiverProblems(g, p)...)
 	if g.ShadowStart.Before(p.CreatedAt) {
 		bad = append(bad, "shadow window starts before the policy was compiled")
 	}
