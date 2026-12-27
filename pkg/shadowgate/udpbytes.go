@@ -41,3 +41,11 @@ func (i *instance) observeUDPBytes(dst string) {
 	i.cur.noteUDPBytes(dst)
 	i.mu.RUnlock()
 }
+
+// UDPGapDest is udpBytesDest for callers outside the package (the
+// tests/vm/kgate differential): the "ip|port" of an outbound UDP byte event
+// the connect-based shadow cannot judge and so reports as a named coverage
+// gap. obs must be the observation the production pipeline built for ev.
+func UDPGapDest(ev *model.Event, obs *baseline.UnitObservation) (string, bool) {
+	return udpBytesDest(ev, obs)
+}
