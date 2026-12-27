@@ -1595,6 +1595,9 @@ static __always_inline __u8 xh_fd_sock_proto(__s64 fd) {
     struct sock *sk = BPF_CORE_READ(sock, sk);
     if (!sk) return 0;
     __u16 p = BPF_CORE_READ(sk, sk_protocol);
+    /* IPPROTO_MPTCP (262) is a TCP socket (Go 1.24+ listens with it by
+       default, found on the VM: an MPTCP listener was left untagged). */
+    if (p == 262) return 6;
     return (p == 6 || p == 17) ? (__u8)p : 0;
 }
 

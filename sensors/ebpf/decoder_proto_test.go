@@ -74,6 +74,19 @@ func TestDecodedUDPConnectAndBindAreJudgedAsUDP(t *testing.T) {
 	}
 }
 
+// Go 1.24+ listens with IPPROTO_MPTCP (262): a TCP socket whose sk_protocol is
+// not 6. The fd helper must map it to tcp (found on the VM: those binds were
+// untagged).
+func TestFdProtoHelperMapsMPTCPToTCP(t *testing.T) {
+	raw, err := os.ReadFile("progs/all.bpf.c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "if (p == 262) return 6;") {
+		t.Error("xh_fd_sock_proto does not map IPPROTO_MPTCP to tcp")
+	}
+}
+
 // The three programs that emit xh_net_evt must set proto; the BPF C is not
 // runnable in unit tests, so this guards the source (the real-kernel proof is
 // tests/vm/udptag).
