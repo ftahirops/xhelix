@@ -10,8 +10,13 @@ import (
 // Userspace bounds. The kernel keeps no per-flow state; the only per-flow
 // state here is the retry queue below.
 const (
-	// DefaultMaxPending caps ClientHellos waiting for their connect row.
-	DefaultMaxPending = 1024
+	// DefaultMaxPending caps ClientHellos waiting for their connect row, over
+	// all workloads. A waiting hello is ~0.5 KB, so the bound is ~8 MB. It is
+	// sized for the kernel budget (DefaultRatePerSec hellos/s per workload)
+	// times DefaultPendingAge for ONE workload at full rate (6000), with room
+	// for a few more; no workload may hold more than three quarters of it, so a
+	// flooding workload cannot take the place of a quiet one.
+	DefaultMaxPending = 16384
 	// DefaultPendingAge is how long a ClientHello waits for its connect row.
 	DefaultPendingAge = 3 * time.Second
 	// maxWorkloads bounds the per-workload counter map (xh_scope holds 1024).
@@ -78,19 +83,11 @@ func (p *processor) counts(slice uint64) *UserCounts {
 	return c
 }
 
-func (p *processor) present(ev Event) bool {
-	_, ok := p.tab.NewestToDst(ev.PID, ev.Dst, ev.Dport)
-	return ok
-}
-
-func (p *processor) attach(ev Event, h Hello) {
-	tup := ev.Tuple()
-	if h.SNI != "" {
-		p.tab.AttachSNI(tup, h.SNI)
-	}
-	if h.ALPN != "" {
-		p.tab.AttachALPN(tup, h.ALPN)
-	}
+// attach stamps the hello on its own connection's row (exact tuple, or the
+// process's still-unbound connect row to that peer) and reports whether the
+// row exists. O(1), and it never writes onto another connection's row.
+func (p *processor) attach(ev Event, h Hello) bool {
+	return p.tab.AttachClientHello(ev.PID, ev.Tuple(), h.SNI, h.ALPN)
 }
 
 // handle processes one ring record.
@@ -108,12 +105,11 @@ func (p *processor) handle(ev Event) {
 		c.NoHello++
 		return
 	}
-	if p.present(ev) {
-		p.attach(ev, h)
+	if p.attach(ev, h) {
 		c.Attached++
 		return
 	}
-	if len(p.pending) >= p.maxPending {
+	if len(p.pending) >= p.maxPending || c.Pending >= uint64(p.maxPending-p.maxPending/4) {
 		c.PendingDropped++
 		return
 	}
@@ -136,8 +132,7 @@ func (p *processor) retry() {
 	for _, w := range p.pending {
 		c := p.counts(w.ev.Slice)
 		switch {
-		case p.present(w.ev):
-			p.attach(w.ev, w.hello)
+		case p.attach(w.ev, w.hello):
 			c.Late++
 			c.Pending--
 		case now.Sub(w.at) >= p.maxAge:
