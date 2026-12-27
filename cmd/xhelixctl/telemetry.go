@@ -50,6 +50,8 @@ func newTelemetryCmd() *cobra.Command {
 					MaxWaitNs   int64  `json:"max_wait_ns"`
 				} `json:"workload_admission"`
 				CageDenials *cagedeny.Status `json:"cage_denials"`
+				// Scoped TLS server-name capture (sensors/dpiscoped); absent in host mode.
+				DPIScoped *dpiScopedHealth `json:"dpi_scoped"`
 				// Relay detector shed counters (pkg/cagepivot RelayStats).
 				CageRelay *struct {
 					Lookups        int `json:"lookups"`
@@ -193,6 +195,7 @@ func newTelemetryCmd() *cobra.Command {
 					}
 				}
 			}
+			printDPIScoped(w, report.DPIScoped)
 			if len(report.WorkloadAdmission) > 0 {
 				fmt.Fprintf(w, "\nWORKLOAD ADMISSION\tADMITTED\tDISPATCHED\tQUEUED\tMAX QUEUED\tTHROTTLED\tTHROTTLED WAIT\tMAX QUEUE WAIT\n")
 				for _, a := range report.WorkloadAdmission {

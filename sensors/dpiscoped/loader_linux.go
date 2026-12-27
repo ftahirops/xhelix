@@ -232,7 +232,7 @@ func (i *impl) run(ctx context.Context, cfg Config, tab *connstate.Table) {
 	wg.Add(2)
 	go func() { // retry + housekeeping
 		defer wg.Done()
-		retry := time.NewTicker(25 * time.Millisecond)
+		retry := time.NewTicker(100 * time.Millisecond)
 		prune := time.NewTicker(10 * time.Second)
 		report := time.NewTicker(30 * time.Second)
 		defer retry.Stop()
