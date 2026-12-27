@@ -50,6 +50,19 @@ type RefresherOptions struct {
 	Now               func() time.Time
 	MinUpdateInterval time.Duration
 	MaxStale          time.Duration
+	// Recorder, when set, is told every name answer the kernel set was
+	// successfully APPLIED with (never a merely resolved or discarded one).
+	Recorder AnswerRecorder
+}
+
+// AnswerRecorder receives, per declared name, the addresses now enforced in the
+// kernel for it: addrs at apply time `at`, cached until `expires`. static lists
+// the signed static IPs on the name's port/protocol (the only restricted
+// addresses the name may reach). An empty addrs withdraws the name. The
+// shadow gate's NameHistory implements it; a failure is logged, never fatal
+// (the consumer fails closed on a missing answer).
+type AnswerRecorder interface {
+	RecordApplied(workload, host string, port uint16, proto string, addrs []netip.Addr, at, expires time.Time, static []netip.Addr) error
 }
 
 // Allowed is what one workload's active signed policy permits: the exact
@@ -76,6 +89,7 @@ type nameState struct {
 	kernelVerified time.Time
 	lastErr        string
 	failures       int
+	recorded       bool // a non-empty answer was reported to the Recorder
 }
 
 type workState struct {
@@ -329,7 +343,9 @@ func (r *Refresher) refreshOne(ctx context.Context, workload string, now time.Ti
 		}
 		if ws.lastStatic != nil && (!ws.haveApplied || !sameSet(ws.lastStatic, ws.applied)) {
 			res := r.apply(workload, tok, sortedEndpoints(ws.lastStatic))
-			if !r.record(workload, ws, res, ws.lastStatic, now) && res.Outcome != OutcomeDiscarded {
+			if r.record(workload, ws, res, ws.lastStatic, now) {
+				r.recordApplied(workload, ws, ws.lastStatic, now)
+			} else if res.Outcome != OutcomeDiscarded {
 				ws.lastErr = "active policy: " + perr.Error() + "; narrowing to the static set failed: " + errString(res.Err)
 				r.lastErr = workload + ": " + ws.lastErr
 			}
@@ -445,6 +461,7 @@ func (r *Refresher) refreshOne(ctx context.Context, workload string, now time.Ti
 	}
 	if ws.haveApplied && sameSet(desired, ws.applied) {
 		ws.desiredEqual = true
+		r.recordApplied(workload, ws, staticSet, now)
 		return
 	}
 	if ws.updates > 0 && now.Sub(ws.lastUpdate) < r.o.MinUpdateInterval {
@@ -453,6 +470,36 @@ func (r *Refresher) refreshOne(ctx context.Context, workload string, now time.Ti
 	res := r.apply(workload, tok, sortedEndpoints(desired))
 	if r.record(workload, ws, res, desired, now) {
 		ws.desiredEqual = true
+		r.recordApplied(workload, ws, staticSet, now)
+	}
+}
+
+// recordApplied reports the now-enforced answer of every declared name to the
+// Recorder. The caller holds r.mu and calls it only after the kernel set that
+// carries ws.names' addresses was applied (or already equalled).
+func (r *Refresher) recordApplied(workload string, ws *workState, static map[egressguard.Endpoint]struct{}, now time.Time) {
+	if r.o.Recorder == nil {
+		return
+	}
+	for n, ns := range ws.names {
+		if len(ns.addrs) == 0 && !ns.recorded {
+			continue
+		}
+		var ex []netip.Addr
+		for e := range static {
+			if e.Port == n.Port && e.Protocol == n.ProtoNumber() {
+				ex = append(ex, e.IP)
+			}
+		}
+		expires := ns.expires
+		if len(ns.addrs) == 0 || expires.IsZero() {
+			expires = now
+		}
+		if err := r.o.Recorder.RecordApplied(workload, n.Host, n.Port, n.Proto, ns.addrs, now, expires, ex); err != nil {
+			slog.Warn("cage dns: applied answer not recorded", "workload", workload, "host", n.Host, "err", err)
+			continue
+		}
+		ns.recorded = len(ns.addrs) > 0
 	}
 }
 

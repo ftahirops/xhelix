@@ -631,6 +631,7 @@ func renderPolicySummary(w io.Writer, p *cagepolicy.Policy) {
 	if n, r := p.NamedNotEnforced(), p.RecordOnly(); n > 0 || r > 0 || scoped > 0 {
 		fmt.Fprintf(w, "  NOT enforced (these allow NOTHING today): %d named (domain) allows have no kernel tuple; %d inbound entries carry a peer class the consumer cannot enforce yet; %d record-only (audit) entries\n", n, scoped, r)
 	}
+	renderWaivers(w, p.ExerciseWaivers())
 	fmt.Fprintf(w, "  not allowed: rejected %d  deferred %d  accepted-but-unmapped %d   compiler %s\n", len(p.NotAllowed), len(p.DeferredNotAllowed), len(p.Unmapped), rsan(p.CompilerVersion))
 }
 
@@ -842,6 +843,7 @@ func renderPolicyActivationSummary(w io.Writer, r *policyReply) {
 	if i := p.PolicyInfo; i.NamedNotEnforced > 0 || i.ListenPeerScopedNotEnforced > 0 || i.RecordOnly > 0 {
 		fmt.Fprintf(w, "  NOT enforced by the kernel cage (they allow NOTHING today): %d named (domain) allows, %d peer-scoped inbound entries, %d record-only entries\n", i.NamedNotEnforced, i.ListenPeerScopedNotEnforced, i.RecordOnly)
 	}
+	renderWaivers(w, p.PolicyInfo.ExerciseWaivers)
 	if p.Current != nil && p.Current.Active {
 		fmt.Fprintf(w, "  currently active: v%d (since %s)\n", p.Current.PolicyVersion, p.Current.Since.Format(time.RFC3339))
 	} else {

@@ -311,6 +311,8 @@ func renderShadowStatus(w io.Writer, st *shadowgate.Status, full bool) {
 	fmt.Fprintf(w, "  events evaluated: %s | allowed %d (ambiguous-proto %d) | expected blocks %d | UNEXPECTED would-blocks %d | unattributed %d\n",
 		strings.Join(parts, ", "), ev.Allowed, ev.AmbiguousProto, ev.ExpectedBlocks, ev.UnexpectedBlocks, ev.Unattributed)
 
+	renderGateCoverage(w, g.Coverage)
+
 	renderShadowGrid(w, st.Windows)
 
 	if len(ev.Unexpected) > 0 {

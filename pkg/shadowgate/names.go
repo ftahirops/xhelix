@@ -2,6 +2,7 @@ package shadowgate
 
 import (
 	"fmt"
+	"log/slog"
 	"net/netip"
 	"sort"
 	"sync"
@@ -27,6 +28,7 @@ type nameSnap struct {
 	at      time.Time // when the answer became the name's set
 	expires time.Time // cache expiry of that answer
 	addrs   []netip.Addr
+	static  []netip.Addr // signed static IPs the answer was validated against
 }
 
 type nameKey struct {
@@ -49,6 +51,11 @@ type NameHistory struct {
 	MaxStale time.Duration
 	// Filter validates an answer; nil uses a default cagedns.Resolver.
 	Filter func(host string, raw []netip.Addr, explicit cagedns.Explicit) ([]netip.Addr, error)
+	// Path, when set, makes the history survive a daemon restart: it is
+	// rewritten after every change and read back by Load (names_persist.go).
+	Path string
+	// Log receives persistence failures (nil: slog default).
+	Log *slog.Logger
 
 	mu    sync.Mutex
 	snaps map[nameKey][]nameSnap
@@ -59,6 +66,71 @@ type NameHistory struct {
 // answer the filter refuses is returned as an error and NOT stored: the
 // previous answer stays in force until it expires, exactly as in the enforcer.
 func (h *NameHistory) Record(host string, port uint16, proto string, addrs []netip.Addr, at, expires time.Time, static []netip.Addr) error {
+	if err := h.record(host, port, proto, addrs, at, expires, static); err != nil {
+		return err
+	}
+	h.persist()
+	return nil
+}
+
+// RecordApplied implements cagedns.AnswerRecorder: the refresher reports each
+// answer AFTER the kernel set carrying it was applied. The history is not
+// per-workload (a name's answer is the same whoever asks); the evaluator
+// re-checks restricted addresses against its own policy's static entries. An
+// empty addrs withdraws the name from `at` on.
+func (h *NameHistory) RecordApplied(_ string, host string, port uint16, proto string, addrs []netip.Addr, at, expires time.Time, static []netip.Addr) error {
+	var err error
+	if len(addrs) == 0 {
+		err = h.withdraw(host, port, proto, at)
+	} else {
+		err = h.record(host, port, proto, addrs, at, expires, static)
+	}
+	if err != nil {
+		return err
+	}
+	h.persist()
+	return nil
+}
+
+func (h *NameHistory) withdraw(host string, port uint16, proto string, at time.Time) error {
+	if err := cagedns.ValidateHost(host); err != nil {
+		return err
+	}
+	k := nameKey{host, port, proto}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	s := h.snaps[k]
+	n := len(s)
+	if n == 0 || len(s[n-1].addrs) == 0 {
+		return nil // nothing to withdraw
+	}
+	if at.Before(s[n-1].at) {
+		return fmt.Errorf("name %q: withdrawal older than the latest recorded answer", host)
+	}
+	h.snaps[k] = append(s, nameSnap{at: at, expires: at})
+	h.trimLocked(k)
+	return nil
+}
+
+func (h *NameHistory) trimLocked(k nameKey) {
+	if s := h.snaps[k]; len(s) > maxNameSnapshots {
+		h.snaps[k] = append([]nameSnap(nil), s[len(s)-maxNameSnapshots:]...)
+	}
+}
+
+func sameAddrs(a, b []netip.Addr) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *NameHistory) record(host string, port uint16, proto string, addrs []netip.Addr, at, expires time.Time, static []netip.Addr) error {
 	if err := cagedns.ValidateHost(host); err != nil {
 		return err
 	}
@@ -90,11 +162,18 @@ func (h *NameHistory) Record(host string, port uint16, proto string, addrs []net
 	if n := len(s); n > 0 && at.Before(s[n-1].at) {
 		return fmt.Errorf("name %q: answer older than the latest recorded one", host)
 	}
-	s = append(s, nameSnap{at: at, expires: expires, addrs: ok})
-	if len(s) > maxNameSnapshots {
-		s = append([]nameSnap(nil), s[len(s)-maxNameSnapshots:]...)
+	// The same answer reported again (the refresher reports every cycle) is the
+	// same snapshot with a later expiry, as long as the earlier one still stood
+	// (expiry + stale) when it was repeated: history stays bounded in TIME, not
+	// just in count, and a gap with no answer is never bridged.
+	if n := len(s); n > 0 && sameAddrs(s[n-1].addrs, ok) && !at.After(s[n-1].expires.Add(h.maxStale())) {
+		if expires.After(s[n-1].expires) {
+			s[n-1].expires = expires
+		}
+		return nil
 	}
-	h.snaps[k] = s
+	h.snaps[k] = append(s, nameSnap{at: at, expires: expires, addrs: ok, static: append([]netip.Addr(nil), static...)})
+	h.trimLocked(k)
 	return nil
 }
 
@@ -102,10 +181,7 @@ func (h *NameHistory) Record(host string, port uint16, proto string, addrs []net
 // that started at or before `at`, provided `at` is not past its expiry plus
 // MaxStale. Otherwise nothing (fail closed).
 func (h *NameHistory) ResolvedAddrs(host string, port uint16, proto string, at time.Time) []netip.Addr {
-	stale := h.MaxStale
-	if stale <= 0 {
-		stale = DefaultNameMaxStale
-	}
+	stale := h.maxStale()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	s := h.snaps[nameKey{host, port, proto}]
@@ -118,4 +194,11 @@ func (h *NameHistory) ResolvedAddrs(host string, port uint16, proto string, at t
 		return nil
 	}
 	return sn.addrs
+}
+
+func (h *NameHistory) maxStale() time.Duration {
+	if h.MaxStale <= 0 {
+		return DefaultNameMaxStale
+	}
+	return h.MaxStale
 }

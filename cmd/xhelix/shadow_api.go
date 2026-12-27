@@ -149,7 +149,8 @@ func newShadowService(u *unitLearning, machine string, signer cagepolicy.GateSig
 	}
 	return shadowgate.New(shadowgate.Config{Dir: filepath.Join(u.dir, shadowSubdir), MachineID: machine, Clock: vclockShadowClock(), Loss: loss, Signer: signer,
 		Policy: policy, Active: active, WorkloadResolver: cageWorkloadResolver(slog.Default()), StrayWorkload: cageStrayResolver(slog.Default()),
-		WorkloadRegistered: cageWorkloadRegistered(slog.Default()), Log: slog.Default()})
+		WorkloadRegistered: cageWorkloadRegistered(slog.Default()), Log: slog.Default(),
+		Names: shadowNameSource()}) // nil unless cage.dns_refresh: named entries then HOLD the gate
 }
 
 type shadowService struct {
