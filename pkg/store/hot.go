@@ -188,11 +188,27 @@ func (h *HotStore) Count(ctx context.Context) (int64, error) {
 // Prune deletes events older than the given UNIX-nanosecond cutoff.
 // Returns the number of rows deleted.
 func (h *HotStore) Prune(ctx context.Context, cutoffNs int64) (int64, error) {
-	res, err := h.db.ExecContext(ctx, `DELETE FROM events WHERE ts < ?`, cutoffNs)
-	if err != nil {
-		return 0, fmt.Errorf("prune: %w", err)
+	// Bounded batches, each its own transaction: one DELETE over a multi-GB
+	// table outlived its 60 s context ("prune: context deadline exceeded"),
+	// was rolled back and restarted every minute, so retention never ran and
+	// the size prune behind it never got its turn (VM flood, 2026-12-27:
+	// hot.db 3.05 GiB against a 2 GiB limit). A deadline now keeps the
+	// batches already committed.
+	var n int64
+	for {
+		res, err := h.db.ExecContext(ctx, `DELETE FROM events WHERE rowid IN (SELECT rowid FROM events WHERE ts < ? LIMIT ?)`, cutoffNs, sizePruneBatch)
+		if err != nil {
+			return n, fmt.Errorf("prune (after %d rows): %w", n, err)
+		}
+		k, _ := res.RowsAffected()
+		n += k
+		if sizePruneHook != nil {
+			sizePruneHook()
+		}
+		if k < int64(sizePruneBatch) {
+			return n, nil
+		}
 	}
-	return res.RowsAffected()
 }
 
 // RecentByPID returns events for a given pid, newest first, up to
@@ -360,18 +376,47 @@ func (h *HotStore) PruneBySize(ctx context.Context, maxBytes int64) (int64, erro
 // the old cold.db) never shrank after a prune (measured 2026-12-01: Exec
 // freed 1 of 577 free pages; stepping to completion freed all of them).
 func incrementalVacuum(ctx context.Context, db *sql.DB) error {
-	rows, err := db.QueryContext(ctx, `PRAGMA incremental_vacuum`)
-	if err != nil {
-		return err
+	// Bounded chunks: a single PRAGMA over hundreds of thousands of free pages
+	// outlived the caller's deadline and was rolled back, freeing nothing.
+	// Each chunk commits, so a deadline keeps the pages already returned.
+	for {
+		var free int64
+		if err := db.QueryRowContext(ctx, `PRAGMA freelist_count`).Scan(&free); err != nil {
+			return err
+		}
+		if free <= 0 {
+			return nil
+		}
+		rows, err := db.QueryContext(ctx, fmt.Sprintf(`PRAGMA incremental_vacuum(%d)`, vacuumChunkPages))
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		// Let the freed tail leave the file now, not only when the caller
+		// finishes: it is what actually moves the size.
+		_, _ = db.ExecContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`)
+		if vacuumHook != nil {
+			vacuumHook()
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
-	for rows.Next() {
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	return rows.Close()
 }
+
+// vacuumChunkPages is the free pages returned per incremental_vacuum step.
+var (
+	vacuumChunkPages = 4096
+	vacuumHook       func() // tests only: runs after each committed chunk
+)
 
 // sizePruneBatch is the rows deleted per transaction by the size prune;
 // sizePruneHook runs after each batch (tests only).

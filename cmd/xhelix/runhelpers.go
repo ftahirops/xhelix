@@ -609,17 +609,17 @@ func runHotStorePruner(ctx context.Context, log *slog.Logger, h *store.HotStore,
 		case <-t.C:
 			cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 			cutoff := time.Now().Add(-retention).UnixNano()
+			// A failing retention prune must not starve the size cap: both
+			// run every tick, each keeps the progress it made before an error.
 			byTime, err := h.Prune(cctx, cutoff)
 			if err != nil {
 				log.Warn("hot prune (time) failed", "err", err)
-				cancel()
-				continue
 			}
-			bySize, err := h.PruneBySize(cctx, maxBytes)
+			sctx, scancel := context.WithTimeout(ctx, 120*time.Second)
+			bySize, err := h.PruneBySize(sctx, maxBytes)
+			scancel()
 			if err != nil {
 				log.Warn("hot prune (size) failed", "err", err)
-				cancel()
-				continue
 			}
 			size, _ := h.FileSize()
 			cancel()
