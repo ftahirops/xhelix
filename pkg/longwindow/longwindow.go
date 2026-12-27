@@ -18,8 +18,10 @@
 package longwindow
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
+	"github.com/xhelix/xhelix/pkg/sqlcap"
 	"sync"
 	"time"
 
@@ -38,11 +40,16 @@ type Store struct {
 func OpenStore(path string) (*Store, error) {
 	dsn := path
 	if path != ":memory:" {
-		dsn = "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)"
+		dsn = "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)" + sqlcap.DSNPragmas
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("longwindow.OpenStore: %w", err)
+	}
+	if path != ":memory:" {
+		// An existing file predates auto_vacuum; convert it once so PruneBySize can
+		// actually return space. Best effort: the store works without it.
+		_ = sqlcap.Convert(db)
 	}
 	if err := initSchema(db); err != nil {
 		_ = db.Close()
@@ -152,6 +159,15 @@ func (s *Store) Sweep(keep time.Duration, now time.Time) (int64, error) {
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// PruneBySize deletes the oldest events until the database file is within maxBytes and
+// returns the freed space to the filesystem. Age-based Sweep alone never bounded the
+// file: a flood fills it far faster than the retention window empties it.
+func (s *Store) PruneBySize(ctx context.Context, maxBytes int64) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return sqlcap.PruneOldest(ctx, s.db, s.path, maxBytes, "events", "ts_ns")
 }
 
 // Size returns approximate row count for observability.

@@ -788,7 +788,7 @@ func (fc *foundationContext) sweepLongWindow(ctx context.Context) {
 	if fc.LongWindow == nil {
 		return
 	}
-	t := time.NewTicker(time.Hour)
+	t := time.NewTicker(sideStoreSweepEvery)
 	defer t.Stop()
 	for {
 		select {
@@ -801,9 +801,27 @@ func (fc *foundationContext) sweepLongWindow(ctx context.Context) {
 			} else if n > 0 {
 				slog.Info("longwindow: swept", "rows", n)
 			}
+			// Age alone never bounded the file: a flood outruns the window.
+			pctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			m, err := fc.LongWindow.PruneBySize(pctx, longWindowMaxBytes)
+			cancel()
+			if err != nil {
+				slog.Warn("longwindow: size prune failed", "err", err)
+			} else if m > 0 {
+				slog.Info("longwindow: size-pruned", "rows", m, "max_bytes", longWindowMaxBytes)
+			}
 		}
 	}
 }
+
+// Size caps for the two side stores. They were pruned by age only, so a flood grew them
+// without limit (4 minutes at 500 connections/s added 12 MB and 19 MB on a test VM). Fixed
+// defaults, not config, until an operator needs to change them.
+const (
+	longWindowMaxBytes  = 512 << 20
+	sourceStoreMaxBytes = 512 << 20
+	sideStoreSweepEvery = 5 * time.Minute
+)
 
 // LongWindowRules returns the default H.2 threshold ruleset. Public
 // so run.go can use it when starting the poller against the alert
@@ -1254,7 +1272,7 @@ func (fc *foundationContext) sweepSourceAnchors(ctx context.Context) {
 	if fc.SourceStore == nil {
 		return
 	}
-	t := time.NewTicker(time.Hour)
+	t := time.NewTicker(sideStoreSweepEvery)
 	defer t.Stop()
 	for {
 		select {
@@ -1262,6 +1280,18 @@ func (fc *foundationContext) sweepSourceAnchors(ctx context.Context) {
 			return
 		case <-t.C:
 			_, _ = fc.SourceStore.SweepOlderThan(ctx, time.Now().Add(-30*24*time.Hour))
+			// source_events is the bulk of the file and nothing ever swept it.
+			if _, err := fc.SourceStore.SweepEventsOlderThan(ctx, time.Now().Add(-7*24*time.Hour)); err != nil {
+				slog.Warn("source: event sweep failed", "err", err)
+			}
+			pctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			n, err := fc.SourceStore.PruneBySize(pctx, sourceStoreMaxBytes)
+			cancel()
+			if err != nil {
+				slog.Warn("source: size prune failed", "err", err)
+			} else if n > 0 {
+				slog.Info("source: size-pruned", "rows", n, "max_bytes", sourceStoreMaxBytes)
+			}
 		}
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"github.com/xhelix/xhelix/pkg/sqlcap"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -29,11 +30,16 @@ type Store struct {
 func Open(path string) (*Store, error) {
 	dsn := path
 	if path != ":memory:" {
-		dsn = "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)"
+		dsn = "file:" + path + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)" + sqlcap.DSNPragmas
 	}
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("source.Open: %w", err)
+	}
+	if path != ":memory:" {
+		// An existing file predates auto_vacuum; convert it once so PruneBySize can
+		// actually return space. Best effort: the store works without it.
+		_ = sqlcap.Convert(db)
 	}
 	if err := initSchema(db); err != nil {
 		_ = db.Close()
@@ -238,4 +244,17 @@ func scanAnchors(rows *sql.Rows) ([]Anchor, error) {
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// PruneBySize deletes the oldest rows until the database file is within maxBytes and
+// returns the freed space to the filesystem. The graph events are the bulk and are
+// derived, so they go first; anchors are only pruned if the file is still over the
+// limit with no events left.
+func (s *Store) PruneBySize(ctx context.Context, maxBytes int64) (int64, error) {
+	n, err := sqlcap.PruneOldest(ctx, s.db, s.path, maxBytes, "source_events", "time_ns")
+	if err != nil || sqlcap.FileBytes(s.path) <= maxBytes {
+		return n, err
+	}
+	m, err := sqlcap.PruneOldest(ctx, s.db, s.path, maxBytes, "source_anchors", "created_ns")
+	return n + m, err
 }
