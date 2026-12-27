@@ -39,6 +39,33 @@ func (e *ebpfBackend) ReadWorkloadAllows(receipt WorkloadPolicyReceipt) ([]Endpo
 	if err := e.verifyEgressReceiptLocked(receipt); err != nil {
 		return nil, err
 	}
+	return e.listAllowsLocked(receipt)
+}
+
+// ReadWorkloadAllowsRaw lists the tuples of the receipt's cgroup and generation
+// without verifying the receipt's count/digest/hooks (AllowRawReadBackend). It
+// still requires the cgroup's active policy row to be at that generation, so
+// it never lists a different generation's tuples.
+func (e *ebpfBackend) ReadWorkloadAllowsRaw(receipt WorkloadPolicyReceipt) ([]Endpoint, error) {
+	if !receipt.Verified() {
+		return nil, errors.New("egressguard: valid workload policy receipt required")
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.policies == nil || e.allows == nil {
+		return nil, errors.New("egressguard: active owned policy maps unavailable")
+	}
+	var current egressPolicyState
+	if err := e.policies.Lookup(receipt.CGroupID, &current); err != nil {
+		return nil, fmt.Errorf("egressguard: read active policy state: %w", err)
+	}
+	if current.State != egressPolicyActive || current.Generation != receipt.Generation {
+		return nil, errors.New("egressguard: active policy generation differs from workload receipt")
+	}
+	return e.listAllowsLocked(receipt)
+}
+
+func (e *ebpfBackend) listAllowsLocked(receipt WorkloadPolicyReceipt) ([]Endpoint, error) {
 	var out []Endpoint
 	iterator := e.allows.Iterate()
 	var key [48]byte

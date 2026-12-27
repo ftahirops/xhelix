@@ -282,6 +282,19 @@ func (g *guard) ReadWorkloadAllows(receipt WorkloadPolicyReceipt) ([]Endpoint, e
 	return reader.ReadWorkloadAllows(receipt)
 }
 
+// ReadWorkloadAllowsRaw is ReadWorkloadAllows without the receipt verification
+// (see AllowRawReadBackend): diagnostic only, never an enforcement claim.
+func (g *guard) ReadWorkloadAllowsRaw(receipt WorkloadPolicyReceipt) ([]Endpoint, error) {
+	if g == nil || g.Mode() != ModeEnforce || !receipt.Verified() {
+		return nil, ErrEnforcementBackendUnavailable
+	}
+	reader, ok := g.backend.(AllowRawReadBackend)
+	if !ok {
+		return nil, ErrEnforcementBackendUnavailable
+	}
+	return reader.ReadWorkloadAllowsRaw(receipt)
+}
+
 // VerifyWorkloadPolicy rechecks active generation, tuple state and effective
 // hook ownership against the exact receipt. It is used for safe retries after
 // an earlier pre-arm response may have been lost.

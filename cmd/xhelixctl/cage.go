@@ -28,7 +28,7 @@ import (
 func newCageCmd() *cobra.Command {
 	root := &cobra.Command{Use: "cage", Short: "Workload cage: per-application default-deny egress (registry only so far; nothing is caged by these commands)"}
 	root.AddCommand(newCageWorkloadCmd(), newCageAddCmd(), newCageStatusCmd(), newCageRemoveCmd(), newCageVerifyCmd(), newCageRunCmd(), newCageRunContainerCmd(), newCageDNSCmd(),
-		newCageBoundaryCmd(), newCageExplainCmd()) // read-only views: cage_explain.go
+		newCageBoundaryCmd(), newCageExplainCmd(), newCageEffectiveCmd()) // read-only views: cage_explain.go
 	return root
 }
 
@@ -370,9 +370,22 @@ func cageGateMode(name, sock, receiptsDir string, requireCaged bool) error {
 //	1  anything else, including "cannot ask the daemon while a receipt exists"
 func newCageVerifyCmd() *cobra.Command {
 	var sock, dir string
-	var require bool
-	cmd := &cobra.Command{Use: "verify <workload>", Short: "Start gate: succeed only if the workload is not caged or its cage is verified (--require-caged: it MUST be caged)", Args: cobra.ExactArgs(1), SilenceUsage: true,
-		RunE: func(cmd *cobra.Command, args []string) error { return cageGateMode(args[0], sock, dir, require) }}
+	var require, deep bool
+	cmd := &cobra.Command{Use: "verify <workload>", Short: "Start gate: succeed only if the workload is not caged or its cage is verified (--require-caged: it MUST be caged); --deep: compare the signed policy with the kernel allow set", Args: cobra.ExactArgs(1), SilenceUsage: true,
+		Long: "Without --deep this is the fast start gate (the unit's ExecCondition): exit 0 when the\n" +
+			"workload is not caged or its cage is armed and verified, 1 otherwise.\n\n" +
+			"--deep is a separate, operator-run consistency check and must NOT be used as the start gate:\n" +
+			"it reads the kernel allow set back and compares it with the signed policy's expanded set\n" +
+			"(static entries plus the current answers of its hostnames). It prints every MISSING\n" +
+			"(required, not in kernel) and EXTRA (in kernel, not justified) tuple and exits 1 on any\n" +
+			"difference, on an unverified cage, or when the daemon is unreachable.\n\n" + cageCoverage,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if deep {
+				return cageDeepVerify(cmd.OutOrStdout(), sock, args[0])
+			}
+			return cageGateMode(args[0], sock, dir, require)
+		}}
+	cmd.Flags().BoolVar(&deep, "deep", false, "compare the signed policy with the kernel readback instead of running the start gate")
 	cmd.Flags().BoolVar(&require, "require-caged", false, "fail closed when there is no receipt or the workload is unarmed (rendered into the gated drop-in)")
 	cmd.Flags().StringVar(&sock, "sock", defaultSock, "root-only daemon socket")
 	cmd.Flags().StringVar(&dir, "receipts", cagearm.DefaultDir, "cage receipt directory")
