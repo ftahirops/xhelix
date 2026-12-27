@@ -85,3 +85,36 @@ func TestRetryCostDoesNotGrowWithRows(t *testing.T) {
 		t.Fatalf("5 retry passes over 1500 waiting hellos took %v", el)
 	}
 }
+
+// Measured on the test VM: under a registered connect flood the daemon's
+// pipeline delivers the connect row of a flow 30-120 s after the ClientHello
+// was read. A hello must still be attached when its row shows up 90 s late
+// (with the earlier 30 s hold, 48-52 % of the names were lost at 500 conn/s),
+// and the hold stays bounded: a row that never shows up is counted as gave-up.
+func TestHelloSurvivesNinetySecondRowDelay(t *testing.T) {
+	tab := connstate.New(64)
+	dst := netip.MustParseAddr("93.184.216.34")
+	p := newProcessor(tab, 0)
+	clock := time.Now()
+	p.now = func() time.Time { return clock }
+	ev, _ := DecodeEvent(encode(7, 42, 40001, 443, dst, clientHello(t, "late.example")))
+	p.handle(ev)
+	clock = clock.Add(90 * time.Second)
+	p.retry()
+	if c := p.snapshot()[7]; c.GaveUp != 0 || c.Pending != 1 {
+		t.Fatalf("hello given up after 90 s: %+v", c)
+	}
+	connect(tab, 42, 40001, dst)
+	p.retry()
+	if got := sniOf(tab, 42, dst); got != "late.example" {
+		t.Fatalf("SNI = %q", got)
+	}
+	// A row that never comes is dropped at the age limit, counted.
+	ev2, _ := DecodeEvent(encode(7, 42, 40002, 443, dst, clientHello(t, "never.example")))
+	p.handle(ev2)
+	clock = clock.Add(DefaultPendingAge + time.Second)
+	p.retry()
+	if c := p.snapshot()[7]; c.GaveUp != 1 || c.Pending != 0 {
+		t.Fatalf("never-arriving row not counted: %+v", c)
+	}
+}

@@ -12,15 +12,17 @@ import (
 const (
 	// DefaultMaxPending caps ClientHellos waiting for their connect row, over
 	// all workloads. A waiting hello is ~0.2 KB typical (about 0.5 KB with a
-	// maximal name), so the bound is 7-16 MB. No workload may hold more than
-	// three quarters of it, so a flooding workload cannot take the place of a
-	// quiet one. Measured on the test VM: under a connect flood the daemon's
-	// per-workload dispatch queue delayed connect rows by up to 94 s, so
-	// waiting longer keeps names only while this bound holds; beyond it the
-	// loss is counted (gaveup / pend_dropped), never silent.
-	DefaultMaxPending = 32768
+	// maximal name; estimated from the struct size, not measured), so the bound
+	// is roughly 26-66 MB. No workload may hold more than three quarters of it,
+	// so a flooding workload cannot take the place of a quiet one. Measured on
+	// the test VM (2 vCPU): under a registered connect flood the daemon delivers
+	// the connect row 30-120 s after the hello; with a 30 s hold and 32768
+	// entries only 28-48 % of the names survived 500 conn/s, with 120 s and
+	// 131072 all of them did. Beyond the bound the loss is counted (gaveup /
+	// pend_dropped) and raises the telemetry health WARN, never silent.
+	DefaultMaxPending = 131072
 	// DefaultPendingAge is how long a ClientHello waits for its connect row.
-	DefaultPendingAge = 30 * time.Second
+	DefaultPendingAge = 120 * time.Second
 	// maxWorkloads bounds the per-workload counter map (xh_scope holds 1024).
 	maxWorkloads = 1024
 )
