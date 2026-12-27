@@ -104,3 +104,29 @@ func (a *Armer) EffectiveAllows(name string) EffectiveView {
 	v.Verified, v.Source = true, "kernel_readback"
 	return v
 }
+
+// RawAllows lists the tuples the kernel holds for the workload's receipt
+// generation without verifying the receipt against them. It is for naming the
+// entries of a cage that does not verify (`cage verify --deep`); the result is
+// never a verified view.
+func (a *Armer) RawAllows(name string) ([]EffectiveEntry, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	reader, ok := a.Guard.(AllowRawReader)
+	if !ok {
+		return nil, fmt.Errorf("the egress guard cannot list unverified kernel tuples")
+	}
+	rec, err := a.load(name)
+	if err != nil {
+		return nil, err
+	}
+	eps, err := reader.ReadWorkloadAllowsRaw(rec.Receipt)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]EffectiveEntry, 0, len(eps))
+	for _, e := range sortedCopy(eps) {
+		out = append(out, EffectiveEntry{IP: e.IP.String(), Port: e.Port, Proto: protoName(e.Protocol)})
+	}
+	return out, nil
+}

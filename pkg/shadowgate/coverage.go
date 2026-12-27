@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/xhelix/xhelix/pkg/cagepolicy"
@@ -25,8 +26,10 @@ const (
 //     exercised at least once (allowed, KNOWN protocol) inside the run.
 //     Listener, exec and file activity never satisfies it, and an ambiguous
 //     protocol connect never does either (the kernel needs an exact
-//     protocol match). There is no waiver representation in the signed
-//     policy yet, so there is no way to skip an entry;
+//     protocol match). The only way to skip an entry is a signed per-entry
+//     owner waiver in the policy (cagepolicy.ExerciseWaiver): it turns
+//     "never exercised" into "waived" and nothing else, and it is void for an
+//     entry whose destination was DENIED in the run;
 //   - ambiguous-protocol connects are tolerated up to MaxAmbiguousShare of
 //     the run's outbound evaluations;
 //   - outbound UDP byte evidence to a destination no trusted outbound UDP
@@ -64,10 +67,35 @@ func computeCoverage(p cagepolicy.Policy, run []Window) (*cagepolicy.GateCoverag
 	c.EgressObservations = egressEval
 
 	var never []string
+	waivers := map[string]cagepolicy.WaiverInfo{}
+	for _, w := range p.ExerciseWaivers() {
+		waivers[w.Entry+"/"+w.Proto] = w
+	}
+	// destinations ("<ip>|<port>/<proto>") that were exercised and DENIED in
+	// the run: a waiver never covers them
+	denied := map[string]bool{}
+	for _, w := range run {
+		for _, rows := range [][]cagepolicy.ShadowBlock{w.ExpectedRows, w.UnexpectedRows} {
+			for _, r := range rows {
+				if r.Kind == string(KindEgress) {
+					denied[strings.TrimPrefix(r.Key, "egress:")+"/"+r.Proto] = true
+				}
+			}
+		}
+	}
 	udpCovered := map[string]bool{} // "ip|port" with a UDP decision in the run
 	for _, e := range ev.EgressEntries() {
 		k := e.Key()
 		ce := cagepolicy.CoverageEntry{Kind: "egress", Entry: e.Addr.String() + "|" + strconv.Itoa(int(e.Port)), Proto: protoName(e.Proto), Observations: count[k]}
+		if e.Name != "" {
+			ce.Entry = cagepolicy.CoverageKeyName(e.Name, e.Port)
+		}
+		wv, waived := waivers[ce.Entry+"/"+ce.Proto]
+		if waived && (denied[ce.Entry+"/"+ce.Proto] || denied[ce.Entry+"/"]) {
+			// exercised and denied: the waiver is void and says so
+			waived = false
+			bad = append(bad, review.CleanText("exercise waiver for "+ce.Entry+"/"+ce.Proto+" is void: the destination was exercised and denied in the run", 300))
+		}
 		if n := count[k]; n > 0 {
 			ce.Status = cagepolicy.CoverageCovered
 			t := last[k]
@@ -75,6 +103,9 @@ func computeCoverage(p cagepolicy.Policy, run []Window) (*cagepolicy.GateCoverag
 			if e.Proto == protoUDP {
 				udpCovered[ce.Entry] = true
 			}
+		} else if waived {
+			ce.Status = cagepolicy.CoverageWaived
+			ce.WaiverReason = wv.Reason
 		} else {
 			ce.Status = cagepolicy.CoverageNever
 			c.Uncovered++

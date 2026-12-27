@@ -180,7 +180,7 @@ func ComputeReport(in ReportInput) cagepolicy.GateReport {
 
 	g := cagepolicy.GateReport{Format: cagepolicy.GateReportFormat, Unit: in.Unit, SHA256: in.SHA, PolicyVersion: p.PolicyVersion, PolicyHash: p.Hash,
 		CriticalCount: in.Critical, DiffVsActive: cagepolicy.DiffPolicies(in.Active, p).Summary(), MachineID: in.Machine, Shadow: ev,
-		GateSchema: cagepolicy.GateSchemaCoverage, Coverage: cov}
+		GateSchema: gateSchemaOf(cov), Coverage: cov}
 	if len(run) > 0 {
 		g.ShadowStart, g.ShadowEnd = run[0].Hour, run[len(run)-1].Hour.Add(time.Hour)
 		g.Days = float64(len(run)) / 24
@@ -312,4 +312,17 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// gateSchemaOf is the coverage schema, bumped to the waiver schema only when
+// a coverage entry is actually waived (so a waiver-free report keeps its hash).
+func gateSchemaOf(c *cagepolicy.GateCoverage) int {
+	if c != nil {
+		for _, e := range c.Required {
+			if e.Status == cagepolicy.CoverageWaived {
+				return cagepolicy.GateSchemaWaiver
+			}
+		}
+	}
+	return cagepolicy.GateSchemaCoverage
 }

@@ -115,11 +115,15 @@ func TestEvaluatorCannotShadowAndCritical(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(ev.CannotShadow) != 3 || ev.Critical != 1 {
+	// the named entry (no resolved-address source wired) and the record-only
+	// item stay visible gaps; the peer-scoped listener is judged since the
+	// peer-aware shadow (see named_peer_test.go)
+	if len(ev.CannotShadow) != 2 || ev.Critical != 1 {
 		t.Fatalf("cannot_shadow=%v critical=%d", ev.CannotShadow, ev.Critical)
 	}
-	// the peer-scoped listen is NOT loaded as a port allow (that would widen it)
-	if v := ev.Eval(Observation{Kind: KindListen, Port: 9000, Proto: protoTCP}); v.Result != WouldBlock {
+	// the peer-scoped listen is NOT loaded as a peer-less port allow (that
+	// would widen it): a peer of another class is blocked
+	if v := ev.Eval(Observation{Kind: KindListen, Port: 9000, Proto: protoTCP, Accept: true, PeerIP: "8.8.8.8"}); v.Result != WouldBlock {
 		t.Fatalf("peer-scoped listen widened: %+v", v)
 	}
 }
