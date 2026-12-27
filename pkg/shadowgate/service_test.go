@@ -244,9 +244,8 @@ func TestCriticalAndCannotShadowFail(t *testing.T) {
 		"named": func(p *cagepolicy.Policy) {
 			p.EgressNamed = []cagepolicy.NamedAllow{{Name: "api.example.com", Port: 443, Proto: "tcp"}}
 		},
-		"peer": func(p *cagepolicy.Policy) {
-			p.Listen = append(p.Listen, cagepolicy.ListenAllow{Proto: "tcp", Port: 9, PeerClass: "loopback"})
-		},
+		// "peer" (peer-scoped listener) is no longer a CannotShadow case: it is
+		// judged against the peer class (named_peer_test.go)
 		"record": func(p *cagepolicy.Policy) { p.Records = []cagepolicy.RecordAllow{{Key: "db:x"}} },
 	} {
 		t.Run(name, func(t *testing.T) {

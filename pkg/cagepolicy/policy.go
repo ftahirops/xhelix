@@ -99,6 +99,10 @@ type EgressAllow struct {
 	Names []string `json:"names,omitempty"`
 	SNIs  []string `json:"snis,omitempty"`
 	Basis []Basis  `json:"basis"`
+	// Waiver, when set, is the owner's signed statement that this outbound
+	// entry may legitimately go unexercised during the shadow soak. It relaxes
+	// ONLY the gate's "must be exercised" requirement (see ExerciseWaiver).
+	Waiver *ExerciseWaiver `json:"exercise_waiver,omitempty"`
 }
 
 // NamedAllow is an owner-added egress item keyed by a HOSTNAME (exact name,
@@ -112,10 +116,11 @@ type EgressAllow struct {
 // ("egress_named_not_enforceable") because renaming it would change the hash of
 // every existing policy.
 type NamedAllow struct {
-	Name  string  `json:"name"`
-	Port  uint16  `json:"port"`
-	Proto string  `json:"proto"`
-	Basis []Basis `json:"basis"`
+	Name   string          `json:"name"`
+	Port   uint16          `json:"port"`
+	Proto  string          `json:"proto"`
+	Basis  []Basis         `json:"basis"`
+	Waiver *ExerciseWaiver `json:"exercise_waiver,omitempty"`
 }
 
 // ExecAllow allows spawning one binary identified by path AND sha256.
