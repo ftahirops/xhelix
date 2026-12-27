@@ -29,8 +29,12 @@ func isExecEvent(ev *model.Event) bool {
 // the shadow does not judge (bytes, closes, reads, DNS, ...) and for the
 // withheld duplicate of a connect.
 //
-// UDP datagrams to unconnected sockets, file reads and ephemeral (port 0)
-// binds are NOT judged: see docs section 8.21 "what the shadow cannot see".
+// An outbound UDP datagram (net_bytes, udp, dir out) of a flow whose direction
+// is known is judged as an egress decision of protocol udp, like a connect (the
+// kernel judges every sendmsg the same way); one whose direction is unknown is
+// not judged and becomes a named coverage gap (udpBytesDest). File reads and
+// ephemeral (port 0) binds are NOT judged: see docs section 8.21 "what the
+// shadow cannot see".
 func Convert(ev *model.Event, obs *baseline.UnitObservation) (Observation, bool) {
 	switch {
 	case ev.Sensor == "ebpf.net":
@@ -57,6 +61,10 @@ func Convert(ev *model.Event, obs *baseline.UnitObservation) (Observation, bool)
 				}
 			}
 			return o, true
+		case "net_bytes":
+			// an outbound UDP datagram (UDPJUDGE); every other byte record is
+			// not judged
+			return udpDatagramObservation(ev, obs)
 		case "net_bind":
 			port := parsePort(ev.Tags["dst_port"])
 			if port == 0 {

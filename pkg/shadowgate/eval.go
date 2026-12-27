@@ -56,6 +56,9 @@ type Observation struct {
 	Addr  netip.Addr
 	Port  uint16
 	Proto uint8 // 6 tcp, 17 udp, 0 unknown (syscall-level connect record)
+	// Datagram marks an egress observation derived from a UDP byte record:
+	// many datagrams of one flow are one decision per window (instance.observe).
+	Datagram bool
 	// At is the event time. Named (hostname) entries are judged against the
 	// addresses their name resolved to AT THIS TIME; the zero time means "no
 	// time known" and a named entry then matches nothing (fail closed).

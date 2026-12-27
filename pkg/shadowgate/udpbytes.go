@@ -8,31 +8,59 @@ import (
 	"github.com/xhelix/xhelix/pkg/model"
 )
 
-// udpBytesDest reduces a net_bytes event to the outbound UDP destination
-// ("ip|port") it proves traffic to, or false. Only a UDP byte event whose
-// flow the connection tracker KNOWS to be outbound counts (F4): an inbound
-// flow or an unknown-direction flow is not a destination of this unit.
-//
-// The shadow judges connects, not datagrams: a sendto on an unconnected UDP
-// socket produces byte events but no connect decision. This function is how
-// the gate learns that such traffic existed, so it can name the coverage gap
-// instead of passing silently.
-func udpBytesDest(ev *model.Event, obs *baseline.UnitObservation) (string, bool) {
-	if ev.Sensor != "ebpf.net" || ev.Tags["kind"] != "net_bytes" || ev.Tags["protocol"] != "udp" || ev.Tags["dir"] != "out" {
-		return "", false
+// isUDPDatagramOut reports whether ev is an outbound UDP byte record: a
+// datagram the kernel cage's sendmsg/connect hooks judge (measured, VM 154:
+// a sendto outside the allow set is EPERM, also the reply of a bound UDP
+// server to a client outside it).
+func isUDPDatagramOut(ev *model.Event) bool {
+	return ev.Sensor == "ebpf.net" && ev.Tags["kind"] == "net_bytes" && ev.Tags["protocol"] == "udp" && ev.Tags["dir"] == "out"
+}
+
+// udpPeer returns the remote end of a datagram record: dst_* on a record of an
+// outbound flow, peer_* where the pipeline moved it (an inbound flow or one
+// whose origin was never observed, see pkg/pipeline/netflow.go). Both are the
+// destination of the datagram, which is what the kernel hook judges.
+func udpPeer(ev *model.Event) (netip.Addr, uint16) {
+	ip, port := ev.Tags["dst_ip"], ev.Tags["dst_port"]
+	if ip == "" {
+		ip, port = ev.Tags["peer_ip"], ev.Tags["peer_port"]
 	}
-	if !obs.FlowKnown || obs.FlowInbound {
-		return "", false
-	}
-	a, err := netip.ParseAddr(ev.Tags["dst_ip"])
+	a, err := netip.ParseAddr(ip)
 	if err != nil {
+		return netip.Addr{}, 0
+	}
+	return a.WithZone("").Unmap(), parsePort(port)
+}
+
+// udpBytesDest reduces a datagram whose flow direction the connection
+// tracker could NOT establish to the "ip|port" it names, so the gate can
+// report a named coverage gap instead of passing silently. A datagram of a
+// KNOWN flow (outbound, or the reply of a bound server on an inbound flow) is
+// not a gap: Convert turns it into an egress decision judged like a connect.
+func udpBytesDest(ev *model.Event, obs *baseline.UnitObservation) (string, bool) {
+	if !isUDPDatagramOut(ev) || obs.FlowKnown {
 		return "", false
 	}
-	port := parsePort(ev.Tags["dst_port"])
-	if port == 0 {
+	a, port := udpPeer(ev)
+	if !a.IsValid() || port == 0 {
 		return "", false
 	}
-	return a.WithZone("").Unmap().String() + "|" + strconv.Itoa(int(port)), true
+	return a.String() + "|" + strconv.Itoa(int(port)), true
+}
+
+// udpDatagramObservation is the egress observation of an outbound datagram of
+// a flow whose direction is known. A record with no usable destination is
+// returned with an invalid address: Eval reports it Unattributed (counted,
+// listed, degrades the window), never allowed.
+func udpDatagramObservation(ev *model.Event, obs *baseline.UnitObservation) (Observation, bool) {
+	if !isUDPDatagramOut(ev) {
+		return Observation{}, false
+	}
+	a, port := udpPeer(ev)
+	if a.IsValid() && port != 0 && !obs.FlowKnown {
+		return Observation{}, false // direction not established: a named gap (udpBytesDest)
+	}
+	return Observation{Kind: KindEgress, Addr: a, Port: port, Proto: protoUDP, Datagram: true}, true
 }
 
 // observeUDPBytes records the evidence on the open window.
@@ -44,8 +72,9 @@ func (i *instance) observeUDPBytes(dst string) {
 
 // UDPGapDest is udpBytesDest for callers outside the package (the
 // tests/vm/kgate differential): the "ip|port" of an outbound UDP byte event
-// the connect-based shadow cannot judge and so reports as a named coverage
-// gap. obs must be the observation the production pipeline built for ev.
+// whose flow direction is unknown and which the shadow therefore reports as a
+// named coverage gap. obs must be the observation the production pipeline
+// built for ev.
 func UDPGapDest(ev *model.Event, obs *baseline.UnitObservation) (string, bool) {
 	return udpBytesDest(ev, obs)
 }

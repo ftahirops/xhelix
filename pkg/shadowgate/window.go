@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -208,6 +209,9 @@ type acc struct {
 	udpMu       sync.Mutex
 	udpBytes    map[string]uint64
 	udpOverflow uint64
+	// udpJudged is the set of datagram destinations already decided in this
+	// window (bounded by maxUDPJudgeKeys).
+	udpJudged map[udpJudgeKey]struct{}
 
 	mu       sync.Mutex
 	expRows  map[blockKey]*cagepolicy.ShadowBlock
@@ -219,6 +223,10 @@ type acc struct {
 
 // maxUDPBytesKeys bounds the distinct UDP destinations remembered per window.
 const maxUDPBytesKeys = 64
+
+// maxUDPJudgeKeys bounds the distinct (destination, udp) datagram decisions of
+// one window.
+const maxUDPJudgeKeys = 256
 
 func newAcc(hour, start time.Time, ev *Evaluator) *acc {
 	var keys []string
@@ -266,6 +274,31 @@ func (a *acc) unattributedJudgeable(desc string) {
 		a.unKeys[desc]++
 	}
 	a.mu.Unlock()
+}
+
+type udpJudgeKey struct {
+	addr netip.Addr
+	port uint16
+}
+
+// noteUDPJudged reports whether this (destination, udp) pair still needs its
+// ONE decision in this window (first), or that the table is full (over): the
+// caller then makes the window incomplete rather than judge or ignore it.
+func (a *acc) noteUDPJudged(addr netip.Addr, port uint16) (first, over bool) {
+	k := udpJudgeKey{addr, port}
+	a.udpMu.Lock()
+	defer a.udpMu.Unlock()
+	if _, ok := a.udpJudged[k]; ok {
+		return false, false
+	}
+	if len(a.udpJudged) >= maxUDPJudgeKeys {
+		return false, true
+	}
+	if a.udpJudged == nil {
+		a.udpJudged = map[udpJudgeKey]struct{}{}
+	}
+	a.udpJudged[k] = struct{}{}
+	return true, false
 }
 
 // noteUDPBytes records one outbound UDP byte event to dst ("ip|port").

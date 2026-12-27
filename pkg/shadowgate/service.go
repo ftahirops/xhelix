@@ -576,10 +576,23 @@ func (i *instance) observe(o Observation, at time.Time, child bool) {
 	if o.At.IsZero() {
 		o.At = at
 	}
-	v := i.eval.Eval(o)
 	ki := kindIndex(o.Kind)
 	i.mu.RLock()
 	a := i.cur
+	if o.Datagram && o.Addr.IsValid() {
+		// One decision per (destination, udp) per window: the datagrams of one
+		// flow are not N decisions. A full table never passes silently: the
+		// window becomes incomplete and this destination is not judged.
+		first, over := a.noteUDPJudged(o.Addr, o.Port)
+		if over {
+			a.addReason("udp_destinations_overflow")
+		}
+		if !first {
+			i.mu.RUnlock()
+			return
+		}
+	}
+	v := i.eval.Eval(o)
 	if child && o.Kind == KindExec {
 		a.childExecs.Add(1)
 	}
