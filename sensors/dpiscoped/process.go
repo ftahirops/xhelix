@@ -11,14 +11,16 @@ import (
 // state here is the retry queue below.
 const (
 	// DefaultMaxPending caps ClientHellos waiting for their connect row, over
-	// all workloads. A waiting hello is ~0.5 KB, so the bound is ~8 MB. It is
-	// sized for the kernel budget (DefaultRatePerSec hellos/s per workload)
-	// times DefaultPendingAge for ONE workload at full rate (6000), with room
-	// for a few more; no workload may hold more than three quarters of it, so a
-	// flooding workload cannot take the place of a quiet one.
-	DefaultMaxPending = 16384
+	// all workloads. A waiting hello is ~0.2 KB typical (about 0.5 KB with a
+	// maximal name), so the bound is 7-16 MB. No workload may hold more than
+	// three quarters of it, so a flooding workload cannot take the place of a
+	// quiet one. Measured on the test VM: under a connect flood the daemon's
+	// per-workload dispatch queue delayed connect rows by up to 94 s, so
+	// waiting longer keeps names only while this bound holds; beyond it the
+	// loss is counted (gaveup / pend_dropped), never silent.
+	DefaultMaxPending = 32768
 	// DefaultPendingAge is how long a ClientHello waits for its connect row.
-	DefaultPendingAge = 3 * time.Second
+	DefaultPendingAge = 30 * time.Second
 	// maxWorkloads bounds the per-workload counter map (xh_scope holds 1024).
 	maxWorkloads = 1024
 )
