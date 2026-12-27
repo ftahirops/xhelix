@@ -104,17 +104,15 @@ func legacyDNSFiles(log *slog.Logger) []string {
 
 func registerCageDNS(ctx context.Context, srv *localapi.Server, enabled bool, log *slog.Logger) {
 	if enabled && cageAllowUpdater != nil {
-		ref, err := cagedns.NewRefresher(cagedns.RefresherOptions{
-			Resolver: cagedns.NewResolver(cagedns.ResolverOptions{}),
-			Updater:  cageAllowUpdater,
-			Policy:   cageAllowed,
-			Armed:    cageArmedWorkloads,
-		})
+		opts := cageRefresherOptions() // Policy, Armed, Now, shadow-name Recorder
+		opts.Resolver = cagedns.NewResolver(cagedns.ResolverOptions{Now: vclockNow})
+		opts.Updater = cageAllowUpdater
+		ref, err := cagedns.NewRefresher(opts)
 		if err != nil {
 			log.Error("cage dns refresher not started", "err", err)
 		} else {
 			cageDNSRefresher.Store(ref)
-			go ref.Run(ctx, cageDNSInterval)
+			go ref.Run(ctx, vclockInterval(cageDNSInterval))
 			log.Info("cage dns refresh enabled", "interval", cageDNSInterval)
 		}
 	} else if enabled {

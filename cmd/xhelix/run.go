@@ -4063,6 +4063,9 @@ func runDaemon(parent context.Context, cfgPath string) error {
 		return intelligenceGate.Evidence(), nil
 	})
 	unitLearningAgg.Store(unitLearner.aggregator())
+	// Shadow-gate hostname judging (shadow_names.go): must precede the shadow
+	// service (built inside registerUnitLearningAPI) and the cage refresher.
+	configureShadowNames(cfg.Cage.DNSRefresh, daemonStateDir, log)
 	registerUnitLearningAPI(apiSrv, unitLearner, learningControl, reputationService.Load, unitLearningDisabled)
 	// Cage arming needs the policy store that registerUnitLearningAPI just
 	// opened, and must finish (re-arming after a reboot) before the daemon
