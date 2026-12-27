@@ -189,6 +189,14 @@ type AllowReadBackend interface {
 	ReadWorkloadAllows(WorkloadPolicyReceipt) ([]Endpoint, error)
 }
 
+// AllowRawReadBackend lists the allow tuples the kernel holds for the receipt's
+// cgroup and generation WITHOUT checking the receipt's count, digest or hooks.
+// It exists only so `xhelixctl cage verify --deep` can NAME the entries of a
+// cage that no longer verifies; nothing may treat its answer as verified.
+type AllowRawReadBackend interface {
+	ReadWorkloadAllowsRaw(WorkloadPolicyReceipt) ([]Endpoint, error)
+}
+
 // AllowReplaceBackend swaps the allow set of an armed cage atomically (see
 // ebpfBackend.ReplaceDefaultDenyAllows).
 type AllowReplaceBackend interface {

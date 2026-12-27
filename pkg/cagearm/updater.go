@@ -45,6 +45,12 @@ type AllowReader interface {
 	ReadWorkloadAllows(egressguard.WorkloadPolicyReceipt) ([]egressguard.Endpoint, error)
 }
 
+// AllowRawReader lists the kernel tuples of a cage WITHOUT verifying its receipt
+// (egressguard's guard implements it). Diagnostic only (RawAllows).
+type AllowRawReader interface {
+	ReadWorkloadAllowsRaw(egressguard.WorkloadPolicyReceipt) ([]egressguard.Endpoint, error)
+}
+
 // pendingApply is a kernel switch whose receipt could not be written.
 type pendingApply struct {
 	receipt egressguard.WorkloadPolicyReceipt

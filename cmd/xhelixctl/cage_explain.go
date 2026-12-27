@@ -14,7 +14,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/xhelix/xhelix/pkg/baseline"
-	"github.com/xhelix/xhelix/pkg/cagearm"
 	"github.com/xhelix/xhelix/pkg/cageexplain"
 	"github.com/xhelix/xhelix/pkg/cagepolicy"
 	"github.com/xhelix/xhelix/pkg/cageworkload"
@@ -229,24 +228,6 @@ func fetchExplainData(sock, candDir string, w cageworkload.Workload) (explainDat
 		}
 	}
 	return d, nil
-}
-
-// defaultEffective is the ADVISORY effective set: the static receipt of the
-// workload (via cage.status) and the policy it names. It never reads the
-// kernel.
-func defaultEffective(sock string, pol cagepolicy.Policy) cageexplain.EffectiveSource {
-	return cageexplain.StaticEffective{Lookup: func(workload string) (uint64, cagepolicy.Policy, bool) {
-		var list []cagearm.Status
-		if err := cageCall(sock, "cage.status", nil, &list); err != nil {
-			return 0, cagepolicy.Policy{}, false
-		}
-		for _, st := range list {
-			if st.Workload == workload && st.Record != nil && st.Record.PolicyHash == pol.Hash {
-				return st.Record.Receipt.Generation, pol, true
-			}
-		}
-		return 0, cagepolicy.Policy{}, false
-	}}
 }
 
 func newCageExplainCmd() *cobra.Command {
