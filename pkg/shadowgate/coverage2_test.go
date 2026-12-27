@@ -188,18 +188,21 @@ func TestF4ServiceUDPBytesWithoutConnectDecisionHold(t *testing.T) {
 	h.start()
 	h.run(sevenDaysPlus, func(now time.Time) {
 		h.goodTraffic(now)
-		// an unconnected-socket datagram to a destination of the policy
-		// AND to one that is not in it: byte events only, no connect
+		// UDPJUDGE: a datagram of a known flow is JUDGED (here: not in the
+		// policy, so a would-block, not a gap); only a datagram whose flow
+		// direction is unknown stays a named coverage gap
 		h.svc.ObserveUnitEvent(udpBytesEv(now, "203.0.113.4", "123"), flowObs(false))
-		// an inbound flow and an unknown-direction flow are not destinations
 		h.svc.ObserveUnitEvent(udpBytesEv(now, "203.0.113.5", "123"), flowObs(true))
 		h.svc.ObserveUnitEvent(udpBytesEv(now, "203.0.113.6", "123"), sysObs(tSHA))
 	})
 	g := mustGate(t, h)
-	if g.Result != cagepolicy.GateFail || !hasBlocker(g, "UDP coverage GAP: outbound UDP bytes to 203.0.113.4|123") {
+	if g.Result != cagepolicy.GateFail || !hasBlocker(g, "UDP coverage GAP: outbound UDP bytes to 203.0.113.6|123") {
 		t.Fatalf("%s %v", g.Result, g.Blockers)
 	}
-	if len(g.Coverage.UDPGaps) != 1 || strings.Contains(strings.Join(g.Blockers, " "), "203.0.113.5") || strings.Contains(strings.Join(g.Blockers, " "), "203.0.113.6") {
+	if g.Shadow.UnexpectedBlocks == 0 {
+		t.Fatalf("a datagram of a known flow to an unlisted destination must be a would-block")
+	}
+	if len(g.Coverage.UDPGaps) != 1 || strings.Contains(strings.Join(g.Blockers, " "), "UDP bytes to 203.0.113.4") || strings.Contains(strings.Join(g.Blockers, " "), "UDP bytes to 203.0.113.5") {
 		t.Fatalf("gaps %v blockers %v", g.Coverage.UDPGaps, g.Blockers)
 	}
 }
