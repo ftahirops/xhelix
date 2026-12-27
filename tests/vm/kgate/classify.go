@@ -10,6 +10,7 @@ const (
 	verdictAmbig  = "AMBIG_ALLOW" // only a protocol-less connect record matched an allow of tcp OR udp
 	verdictSilent = "SILENT"      // the shadow judged nothing for this op
 	verdictUnattr = "UNATTRIBUTED"
+	verdictGap    = "NAMED_GAP" // no decision, but the shadow raises a named UDP coverage gap (soak cannot pass)
 
 	agree = "agree"
 )
@@ -28,8 +29,11 @@ func kernelVerdict(errno string) string {
 // shadowVerdict folds the verdicts of every judged observation of one
 // operation: any block is a deny (a kernel-denied op must not be hidden by a
 // second, allowed record of the same op).
-func shadowVerdict(vs []shadowgate.Verdict) string {
+func shadowVerdict(vs []shadowgate.Verdict, gap bool) string {
 	if len(vs) == 0 {
+		if gap {
+			return verdictGap
+		}
 		return verdictSilent
 	}
 	deny, allow, ambig, unattr := false, false, false, false
@@ -78,6 +82,10 @@ func classify(shadow, kernel string, o op) string {
 		return "UNSAFE_PASS_VIA_AMBIGUITY"
 	case shadow == verdictDeny && kernel == verdictAllow:
 		return "OVERBLOCK"
+	case shadow == verdictGap && kernel == verdictDeny:
+		return "named_gap(kernel denies)"
+	case shadow == verdictGap && kernel == verdictAllow:
+		return "named_gap(kernel allows)"
 	case shadow == verdictSilent && kernel == verdictDeny:
 		return "BLIND_TO_DENY"
 	case shadow == verdictSilent && kernel == verdictAllow:

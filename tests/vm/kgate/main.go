@@ -32,7 +32,9 @@ import (
 
 	"github.com/xhelix/xhelix/pkg/baseline"
 	"github.com/xhelix/xhelix/pkg/cagepolicy"
+	"github.com/xhelix/xhelix/pkg/connstate"
 	"github.com/xhelix/xhelix/pkg/model"
+	"github.com/xhelix/xhelix/pkg/pipeline"
 	"github.com/xhelix/xhelix/pkg/shadowgate"
 	"github.com/xhelix/xhelix/sensors/ebpf"
 )
@@ -115,6 +117,21 @@ func main() {
 		return strings.TrimSpace(line), col.since(mark)
 	}
 
+	// Phase 1 events go through the REAL pipeline path (connstate flow
+	// resolution, then the unit observation) so the shadow sees the same
+	// UnitObservation the daemon hands it: FlowKnown/FlowInbound for byte
+	// events. An empty observation hid the production UDP coverage gap.
+	sink := &obsSink{}
+	pipe := &pipeline.Pipeline{ConnTable: connstate.New(0), UnitShadow: sink}
+	observe := func(e *model.Event) baseline.UnitObservation {
+		sink.have = false
+		pipe.Handle(ctx, *e)
+		if sink.have {
+			return sink.obs
+		}
+		return baseline.UnitObservation{}
+	}
+
 	fmt.Println("KGATE cage status before arming:")
 	sh("xhelixctl", "cage", "status")
 
@@ -123,10 +140,17 @@ func main() {
 		res, evs := run(o)
 		rows[i] = row{op: o, phase1: res}
 		var verdicts []shadowgate.Verdict
+		gap := false
 		for _, e := range evs {
 			e := e
-			obs, ok := shadowgate.Convert(&e, &baseline.UnitObservation{})
+			uo := observe(&e)
+			obs, ok := shadowgate.Convert(&e, &uo)
 			if !ok {
+				if d, g := shadowgate.UDPGapDest(&e, &uo); g {
+					gap = true
+					rows[i].events = append(rows[i].events, "gap(udp-bytes "+d+")")
+					continue
+				}
 				k := e.Tags["kind"]
 				if k == "net_bytes" {
 					k += ":dir=" + e.Tags["dir"] + ",proto=" + e.Tags["protocol"] + ",unconn=" + e.Tags["udp_unconnected"] + ",dst=" + e.Tags["dst_ip"] + ":" + e.Tags["dst_port"]
@@ -141,7 +165,7 @@ func main() {
 				rows[i].events[len(rows[i].events)-1] = fmt.Sprintf("listen/proto%d:%d->%s", obs.Proto, obs.Port, resultName(v.Result))
 			}
 		}
-		rows[i].shadow = shadowVerdict(verdicts)
+		rows[i].shadow = shadowVerdict(verdicts, gap)
 	}
 
 	// The kernel guard needs an EMPTY slice to arm: stop the service, arm,
@@ -209,6 +233,16 @@ func portZeroProbe() {
 	_, e1 := p.EgressEndpoints()
 	_, e2 := shadowgate.NewEvaluator(p)
 	fmt.Printf("KGATE wildcard-port entry (port 0): kernel-side EgressEndpoints err=%v ; shadow NewEvaluator err=%v\n", e1, e2)
+}
+
+// obsSink captures the observation the pipeline hands the shadow.
+type obsSink struct {
+	obs  baseline.UnitObservation
+	have bool
+}
+
+func (s *obsSink) ObserveUnitEvent(_ model.Event, o baseline.UnitObservation) {
+	s.obs, s.have = o, true
 }
 
 type collector struct {

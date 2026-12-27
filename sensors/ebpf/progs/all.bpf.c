@@ -137,6 +137,11 @@ struct xh_net_evt {
     __u16 dport;
     __u16 sport;   // local source port; 0 when emitter doesn't know
     __u8  saddr[16]; // local address (v4 in [12..15]); zero when unknown
+    /* UDPTAG: the socket's IP protocol (sk_protocol): 6 tcp, 17 udp, 0 not
+       resolved (the userspace decoder then leaves the record untagged). Set by
+       sys_enter_connect / tcp_connect / sys_enter_bind. Offset 88+40. */
+    __u8  proto;
+    __u8  _pad[7];
 };
 
 struct xh_net_close_evt {
@@ -212,6 +217,7 @@ struct xh_net_bytes_evt {
 _Static_assert(__builtin_offsetof(struct xh_net_bytes_evt, saddr) == 88 + 32, "net_bytes payload layout");
 _Static_assert(__builtin_offsetof(struct xh_net_close_evt, saddr) == 88 + 28, "net_close payload layout");
 _Static_assert(__builtin_offsetof(struct xh_net_evt, saddr) == 88 + 24, "net payload layout");
+_Static_assert(__builtin_offsetof(struct xh_net_evt, proto) == 88 + 40, "net payload proto layout");
 
 /* xh_dbquery_evt — the leading bytes of an outbound write to a backing-store
    port (3306/5432/6379), for the SP-3 coarse DB semantic adapter. Userspace
@@ -1560,6 +1566,41 @@ static __always_inline int fd_is_socket(struct task_struct *task, int fd_index) 
     return ((mode & 0170000) == 0140000) ? 1 : 0;
 }
 
+/* xh_fd_sock_proto: the IP protocol (6 tcp, 17 udp) of the socket behind fd in
+   the current task's fd table, or 0 (not a socket, closed fd, other protocol).
+   Same guarded walk as fd_is_socket; file->private_data is the struct socket of
+   a socket file. UDPTAG: connect() and bind() syscall tracepoints only have the
+   fd, so this is how their records learn the transport. */
+static __always_inline __u8 xh_fd_sock_proto(__s64 fd) {
+    if (fd < 0) return 0;
+    struct task_struct *task = (struct task_struct *)bpf_get_current_task();
+    if (!task) return 0;
+    struct files_struct *files = BPF_CORE_READ(task, files);
+    if (!files) return 0;
+    struct fdtable *fdt = BPF_CORE_READ(files, fdt);
+    if (!fdt) return 0;
+    unsigned int max_fds = BPF_CORE_READ(fdt, max_fds);
+    if ((__u64)fd >= max_fds) return 0;
+    struct file **fda = BPF_CORE_READ(fdt, fd);
+    if (!fda) return 0;
+    struct file *f = NULL;
+    bpf_probe_read_kernel(&f, sizeof(f), &fda[fd]);
+    if (!f) return 0;
+    struct inode *ino = BPF_CORE_READ(f, f_inode);
+    if (!ino) return 0;
+    umode_t mode = BPF_CORE_READ(ino, i_mode);
+    if ((mode & 0170000) != 0140000) return 0; /* S_IFSOCK */
+    struct socket *sock = (struct socket *)BPF_CORE_READ(f, private_data);
+    if (!sock) return 0;
+    struct sock *sk = BPF_CORE_READ(sock, sk);
+    if (!sk) return 0;
+    __u16 p = BPF_CORE_READ(sk, sk_protocol);
+    /* IPPROTO_MPTCP (262) is a TCP socket (Go 1.24+ listens with it by
+       default, found on the VM: an MPTCP listener was left untagged). */
+    if (p == 262) return 6;
+    return (p == 6 || p == 17) ? (__u8)p : 0;
+}
+
 SEC("tp/sched/sched_process_exec")
 int tp_proc_spawn(struct trace_event_raw_sched_process_exec *ctx) {
     if (xh_is_self()) return 0;
@@ -1824,6 +1865,8 @@ int tp_sys_enter_connect(struct trace_event_raw_sys_enter *ctx) {
     }
     e->sport = 0;
     __builtin_memset(e->saddr, 0, sizeof(e->saddr));
+    e->proto = xh_fd_sock_proto((__s64)ctx->args[0]);
+    __builtin_memset(e->_pad, 0, sizeof(e->_pad));
     bpf_ringbuf_submit(e, 0);
     return 0;
 }
@@ -1862,6 +1905,8 @@ int kprobe_tcp_connect(struct pt_regs *ctx) {
     __u16 sport_host = 0;
     BPF_CORE_READ_INTO(&sport_host, sk, __sk_common.skc_num);
     e->sport = sport_host; // already in host byte order
+    e->proto = 6; /* tcp_connect is TCP by construction */
+    __builtin_memset(e->_pad, 0, sizeof(e->_pad));
 
     bpf_ringbuf_submit(e, 0);
     return 0;
@@ -1893,6 +1938,8 @@ int tp_sys_enter_bind(struct trace_event_raw_sys_enter *ctx) {
     }
     __builtin_memset(e->daddr, 0, sizeof(e->daddr));
     __builtin_memset(e->saddr, 0, sizeof(e->saddr));
+    e->proto = xh_fd_sock_proto((__s64)ctx->args[0]);
+    __builtin_memset(e->_pad, 0, sizeof(e->_pad));
     bpf_ringbuf_submit(e, 0);
     return 0;
 }

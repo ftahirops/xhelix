@@ -633,6 +633,18 @@ func decodeNetEvent(b []byte, ev *model.Event) {
 			ev.Tags["src_port"] = fmt.Sprintf("%d", sport)
 		}
 	}
+	// proto (offset 40, added by UDPTAG): the socket's IP protocol, set by the
+	// connect and bind programs from the kernel socket. Only tcp and udp are
+	// named; 0 (not resolved), any other protocol and an older object without
+	// the byte leave the record untagged, so nothing is ever guessed.
+	if len(b) >= 4+16+2+2+16+1 {
+		switch b[40] {
+		case 6:
+			ev.Tags["protocol"] = "tcp"
+		case 17:
+			ev.Tags["protocol"] = "udp"
+		}
+	}
 	ev.Tags["outbound"] = "true"
 }
 
