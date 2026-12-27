@@ -294,7 +294,10 @@ func (w *Warden) Stats() Stats {
 	}
 }
 
-// dirSize sums all regular file bytes under root. 0 on any error.
+// dirSize sums the bytes regular files under root really occupy: the smaller of
+// the apparent size and the allocated blocks. Sparse files (a preallocated
+// Badger value log is 2 GiB apparent and almost empty on disk) therefore count
+// only for what they use. 0 on any error.
 func dirSize(root string) int64 {
 	var total int64
 	_ = filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
@@ -302,11 +305,24 @@ func dirSize(root string) int64 {
 			return nil
 		}
 		if info, err := d.Info(); err == nil {
-			total += info.Size()
+			total += usedBytes(info)
 		}
 		return nil
 	})
 	return total
+}
+
+// usedBytes returns min(apparent size, allocated bytes). A file with size but
+// zero blocks is fully sparse and counts as 0. Without Stat_t (not Linux) it
+// falls back to the apparent size.
+func usedBytes(info os.FileInfo) int64 {
+	n := info.Size()
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		if alloc := st.Blocks * 512; alloc < n {
+			n = alloc
+		}
+	}
+	return n
 }
 
 // freePercentFor returns free filesystem percent on the FS containing

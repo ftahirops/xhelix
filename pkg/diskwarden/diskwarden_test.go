@@ -90,3 +90,18 @@ func TestFreePercentReturnsSensible(t *testing.T) {
 		t.Errorf("free percent should be 0-100, got %d", p)
 	}
 }
+
+func TestDirSizeCountsSparseFileByAllocatedBytes(t *testing.T) {
+	dir := t.TempDir()
+	f, err := os.Create(filepath.Join(dir, "sparse.vlog"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(1 << 30); err != nil { // 1 GiB apparent, no blocks written
+		t.Fatal(err)
+	}
+	f.Close()
+	if n := dirSize(dir); n > 1<<20 {
+		t.Fatalf("dirSize=%d for a sparse 1 GiB file with no data, want it to count allocated bytes only", n)
+	}
+}
